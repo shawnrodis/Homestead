@@ -103,14 +103,15 @@ instructions below.)
   itself for pairing after a reset, even if HomeKit is already in
   use elsewhere. Local-network only; your Resideo app and Alexa
   control keep working untouched.
-- **Car (DroneMobile, Windows-first)** — a read-only dashboard tile
-  showing battery voltage (with a low-battery warning), engine and
-  lock/alarm state, doors/trunk/hood, cabin temperature, mileage,
-  and how fresh the reading is. It uses DroneMobile's unofficial
-  cloud API and only reads the last status DroneMobile already has;
-  it never wakes, locks, starts, or otherwise operates the car.
-  Sign in under Settings → Car (DroneMobile); your password is never
-  stored. Mac and web editions do not have the Car tile yet.
+- **Car (DroneMobile)** — a read-only dashboard tile in the Windows
+  and Mac editions showing battery voltage (with a low-battery
+  warning), engine and lock/alarm state, doors/trunk/hood, cabin
+  temperature, mileage, and how fresh the reading is. It uses
+  DroneMobile's unofficial cloud API and only reads the last status
+  DroneMobile already has; it never wakes, locks, starts, or
+  otherwise operates the car. Sign in under Settings → Car
+  (DroneMobile); your password is never stored. The web edition
+  does not have the Car tile yet.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
   a warning: they quietly keep the last known states, retry commands a
   moment later, and stretch the refresh interval until things settle.
@@ -144,17 +145,17 @@ instructions below.)
 
 ## What's new in 2.0.9
 
-- **Car tile (DroneMobile) — Windows-first.** A new read-only
-  Car section shows your car's battery voltage (with a
-  low-battery warning at 11.8 V), engine and lock/alarm
-  state, doors/trunk/hood, cabin temperature, mileage, and
-  how fresh the reading is. It polls DroneMobile's cached
-  status about every 5 minutes and never wakes or operates
-  the car — no start, lock, or trunk commands exist in the
-  app. Sign in under Settings → Car (DroneMobile); MFA is
-  supported and your password is never stored. This release
-  is Windows-only for now: the Mac and web editions follow
-  after field testing, and stay on 2.0.8 meanwhile.
+- **Car tile (DroneMobile).** A new read-only Car section in
+  the Windows and Mac editions shows your car's battery
+  voltage (with a low-battery warning at 11.8 V), engine and
+  lock/alarm state, doors/trunk/hood, cabin temperature,
+  mileage, and how fresh the reading is. It polls
+  DroneMobile's cached status about every 5 minutes and
+  never wakes or operates the car — no start, lock, or trunk
+  commands exist in the app. Sign in under Settings → Car
+  (DroneMobile); MFA is supported and your password is never
+  stored. The web edition is version-bumped to 2.0.9 but does
+  not include the Car tile yet.
 
 ## What's new in 2.0.8
 
