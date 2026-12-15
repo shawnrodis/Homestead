@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.9">
+<meta name="version" content="2.0.10">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -491,9 +491,10 @@
         Windows app — including live camera video built into the tiles (no gateway needed),
         Start-with-Windows and system-tray background running, and one-click
         Download &amp; install updates. The DroneMobile Car tile is also desktop-only
-        (Windows and Mac): a browser page can't hold the DroneMobile sign-in session
-        itself, and a web tile would need a local bridge through the desktop app,
-        which isn't currently planned.</p>
+        (Windows and Mac — there it refreshes on launch, on manual tap, and every
+        2 hours when the reading is stale): a browser page can't hold the
+        DroneMobile sign-in session itself, and a web tile would need a local
+        bridge through the desktop app, which isn't currently planned.</p>
         <div>
           <a class="btn" href="https://github.com/shawnrodis/Homestead/releases/latest" target="_blank" rel="noopener">Get the Windows app</a>
         </div>
@@ -501,7 +502,7 @@
 
       <div class="panel">
         <h3>App updates</h3>
-        <p class="hint">You're running version <b id="upd-current">2.0.9</b>. This page checks
+        <p class="hint">You're running version <b id="upd-current">2.0.10</b>. This page checks
         GitHub for updates at most once a day; you can also check now.</p>
         <p class="hint" id="upd-status"></p>
         <div>
@@ -624,9 +625,11 @@
         <p><b>Web edition.</b> You're using the web edition. Some features are only available in the
         Windows app — including live camera video built into the tiles (no gateway needed),
         Start-with-Windows and system-tray background running, and one-click Download &amp; install
-        updates. The DroneMobile Car tile is also desktop-only (Windows and Mac): a browser
-        page can't hold the DroneMobile sign-in session itself, and a web tile would need a
-        local bridge through the desktop app, which isn't currently planned. There's a
+        updates. The DroneMobile Car tile is also desktop-only (Windows and Mac — there
+        it refreshes on launch, on manual tap, and every 2 hours when the reading is
+        stale): a browser page can't hold the DroneMobile sign-in session itself, and a
+        web tile would need a local bridge through the desktop app, which isn't
+        currently planned. There's a
         “Get the Windows app” link in Settings.</p>
         <p><b>Watching a stream.</b> Web browsers can't play <code>rtsp://</code> directly. Without a
         gateway, ▶ Watch hands the stream address to a player app installed on your device (such as
@@ -979,7 +982,7 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.9";
+var APP_VERSION = "2.0.10";
 var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
