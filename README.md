@@ -103,6 +103,14 @@ instructions below.)
   itself for pairing after a reset, even if HomeKit is already in
   use elsewhere. Local-network only; your Resideo app and Alexa
   control keep working untouched.
+- **Car (DroneMobile, Windows-first)** — a read-only dashboard tile
+  showing battery voltage (with a low-battery warning), engine and
+  lock/alarm state, doors/trunk/hood, cabin temperature, mileage,
+  and how fresh the reading is. It uses DroneMobile's unofficial
+  cloud API and only reads the last status DroneMobile already has;
+  it never wakes, locks, starts, or otherwise operates the car.
+  Sign in under Settings → Car (DroneMobile); your password is never
+  stored. Mac and web editions do not have the Car tile yet.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
   a warning: they quietly keep the last known states, retry commands a
   moment later, and stretch the refresh interval until things settle.

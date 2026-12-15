@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod hap;
 mod bridge;
+mod drone;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -448,6 +449,11 @@ struct Config {
     /// unpaired; old config files without this field load fine.
     #[serde(default)]
     thermostat: Option<crate::hap::ThermostatPairing>,
+    /// DroneMobile read-only car connection (patched 2.0.8,
+    /// Windows-first). None when not connected; old configs without
+    /// this field load fine. The account password is never stored.
+    #[serde(default)]
+    car: Option<crate::drone::CarConfig>,
 }
 
 /// Auto-update bookkeeping (mirrors the web edition's slc_update).
@@ -4103,6 +4109,7 @@ fn devices_with_missing_state(fresh: &[Value], previous: &[Value]) -> Vec<String
 #[derive(Clone, PartialEq)]
 enum SectionKind {
     Thermostat,
+    Car,
     Pinned,
     Lighting,
     Cameras,
@@ -4362,12 +4369,13 @@ fn default_section_seq(sections: &[Section]) -> Vec<String> {
     fn slot(s: &Section) -> usize {
         match s.kind {
             SectionKind::Thermostat => 0,
-            SectionKind::Cameras => 1,
-            SectionKind::Pinned => 2,
-            SectionKind::Lighting => 3,
-            SectionKind::Group => 4,
-            SectionKind::Ungrouped => 5,
-            SectionKind::Scenes => 6,
+            SectionKind::Car => 1,
+            SectionKind::Cameras => 2,
+            SectionKind::Pinned => 3,
+            SectionKind::Lighting => 4,
+            SectionKind::Group => 5,
+            SectionKind::Ungrouped => 6,
+            SectionKind::Scenes => 7,
         }
     }
     let mut idx: Vec<usize> = (0..sections.len()).collect();
@@ -4471,6 +4479,7 @@ fn build_sections(
     editing: bool,
     query: &str,
     thermostat_paired: bool,
+    car_connected: bool,
 ) -> Vec<Section> {
     let visible: Vec<&CardEntry> = filter_entries(entries, layout, query)
         .into_iter()
@@ -4506,6 +4515,21 @@ fn build_sections(
             order_key: "thermostat".into(),
             title: "Thermostat".into(),
             kind: SectionKind::Thermostat,
+            group_id: None,
+            ids: Vec::new(),
+        });
+    }
+    // The read-only DroneMobile car tile follows the same rule:
+    // no section at all until an account is connected. Its default
+    // slot is after Thermostat and before Cameras; a stored
+    // section_seq from before this feature slots it there through
+    // effective_section_seq, with no migration.
+    if car_connected {
+        sections.push(Section {
+            key: "car".into(),
+            order_key: "car".into(),
+            title: "Car".into(),
+            kind: SectionKind::Car,
             group_id: None,
             ids: Vec::new(),
         });
@@ -4590,8 +4614,10 @@ fn build_sections(
     sections.retain(|s| {
         !s.ids.is_empty()
             // The thermostat has no device ids by design; it is
-            // kept exactly when it was pushed (paired) above.
+            // kept exactly when it was pushed (paired) above. The
+            // connected Car section is the same shape.
             || s.kind == SectionKind::Thermostat
+            || s.kind == SectionKind::Car
             || (editing
                 && (s.kind == SectionKind::Group
                     || s.kind == SectionKind::Lighting
@@ -4654,6 +4680,33 @@ enum TstatResult {
     /// optimistic patch to the unit's true state quickly.
     SetFailed(String),
     Failed(String),
+}
+
+/// Results from DroneMobile background threads. The tile is read-only;
+/// these results only carry sign-in state and cached vehicle status.
+enum CarResult {
+    SignedIn {
+        email: String,
+        session: crate::drone::AuthSession,
+        device: Option<crate::drone::RememberedDevice>,
+        remember_warning: Option<String>,
+        vehicles: Vec<crate::drone::VehicleStatus>,
+        fetch_error: Option<String>,
+    },
+    MfaRequired {
+        email: String,
+        challenge: crate::drone::MfaChallenge,
+    },
+    SignInFailed(String),
+    Fetched {
+        config: crate::drone::CarConfig,
+        session: crate::drone::AuthSession,
+        vehicles: Vec<crate::drone::VehicleStatus>,
+    },
+    FetchFailed {
+        error: String,
+        needs_sign_in: bool,
+    },
 }
 
 /// A web-edition thermostat request (arrived over the loopback bridge)
@@ -5632,6 +5685,24 @@ struct App {
     /// view_settings, which scrolls the Thermostat (HomeKit)
     /// panel into view once, then clears it.
     settings_jump_thermostat: bool,
+    /// DroneMobile car (patched 2.0.8): sign-in form fields live at
+    /// runtime only. The password and MFA code are cleared as soon
+    /// as they are handed to a worker and are never persisted.
+    car_email: String,
+    car_password: String,
+    car_mfa_code: String,
+    car_mfa_challenge: Option<crate::drone::MfaChallenge>,
+    car_busy: bool,
+    car_session: Option<crate::drone::AuthSession>,
+    car_vehicles: Vec<crate::drone::VehicleStatus>,
+    car_error: Option<String>,
+    car_needs_sign_in: bool,
+    car_last_attempt: Option<Instant>,
+    car_poll_interval_secs: u64,
+    car_low_battery_state: Option<bool>,
+    settings_jump_car: bool,
+    car_tx: Sender<CarResult>,
+    car_rx: Receiver<CarResult>,
     /// Web-edition bridge requests (see bridge.rs). Drained once per
     /// frame in poll_net and answered through the same thermostat
     /// spawns as the desktop tile — never a parallel session.
@@ -5747,6 +5818,7 @@ impl App {
         let cfg = load_config();
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
+        let (car_tx, car_rx) = channel::<CarResult>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
         let mut app = App {
             session: cfg.session.clone(),
@@ -5830,6 +5902,25 @@ impl App {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
+            car_email: cfg
+                .car
+                .as_ref()
+                .map(|c| c.email.clone())
+                .unwrap_or_default(),
+            car_password: String::new(),
+            car_mfa_code: String::new(),
+            car_mfa_challenge: None,
+            car_busy: false,
+            car_session: None,
+            car_vehicles: Vec::new(),
+            car_error: None,
+            car_needs_sign_in: false,
+            car_last_attempt: None,
+            car_poll_interval_secs: 300,
+            car_low_battery_state: None,
+            settings_jump_car: false,
+            car_tx,
+            car_rx,
             bridge_rx,
             bridge_pending: None,
         };
@@ -7752,7 +7843,7 @@ impl App {
                 SectionKind::Ungrouped | SectionKind::Lighting | SectionKind::Cameras => {
                     self.cfg.layout.assign.remove(&drag.id);
                 }
-                SectionKind::Scenes | SectionKind::Thermostat => {}
+                SectionKind::Scenes | SectionKind::Thermostat | SectionKind::Car => {}
             }
         }
         let mut list: Vec<String> = tsec
@@ -7932,7 +8023,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some());
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some());
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -8102,6 +8193,341 @@ impl App {
                 Err(e) => TstatResult::Failed(format!("Pairing failed: {}", e)),
             });
         });
+    }
+
+    // ---------------- DroneMobile car (read-only) ----------------
+
+    fn spawn_car_sign_in(&mut self) {
+        if self.car_busy {
+            return;
+        }
+        let email = self.car_email.trim().to_string();
+        let password = self.car_password.clone();
+        if email.is_empty() || password.is_empty() {
+            self.car_error = Some("Enter your DroneMobile email and password.".to_string());
+            return;
+        }
+        self.car_password.clear();
+        self.car_mfa_code.clear();
+        self.car_mfa_challenge = None;
+        self.car_busy = true;
+        self.car_error = None;
+        let tx = self.car_tx.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let msg = match crate::drone::sign_in(&client, &email, &password) {
+                Ok(crate::drone::SignInOutcome::MfaRequired(challenge)) => {
+                    CarResult::MfaRequired { email, challenge }
+                }
+                Ok(crate::drone::SignInOutcome::Authenticated {
+                    session,
+                    device,
+                    remember_warning,
+                }) => {
+                    let mut config = crate::drone::CarConfig {
+                        email: email.clone(),
+                        refresh_token: session.refresh_token.clone(),
+                        ..Default::default()
+                    };
+                    config.set_remembered_device(device.clone());
+                    let (vehicles, fetch_error) =
+                        match crate::drone::fetch_vehicles(
+                            &client,
+                            &config,
+                            Some(session.clone()),
+                        ) {
+                            Ok(outcome) => (outcome.vehicles, None),
+                            Err(e) => (Vec::new(), Some(e.message)),
+                        };
+                    CarResult::SignedIn {
+                        email,
+                        session,
+                        device,
+                        remember_warning,
+                        vehicles,
+                        fetch_error,
+                    }
+                }
+                Err(e) => CarResult::SignInFailed(e.message),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn spawn_car_mfa(&mut self) {
+        if self.car_busy {
+            return;
+        }
+        let Some(challenge) = self.car_mfa_challenge.clone() else {
+            return;
+        };
+        let email = self.car_email.trim().to_string();
+        let code = self.car_mfa_code.clone();
+        self.car_mfa_code.clear();
+        self.car_busy = true;
+        self.car_error = None;
+        let tx = self.car_tx.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let msg = match crate::drone::complete_mfa(&client, &challenge, &code) {
+                Ok(crate::drone::SignInOutcome::Authenticated {
+                    session,
+                    device,
+                    remember_warning,
+                }) => {
+                    let mut config = crate::drone::CarConfig {
+                        email: email.clone(),
+                        refresh_token: session.refresh_token.clone(),
+                        ..Default::default()
+                    };
+                    config.set_remembered_device(device.clone());
+                    let (vehicles, fetch_error) =
+                        match crate::drone::fetch_vehicles(
+                            &client,
+                            &config,
+                            Some(session.clone()),
+                        ) {
+                            Ok(outcome) => (outcome.vehicles, None),
+                            Err(e) => (Vec::new(), Some(e.message)),
+                        };
+                    CarResult::SignedIn {
+                        email,
+                        session,
+                        device,
+                        remember_warning,
+                        vehicles,
+                        fetch_error,
+                    }
+                }
+                Ok(crate::drone::SignInOutcome::MfaRequired(challenge)) => {
+                    CarResult::MfaRequired { email, challenge }
+                }
+                Err(e) => CarResult::SignInFailed(e.message),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn spawn_car_fetch(&mut self) -> bool {
+        if self.car_busy {
+            return false;
+        }
+        let Some(config) = self.cfg.car.clone() else {
+            return false;
+        };
+        self.car_busy = true;
+        self.car_last_attempt = Some(Instant::now());
+        let session = self.car_session.clone();
+        let tx = self.car_tx.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let msg = match crate::drone::fetch_vehicles(&client, &config, session) {
+                Ok(outcome) => CarResult::Fetched {
+                    config: outcome.config,
+                    session: outcome.session,
+                    vehicles: outcome.vehicles,
+                },
+                Err(e) => CarResult::FetchFailed {
+                    needs_sign_in: e.kind == crate::drone::DroneErrorKind::NeedsSignIn,
+                    error: e.message,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+        true
+    }
+
+    fn selected_car_vehicle(&self) -> Option<&crate::drone::VehicleStatus> {
+        let chosen = self.cfg.car.as_ref().and_then(|c| c.vehicle_id.as_deref());
+        chosen
+            .and_then(|id| self.car_vehicles.iter().find(|v| v.id == id))
+            .or_else(|| self.car_vehicles.first())
+    }
+
+    fn note_car_low_battery_transition(&mut self) {
+        let current = self.selected_car_vehicle().and_then(|v| v.low_battery());
+        let Some(current) = current else {
+            return;
+        };
+        if self.car_low_battery_state != Some(current) {
+            if current || self.car_low_battery_state.is_some() {
+                let voltage = self
+                    .selected_car_vehicle()
+                    .and_then(|v| v.battery_voltage)
+                    .map(|v| format!(" ({v:.1} V)"))
+                    .unwrap_or_default();
+                crate::hap::tstat_log(&format!(
+                    "car battery {} {voltage}",
+                    if current { "low" } else { "recovered" }
+                ));
+            }
+            self.car_low_battery_state = Some(current);
+        }
+    }
+
+    fn apply_car_vehicles(&mut self, vehicles: Vec<crate::drone::VehicleStatus>) {
+        self.car_vehicles = vehicles;
+        if let Some(config) = self.cfg.car.as_mut() {
+            let chosen_valid = config
+                .vehicle_id
+                .as_ref()
+                .map(|id| self.car_vehicles.iter().any(|v| &v.id == id))
+                .unwrap_or(false);
+            if !chosen_valid {
+                if let Some(first) = self.car_vehicles.first() {
+                    config.vehicle_id = Some(first.id.clone());
+                    self.save();
+                }
+            }
+        }
+        self.note_car_low_battery_transition();
+    }
+
+    fn poll_car(&mut self) {
+        while let Ok(msg) = self.car_rx.try_recv() {
+            match msg {
+                CarResult::SignedIn {
+                    email,
+                    session,
+                    device,
+                    remember_warning,
+                    vehicles,
+                    fetch_error,
+                } => {
+                    self.car_busy = false;
+                    let previous_vehicle = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .filter(|c| c.email.eq_ignore_ascii_case(&email))
+                        .and_then(|c| c.vehicle_id.clone());
+                    let mut config = crate::drone::CarConfig {
+                        email: email.clone(),
+                        refresh_token: session.refresh_token.clone(),
+                        vehicle_id: previous_vehicle,
+                        ..Default::default()
+                    };
+                    config.set_remembered_device(device);
+                    self.cfg.car = Some(config);
+                    self.car_email = email;
+                    self.car_password.clear();
+                    self.car_mfa_code.clear();
+                    self.car_mfa_challenge = None;
+                    self.car_session = Some(session);
+                    self.car_needs_sign_in = false;
+                    self.car_error = fetch_error.clone();
+                    self.car_last_attempt = Some(Instant::now());
+                    self.car_poll_interval_secs = if fetch_error.is_some() { 600 } else { 300 };
+                    self.save();
+                    self.apply_car_vehicles(vehicles);
+                    crate::hap::tstat_log("DroneMobile sign-in ok");
+                    if let Some(warning) = remember_warning {
+                        crate::hap::tstat_log(&format!("DroneMobile device remembering: {warning}"));
+                        self.toast(warning, true);
+                    } else {
+                        self.toast("DroneMobile connected", false);
+                    }
+                    if let Some(error) = fetch_error {
+                        crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
+                    }
+                }
+                CarResult::MfaRequired { email, challenge } => {
+                    self.car_busy = false;
+                    self.car_email = email;
+                    self.car_mfa_challenge = Some(challenge);
+                    self.car_error = None;
+                    crate::hap::tstat_log("DroneMobile sign-in needs verification code");
+                }
+                CarResult::SignInFailed(error) => {
+                    self.car_busy = false;
+                    self.car_error = Some(error.clone());
+                    crate::hap::tstat_log(&format!("DroneMobile sign-in failed: {error}"));
+                }
+                CarResult::Fetched {
+                    config,
+                    session,
+                    vehicles,
+                } => {
+                    self.car_busy = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    let chosen_vehicle = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .and_then(|c| c.vehicle_id.clone());
+                    let mut config = config;
+                    config.vehicle_id = chosen_vehicle;
+                    self.cfg.car = Some(config);
+                    self.car_session = Some(session);
+                    self.car_error = None;
+                    self.car_needs_sign_in = false;
+                    self.car_poll_interval_secs = 300;
+                    self.save();
+                    self.apply_car_vehicles(vehicles);
+                }
+                CarResult::FetchFailed {
+                    error,
+                    needs_sign_in,
+                } => {
+                    self.car_busy = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    self.car_error = Some(error.clone());
+                    self.car_needs_sign_in = needs_sign_in;
+                    self.car_poll_interval_secs =
+                        (self.car_poll_interval_secs.saturating_mul(2)).clamp(600, 1800);
+                    crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
+                }
+            }
+        }
+    }
+
+    fn disconnect_car(&mut self) {
+        self.cfg.car = None;
+        self.car_session = None;
+        self.car_vehicles.clear();
+        self.car_password.clear();
+        self.car_mfa_code.clear();
+        self.car_mfa_challenge = None;
+        self.car_error = None;
+        self.car_needs_sign_in = false;
+        self.car_low_battery_state = None;
+        self.car_last_attempt = None;
+        self.car_poll_interval_secs = 300;
+        self.save();
+        crate::hap::tstat_log("DroneMobile disconnected");
+        self.toast("DroneMobile disconnected", false);
+    }
+
+    fn open_car_settings(&mut self) {
+        self.view = View::Settings;
+        self.settings_jump_car = true;
+    }
+
+    fn maybe_poll_car(&mut self, ctx: &egui::Context) {
+        if self.cfg.car.is_none()
+            || self.car_busy
+            || self.car_needs_sign_in
+            || !matches!(self.view, View::Dashboard | View::Settings)
+        {
+            return;
+        }
+        let interval = Duration::from_secs(self.car_poll_interval_secs);
+        let due = self
+            .car_last_attempt
+            .map(|t| t.elapsed() >= interval)
+            .unwrap_or(true);
+        if due {
+            self.spawn_car_fetch();
+        } else if let Some(last) = self.car_last_attempt {
+            let wait = interval
+                .saturating_sub(last.elapsed())
+                .min(Duration::from_secs(30));
+            ctx.request_repaint_after(wait.max(Duration::from_millis(500)));
+        }
     }
 
     /// Status fetch (v1.6.4 busy split): sets fetch-busy only, so the
@@ -8404,6 +8830,7 @@ impl App {
 
     fn poll_net(&mut self) {
         self.poll_bridge();
+        self.poll_car();
         while let Ok(msg) = self.tstat_rx.try_recv() {
             match msg {
                 TstatResult::Discovered(devs) => {
@@ -9135,6 +9562,11 @@ impl App {
                             {
                                 self.open_thermostat_settings();
                             }
+                            if self.cfg.car.is_none()
+                                && ui.add(Button::new("+ Add car")).clicked()
+                            {
+                                self.open_car_settings();
+                            }
                             if ui.add(Button::new("+ New group")).clicked() {
                                 self.new_group = Some(String::new());
                             }
@@ -9434,10 +9866,207 @@ impl App {
             });
     }
 
+    /// Read-only DroneMobile car section. Refresh only re-reads the
+    /// cached status from DroneMobile's cloud; it never wakes or
+    /// operates the vehicle.
+    fn car_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
+        let collapsed = self
+            .cfg
+            .layout
+            .collapsed
+            .get("car")
+            .copied()
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            let chev = if collapsed { "▸" } else { "▾" };
+            if ui.add(Button::new(chev).frame(false)).clicked() {
+                self.cfg
+                    .layout
+                    .collapsed
+                    .insert("car".to_string(), !collapsed);
+                self.save();
+            }
+            ui.label(RichText::new("Car").size(16.5).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.editing {
+                    if ui
+                        .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
+                        .on_hover_text("Move section down")
+                        .clicked()
+                    {
+                        self.move_section("car", 1);
+                    }
+                    if ui
+                        .add_enabled(sec_idx > 0, Button::new("↑").small())
+                        .on_hover_text("Move section up")
+                        .clicked()
+                    {
+                        self.move_section("car", -1);
+                    }
+                }
+                if ui.add(Button::new("↻ Refresh")).clicked() {
+                    self.spawn_car_fetch();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if collapsed {
+            ui.add_space(10.0);
+            return;
+        }
+        self.car_card(ui);
+        ui.add_space(14.0);
+    }
+
+    fn car_card(&mut self, ui: &mut Ui) {
+        let pal = self.pal();
+        let vehicle = self.selected_car_vehicle().cloned();
+        let error = self.car_error.clone();
+        let needs_sign_in = self.car_needs_sign_in;
+        let mut open_settings = false;
+        Frame::new()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let Some(v) = vehicle else {
+                    if needs_sign_in {
+                        ui.label(
+                            RichText::new(
+                                "DroneMobile sign-in expired. Sign in again in Settings → Car (DroneMobile).",
+                            )
+                            .size(13.5)
+                            .color(DANGER),
+                        );
+                        ui.add_space(6.0);
+                        if ui.add(Button::new("Open Settings")).clicked() {
+                            open_settings = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("No reading yet — press ↻ Refresh.")
+                                .size(13.5)
+                                .color(pal.dim),
+                        );
+                    }
+                    if let Some(e) = error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(e).size(12.5).color(DANGER));
+                    }
+                    return;
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(v.display_name()).size(15.0).strong());
+                    if let Some(updated) = v.updated_at_ms {
+                        ui.label(
+                            RichText::new(format!(
+                                "updated {}",
+                                crate::drone::updated_ago(updated, now_ms())
+                            ))
+                            .size(12.5)
+                            .color(pal.dim),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    match v.battery_voltage {
+                        Some(voltage) => {
+                            let color = if v.low_battery() == Some(true) {
+                                DANGER
+                            } else {
+                                pal.text
+                            };
+                            ui.label(
+                                RichText::new(format!("{voltage:.1} V"))
+                                    .size(30.0)
+                                    .strong()
+                                    .color(color),
+                            );
+                            if v.low_battery() == Some(true) {
+                                ui.label(
+                                    RichText::new("⚠ Low battery")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(DANGER),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Battery voltage unavailable")
+                                    .size(14.0)
+                                    .color(pal.dim),
+                            );
+                        }
+                    }
+                });
+
+                let mut facts: Vec<String> = Vec::new();
+                if let Some(engine_on) = v.engine_on {
+                    facts.push(if engine_on {
+                        "Engine on".to_string()
+                    } else {
+                        "Engine off".to_string()
+                    });
+                }
+                if let Some(armed) = v.armed {
+                    facts.push(if armed {
+                        "Locked · alarm armed".to_string()
+                    } else {
+                        "Unlocked · alarm disarmed".to_string()
+                    });
+                }
+                if let Some(open) = v.door_open {
+                    facts.push(format!("Doors {}", if open { "open" } else { "closed" }));
+                }
+                if let Some(open) = v.trunk_open {
+                    facts.push(format!("Trunk {}", if open { "open" } else { "closed" }));
+                }
+                if let Some(open) = v.hood_open {
+                    facts.push(format!("Hood {}", if open { "open" } else { "closed" }));
+                }
+                if let Some(temp_c) = v.cabin_temp_c {
+                    facts.push(format!(
+                        "Cabin {:.0}°F",
+                        crate::drone::cabin_temp_f(temp_c)
+                    ));
+                }
+                if let Some(mileage) = v.mileage_miles {
+                    facts.push(crate::drone::format_mileage(mileage));
+                }
+                if !facts.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(facts.join(" · ")).size(13.5));
+                }
+                if needs_sign_in {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "DroneMobile sign-in expired — showing the last reading. Sign in again in Settings → Car (DroneMobile).",
+                        )
+                        .size(12.5)
+                        .color(DANGER),
+                    );
+                    if ui.add(Button::new("Open Settings")).clicked() {
+                        open_settings = true;
+                    }
+                } else if let Some(e) = error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(e).size(12.5).color(DANGER));
+                }
+            });
+        if open_settings {
+            self.open_car_settings();
+        }
+    }
+
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.cfg.thermostat.is_some());
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.cfg.thermostat.is_some(), self.cfg.car.is_some());
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -9531,7 +10160,7 @@ impl App {
                     // renders here too when paired, then the empty
                     // note; when unpaired only the note shows.
                     for sec in &sections {
-                        if sec.kind == SectionKind::Thermostat {
+                        if sec.kind == SectionKind::Thermostat || sec.kind == SectionKind::Car {
                             self.section_view(ui, sec, avail);
                         }
                     }
@@ -9546,7 +10175,9 @@ impl App {
                     return;
                 }
                 if sections.is_empty()
-                    || sections.iter().all(|s| s.kind == SectionKind::Thermostat)
+                    || sections.iter().all(|s| {
+                        s.kind == SectionKind::Thermostat || s.kind == SectionKind::Car
+                    })
                 {
                     // Nothing survived: either the search matched no
                     // device (the paired thermostat still shows, the
@@ -9577,7 +10208,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some());
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some());
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -9820,6 +10451,10 @@ impl App {
         // Delete, or "Reset to name order".
         if sec.kind == SectionKind::Thermostat {
             self.thermostat_section_view(ui, sec_idx, sec_total);
+            return;
+        }
+        if sec.kind == SectionKind::Car {
+            self.car_section_view(ui, sec_idx, sec_total);
             return;
         }
         // ---- header ----
@@ -11747,6 +12382,197 @@ impl App {
                             );
                             ui.scroll_to_rect(rect, Some(Align::TOP));
                         }
+                        // ---- Car (DroneMobile) ----
+                        let car_panel_top = ui.cursor().top();
+                        Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
+                            ui.label(
+                                RichText::new("Read-only battery and status tile using DroneMobile's unofficial cloud API. Homestead only reads the last status DroneMobile already has — it never wakes, locks, starts, or otherwise operates the car. Your password is never stored.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                            ui.add_space(8.0);
+                            let connected_email = self
+                                .cfg
+                                .car
+                                .as_ref()
+                                .map(|c| c.email.clone());
+                            if connected_email.is_some() && !self.car_needs_sign_in {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Connected as {}",
+                                        connected_email.as_deref().unwrap_or_default()
+                                    ))
+                                    .size(13.5),
+                                );
+                                ui.add_space(6.0);
+                                if self.car_vehicles.len() > 1 {
+                                    Self::field_label(ui, &pal, "Vehicle");
+                                    let mut selected_id = self
+                                        .cfg
+                                        .car
+                                        .as_ref()
+                                        .and_then(|c| c.vehicle_id.clone())
+                                        .unwrap_or_default();
+                                    let selected_name = self
+                                        .selected_car_vehicle()
+                                        .map(|v| v.display_name())
+                                        .unwrap_or_else(|| "Choose vehicle".to_string());
+                                    let vehicles = self.car_vehicles.clone();
+                                    ComboBox::from_id_salt("car_vehicle")
+                                        .selected_text(selected_name)
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            for vehicle in &vehicles {
+                                                ui.selectable_value(
+                                                    &mut selected_id,
+                                                    vehicle.id.clone(),
+                                                    vehicle.display_name(),
+                                                );
+                                            }
+                                        });
+                                    let current_id = self
+                                        .cfg
+                                        .car
+                                        .as_ref()
+                                        .and_then(|c| c.vehicle_id.clone())
+                                        .unwrap_or_default();
+                                    if selected_id != current_id {
+                                        if let Some(config) = self.cfg.car.as_mut() {
+                                            config.vehicle_id = Some(selected_id);
+                                        }
+                                        self.car_low_battery_state = None;
+                                        self.save();
+                                        self.note_car_low_battery_transition();
+                                    }
+                                } else if let Some(vehicle) = self.selected_car_vehicle() {
+                                    ui.label(
+                                        RichText::new(format!("Vehicle: {}", vehicle.display_name()))
+                                            .size(13.5),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Vehicle: loading cached status…")
+                                            .size(13.5)
+                                            .color(pal.dim),
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.car_busy,
+                                            Button::new("↻ Refresh cached status"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.spawn_car_fetch();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.car_busy,
+                                            Button::new(
+                                                RichText::new("Disconnect").color(DANGER),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.disconnect_car();
+                                    }
+                                });
+                            } else {
+                                if self.car_needs_sign_in {
+                                    ui.label(
+                                        RichText::new("Your DroneMobile sign-in expired. Sign in again to resume the Car tile.")
+                                            .size(13.5)
+                                            .color(DANGER),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                Self::field_label(ui, &pal, "DroneMobile email");
+                                ui.add(
+                                    TextEdit::singleline(&mut self.car_email)
+                                        .hint_text("you@example.com")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(6.0);
+                                Self::field_label(ui, &pal, "Password");
+                                ui.add(
+                                    TextEdit::singleline(&mut self.car_password)
+                                        .password(true)
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!self.car_busy, Button::new("Sign in"))
+                                        .clicked()
+                                    {
+                                        self.spawn_car_sign_in();
+                                    }
+                                    if connected_email.is_some()
+                                        && ui
+                                            .add_enabled(
+                                                !self.car_busy,
+                                                Button::new(
+                                                    RichText::new("Disconnect").color(DANGER),
+                                                ),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.disconnect_car();
+                                    }
+                                });
+                                if let Some(challenge) = self.car_mfa_challenge.clone() {
+                                    ui.add_space(10.0);
+                                    let prompt = match (challenge.is_sms(), &challenge.destination) {
+                                        (true, Some(dest)) => {
+                                            format!("Enter the 6-digit code texted to {dest}.")
+                                        }
+                                        (true, None) => {
+                                            "Enter the 6-digit code texted to your phone."
+                                                .to_string()
+                                        }
+                                        (false, _) => {
+                                            "Enter the 6-digit code from your authenticator app."
+                                                .to_string()
+                                        }
+                                    };
+                                    ui.label(RichText::new(prompt).size(13.5));
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.car_mfa_code)
+                                            .hint_text("123456")
+                                            .desired_width(160.0),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(!self.car_busy, Button::new("Verify code"))
+                                            .clicked()
+                                        {
+                                            self.spawn_car_mfa();
+                                        }
+                                        if ui.add(Button::new("Cancel")).clicked() {
+                                            self.car_mfa_challenge = None;
+                                            self.car_mfa_code.clear();
+                                            self.car_error = None;
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(e) = &self.car_error {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+                            }
+                        });
+                        if self.settings_jump_car {
+                            self.settings_jump_car = false;
+                            let rect = egui::Rect::from_min_max(
+                                egui::pos2(0.0, car_panel_top),
+                                egui::pos2(ui.available_width(), ui.cursor().top()),
+                            );
+                            ui.scroll_to_rect(rect, Some(Align::TOP));
+                        }
                         // ---- Hidden devices ----
                         Self::settings_panel(ui, &pal, "Hidden devices", |ui| {
                             ui.label(
@@ -12373,6 +13199,9 @@ impl eframe::App for App {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
+        // DroneMobile cached-status poll — gentle (~5 min, backoff
+        // on errors), independent of Tuya, and read-only.
+        self.maybe_poll_car(ui.ctx());
         if self.new_group.is_some() {
             self.new_group_window(ui.ctx());
         }
@@ -12584,7 +13413,7 @@ mod tests {
         let plug = dev("p1", "Plug", json!({ "state": false }));
         let c = cam("tapo1", "");
         let entries = vec![device_entry(&b), device_entry(&plug), camera_entry(&c)];
-        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true);
+        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true, false);
         // Default section order: the Thermostat section first, then
         // Cameras, Lighting, Ungrouped.
         assert_eq!(keys(&secs), vec!["thermostat", "cameras", "lighting", "ungrouped"]);
@@ -12607,7 +13436,7 @@ mod tests {
         layout.assign.insert("lb".into(), "g1".into());
         layout.assign.insert("cam:1".into(), "g1".into());
         let entries = vec![device_entry(&b), camera_entry(&c)];
-        let secs = build_sections(&entries, &layout, false, "", true);
+        let secs = build_sections(&entries, &layout, false, "", true, false);
         assert_eq!(keys(&secs), vec!["thermostat", "g1"]);
         assert_eq!(secs[1].ids.len(), 2);
     }
@@ -13882,7 +14711,7 @@ mod tests {
     #[test]
     fn section_order_default_thermostat_first() {
         let layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -13903,7 +14732,7 @@ mod tests {
             "lighting".into(),
             "cameras".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         // The thermostat is missing from the stored order, so it
         // slots first (no default-order predecessor); the rest
         // keeps the stored order.
@@ -13917,7 +14746,7 @@ mod tests {
         // slots in by the default order around them.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         // thermostat (front, no predecessor) → cameras (after
         // thermostat) → pinned (after cameras) → scenes → lighting
         // (stored relative order) → group (after lighting) →
@@ -13933,7 +14762,7 @@ mod tests {
         // Moving within the RENDERED list, ends are no-ops, and the
         // result survives a serde round-trip of the whole layout.
         let mut layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -13962,7 +14791,7 @@ mod tests {
         let mut layout2 = LayoutCfg::default();
         layout2.assign.insert("p1".into(), "g1".into());
         layout2.groups.push(Group { id: "g1".into(), name: "Kitchen".into() });
-        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true);
+        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true, false);
         let with_extra = vec!["pinned".to_string()];
         let seq4 = moved_section_seq(&with_extra, &secs_no_pins, "cameras", 1);
         assert_eq!(seq4.last().map(|s| s.as_str()), Some("pinned"));
@@ -13976,7 +14805,7 @@ mod tests {
         // And a rebuild with the round-tripped layout honours it:
         // the thermostat stays on top, pinned has moved with the
         // bulb, ungrouped sits above g1.
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false);
         assert_eq!(
             keys(&secs2),
             vec!["thermostat", "cameras", "pinned", "lighting", "ungrouped", "g1", "scenes"]
@@ -14017,7 +14846,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         assert_eq!(secs[0].key, "thermostat");
         // First position: ↑ disabled, ↓ enabled (the header's
         // add_enabled conditions: sec_idx > 0 / sec_idx + 1 < total).
@@ -14030,7 +14859,7 @@ mod tests {
         // moving back up restores it to first.
         let mut layout2 = grouped_layout();
         layout2.section_seq = down.clone();
-        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true);
+        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true, false);
         assert_eq!(secs2[1].key, "thermostat");
         let back = moved_section_seq(&down, &secs2, "thermostat", -1);
         assert_eq!(back[0], "thermostat");
@@ -14075,9 +14904,9 @@ mod tests {
         // exist on the dashboard until a thermostat is paired —
         // no section, no card, no "Not paired" text, on the
         // dashboard, with no devices, or under a search.
-        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false);
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false, false);
         assert!(!secs.iter().any(|s| s.kind == SectionKind::Thermostat));
-        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true);
+        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false);
         assert!(paired[0].kind == SectionKind::Thermostat);
         // Dashboard render level: unpaired shows no Thermostat
         // header at all; paired shows it.
@@ -15017,15 +15846,15 @@ mod tests {
         // default-order predecessor.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         assert_eq!(secs[0].key, "thermostat");
         assert_eq!(secs[0].order_key, "thermostat");
         assert_eq!(secs[0].title, "Thermostat");
         // No devices at all: the thermostat section still renders
         // when paired — and is absent until a thermostat is paired.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true, false);
         assert_eq!(keys(&empty), vec!["thermostat"]);
-        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false);
+        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false, false);
         assert!(empty_unpaired.is_empty());
         // A search matching no device drops every device section
         // but never the paired thermostat (it is not a device).
@@ -15035,6 +15864,7 @@ mod tests {
             false,
             "zzz-no-such-device",
             true,
+            false,
         );
         assert_eq!(keys(&nomatch), vec!["thermostat"]);
         let nomatch_unpaired = build_sections(
@@ -15042,6 +15872,7 @@ mod tests {
             &LayoutCfg::default(),
             false,
             "zzz-no-such-device",
+            false,
             false,
         );
         assert!(nomatch_unpaired.is_empty());
@@ -15062,7 +15893,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
         assert_eq!(secs[1].key, "thermostat");
         let down = moved_section_seq(&layout.section_seq, &secs, "thermostat", 1);
         assert_eq!(down[2], "thermostat");
@@ -15071,8 +15902,218 @@ mod tests {
         let text = serde_json::to_string(&layout).unwrap();
         let back: LayoutCfg = serde_json::from_str(&text).unwrap();
         assert_eq!(back.section_seq, layout.section_seq);
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false);
         assert_eq!(secs2[1].key, "thermostat");
+    }
+
+    #[test]
+    fn car_section_hidden_until_connected_and_slots_after_thermostat() {
+        // Hidden while disconnected; once connected it defaults to
+        // Thermostat -> Car -> Cameras. A stored pre-Car section
+        // order (no "car" key) slots it the same way with no
+        // migration and no duplicates.
+        let disconnected =
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false);
+        assert!(!disconnected.iter().any(|s| s.key == "car"));
+
+        let connected =
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true);
+        assert_eq!(
+            keys(&connected)[..3],
+            ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
+        );
+
+        let mut legacy = grouped_layout();
+        legacy.section_seq = vec![
+            "thermostat".into(),
+            "cameras".into(),
+            "pinned".into(),
+            "lighting".into(),
+            "group:g1".into(),
+            "ungrouped".into(),
+            "scenes".into(),
+        ];
+        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true);
+        assert_eq!(
+            keys(&slotted)[..3],
+            ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
+        );
+        assert_eq!(slotted.iter().filter(|s| s.key == "car").count(), 1);
+
+        // No devices and a no-match search still keep the connected
+        // Car section, exactly like the paired thermostat.
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, true);
+        assert_eq!(keys(&empty), vec!["car"]);
+        let nomatch = build_sections(
+            &full_entry_set(),
+            &LayoutCfg::default(),
+            false,
+            "zzz-no-such-device",
+            false,
+            true,
+        );
+        assert_eq!(keys(&nomatch), vec!["car"]);
+    }
+
+    #[test]
+    fn car_section_moves_and_persists() {
+        let mut layout = grouped_layout();
+        layout.section_seq = vec![
+            "thermostat".into(),
+            "car".into(),
+            "cameras".into(),
+            "pinned".into(),
+            "lighting".into(),
+            "group:g1".into(),
+            "ungrouped".into(),
+            "scenes".into(),
+        ];
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, true);
+        assert_eq!(secs[1].key, "car");
+        let down = moved_section_seq(&layout.section_seq, &secs, "car", 1);
+        assert_eq!(down[2], "car");
+        let up = moved_section_seq(&down, &secs, "car", -1);
+        assert_eq!(up, layout.section_seq);
+        let text = serde_json::to_string(&layout).unwrap();
+        let back: LayoutCfg = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.section_seq, layout.section_seq);
+    }
+
+    #[test]
+    fn car_config_old_json_loads_and_never_stores_password() {
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.car.is_none());
+
+        let mut cfg = Config::default();
+        cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            refresh_token: "refresh".into(),
+            device_key: Some("device".into()),
+            device_group_key: Some("group".into()),
+            device_password: Some("device-password".into()),
+            vehicle_id: Some("42".into()),
+        });
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(!text.contains("\"password\""));
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.car.unwrap().vehicle_id.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn add_car_button_only_while_disconnected_and_routes_to_settings() {
+        let mut app = test_app(vec![]);
+        app.editing = true;
+        let ctx = egui::Context::default();
+        let texts = render_header(&mut app, &ctx, egui::vec2(1330.0, 300.0), 3);
+        assert!(texts.iter().any(|t| t.0.contains("+ Add car")), "{texts:?}");
+
+        app.open_car_settings();
+        assert!(matches!(app.view, View::Settings));
+        assert!(app.settings_jump_car);
+
+        let mut connected = test_app(vec![]);
+        connected.editing = true;
+        connected.cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            refresh_token: "refresh".into(),
+            ..Default::default()
+        });
+        connected.car_last_attempt = Some(Instant::now());
+        let ctx = egui::Context::default();
+        let texts = render_header(&mut connected, &ctx, egui::vec2(1330.0, 300.0), 3);
+        assert!(!texts.iter().any(|t| t.0.contains("+ Add car")), "{texts:?}");
+        let ctx = egui::Context::default();
+        let texts = render_dashboard(&mut connected, &ctx, egui::vec2(1330.0, 1200.0), 3);
+        assert!(texts.iter().any(|t| t.0 == "Car"), "{texts:?}");
+    }
+
+    #[test]
+    fn car_tile_renders_voltage_low_warning_and_status() {
+        let mut app = test_app(vec![]);
+        app.cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            refresh_token: "refresh".into(),
+            vehicle_id: Some("42".into()),
+            ..Default::default()
+        });
+        app.car_last_attempt = Some(Instant::now());
+        app.car_vehicles = vec![crate::drone::VehicleStatus {
+            id: "42".into(),
+            name: "Daily".into(),
+            year: Some(2021),
+            make: Some("Example".into()),
+            model: Some("Sedan".into()),
+            battery_voltage: Some(11.6),
+            low_battery_flag: Some(true),
+            engine_on: Some(false),
+            armed: Some(true),
+            door_open: Some(false),
+            trunk_open: Some(false),
+            hood_open: Some(false),
+            cabin_temp_c: Some(25.0),
+            mileage_miles: Some(12345.0),
+            updated_at_ms: Some(now_ms() - 5 * 60 * 1000),
+        }];
+        let ctx = egui::Context::default();
+        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1200.0), 3);
+        for expected in [
+            "Car",
+            "Daily (2021 Example Sedan)",
+            "11.6 V",
+            "Low battery",
+            "Engine off",
+            "Locked · alarm armed",
+            "Doors closed",
+            "Cabin 77°F",
+            "12,345 mi",
+            "updated 5 min ago",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.0.contains(expected)),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn car_fetch_failure_keeps_stale_values_and_backs_off() {
+        let mut app = test_app(vec![]);
+        app.cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            refresh_token: "refresh".into(),
+            vehicle_id: Some("42".into()),
+            ..Default::default()
+        });
+        app.car_vehicles = vec![crate::drone::VehicleStatus {
+            id: "42".into(),
+            name: "Daily".into(),
+            battery_voltage: Some(12.4),
+            ..Default::default()
+        }];
+        app.car_busy = true;
+        app.car_tx
+            .send(CarResult::FetchFailed {
+                error: "Could not reach DroneMobile.".into(),
+                needs_sign_in: false,
+            })
+            .unwrap();
+        app.poll_car();
+        assert!(!app.car_busy);
+        assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
+        assert_eq!(app.car_poll_interval_secs, 600);
+        assert!(!app.car_needs_sign_in);
+
+        app.car_busy = true;
+        app.car_tx
+            .send(CarResult::FetchFailed {
+                error: "Sign in again.".into(),
+                needs_sign_in: true,
+            })
+            .unwrap();
+        app.poll_car();
+        assert!(app.car_needs_sign_in);
+        assert_eq!(app.car_poll_interval_secs, 1200);
+        assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
     }
 
     // ---------------- v1.2.1: camera ids, edit/delete ----------------
@@ -16086,6 +17127,7 @@ mod tests {
     fn test_app(devices: Vec<Device>) -> App {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
+        let (car_tx, car_rx) = channel::<CarResult>();
         // No bridge thread in tests: poll_bridge would just find
         // the channel disconnected. The sender is dropped here.
         let (_bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
@@ -16171,6 +17213,21 @@ mod tests {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
+            car_email: String::new(),
+            car_password: String::new(),
+            car_mfa_code: String::new(),
+            car_mfa_challenge: None,
+            car_busy: false,
+            car_session: None,
+            car_vehicles: Vec::new(),
+            car_error: None,
+            car_needs_sign_in: false,
+            car_last_attempt: None,
+            car_poll_interval_secs: 300,
+            car_low_battery_state: None,
+            settings_jump_car: false,
+            car_tx,
+            car_rx,
             bridge_rx,
             bridge_pending: None,
         }
