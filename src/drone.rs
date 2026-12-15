@@ -1,4 +1,4 @@
-//! DroneMobile read-only vehicle status (patched 2.0.8, Windows-first).
+//! DroneMobile read-only vehicle status (v2.0.9, Windows-first).
 //!
 //! This module deliberately implements only Cognito sign-in / MFA /
 //! token refresh and the cached vehicle-status GET. It has no vehicle
@@ -230,7 +230,31 @@ fn cognito_headers(target: &str) -> Vec<(&'static str, String)> {
         ),
         ("X-Amz-User-Agent", "aws-amplify/5.0.4 js".to_string()),
         ("Content-Type", "application/x-amz-json-1.1".to_string()),
+        ("Accept", "*/*".to_string()),
+        (
+            "User-Agent",
+            format!("Homestead/{}", env!("CARGO_PKG_VERSION")),
+        ),
     ]
+}
+
+/// Build a Cognito request with exactly one Content-Type header.
+/// Headers must be applied BEFORE `.json()`: reqwest's `.header()`
+/// appends, and `.json()` inserts `application/json` only when no
+/// Content-Type is present yet. The original order (.json() first,
+/// header after) sent two Content-Type headers, which AWS front ends
+/// can mishandle — the likely cause of the 2026-12-15 field failure
+/// ("unexpected sign-in response" on an HTTP 200).
+fn cognito_request(
+    client: &reqwest::blocking::Client,
+    target: &str,
+    payload: &Value,
+) -> reqwest::blocking::RequestBuilder {
+    let mut req = client.post(COGNITO_URL);
+    for (name, value) in cognito_headers(target) {
+        req = req.header(name, value);
+    }
+    req.json(payload)
 }
 
 fn sign_in_payload(email: &str, password: &str) -> Value {
@@ -286,6 +310,40 @@ fn refresh_payload(config: &CarConfig) -> Value {
     })
 }
 
+/// Safe, loggable description of a Cognito body: top-level key names
+/// only. Values (tokens, sessions, codes) are never included.
+fn top_level_keys(body: &Value) -> String {
+    match body.as_object() {
+        Some(map) if !map.is_empty() => {
+            let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            keys.join(", ")
+        }
+        Some(_) => "(empty object)".to_string(),
+        None => "(not a JSON object)".to_string(),
+    }
+}
+
+/// Cognito `__type` short name + `message`, sanitized and truncated.
+/// These are service error strings, safe to show and log.
+fn cognito_detail(body: &Value) -> Option<String> {
+    let error_type = body.get("__type").and_then(|v| v.as_str()).unwrap_or("");
+    let short_type = error_type.rsplit('#').next().unwrap_or(error_type).trim();
+    let message = body.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    let clean: String = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let clean = clean.trim();
+    match (short_type.is_empty(), clean.is_empty()) {
+        (false, false) => Some(format!("{short_type}: {clean}")),
+        (false, true) => Some(short_type.to_string()),
+        (true, false) => Some(clean.to_string()),
+        (true, true) => None,
+    }
+}
+
 fn cognito_error(body: &Value, status: u16, context: &str) -> DroneError {
     let error_type = body
         .get("__type")
@@ -329,11 +387,58 @@ fn cognito_error(body: &Value, status: u16, context: &str) -> DroneError {
     if status >= 500 {
         return DroneError::transient("DroneMobile's sign-in service is unavailable right now.");
     }
+    // Include the safe service specifics so a screenshot or the
+    // diagnostics log is decisive instead of generic.
+    let detail = cognito_detail(body)
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_else(|| format!(" (HTTP {status}, keys: {})", top_level_keys(body)));
     DroneError::rejected(match context {
-        "mfa" => "DroneMobile could not verify that code.",
-        "refresh" => "DroneMobile could not renew the sign-in. Sign in again in Settings.",
-        _ => "DroneMobile sign-in failed.",
+        "mfa" => format!("DroneMobile could not verify that code{detail}."),
+        "refresh" => {
+            format!("DroneMobile could not renew the sign-in{detail}. Sign in again in Settings.")
+        }
+        _ => format!("DroneMobile sign-in failed{detail}."),
     })
+}
+
+/// Decode a Cognito response body. reqwest has no gzip decoding in
+/// this build, so gunzip manually if the body arrives compressed
+/// anyway. On failure returns a safe metadata description (status,
+/// content type/encoding, byte length) — never body content.
+fn decode_cognito_body(
+    status: u16,
+    content_type: &str,
+    content_encoding: &str,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let meta = format!(
+        "HTTP {status}, {}, {} bytes{}",
+        if content_type.is_empty() {
+            "no content-type"
+        } else {
+            content_type
+        },
+        bytes.len(),
+        if content_encoding.is_empty() {
+            String::new()
+        } else {
+            format!(", content-encoding {content_encoding}")
+        }
+    );
+    let gzipped = content_encoding.to_ascii_lowercase().contains("gzip")
+        || bytes.starts_with(&[0x1f, 0x8b]);
+    let decoded: Vec<u8> = if gzipped {
+        use std::io::Read;
+        let mut out = Vec::new();
+        match flate2::read::GzDecoder::new(bytes).read_to_end(&mut out) {
+            Ok(_) => out,
+            Err(_) => return Err(format!("unreadable gzip response ({meta})")),
+        }
+    } else {
+        bytes.to_vec()
+    };
+    serde_json::from_slice::<Value>(&decoded)
+        .map_err(|_| format!("unreadable response ({meta})"))
 }
 
 fn cognito_post(
@@ -342,16 +447,63 @@ fn cognito_post(
     payload: &Value,
     context: &str,
 ) -> Result<Value, DroneError> {
-    let mut req = client.post(COGNITO_URL).json(payload);
-    for (name, value) in cognito_headers(target) {
-        req = req.header(name, value);
-    }
-    let resp = req.send().map_err(|_| {
-        DroneError::transient("Could not reach DroneMobile. Check the internet connection.")
-    })?;
+    let resp = cognito_request(client, target, payload)
+        .send()
+        .map_err(|_| {
+            DroneError::transient("Could not reach DroneMobile. Check the internet connection.")
+        })?;
     let status = resp.status().as_u16();
-    let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let content_type = header("content-type");
+    let content_encoding = header("content-encoding");
+    let bytes = resp.bytes().map_err(|_| {
+        DroneError::transient("Could not read DroneMobile's response. Try again.")
+    })?;
+    let body = match decode_cognito_body(status, &content_type, &content_encoding, &bytes) {
+        Ok(body) => body,
+        Err(meta) => {
+            // Safe metadata only — never the body itself.
+            crate::hap::tstat_log(&format!(
+                "DroneMobile {context} response not JSON: {meta}"
+            ));
+            return Err(if status == 200 {
+                DroneError::rejected(format!(
+                    "DroneMobile returned an {meta}. Try again; if it persists, copy the diagnostics log from Settings and send it."
+                ))
+            } else {
+                DroneError::rejected(format!("DroneMobile sign-in failed ({meta})."))
+            });
+        }
+    };
     if status == 200 {
+        // Auth contexts must yield tokens or a challenge; anything
+        // else is the field-failure shape. Log safe metadata so the
+        // next failure is decisive. Device calls legitimately
+        // return {} and are excluded.
+        if matches!(context, "sign-in" | "mfa" | "refresh")
+            && body.get("AuthenticationResult").is_none()
+            && body.get("ChallengeName").is_none()
+        {
+            crate::hap::tstat_log(&format!(
+                "DroneMobile {context} unexpected 200 shape: HTTP {status}, {}, {} bytes, keys: {}{}",
+                if content_type.is_empty() {
+                    "no content-type"
+                } else {
+                    &content_type
+                },
+                bytes.len(),
+                top_level_keys(&body),
+                cognito_detail(&body)
+                    .map(|d| format!(", {d}"))
+                    .unwrap_or_default()
+            ));
+        }
         Ok(body)
     } else {
         Err(cognito_error(&body, status, context))
@@ -364,9 +516,15 @@ struct ParsedAuth {
 }
 
 fn parse_auth_result(body: &Value, fallback_refresh: Option<&str>) -> Result<ParsedAuth, DroneError> {
-    let result = body
-        .get("AuthenticationResult")
-        .ok_or_else(|| DroneError::rejected("DroneMobile returned an unexpected sign-in response."))?;
+    let result = body.get("AuthenticationResult").ok_or_else(|| {
+        DroneError::rejected(format!(
+            "DroneMobile returned an unexpected sign-in response (keys: {}{}). Copy the diagnostics log from Settings and send it if this persists.",
+            top_level_keys(body),
+            cognito_detail(body)
+                .map(|d| format!("; {d}"))
+                .unwrap_or_default()
+        ))
+    })?;
     let access_token = result
         .get("AccessToken")
         .and_then(|v| v.as_str())
@@ -407,23 +565,62 @@ fn parse_auth_result(body: &Value, fallback_refresh: Option<&str>) -> Result<Par
     })
 }
 
-fn parse_mfa_challenge(body: &Value, email: &str) -> Result<Option<MfaChallenge>, DroneError> {
+/// User-facing message for Cognito challenges Homestead cannot
+/// complete itself. MFA_SETUP / NEW_PASSWORD_REQUIRED must be
+/// finished in the DroneMobile app before Homestead can sign in.
+fn unsupported_challenge_message(name: &str) -> String {
+    match name {
+        "MFA_SETUP" => "DroneMobile requires two-factor setup on this account first. Complete it in the DroneMobile app, then sign in here again.".to_string(),
+        "NEW_PASSWORD_REQUIRED" => "DroneMobile requires a new password on this account first. Set it in the DroneMobile app, then sign in here again.".to_string(),
+        _ => format!("DroneMobile requested an unsupported sign-in step ({name})."),
+    }
+}
+
+/// Parse MFAS_CAN_CHOOSE from a SELECT_MFA_TYPE challenge. Cognito
+/// sends a JSON-array string like `["SMS_MFA","SOFTWARE_TOKEN_MFA"]`;
+/// accept comma/space separated forms defensively.
+fn parse_mfa_choices(params: Option<&Value>) -> Vec<String> {
+    let Some(raw) = params
+        .and_then(|p| p.get("MFAS_CAN_CHOOSE"))
+        .and_then(|v| v.as_str())
+    else {
+        return Vec::new();
+    };
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+        return items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    raw.split(|c: char| c == ',' || c.is_whitespace() || c == '[' || c == ']' || c == '"')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn choose_mfa_type(choices: &[String]) -> Option<String> {
+    for preferred in ["SOFTWARE_TOKEN_MFA", "SMS_MFA"] {
+        if choices.iter().any(|c| c == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    choices.first().cloned()
+}
+
+enum ChallengeStep {
+    Mfa(MfaChallenge),
+    SelectMfa {
+        session: String,
+        username: String,
+        choice: String,
+    },
+}
+
+fn parse_challenge(body: &Value, email: &str) -> Result<Option<ChallengeStep>, DroneError> {
     let Some(name) = body.get("ChallengeName").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
-    if name != "SMS_MFA" && name != "SOFTWARE_TOKEN_MFA" {
-        return Err(DroneError::rejected(format!(
-            "DroneMobile requested an unsupported sign-in step ({name})."
-        )));
-    }
-    let session = body
-        .get("Session")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            DroneError::rejected("DroneMobile returned an incomplete verification challenge.")
-        })?
-        .to_string();
     let params = body.get("ChallengeParameters");
     let username = params
         .and_then(|p| p.get("USER_ID_FOR_SRP"))
@@ -431,16 +628,67 @@ fn parse_mfa_challenge(body: &Value, email: &str) -> Result<Option<MfaChallenge>
         .filter(|s| !s.is_empty())
         .unwrap_or(email)
         .to_string();
-    let destination = params
-        .and_then(|p| p.get("CODE_DELIVERY_DESTINATION"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    Ok(Some(MfaChallenge {
-        challenge_name: name.to_string(),
-        session,
-        username,
-        destination,
-    }))
+    let session = || {
+        body.get("Session")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                DroneError::rejected(
+                    "DroneMobile returned an incomplete verification challenge.",
+                )
+            })
+    };
+    match name {
+        "SMS_MFA" | "SOFTWARE_TOKEN_MFA" => {
+            let destination = params
+                .and_then(|p| p.get("CODE_DELIVERY_DESTINATION"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            Ok(Some(ChallengeStep::Mfa(MfaChallenge {
+                challenge_name: name.to_string(),
+                session: session()?,
+                username,
+                destination,
+            })))
+        }
+        "SELECT_MFA_TYPE" => {
+            let choices = parse_mfa_choices(params);
+            let choice = choose_mfa_type(&choices).ok_or_else(|| {
+                DroneError::rejected(
+                    "DroneMobile asked to choose a verification method but offered none Homestead supports.",
+                )
+            })?;
+            Ok(Some(ChallengeStep::SelectMfa {
+                session: session()?,
+                username,
+                choice,
+            }))
+        }
+        _ => Err(DroneError::rejected(unsupported_challenge_message(name))),
+    }
+}
+
+fn select_mfa_payload(session: &str, username: &str, choice: &str) -> Value {
+    json!({
+        "ChallengeName": "SELECT_MFA_TYPE",
+        "ClientId": COGNITO_CLIENT_ID,
+        "Session": session,
+        "ChallengeResponses": {
+            "USERNAME": username,
+            "ANSWER": choice,
+        },
+    })
+}
+
+fn parse_mfa_challenge(body: &Value, email: &str) -> Result<Option<MfaChallenge>, DroneError> {
+    match parse_challenge(body, email)? {
+        Some(ChallengeStep::Mfa(challenge)) => Ok(Some(challenge)),
+        Some(ChallengeStep::SelectMfa { .. }) => Err(DroneError::rejected(
+            "DroneMobile requested an unsupported sign-in step (SELECT_MFA_TYPE).",
+        )),
+        None => Ok(None),
+    }
 }
 
 const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -621,14 +869,38 @@ pub fn sign_in(
     email: &str,
     password: &str,
 ) -> Result<SignInOutcome, DroneError> {
-    let body = cognito_post(
+    let mut body = cognito_post(
         client,
         "InitiateAuth",
         &sign_in_payload(email, password),
         "sign-in",
     )?;
-    if let Some(challenge) = parse_mfa_challenge(&body, email)? {
-        return Ok(SignInOutcome::MfaRequired(challenge));
+    // SELECT_MFA_TYPE is answered automatically (preferring the
+    // authenticator app), then the resulting SMS/software challenge
+    // goes through the normal code-entry UI. Bounded loop: Cognito
+    // should need at most one selection step.
+    for _ in 0..3 {
+        match parse_challenge(&body, email)? {
+            Some(ChallengeStep::Mfa(challenge)) => {
+                return Ok(SignInOutcome::MfaRequired(challenge));
+            }
+            Some(ChallengeStep::SelectMfa {
+                session,
+                username,
+                choice,
+            }) => {
+                crate::hap::tstat_log(&format!(
+                    "DroneMobile sign-in: SELECT_MFA_TYPE, choosing {choice}"
+                ));
+                body = cognito_post(
+                    client,
+                    "RespondToAuthChallenge",
+                    &select_mfa_payload(&session, &username, &choice),
+                    "sign-in",
+                )?;
+            }
+            None => break,
+        }
     }
     Ok(finish_auth(client, parse_auth_result(&body, None)?))
 }
@@ -650,10 +922,8 @@ pub fn complete_mfa(
         &mfa_payload(challenge, code),
         "mfa",
     )?;
-    if body.get("ChallengeName").is_some() {
-        return Err(DroneError::rejected(
-            "DroneMobile requested another unsupported sign-in step.",
-        ));
+    if let Some(name) = body.get("ChallengeName").and_then(|v| v.as_str()) {
+        return Err(DroneError::rejected(unsupported_challenge_message(name)));
     }
     Ok(finish_auth(client, parse_auth_result(&body, None)?))
 }
@@ -679,10 +949,10 @@ fn refresh_session(
         }
         e
     })?;
-    if body.get("ChallengeName").is_some() {
-        return Err(DroneError::needs_sign_in(
-            "DroneMobile needs a fresh sign-in. Sign in again in Settings → Car (DroneMobile).",
-        ));
+    if let Some(name) = body.get("ChallengeName").and_then(|v| v.as_str()) {
+        return Err(DroneError::needs_sign_in(format!(
+            "DroneMobile needs a fresh sign-in ({name}). Sign in again in Settings → Car (DroneMobile)."
+        )));
     }
     let parsed = parse_auth_result(&body, Some(&config.refresh_token))?;
     let mut device = config.remembered_device();
@@ -1083,6 +1353,106 @@ mod tests {
         v.low_battery_flag = Some(false);
         v.battery_voltage = Some(11.6);
         assert_eq!(v.low_battery(), Some(true));
+    }
+
+    #[test]
+    fn cognito_request_has_single_amz_content_type() {
+        // Regression: .json() before .header() sent two Content-Type
+        // headers (application/json + application/x-amz-json-1.1).
+        let client = reqwest::blocking::Client::new();
+        let req = cognito_request(&client, "InitiateAuth", &json!({"a": 1}))
+            .build()
+            .unwrap();
+        let types: Vec<_> = req.headers().get_all("content-type").iter().collect();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0], "application/x-amz-json-1.1");
+        assert_eq!(req.headers()["accept"], "*/*");
+        assert!(req.headers()["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("Homestead/"));
+    }
+
+    #[test]
+    fn select_mfa_type_prefers_software_token() {
+        let body = json!({
+            "ChallengeName": "SELECT_MFA_TYPE",
+            "Session": "opaque",
+            "ChallengeParameters": {
+                "USER_ID_FOR_SRP": "internal-user",
+                "MFAS_CAN_CHOOSE": "[\"SMS_MFA\",\"SOFTWARE_TOKEN_MFA\"]"
+            }
+        });
+        match parse_challenge(&body, "driver@example.com").unwrap() {
+            Some(ChallengeStep::SelectMfa {
+                username, choice, ..
+            }) => {
+                assert_eq!(username, "internal-user");
+                assert_eq!(choice, "SOFTWARE_TOKEN_MFA");
+            }
+            _ => panic!("expected SelectMfa step"),
+        }
+        let payload = select_mfa_payload("s", "internal-user", "SOFTWARE_TOKEN_MFA");
+        assert_eq!(payload["ChallengeResponses"]["ANSWER"], "SOFTWARE_TOKEN_MFA");
+    }
+
+    #[test]
+    fn select_mfa_type_sms_only_and_loose_format() {
+        let params = json!({"MFAS_CAN_CHOOSE": "SMS_MFA"});
+        assert_eq!(
+            choose_mfa_type(&parse_mfa_choices(Some(&params))),
+            Some("SMS_MFA".to_string())
+        );
+        assert_eq!(choose_mfa_type(&[]), None);
+    }
+
+    #[test]
+    fn mfa_setup_and_new_password_messages_point_to_app() {
+        for name in ["MFA_SETUP", "NEW_PASSWORD_REQUIRED"] {
+            let body = json!({"ChallengeName": name, "Session": "opaque"});
+            let err = parse_challenge(&body, "driver@example.com")
+                .err()
+                .unwrap();
+            assert!(err.message.contains("DroneMobile app"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn non_json_body_reports_safe_metadata_only() {
+        let err = decode_cognito_body(200, "text/html", "", b"<html>secret</html>")
+            .unwrap_err();
+        assert!(err.contains("HTTP 200"), "{err}");
+        assert!(err.contains("text/html"), "{err}");
+        assert!(err.contains("19 bytes"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn gzipped_body_decodes() {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(br#"{"AuthenticationResult":{}}"#)
+            .unwrap();
+        let bytes = encoder.finish().unwrap();
+        let body = decode_cognito_body(200, "application/x-amz-json-1.1", "gzip", &bytes)
+            .unwrap();
+        assert!(body.get("AuthenticationResult").is_some());
+    }
+
+    #[test]
+    fn empty_200_body_error_names_keys() {
+        let err = parse_auth_result(&json!({}), None).err().unwrap();
+        assert!(err.message.contains("unexpected sign-in response"));
+        assert!(err.message.contains("empty object"), "{}", err.message);
+        let err = parse_auth_result(
+            &json!({"__type": "com.amazonaws#WeirdException", "message": "nope"}),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.message.contains("WeirdException: nope"), "{}", err.message);
     }
 
     #[test]

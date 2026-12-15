@@ -2067,6 +2067,7 @@ dependencies = [
  "ed25519-dalek",
  "eframe",
  "egui",
+ "flate2",
  "fs2",
  "hkdf",
  "mdns-sd",
