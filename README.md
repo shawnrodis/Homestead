@@ -111,7 +111,10 @@ instructions below.)
   DroneMobile already has; it never wakes, locks, starts, or
   otherwise operates the car. Sign in under Settings → Car
   (DroneMobile); your password is never stored. The web edition
-  does not have the Car tile yet.
+  does not have the Car tile — a browser page cannot hold the
+  DroneMobile sign-in/session itself, and a web tile would need a
+  local bridge through the desktop app, which is not currently
+  planned.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
   a warning: they quietly keep the last known states, retry commands a
   moment later, and stretch the refresh interval until things settle.
@@ -155,7 +158,11 @@ instructions below.)
   commands exist in the app. Sign in under Settings → Car
   (DroneMobile); MFA is supported and your password is never
   stored. The web edition is version-bumped to 2.0.9 but does
-  not include the Car tile yet.
+  not include the Car tile: a browser page cannot hold the
+  DroneMobile sign-in/session itself, so the tile is Windows
+  and Mac desktop only. A web tile would require a local
+  bridge through the desktop app (like the thermostat bridge)
+  and is not currently planned.
 
 ## What's new in 2.0.8
 
