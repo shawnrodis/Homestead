@@ -142,6 +142,20 @@ instructions below.)
   (web: this browser's local storage; native apps: a JSON config in your
   user profile) so the app can silently re-login when the session expires.
 
+## What's new in 2.0.9
+
+- **Car tile (DroneMobile) — Windows-first.** A new read-only
+  Car section shows your car's battery voltage (with a
+  low-battery warning at 11.8 V), engine and lock/alarm
+  state, doors/trunk/hood, cabin temperature, mileage, and
+  how fresh the reading is. It polls DroneMobile's cached
+  status about every 5 minutes and never wakes or operates
+  the car — no start, lock, or trunk commands exist in the
+  app. Sign in under Settings → Car (DroneMobile); MFA is
+  supported and your password is never stored. This release
+  is Windows-only for now: the Mac and web editions follow
+  after field testing, and stay on 2.0.8 meanwhile.
+
 ## What's new in 2.0.8
 
 - **Native camera tiles now pace by the camera's own clock —
