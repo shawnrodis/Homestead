@@ -4,7 +4,7 @@
 ; Add/Remove Programs entry.
 
 !define APP_NAME "Homestead"
-!define APP_VERSION "2.0.9"
+!define APP_VERSION "2.0.10"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Homestead"
 

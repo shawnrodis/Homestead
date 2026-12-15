@@ -103,18 +103,22 @@ instructions below.)
   itself for pairing after a reset, even if HomeKit is already in
   use elsewhere. Local-network only; your Resideo app and Alexa
   control keep working untouched.
-- **Car (DroneMobile)** — a read-only dashboard tile in the Windows
-  and Mac editions showing battery voltage (with a low-battery
-  warning), engine and lock/alarm state, doors/trunk/hood, cabin
-  temperature, mileage, and how fresh the reading is. It uses
-  DroneMobile's unofficial cloud API and only reads the last status
-  DroneMobile already has; it never wakes, locks, starts, or
-  otherwise operates the car. Sign in under Settings → Car
-  (DroneMobile); your password is never stored. The web edition
-  does not have the Car tile — a browser page cannot hold the
-  DroneMobile sign-in/session itself, and a web tile would need a
-  local bridge through the desktop app, which is not currently
-  planned.
+- **Car (DroneMobile)** — a dashboard tile in the Windows and Mac
+  editions showing battery voltage (with a low-battery warning),
+  engine and lock/alarm state, doors/trunk/hood, cabin
+  temperature, mileage, and how fresh the reading is. Status is
+  read-only — no lock, start, or trunk commands exist — but
+  Refresh truly wakes the car for a fresh report, as does opening
+  Homestead, and it auto-wakes every 2 hours while running when
+  the reading is stale. Each wake counts against DroneMobile's
+  monthly command allowance (community-reported ~500/month,
+  account-wide; cached status reads are free). It uses
+  DroneMobile's unofficial cloud API. Sign in under Settings →
+  Car (DroneMobile); your password is never stored. The web
+  edition does not have the Car tile — a browser page cannot hold
+  the DroneMobile sign-in/session itself, and a web tile would
+  need a local bridge through the desktop app, which is not
+  currently planned.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
   a warning: they quietly keep the last known states, retry commands a
   moment later, and stretch the refresh interval until things settle.
@@ -145,6 +149,28 @@ instructions below.)
   over HTTPS. "Keep me logged in" stores them only on your device
   (web: this browser's local storage; native apps: a JSON config in your
   user profile) so the app can silently re-login when the session expires.
+
+## What's new in 2.0.10
+
+- **Car tile forced refresh.** Refresh now truly wakes the car
+  (one DroneMobile DEVICE_STATUS command) and waits for a fresh
+  report, instead of only re-reading the cached status. Homestead
+  also wakes the car once when it opens (skipped if the reading is
+  under 5 minutes old, so simultaneous Windows+Mac boots don't
+  double-spend) and automatically every 2 hours while running —
+  but only when the cached reading is already older than 2 hours,
+  so whichever client (Windows, Mac, or the official app) woke
+  the car most recently covers the others. Each wake counts
+  against DroneMobile's monthly command allowance
+  (community-reported ~500/month, account-wide; worst case for
+  the 2-hour auto-wake alone is ~12/day ≈ 360/month if the data
+  is always stale, with manual and launch wakes extra). Cached
+  status polling every ~5 minutes is unchanged and free. Status
+  stays read-only: no lock, start, or trunk commands exist. The
+  web edition is version-bumped to 2.0.10 but still has no Car
+  tile (a browser page cannot hold the DroneMobile
+  sign-in/session; a web tile would need a desktop-app bridge,
+  not currently planned).
 
 ## What's new in 2.0.9
 

@@ -1,9 +1,11 @@
-//! DroneMobile read-only vehicle status (v2.0.9, Windows-first).
+//! DroneMobile vehicle status (v2.0.10).
 //!
-//! This module deliberately implements only Cognito sign-in / MFA /
-//! token refresh and the cached vehicle-status GET. It has no vehicle
-//! command path at all: nothing here can wake, lock, unlock, start, or
-//! otherwise operate the car.
+//! This module implements Cognito sign-in / MFA / token refresh, the
+//! cached vehicle-status GET, and exactly one vehicle command:
+//! DEVICE_STATUS, which wakes the car for a fresh status report
+//! (v2.0.10, at Shawn's direction). There is deliberately no lock,
+//! unlock, start, trunk, panic, aux, or location command path —
+//! nothing here can operate the car beyond asking it to report.
 
 use num_bigint::BigUint;
 use rand::RngCore;
@@ -15,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const COGNITO_URL: &str = "https://cognito-idp.us-east-1.amazonaws.com/";
 const COGNITO_CLIENT_ID: &str = "3l3gtebtua7qft45b4splbeuiu";
 const VEHICLE_URL: &str = "https://api.dronemobile.com/api/v1/vehicle?limit=100";
+const COMMAND_URL: &str = "https://api.dronemobile.com/api/v1/iot/command";
 pub const LOW_BATTERY_VOLTAGE: f64 = 11.8;
 
 /// The DroneMobile data persisted in Homestead's config. The account
@@ -109,6 +112,9 @@ pub enum SignInOutcome {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VehicleStatus {
     pub id: String,
+    /// The vehicle's DroneMobile device key (command target). This is
+    /// NOT the Cognito remembered-device key in CarConfig.
+    pub device_key: Option<String>,
     pub name: String,
     pub year: Option<i64>,
     pub make: Option<String>,
@@ -1052,6 +1058,7 @@ pub fn parse_vehicle(v: &Value) -> Option<VehicleStatus> {
     let get_controller = |key: &str| controller.and_then(|x| x.get(key));
     Some(VehicleStatus {
         id,
+        device_key: value_string(v.get("device_key")),
         name: value_string(v.get("vehicle_name").or_else(|| v.get("name")))
             .unwrap_or_else(|| "Vehicle".to_string()),
         year: value_i64(v.get("vehicle_year").or_else(|| v.get("year"))),
@@ -1171,6 +1178,231 @@ pub fn fetch_vehicles(
             }
         }
     }
+}
+
+/// How old the cached reading may be before the automatic wake
+/// fires (v2.0.10): 2 hours. Worst case ~12 wakes/day ≈ 360/month
+/// against DroneMobile's community-reported ~500 commands/month
+/// allowance; manual and launch wakes are extra.
+pub const AUTO_WAKE_STALE_MS: i64 = 2 * 60 * 60 * 1000;
+/// Launch wake is skipped when the cached reading is this fresh
+/// (another client just woke the car): 5 minutes.
+pub const LAUNCH_WAKE_FRESH_MS: i64 = 5 * 60 * 1000;
+/// After sending DEVICE_STATUS, re-read cached status this often…
+pub const FORCED_WAIT_POLL_SECS: u64 = 5;
+/// …for at most this many checks (~60 s) waiting for the vehicle
+/// timestamp to advance.
+pub const FORCED_WAIT_CHECKS: usize = 12;
+
+/// Automatic 2-hour wake decision: only when the cached vehicle
+/// timestamp is already older than 2 hours. This stale check is the
+/// dedupe across Shawn's Windows + Mac installs and the official
+/// app — whoever woke the car recently makes the reading fresh and
+/// every other client skips. A missing timestamp counts as stale
+/// (the caller also rate-limits wake attempts to one per 2 hours).
+pub fn should_auto_wake(updated_at_ms: Option<i64>, now_ms: i64) -> bool {
+    match updated_at_ms {
+        Some(updated) => now_ms - updated >= AUTO_WAKE_STALE_MS,
+        None => true,
+    }
+}
+
+/// Launch wake decision: wake once per app launch unless the cached
+/// reading is under 5 minutes old (simultaneous Windows+Mac boot, or
+/// the official app just refreshed).
+pub fn should_launch_wake(updated_at_ms: Option<i64>, now_ms: i64) -> bool {
+    match updated_at_ms {
+        Some(updated) => now_ms - updated >= LAUNCH_WAKE_FRESH_MS,
+        None => true,
+    }
+}
+
+/// Did the vehicle report again after the wake command?
+pub fn timestamp_advanced(pre_ms: Option<i64>, new_ms: Option<i64>) -> bool {
+    match (pre_ms, new_ms) {
+        (Some(pre), Some(new)) => new > pre,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn device_status_payload(vehicle_device_key: &str) -> Value {
+    // The one and only command Homestead sends. device_type "2" is
+    // the DroneMobile controller module, per the reference client.
+    json!({
+        "device_key": vehicle_device_key,
+        "command": "DEVICE_STATUS",
+        "device_type": "2",
+    })
+}
+
+enum CommandSend {
+    Sent,
+    Unauthorized,
+    Err(DroneError),
+}
+
+fn command_error(status: u16, body: &Value) -> DroneError {
+    // Command failures come back as {parsed: {detail: ...}} (424) or
+    // a plain detail/message; surface the safe text only.
+    let detail = body
+        .get("parsed")
+        .and_then(|p| p.get("detail"))
+        .and_then(|d| d.as_str())
+        .or_else(|| body.get("detail").and_then(|d| d.as_str()))
+        .or_else(|| body.get("message").and_then(|d| d.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    match (status, detail) {
+        (429, _) => DroneError::transient(
+            "DroneMobile is rate-limiting commands. The car was not woken; try again later.",
+        ),
+        (_, Some(detail)) => {
+            DroneError::transient(format!("DroneMobile refused the wake-up: {detail}"))
+        }
+        (424, None) => DroneError::transient(
+            "DroneMobile could not reach the car for a fresh reading.",
+        ),
+        (s, None) if s >= 500 => DroneError::transient(
+            "DroneMobile's command service is unavailable right now.",
+        ),
+        (s, None) => DroneError::transient(format!(
+            "DroneMobile wake-up failed (HTTP {s})."
+        )),
+    }
+}
+
+fn send_device_status_once(
+    client: &reqwest::blocking::Client,
+    session: &AuthSession,
+    vehicle_device_key: &str,
+) -> CommandSend {
+    let resp = match client
+        .post(COMMAND_URL)
+        .header("Authorization", format!("Bearer {}", session.id_token))
+        .header("Accept", "application/json")
+        .json(&device_status_payload(vehicle_device_key))
+        .timeout(Duration::from_secs(30))
+        .send()
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return CommandSend::Err(DroneError::transient(
+                "Could not reach DroneMobile. Check the internet connection.",
+            ))
+        }
+    };
+    let status = resp.status().as_u16();
+    if status == 200 {
+        return CommandSend::Sent;
+    }
+    if status == 401 {
+        return CommandSend::Unauthorized;
+    }
+    let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+    CommandSend::Err(command_error(status, &body))
+}
+
+pub struct ForcedOutcome {
+    pub fetch: FetchOutcome,
+    /// True when the vehicle timestamp advanced past the pre-command
+    /// reading within the wait window; false on timeout (the fetch
+    /// still carries the last known values).
+    pub advanced: bool,
+}
+
+fn selected_vehicle<'a>(
+    vehicles: &'a [VehicleStatus],
+    vehicle_id: Option<&str>,
+) -> Option<&'a VehicleStatus> {
+    vehicle_id
+        .and_then(|id| vehicles.iter().find(|v| v.id == id))
+        .or_else(|| vehicles.first())
+}
+
+/// Poll `fetch_ts` until the timestamp advances past `pre_ms` or the
+/// check budget runs out. Split out with injected fetch/sleep so the
+/// wait logic is unit-testable without network or real delays.
+fn wait_for_advance<F, S>(
+    pre_ms: Option<i64>,
+    checks: usize,
+    mut fetch_ts: F,
+    mut sleep: S,
+) -> Result<bool, DroneError>
+where
+    F: FnMut() -> Result<Option<i64>, DroneError>,
+    S: FnMut(),
+{
+    for _ in 0..checks {
+        sleep();
+        if timestamp_advanced(pre_ms, fetch_ts()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// True forced refresh (v2.0.10): read cached status, send ONE
+/// DEVICE_STATUS command to the selected vehicle, then re-read the
+/// cached status every ~5 s for up to ~60 s until the vehicle
+/// timestamp advances. A 401 on the command causes exactly one token
+/// refresh and one command retry, mirroring fetch_vehicles. This is
+/// the only command Homestead ever sends — no lock/start/trunk.
+pub fn forced_refresh(
+    client: &reqwest::blocking::Client,
+    stored: &CarConfig,
+    session: Option<AuthSession>,
+    vehicle_id: Option<&str>,
+) -> Result<ForcedOutcome, DroneError> {
+    let mut outcome = fetch_vehicles(client, stored, session)?;
+    let vehicle = selected_vehicle(&outcome.vehicles, vehicle_id).ok_or_else(|| {
+        DroneError::transient("DroneMobile returned no vehicle to refresh.")
+    })?;
+    let pre_ms = vehicle.updated_at_ms;
+    let device_key = vehicle.device_key.clone().ok_or_else(|| {
+        DroneError::transient(
+            "DroneMobile did not provide a device key for this vehicle, so it cannot be woken.",
+        )
+    })?;
+
+    match send_device_status_once(client, &outcome.session, &device_key) {
+        CommandSend::Sent => {}
+        CommandSend::Err(e) => return Err(e),
+        CommandSend::Unauthorized => {
+            // One refresh + one retry, same discipline as the GET.
+            outcome = fetch_vehicles(client, &outcome.config, None)?;
+            match send_device_status_once(client, &outcome.session, &device_key) {
+                CommandSend::Sent => {}
+                CommandSend::Err(e) => return Err(e),
+                CommandSend::Unauthorized => {
+                    return Err(DroneError::needs_sign_in(
+                        "DroneMobile rejected the renewed sign-in. Sign in again in Settings → Car (DroneMobile).",
+                    ))
+                }
+            }
+        }
+    }
+
+    // Wait for the car to report. Each re-read is a cached-status
+    // GET (free); only the command above counts against the
+    // monthly allowance. Keep the freshest outcome either way.
+    let mut latest = outcome;
+    let advanced = {
+        let mut fetch_ts = || -> Result<Option<i64>, DroneError> {
+            let next = fetch_vehicles(client, &latest.config, Some(latest.session.clone()))?;
+            let ts = selected_vehicle(&next.vehicles, vehicle_id)
+                .and_then(|v| v.updated_at_ms);
+            latest = next;
+            Ok(ts)
+        };
+        wait_for_advance(pre_ms, FORCED_WAIT_CHECKS, &mut fetch_ts, || {
+            std::thread::sleep(Duration::from_secs(FORCED_WAIT_POLL_SECS));
+        })?
+    };
+    Ok(ForcedOutcome {
+        fetch: latest,
+        advanced,
+    })
 }
 
 pub fn cabin_temp_f(temp_c: f64) -> f64 {
@@ -1462,5 +1694,103 @@ mod tests {
         assert_eq!(updated_ago(now - 5 * 60_000, now), "5 min ago");
         assert_eq!(updated_ago(now - 3 * 3_600_000, now), "3 hr ago");
         assert_eq!(updated_ago(now - 2 * 86_400_000, now), "2 days ago");
+    }
+
+    #[test]
+    fn device_status_payload_shape() {
+        let payload = device_status_payload("vehicle-device-key");
+        assert_eq!(payload["device_key"], "vehicle-device-key");
+        assert_eq!(payload["command"], "DEVICE_STATUS");
+        assert_eq!(payload["device_type"], "2");
+        assert_eq!(payload.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn vehicle_parse_keeps_device_key() {
+        let body = json!({"results": [{
+            "id": 42,
+            "device_key": "veh-key-1",
+            "vehicle_name": "Accord",
+            "last_known_state": {"timestamp": "2026-12-15T20:38:00Z"}
+        }]});
+        let vehicles = parse_vehicles(&body);
+        assert_eq!(vehicles.len(), 1);
+        assert_eq!(vehicles[0].device_key.as_deref(), Some("veh-key-1"));
+    }
+
+    #[test]
+    fn auto_wake_only_when_stale() {
+        let now = 1_700_000_000_000;
+        assert!(!should_auto_wake(Some(now - 60_000), now));
+        assert!(!should_auto_wake(Some(now - AUTO_WAKE_STALE_MS + 1), now));
+        assert!(should_auto_wake(Some(now - AUTO_WAKE_STALE_MS), now));
+        assert!(should_auto_wake(Some(now - 5 * 3_600_000), now));
+        assert!(should_auto_wake(None, now));
+    }
+
+    #[test]
+    fn launch_wake_skips_fresh_reading() {
+        let now = 1_700_000_000_000;
+        assert!(!should_launch_wake(Some(now - 60_000), now));
+        assert!(!should_launch_wake(Some(now - LAUNCH_WAKE_FRESH_MS + 1), now));
+        assert!(should_launch_wake(Some(now - LAUNCH_WAKE_FRESH_MS), now));
+        assert!(should_launch_wake(Some(now - 29 * 60_000), now));
+        assert!(should_launch_wake(None, now));
+    }
+
+    #[test]
+    fn timestamp_advance_rules() {
+        assert!(timestamp_advanced(Some(100), Some(101)));
+        assert!(!timestamp_advanced(Some(100), Some(100)));
+        assert!(!timestamp_advanced(Some(100), Some(99)));
+        assert!(timestamp_advanced(None, Some(100)));
+        assert!(!timestamp_advanced(Some(100), None));
+        assert!(!timestamp_advanced(None, None));
+    }
+
+    #[test]
+    fn wait_for_advance_polls_until_fresh() {
+        let readings = [Some(100), Some(100), Some(250)];
+        let mut idx = 0;
+        let advanced = wait_for_advance(
+            Some(100),
+            12,
+            || {
+                let ts = readings[idx.min(readings.len() - 1)];
+                idx += 1;
+                Ok(ts)
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(advanced);
+        assert_eq!(idx, 3);
+    }
+
+    #[test]
+    fn wait_for_advance_times_out() {
+        let mut calls = 0;
+        let advanced = wait_for_advance(
+            Some(100),
+            4,
+            || {
+                calls += 1;
+                Ok(Some(100))
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!advanced);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn command_error_surfaces_detail() {
+        let err = command_error(424, &json!({"parsed": {"detail": "device offline"}}));
+        assert!(err.message.contains("device offline"), "{}", err.message);
+        let err = command_error(429, &json!({}));
+        assert!(err.message.contains("rate-limiting"), "{}", err.message);
+        let err = command_error(424, &json!({}));
+        assert!(err.message.contains("could not reach the car"), "{}", err.message);
     }
 }

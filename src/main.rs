@@ -449,8 +449,7 @@ struct Config {
     /// unpaired; old config files without this field load fine.
     #[serde(default)]
     thermostat: Option<crate::hap::ThermostatPairing>,
-    /// DroneMobile read-only car connection (patched 2.0.8,
-    /// Windows-first). None when not connected; old configs without
+    /// DroneMobile car connection (v2.0.9; forced wake v2.0.10). None when not connected; old configs without
     /// this field load fine. The account password is never stored.
     #[serde(default)]
     car: Option<crate::drone::CarConfig>,
@@ -4519,7 +4518,7 @@ fn build_sections(
             ids: Vec::new(),
         });
     }
-    // The read-only DroneMobile car tile follows the same rule:
+    // The DroneMobile car tile follows the same rule:
     // no section at all until an account is connected. Its default
     // slot is after Thermostat and before Cameras; a stored
     // section_seq from before this feature slots it there through
@@ -4682,8 +4681,10 @@ enum TstatResult {
     Failed(String),
 }
 
-/// Results from DroneMobile background threads. The tile is read-only;
-/// these results only carry sign-in state and cached vehicle status.
+/// Results from DroneMobile background threads. Status is read-only;
+/// the only command ever sent is DEVICE_STATUS (wake for a fresh
+/// report, v2.0.10). These results carry sign-in state and vehicle
+/// status only.
 enum CarResult {
     SignedIn {
         email: String,
@@ -4706,6 +4707,21 @@ enum CarResult {
     FetchFailed {
         error: String,
         needs_sign_in: bool,
+    },
+    /// A forced DEVICE_STATUS refresh finished. `advanced` is false
+    /// when the car did not report again within the wait window (the
+    /// vehicles still carry the last known values).
+    ForcedRefreshed {
+        config: crate::drone::CarConfig,
+        session: crate::drone::AuthSession,
+        vehicles: Vec<crate::drone::VehicleStatus>,
+        advanced: bool,
+        trigger: &'static str,
+    },
+    ForcedRefreshFailed {
+        error: String,
+        needs_sign_in: bool,
+        trigger: &'static str,
     },
 }
 
@@ -5700,6 +5716,17 @@ struct App {
     car_last_attempt: Option<Instant>,
     car_poll_interval_secs: u64,
     car_low_battery_state: Option<bool>,
+    /// A forced DEVICE_STATUS wake is in flight (v2.0.10): the tile
+    /// shows "Waking car…" and Refresh is disabled (no double-spend
+    /// against DroneMobile's monthly command allowance).
+    car_waking: bool,
+    /// The once-per-launch wake has been evaluated (after the first
+    /// successful cached fetch of this run).
+    car_launch_refresh_done: bool,
+    /// Last forced-wake attempt (any trigger); the automatic 2-hour
+    /// wake also requires this to be at least 2 hours old, so a car
+    /// that never reports back is not woken in a loop.
+    car_last_wake_attempt: Option<Instant>,
     settings_jump_car: bool,
     car_tx: Sender<CarResult>,
     car_rx: Receiver<CarResult>,
@@ -5918,6 +5945,9 @@ impl App {
             car_last_attempt: None,
             car_poll_interval_secs: 300,
             car_low_battery_state: None,
+            car_waking: false,
+            car_launch_refresh_done: false,
+            car_last_wake_attempt: None,
             settings_jump_car: false,
             car_tx,
             car_rx,
@@ -8195,7 +8225,7 @@ impl App {
         });
     }
 
-    // ---------------- DroneMobile car (read-only) ----------------
+    // ---------------- DroneMobile car ----------------
 
     fn spawn_car_sign_in(&mut self) {
         if self.car_busy {
@@ -8337,6 +8367,75 @@ impl App {
         true
     }
 
+    /// True forced refresh (v2.0.10): wake the car with one
+    /// DEVICE_STATUS command and wait for a fresh report. Triggers:
+    /// "manual" (Refresh button, always wakes), "launch" (once per
+    /// app opening, skipped if the reading is under 5 minutes old),
+    /// "auto" (every 2 hours while running, only when the cached
+    /// reading is already older than 2 hours). Each wake counts
+    /// against DroneMobile's monthly command allowance
+    /// (community-reported ~500/month, account-wide).
+    fn spawn_car_forced_refresh(&mut self, trigger: &'static str) -> bool {
+        if self.car_busy || self.car_needs_sign_in {
+            return false;
+        }
+        let Some(config) = self.cfg.car.clone() else {
+            return false;
+        };
+        self.car_busy = true;
+        self.car_waking = true;
+        self.car_last_attempt = Some(Instant::now());
+        self.car_last_wake_attempt = Some(Instant::now());
+        let session = self.car_session.clone();
+        let vehicle_id = config.vehicle_id.clone();
+        let tx = self.car_tx.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let msg = match crate::drone::forced_refresh(
+                &client,
+                &config,
+                session,
+                vehicle_id.as_deref(),
+            ) {
+                Ok(outcome) => CarResult::ForcedRefreshed {
+                    config: outcome.fetch.config,
+                    session: outcome.fetch.session,
+                    vehicles: outcome.fetch.vehicles,
+                    advanced: outcome.advanced,
+                    trigger,
+                },
+                Err(e) => CarResult::ForcedRefreshFailed {
+                    needs_sign_in: e.kind == crate::drone::DroneErrorKind::NeedsSignIn,
+                    error: e.message,
+                    trigger,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+        true
+    }
+
+    /// Once per app launch, after the first successful cached fetch:
+    /// wake the car for a fresh reading (Shawn, 2026-12-15 — booting
+    /// the computer should refresh the tile), unless another client
+    /// already woke it within the last 5 minutes.
+    fn maybe_car_launch_refresh(&mut self) {
+        if self.car_launch_refresh_done || self.cfg.car.is_none() {
+            return;
+        }
+        self.car_launch_refresh_done = true;
+        let updated = self
+            .selected_car_vehicle()
+            .and_then(|v| v.updated_at_ms);
+        if crate::drone::should_launch_wake(updated, now_ms()) {
+            self.spawn_car_forced_refresh("launch");
+        } else {
+            crate::hap::tstat_log(
+                "car launch refresh skipped: reading is under 5 min old",
+            );
+        }
+    }
+
     fn selected_car_vehicle(&self) -> Option<&crate::drone::VehicleStatus> {
         let chosen = self.cfg.car.as_ref().and_then(|c| c.vehicle_id.as_deref());
         chosen
@@ -8429,6 +8528,8 @@ impl App {
                     }
                     if let Some(error) = fetch_error {
                         crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
+                    } else {
+                        self.maybe_car_launch_refresh();
                     }
                 }
                 CarResult::MfaRequired { email, challenge } => {
@@ -8466,6 +8567,64 @@ impl App {
                     self.car_poll_interval_secs = 300;
                     self.save();
                     self.apply_car_vehicles(vehicles);
+                    self.maybe_car_launch_refresh();
+                }
+                CarResult::ForcedRefreshed {
+                    config,
+                    session,
+                    vehicles,
+                    advanced,
+                    trigger,
+                } => {
+                    self.car_busy = false;
+                    self.car_waking = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    let chosen_vehicle = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .and_then(|c| c.vehicle_id.clone());
+                    let mut config = config;
+                    config.vehicle_id = chosen_vehicle;
+                    self.cfg.car = Some(config);
+                    self.car_session = Some(session);
+                    self.car_needs_sign_in = false;
+                    self.car_poll_interval_secs = 300;
+                    self.car_last_attempt = Some(Instant::now());
+                    self.save();
+                    self.apply_car_vehicles(vehicles);
+                    if advanced {
+                        self.car_error = None;
+                        crate::hap::tstat_log(&format!(
+                            "car forced refresh ({trigger}): fresh reading"
+                        ));
+                    } else {
+                        self.car_error = Some(
+                            "The car did not report back within a minute — showing the last reading."
+                                .to_string(),
+                        );
+                        crate::hap::tstat_log(&format!(
+                            "car forced refresh ({trigger}): timed out waiting for fresh reading"
+                        ));
+                    }
+                }
+                CarResult::ForcedRefreshFailed {
+                    error,
+                    needs_sign_in,
+                    trigger,
+                } => {
+                    self.car_busy = false;
+                    self.car_waking = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    self.car_error = Some(error.clone());
+                    self.car_needs_sign_in = needs_sign_in;
+                    crate::hap::tstat_log(&format!(
+                        "car forced refresh ({trigger}) failed: {error}"
+                    ));
                 }
                 CarResult::FetchFailed {
                     error,
@@ -8497,6 +8656,9 @@ impl App {
         self.car_low_battery_state = None;
         self.car_last_attempt = None;
         self.car_poll_interval_secs = 300;
+        self.car_waking = false;
+        self.car_launch_refresh_done = false;
+        self.car_last_wake_attempt = None;
         self.save();
         crate::hap::tstat_log("DroneMobile disconnected");
         self.toast("DroneMobile disconnected", false);
@@ -8514,6 +8676,24 @@ impl App {
             || !matches!(self.view, View::Dashboard | View::Settings)
         {
             return;
+        }
+        // Automatic wake (v2.0.10): every 2 hours while running, but
+        // ONLY when the cached reading is already older than 2 hours
+        // (stale check = dedupe across Windows/Mac/official app) and
+        // no wake was attempted in the last 2 hours (a car that
+        // never reports back is not woken in a loop).
+        if self.car_launch_refresh_done && !self.car_vehicles.is_empty() {
+            let updated = self
+                .selected_car_vehicle()
+                .and_then(|v| v.updated_at_ms);
+            let wake_attempt_old = self
+                .car_last_wake_attempt
+                .map(|t| t.elapsed() >= Duration::from_secs(2 * 60 * 60))
+                .unwrap_or(true);
+            if wake_attempt_old && crate::drone::should_auto_wake(updated, now_ms()) {
+                self.spawn_car_forced_refresh("auto");
+                return;
+            }
         }
         let interval = Duration::from_secs(self.car_poll_interval_secs);
         let due = self
@@ -9866,9 +10046,9 @@ impl App {
             });
     }
 
-    /// Read-only DroneMobile car section. Refresh only re-reads the
-    /// cached status from DroneMobile's cloud; it never wakes or
-    /// operates the vehicle.
+    /// DroneMobile car section. Status is read-only; Refresh wakes
+    /// the car with one DEVICE_STATUS command for a fresh report
+    /// (v2.0.10). No lock/start/trunk commands exist.
     fn car_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
         let collapsed = self
             .cfg
@@ -9904,8 +10084,19 @@ impl App {
                         self.move_section("car", -1);
                     }
                 }
-                if ui.add(Button::new("↻ Refresh")).clicked() {
-                    self.spawn_car_fetch();
+                let refresh_label = if self.car_waking {
+                    "Waking car…"
+                } else {
+                    "↻ Refresh"
+                };
+                if ui
+                    .add_enabled(!self.car_waking, Button::new(refresh_label))
+                    .on_hover_text(
+                        "Wake the car for a fresh reading (counts against DroneMobile's monthly command allowance)",
+                    )
+                    .clicked()
+                {
+                    self.spawn_car_forced_refresh("manual");
                 }
             });
         });
@@ -9923,6 +10114,7 @@ impl App {
         let vehicle = self.selected_car_vehicle().cloned();
         let error = self.car_error.clone();
         let needs_sign_in = self.car_needs_sign_in;
+        let waking = self.car_waking;
         let mut open_settings = false;
         Frame::new()
             .fill(pal.card)
@@ -10040,6 +10232,14 @@ impl App {
                 if !facts.is_empty() {
                     ui.add_space(4.0);
                     ui.label(RichText::new(facts.join(" · ")).size(13.5));
+                }
+                if waking {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Waking car for a fresh reading…")
+                            .size(12.5)
+                            .color(pal.dim),
+                    );
                 }
                 if needs_sign_in {
                     ui.add_space(6.0);
@@ -12386,7 +12586,7 @@ impl App {
                         let car_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
                             ui.label(
-                                RichText::new("Read-only battery and status tile using DroneMobile's unofficial cloud API. Homestead only reads the last status DroneMobile already has — it never wakes, locks, starts, or otherwise operates the car. Your password is never stored.")
+                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Status is read-only — no lock, start, or trunk commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -12461,11 +12661,15 @@ impl App {
                                     if ui
                                         .add_enabled(
                                             !self.car_busy,
-                                            Button::new("↻ Refresh cached status"),
+                                            Button::new(if self.car_waking {
+                                                "Waking car…"
+                                            } else {
+                                                "↻ Refresh now (wakes car)"
+                                            }),
                                         )
                                         .clicked()
                                     {
-                                        self.spawn_car_fetch();
+                                        self.spawn_car_forced_refresh("manual");
                                     }
                                     if ui
                                         .add_enabled(
@@ -13765,7 +13969,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.9");
+        assert_eq!(APP_VERSION, "2.0.10");
     }
 
     #[test]
@@ -16053,6 +16257,7 @@ mod tests {
             cabin_temp_c: Some(25.0),
             mileage_miles: Some(12345.0),
             updated_at_ms: Some(now_ms() - 5 * 60 * 1000),
+            ..Default::default()
         }];
         let ctx = egui::Context::default();
         let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1200.0), 3);
@@ -17225,6 +17430,9 @@ mod tests {
             car_last_attempt: None,
             car_poll_interval_secs: 300,
             car_low_battery_state: None,
+            car_waking: false,
+            car_launch_refresh_done: false,
+            car_last_wake_attempt: None,
             settings_jump_car: false,
             car_tx,
             car_rx,
