@@ -229,7 +229,7 @@ instructions below.)
     Taller/Fill the details + daily outlook even in the narrow
     corner column, and Thermostat/Car content spreads vertically.
     Heights persist per tile; double-click any handle resets size.
-- **Patched 2026-12-16** (same-version patch, Windows + web assets swapped; Mac held at Shawn's direction):
+- **Patched 2026-12-16** (same-version patch, all editions; Mac dmg completed 2026-12-16 after Shawn cleared the Mac build):
   - **Resideo sign-in fixed.** Resideo migrated their sign-in to
     Auth0's New Universal Login (identifier-first
     `/u/login/identifier` → `/u/login/password`), which broke the
