@@ -121,11 +121,16 @@
     background:var(--bg); color:var(--text); font-size:13px; min-width:180px; outline:none;
   }
   header.app input[type=text]:focus{border-color:var(--accent)}
+  /* Inside the sticky app header, opaque: content scrolls
+     beneath cleanly, never overlapping headers/buttons. */
   #editbar{
     display:flex; align-items:center; gap:10px; flex-wrap:wrap;
-    padding:9px 18px; background:var(--accent-soft); border-bottom:1px solid var(--card-border);
+    flex:1 1 100%; margin:4px -18px -12px; padding:9px 18px;
+    background:color-mix(in srgb, var(--accent) 16%, var(--bg));
+    border-top:1px solid var(--card-border);
     font-size:13px; color:var(--text-dim);
   }
+  #editbar.hidden{display:none}
   /* v2.0.11 patch field fix: the instruction text wraps inside its
      own flex slot and the buttons wrap below it — text never
      runs underneath the buttons, Done never clips. */
@@ -528,8 +533,6 @@
         <button class="btn" id="btn-settings">⚙ Settings</button>
         <button class="btn" id="btn-logout">Log out</button>
       </div>
-    </header>
-    <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
       <span>✎ <b>Edit mode</b> — drag cards to reorder, drag the accent pull bars on a tile's corners to resize both ways, its left/right pull bars for width only, or its top/bottom pull bars to change height (double-click a pull bar to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
@@ -537,6 +540,8 @@
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
       <button class="btn small primary" id="btn-doneedit">Done</button>
     </div>
+    </header>
+    <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="update-banner" class="hidden">
       <span id="update-banner-text"></span>
       <span class="spacer"></span>

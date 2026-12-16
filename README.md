@@ -228,7 +228,10 @@ instructions below.)
   window scaling stays fluid); left/right drags freeze it,
   top/bottom drags scale it, corners change both — on wide
   tiles, camera and grid cards alike. Crop-fill absorbs the
-  camera aspect change; double-click a pull bar resets.
+  camera aspect change; double-click a pull bar resets. Also:
+  the Edit-mode bar is sticky with an opaque background (content
+  scrolls beneath cleanly, no overlap with section headers or
+  buttons) and pull bars clip to the dashboard viewport.
 - **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — camera resized full-width, no pull bars
   visible, couldn't shrink it back):

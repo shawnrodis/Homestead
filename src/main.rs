@@ -6869,6 +6869,16 @@ impl App {
         let a = self.accent();
         Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 0x29)
     }
+    /// accent_soft blended over the page background, fully
+    /// opaque — for sticky bars content scrolls beneath
+    /// (field 2026-12-16: translucent edit bar overlapped
+    /// section headers/buttons while scrolling).
+    fn accent_soft_opaque(&self) -> Color32 {
+        let a = self.accent();
+        let bg = self.pal().bg;
+        let mix = |x: u8, y: u8| ((x as u32 * 0x29 + y as u32 * (255 - 0x29)) / 255) as u8;
+        Color32::from_rgb(mix(a.r(), bg.r()), mix(a.g(), bg.g()), mix(a.b(), bg.b()))
+    }
     fn compact(&self) -> bool {
         self.cfg.prefs.density == "compact"
     }
@@ -11376,10 +11386,15 @@ impl App {
                 });
             });
         if self.editing {
+            // Sticky edit bar: Panel::top reserves its space
+            // above the scrolling dashboard; opaque fill +
+            // divider so content never shows through or
+            // collides with headers/buttons beneath it.
             egui::Panel::top("edit-bar")
                 .frame(
                     Frame::new()
-                        .fill(self.accent_soft())
+                        .fill(self.accent_soft_opaque())
+                        .stroke(Stroke::new(1.0, pal.border))
                         .inner_margin(Margin::symmetric(18, 9)),
                 )
                 .show(ui, |ui| {
@@ -11602,9 +11617,14 @@ impl App {
                 };
                 (mode, hit, grip, hover, cursor)
             }).collect();
-        let painter = ui.painter().clone();
+        // Clip pull bars to the dashboard viewport: a tile
+        // scrolled partly under the header/edit bar must
+        // not paint grips over them (field 2026-12-16).
+        let viewport = ui.clip_rect();
+        let painter = ui.painter().clone().with_clip_rect(viewport);
         for (mode, handle, grip_rect, hover, cursor) in handles {
-            if handle.width() < 8.0 || handle.height() < 8.0 {
+            if handle.width() < 8.0 || handle.height() < 8.0
+                || !handle.intersects(viewport) {
                 continue;
             }
             let resp = ui
@@ -13637,9 +13657,10 @@ impl App {
                                 // Belt-and-braces: nothing in a
                                 // wide tile paints past its
                                 // column (off-screen rule).
+                                let clip = ui.clip_rect();
                                 ui.set_clip_rect(egui::Rect::from_min_max(
-                                    egui::pos2(left, top),
-                                    egui::pos2(left + w, top + 100_000.0),
+                                    egui::pos2(left, top.max(clip.top())),
+                                    egui::pos2(left + w, clip.bottom()),
                                 ));
                                 self.section_view(ui, sec, w);
                                 tile_rect = egui::Rect::from_min_max(
@@ -21113,6 +21134,9 @@ mod tests {
                    camera_video_height(&layout, "cam:x", 600.0, avail));
         assert!((camera_video_height(&layout, "cam:x", 600.0, avail)
                  - start_frac * avail).abs() < 0.01);
+        // Edit bar fill is fully opaque (sticky bar fix).
+        let app = test_app(Vec::new());
+        assert_eq!(app.accent_soft_opaque().a(), 255);
         // Drag sim: left/right change span, height tier None;
         // top/bottom change height tier, span None.
         let d = |mode, dx, dy| resize_delta_tiers(
