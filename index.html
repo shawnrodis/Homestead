@@ -173,7 +173,10 @@
   .group-controls .gc-master .gc-label{font-size:12.5px; font-weight:600; color:var(--text-dim)}
   .group-controls .gc-slider{min-width:190px; flex:1 1 190px; max-width:300px}
   .group-controls .ctl{margin-top:0}
-  .group-controls .swatches{margin-top:6px}
+  .group-controls .gc-col{display:flex; flex-direction:column; gap:8px}
+  .group-controls .gc-col .gc-slider{flex:none; width:260px; max-width:260px}
+  .group-controls .gc-presets{display:flex; align-items:center; gap:5px}
+  .group-controls .swatches{margin-top:0}
   /* Snap-to-monitor popup (v1.3.0): lists the OS screens (Window
      Management API); mirrors the Windows edition's header menu. */
   #snap-menu{
@@ -2086,6 +2089,20 @@ var TSTAT = {
    overlapping taps paint at once and queue in pendingPatch
    instead of being dropped, so the tile stays live through a
    slow or timing-out set. */
+
+/* Thermostat mode icons (inline SVG, currentColor):
+   Off = power, Heat = flame, Cool = snowflake,
+   Auto = circular arrows. */
+function modeIconSvg(mode) {
+  var paths = {
+    off: '<path d="M12 3v7"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/>',
+    heat: '<path d="M12 3c1.5 3 5 5.2 5 9.5a5 5 0 0 1-10 0c0-2 1-3.6 2.2-5.2.4 1.2 1 2 1.8 2.5C10.6 7.4 11 5 12 3z"/>',
+    cool: '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M12 3l-2 2.5M12 3l2 2.5M12 21l-2-2.5M12 21l2-2.5"/>',
+    auto: '<path d="M20 12a8 8 0 0 1-13.9 5.3M4 12a8 8 0 0 1 13.9-5.3"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/>'
+  };
+  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px" aria-hidden="true">' + (paths[mode] || "") + "</svg>";
+}
+
 function tstatBusy() { return TSTAT.fetchBusy || TSTAT.actionBusy || TSTAT.setBusy; }
 
 function tstatRound(f) { return Math.round(f); }
@@ -2530,7 +2547,8 @@ function renderThermostatSection(idx, total) {
     if (st) {
       var modes = el("div", "tstat-row");
       [["Off", "off"], ["Heat", "heat"], ["Cool", "cool"], ["Auto", "auto"]].forEach(function (m) {
-        var b = el("button", "btn small" + (st.mode === m[0] ? " primary" : ""), m[0]);
+        var b = el("button", "btn small" + (st.mode === m[0] ? " primary" : ""));
+        b.innerHTML = modeIconSvg(m[1]) + "<span>" + m[0] + "</span>";
         b.addEventListener("click", function () { tstatSet({ mode: m[1] }); });
         modes.appendChild(b);
       });
@@ -2737,15 +2755,18 @@ function renderGroupControls(sec) {
     var bs = sliderRow("Brightness", 1, 100, brightnessDeviceToUi(Math.round(avgB)), function (v) { return Math.round(v) + "%"; });
     bs.wrap.classList.add("gc-slider");
     bindSlider(bs, function (v) { return Math.round(v) + "%"; }, function (v) { runGroupAction(sec, "brightness", v); });
-    box.appendChild(bs.wrap);
-    /* Brightness presets (v2.0.11 patch). */
+    /* Brightness column: slider with presets beneath
+       (v2.0.11 patch). */
+    var bCol = el("div", "gc-col");
+    bCol.appendChild(bs.wrap);
     var presets = el("div", "gc-presets");
     [1, 25, 50, 75, 100].forEach(function (preset) {
       var b = el("button", "btn small", preset + "%");
       b.addEventListener("click", function () { runGroupAction(sec, "brightness", preset); });
       presets.appendChild(b);
     });
-    box.appendChild(presets);
+    bCol.appendChild(presets);
+    box.appendChild(bCol);
   }
   // colour temperature — same pattern (neutral 5500 ≈ 4600K)
   var tMembers = devs.filter(function (d) { return d.hasTemp; });
@@ -2759,7 +2780,11 @@ function renderGroupControls(sec) {
     ts.input.step = 1;
     ts.wrap.classList.add("gc-slider");
     bindSlider(ts, function (v) { return tempStopKelvin(v) + "K"; }, function (v) { runGroupAction(sec, "temp", tempKelvinToSlider(tempStopKelvin(v))); });
-    box.appendChild(ts.wrap);
+    /* Colour temperature column: slider with swatches
+       beneath (v2.0.11 patch). */
+    var tCol = el("div", "gc-col");
+    tCol.appendChild(ts.wrap);
+    box.appendChild(tCol);
   }
   // colour — swatches + picker, broadcast to colour-capable members
   var cMembers = devs.filter(function (d) { return d.hasColor; });
@@ -2798,7 +2823,8 @@ function renderGroupControls(sec) {
       panel.appendChild(row);
       swWrap.appendChild(panel);
     }
-    box.appendChild(swWrap);
+    if (typeof tCol !== "undefined" && tCol) tCol.appendChild(swWrap);
+    else box.appendChild(swWrap);
   }
   return box;
 }
