@@ -229,6 +229,12 @@ instructions below.)
     the browser address bar for pasting back. If the security
     challenge fails in Brave, disable Shields/ad-blocking for
     `login.resideo.com` or use another browser.
+  - **Browser sign-in URL truncation fixed (Windows).** Opening
+    the browser via `cmd /C start` split the authorize URL on
+    `&`, so Resideo received only `?state=…` with no `client_id`
+    and answered `myid.resideo.com/auth-error` (invalid_request).
+    The URL is now handed to Windows as a single argument
+    (rundll32 FileProtocolHandler), query string intact.
 
 - **Resideo Connect cloud thermostat (Windows and Mac).** A second
   thermostat path beside HomeKit local control. HomeKit pairing is

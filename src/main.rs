@@ -1212,10 +1212,22 @@ fn camera_status_text(cam: &Camera) -> String {
     format!("{}:{} · {}", cam.host, port, q)
 }
 
+/// Windows browser-open arguments. NOT `cmd /C start`: cmd
+/// re-parses its command line and splits on `&`, so an authorize
+/// URL arrived truncated after the first query parameter
+/// (`?state=…` only, no client_id) and Resideo answered
+/// myid.resideo.com/auth-error invalid_request (field failure
+/// 2026-12-16, twice). rundll32's FileProtocolHandler receives
+/// the URL as one argv entry, ampersands intact.
+#[allow(dead_code)] // used on Windows; tested everywhere
+fn windows_open_args(url: &str) -> Vec<String> {
+    vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+}
+
 #[cfg(target_os = "windows")]
 fn open_command(url: &str) -> Command {
-    let mut c = Command::new("cmd");
-    c.args(["/C", "start", "", url]);
+    let mut c = Command::new("rundll32");
+    c.args(windows_open_args(url));
     c
 }
 #[cfg(target_os = "macos")]
@@ -17398,6 +17410,18 @@ mod tests {
             path: path.into(),
             fps_mode: default_cam_fps_mode(),
         }
+    }
+
+    #[test]
+    fn windows_open_url_survives_ampersands() {
+        // Regression: cmd /C start truncated authorize URLs at
+        // the first &, dropping client_id (auth-error field
+        // failure 2026-12-16). The URL must be one argv entry.
+        let url = "https://login.resideo.com/authorize?state=x&client_id=y&scope=a%20b";
+        let args = windows_open_args(url);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[1], url);
+        assert!(args[1].contains("&client_id=y"));
     }
 
     #[test]
