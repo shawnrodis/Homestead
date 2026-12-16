@@ -197,7 +197,8 @@ instructions below.)
   stream (Stream 1 HD / Stream 2 SD as selected; if the
   camera refuses a second session on it, recording retries
   once on the other stream) to a timestamped MP4 in your
-  Downloads folder — video copied without re-encoding, audio
+  Downloads folder (your actual Downloads folder, including
+  Windows folder redirection) — video copied without re-encoding, audio
   converted to AAC when the camera provides it, tile
   playback unaffected, several cameras can record at once. A red
   REC indicator with elapsed time shows while recording;
@@ -205,12 +206,20 @@ instructions below.)
   edition has no record button.
 - **Dashboard screenshot.** Settings → Diagnostics log gains
   "Save dashboard screenshot" (desktop only): it returns to
-  the dashboard, waits a moment for tiles to settle, and
-  saves a timestamped PNG of the dashboard as currently shown
-  (window size and scroll position — arrange first) to your
-  Downloads folder, for updating documentation pictures.
-  Saved locally only, never uploaded. The web edition has no
-  screenshot button.
+  the dashboard, scrolls it top to bottom capturing each
+  part, and saves one tall timestamped PNG of the entire
+  dashboard to your Downloads folder (your actual Downloads
+  folder, including Windows folder redirection), then
+  restores your scroll position — for updating documentation
+  pictures. Saved locally only, never uploaded. The web
+  edition has no screenshot button.
+- **Reinstall latest.** Settings → App updates gains a
+  "Reinstall latest" button beside "Check for updates" (all
+  editions): it downloads and installs the newest published
+  build even when the version number is unchanged, so
+  same-version patched builds are picked up without a manual
+  download. Same verified asset path as the updater; refuses
+  if the latest release were somehow older than installed.
 - **Warm/cool white presets.** The Warm white swatch now sets
   true white mode at 4000K and Cool white at 6500K on
   colour-temperature devices and groups (all editions);
@@ -222,6 +231,25 @@ instructions below.)
   on the same scale so indoor vs target reads at a glance
   (Auto mode marks its heat-to / cool-to pair). Mode,
   setpoint, and fan controls are unchanged.
+
+**Patched 2026-12-15** (same version, assets swapped after
+field feedback):
+
+- Camera recording fixed: it failed instantly in the field
+  ("stream unavailable"). Audio is now converted to AAC
+  (Tapo G.711 audio cannot be stored in MP4), recording
+  retries once on the camera's other stream if a second
+  session on the card's stream is refused, and the
+  diagnostics log now records the sanitized ffmpeg error.
+- Dashboard screenshot now captures the entire dashboard:
+  it scrolls top to bottom, stitches one tall PNG, and
+  restores your scroll position.
+- Screenshots and recordings save to your actual Downloads
+  folder, including Windows known-folder redirection,
+  instead of assuming $USERPROFILE\Downloads.
+- "Reinstall latest" button beside "Check for updates"
+  (all editions), so same-version patches like this one
+  are picked up without a manual download.
 
 ## What's new in 2.0.10
 

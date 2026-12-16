@@ -4685,7 +4685,7 @@ enum NetResult {
     DiscFrequent { session: Session },
     DiscErr(String),
     ControlDone { id: String, ok: bool, backup: String, announce: bool },
-    UpdateChecked { manual: bool, result: Result<ReleaseInfo, String> },
+    UpdateChecked { manual: bool, reinstall: bool, result: Result<ReleaseInfo, String> },
     UpdateProgress { got: u64, total: u64 },
     UpdateDownloaded { result: Result<std::path::PathBuf, String> },
     GroupDone { title: String, total: usize, failed: Vec<String> },
@@ -5780,7 +5780,16 @@ struct App {
     /// returned to the dashboard and will request an egui
     /// screenshot once this instant passes (layout/camera
     /// settle delay). Results arrive on screenshot_rx.
-    screenshot_due: Option<Instant>,
+    screenshot_job: Option<ScreenshotJob>,
+    /// Forced dashboard scroll offset while a full-dashboard
+    /// screenshot runs (also used once to restore the user's
+    /// original position afterwards).
+    screenshot_scroll_override: Option<f32>,
+    screenshot_img_tx: Sender<Arc<egui::ColorImage>>,
+    screenshot_img_rx: Receiver<Arc<egui::ColorImage>>,
+    /// Last dashboard scroll metrics: (offset, content height,
+    /// viewport height, viewport top) in points.
+    dash_scroll_metrics: Option<(f32, f32, f32, f32)>,
     /// In-flight camera recordings by item id ("cam:<id>").
     recordings: HashMap<String, Recording>,
     screenshot_tx: Sender<Result<std::path::PathBuf, String>>,
@@ -5904,6 +5913,7 @@ impl App {
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
+        let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
         let mut app = App {
             session: cfg.session.clone(),
@@ -6007,7 +6017,11 @@ impl App {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
-            screenshot_due: None,
+            screenshot_job: None,
+            screenshot_scroll_override: None,
+            screenshot_img_tx,
+            screenshot_img_rx,
+            dash_scroll_metrics: None,
             recordings: HashMap::new(),
             screenshot_tx,
             screenshot_rx,
@@ -6402,6 +6416,23 @@ impl App {
     // ---------------- auto-update ----------------
 
     fn spawn_update_check(&mut self, manual: bool) {
+        self.spawn_update_check_inner(manual, false);
+    }
+
+    /// Reinstall latest (v2.0.11): fetch the latest release
+    /// and install it even when the version matches — how
+    /// same-version patched builds are picked up without a
+    /// manual download. Same verified asset path as updates.
+    fn spawn_reinstall(&mut self) {
+        if self.update_checking || self.update_dl.is_some() {
+            return;
+        }
+        crate::hap::tstat_log("Reinstall latest requested");
+        self.toast("Fetching the latest build…", false);
+        self.spawn_update_check_inner(true, true);
+    }
+
+    fn spawn_update_check_inner(&mut self, manual: bool, reinstall: bool) {
         if self.update_checking {
             return;
         }
@@ -6427,7 +6458,7 @@ impl App {
                 let v: Value = resp.json().map_err(|e| e.to_string())?;
                 parse_release(&v).ok_or_else(|| "Unexpected response from GitHub".to_string())
             })();
-            let _ = tx.send(NetResult::UpdateChecked { manual, result });
+            let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, result });
         });
     }
 
@@ -8731,21 +8762,148 @@ impl App {
         self.settings_jump_car = true;
     }
 
-    /// Dashboard screenshot (v2.0.11): leave Settings, return to
-    /// the dashboard, and capture it once tiles have had ~800 ms
-    /// to settle. Captures the dashboard as currently shown
-    /// (window size/scroll position) — arrange first for docs
-    /// pictures.
+    /// Dashboard screenshot (v2.0.11): leave Settings, return
+    /// to the dashboard, then scroll it top to bottom
+    /// capturing each viewport and stitch one tall PNG of the
+    /// ENTIRE dashboard. Original scroll position restored.
     fn start_dashboard_screenshot(&mut self) {
+        if self.screenshot_job.is_some() {
+            return;
+        }
         self.view = View::Dashboard;
-        self.screenshot_due = Some(Instant::now() + Duration::from_millis(800));
+        self.screenshot_job = Some(ScreenshotJob {
+            settle_until: Instant::now() + Duration::from_millis(800),
+            offsets: Vec::new(),
+            next: 0,
+            captures: Vec::new(),
+            waiting_capture: false,
+            original_offset: self
+                .dash_scroll_metrics
+                .map(|m| m.0)
+                .unwrap_or(0.0),
+            content_h: 0.0,
+            view_h: 0.0,
+            inner_top: 0.0,
+            measured: false,
+            restore_until: None,
+        });
     }
 
+    fn poll_screenshot(&mut self, ctx: &egui::Context) {
+        // Finished-save results (toast/log).
+        if let Ok(result) = self.screenshot_rx.try_recv() {
+            match result {
+                Ok(path) => {
+                    crate::hap::tstat_log(&format!(
+                        "Dashboard screenshot saved: {}",
+                        path.display()
+                    ));
+                    self.toast(format!("Dashboard screenshot saved to {}", path.display()), false);
+                }
+                Err(e) => {
+                    crate::hap::tstat_log(&format!("Dashboard screenshot failed: {e}"));
+                    self.toast(format!("Screenshot failed: {e}"), true);
+                }
+            }
+        }
+        if self.screenshot_job.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+        // Capture arrival.
+        if let Ok(image) = self.screenshot_img_rx.try_recv() {
+            if let Some(job) = self.screenshot_job.as_mut() {
+                job.captures.push(image);
+                job.waiting_capture = false;
+                job.next += 1;
+                job.settle_until = Instant::now() + Duration::from_millis(350);
+            }
+        }
+        let now = Instant::now();
+        let Some(job) = self.screenshot_job.as_mut() else { return };
+        if let Some(until) = job.restore_until {
+            if now >= until {
+                self.screenshot_scroll_override = None;
+                self.screenshot_job = None;
+            }
+            return;
+        }
+        if job.waiting_capture || now < job.settle_until {
+            return;
+        }
+        if !job.measured {
+            let Some((offset, content_h, view_h, inner_top)) = self.dash_scroll_metrics
+            else {
+                return;
+            };
+            job.original_offset = offset;
+            job.content_h = content_h;
+            job.view_h = view_h;
+            job.inner_top = inner_top;
+            job.offsets = screenshot_offsets(content_h, view_h);
+            job.measured = true;
+            crate::hap::tstat_log(&format!(
+                "Dashboard screenshot: {} stops, content {:.0}pt, viewport {:.0}pt",
+                job.offsets.len(),
+                content_h,
+                view_h
+            ));
+        }
+        if job.next < job.offsets.len() {
+            let offset = job.offsets[job.next];
+            if self.screenshot_scroll_override != Some(offset) {
+                self.screenshot_scroll_override = Some(offset);
+                job.settle_until = now + Duration::from_millis(350);
+                return;
+            }
+            job.waiting_capture = true;
+            let tx = self.screenshot_img_tx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+            });
+            return;
+        }
+        // All stops captured: stitch + save, restore scroll.
+        let job = self.screenshot_job.take().unwrap();
+        self.screenshot_scroll_override = Some(job.original_offset);
+        let scale = ctx.pixels_per_point();
+        let header_px = (job.inner_top * scale).round() as usize;
+        let content_h_px = (job.content_h * scale).round() as usize;
+        let stitched = stitch_captures(
+            &job.captures,
+            &job.offsets,
+            header_px,
+            content_h_px,
+            scale,
+        );
+        let tx = self.screenshot_tx.clone();
+        thread::spawn(move || {
+            let result = downloads_dir()
+                .ok_or_else(|| "could not find your Downloads folder".to_string())
+                .and_then(|dir| {
+                    save_screenshot_png(
+                        &stitched,
+                        &dir,
+                        &screenshot_filename(chrono::Local::now()),
+                    )
+                });
+            let _ = tx.send(result);
+        });
+        self.screenshot_job = Some(ScreenshotJob {
+            settle_until: now,
+            offsets: Vec::new(),
+            next: 0,
+            captures: Vec::new(),
+            waiting_capture: false,
+            original_offset: job.original_offset,
+            content_h: 0.0,
+            view_h: 0.0,
+            inner_top: 0.0,
+            measured: true,
+            restore_until: Some(now + Duration::from_millis(400)),
+        });
+    }
 
-    /// Start recording a camera (v2.0.11): a separate ffmpeg
-    /// process stream-copies the card's configured stream
-    /// (Stream 1 HD / Stream 2 SD as selected on the card) to
-    /// an MP4 in Downloads. Tile playback is untouched.
     fn start_recording(&mut self, item_id: &str) {
         if self.recordings.contains_key(item_id) {
             return;
@@ -8756,7 +8914,7 @@ impl App {
             self.toast("Recording needs ffmpeg, which was not found", true);
             return;
         };
-        let Some(dir) = downloads_dir(home_dir().as_deref()) else {
+        let Some(dir) = downloads_dir() else {
             self.toast("Recording failed: could not find your Downloads folder", true);
             return;
         };
@@ -8930,45 +9088,6 @@ impl App {
             }
         }
     }
-
-    fn poll_screenshot(&mut self, ctx: &egui::Context) {
-        if let Some(due) = self.screenshot_due {
-            if Instant::now() >= due {
-                self.screenshot_due = None;
-                let tx = self.screenshot_tx.clone();
-                ctx.request_screenshot(move |image| {
-                    let result = downloads_dir(home_dir().as_deref())
-                        .ok_or_else(|| "could not find your home folder".to_string())
-                        .and_then(|dir| {
-                            save_screenshot_png(
-                                &image,
-                                &dir,
-                                &screenshot_filename(chrono::Local::now()),
-                            )
-                        });
-                    let _ = tx.send(result);
-                });
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-        }
-        if let Ok(result) = self.screenshot_rx.try_recv() {
-            match result {
-                Ok(path) => {
-                    crate::hap::tstat_log(&format!(
-                        "Dashboard screenshot saved: {}",
-                        path.display()
-                    ));
-                    self.toast(format!("Dashboard screenshot saved to {}", path.display()), false);
-                }
-                Err(e) => {
-                    crate::hap::tstat_log(&format!("Dashboard screenshot failed: {e}"));
-                    self.toast(format!("Screenshot failed: {e}"), true);
-                }
-            }
-        }
-    }
-
 
     fn maybe_poll_car(&mut self, ctx: &egui::Context) {
         if self.cfg.car.is_none()
@@ -9645,13 +9764,39 @@ impl App {
                         self.toast(format!("Command failed for {}", name), true);
                     }
                 }
-                NetResult::UpdateChecked { manual, result } => {
+                NetResult::UpdateChecked { manual, reinstall, result } => {
                     self.update_checking = false;
                     match result {
                         Ok(info) => {
                             let newer = version_newer(&info.version, APP_VERSION);
-                            self.update_info = Some(info);
-                            if manual && !newer {
+                            let older = version_newer(APP_VERSION, &info.version);
+                            self.update_info = Some(info.clone());
+                            if reinstall {
+                                if older {
+                                    // Never silently downgrade.
+                                    crate::hap::tstat_log(&format!(
+                                        "Reinstall refused: latest {} is older than installed {}",
+                                        info.version, APP_VERSION
+                                    ));
+                                    self.toast(
+                                        format!(
+                                            "Latest release {} is older than your {} — not reinstalling",
+                                            info.version, APP_VERSION
+                                        ),
+                                        true,
+                                    );
+                                } else {
+                                    crate::hap::tstat_log(&format!(
+                                        "Reinstalling version {} (installed {})",
+                                        info.version, APP_VERSION
+                                    ));
+                                    self.toast(
+                                        format!("Reinstalling version {}…", info.version),
+                                        false,
+                                    );
+                                    self.spawn_update_download();
+                                }
+                            } else if manual && !newer {
                                 self.toast("You're on the latest version", false);
                             }
                         }
@@ -9659,6 +9804,11 @@ impl App {
                             // Auto-checks fail silently; manual checks say so.
                             if manual {
                                 self.update_error = Some(format!("Update check failed: {}", e));
+                            }
+                            if reinstall {
+                                crate::hap::tstat_log(&format!(
+                                    "Reinstall failed: {e}"
+                                ));
                             }
                         }
                     }
@@ -10853,9 +11003,16 @@ impl App {
         // has already consumed last frame's rects in this update pass.
         self.cell_rects.clear();
         self.section_rects.clear();
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let mut scroll_area = ScrollArea::vertical().auto_shrink([false, false]);
+        if self.screenshot_job.is_some() {
+            // No scrollbar thumb repeated down the stitched image.
+            scroll_area =
+                scroll_area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        }
+        if let Some(offset) = self.screenshot_scroll_override {
+            scroll_area = scroll_area.vertical_scroll_offset(offset);
+        }
+        let scroll_out = scroll_area.show(ui, |ui| {
                 ui.add_space(6.0);
                 // ---- update banner (dismissible per version) ----
                 if let Some(info) = self.update_info.clone() {
@@ -10978,6 +11135,12 @@ impl App {
                 }
                 ui.add_space(50.0);
             });
+        self.dash_scroll_metrics = Some((
+            scroll_out.state.offset().y,
+            scroll_out.content_size.y,
+            scroll_out.inner_rect.height(),
+            scroll_out.inner_rect.top(),
+        ));
     }
 
     /// Group-wide controls strip for the Lighting section and for user
@@ -12811,12 +12974,29 @@ impl App {
                                 }
                             }
                             ui.add_space(8.0);
-                            if ui.add(Button::new("Check for updates")).clicked() {
-                                upd_act = Some("check");
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.add(Button::new("Check for updates")).clicked() {
+                                    upd_act = Some("check");
+                                }
+                                if ui
+                                    .add(Button::new("Reinstall latest"))
+                                    .on_hover_text(
+                                        "Download and install the newest published build even if the version number is unchanged — picks up same-version patched builds",
+                                    )
+                                    .clicked()
+                                {
+                                    upd_act = Some("reinstall");
+                                }
+                            });
+                            ui.label(
+                                RichText::new("Reinstall latest fetches the newest published build even when the version matches — how same-version patches are picked up.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
                         });
                         match upd_act {
                             Some("check") => self.spawn_update_check(true),
+                            Some("reinstall") => self.spawn_reinstall(),
                             Some("download") => self.spawn_update_download(),
                             Some("releases") => {
                                 let _ = open_external(RELEASES_PAGE);
@@ -13249,7 +13429,7 @@ impl App {
                                 }
                             });
                             ui.label(
-                                RichText::new("Screenshot returns to the dashboard, waits a moment for tiles to settle, and saves a PNG of the dashboard as currently shown (window size and scroll position) to your Downloads folder. Saved locally only — never uploaded.")
+                                RichText::new("Screenshot returns to the dashboard, scrolls it top to bottom capturing each part, and saves one tall PNG of the entire dashboard to your Downloads folder, then restores your scroll position. Saved locally only — never uploaded.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -14028,9 +14208,21 @@ fn screenshot_filename(now: chrono::DateTime<chrono::Local>) -> String {
     format!("homestead-dashboard-{}.png", now.format("%Y%m%d-%H%M%S"))
 }
 
-/// Where dashboard screenshots land: Downloads when it exists,
-/// else Pictures, else the home folder itself.
-fn downloads_dir(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+/// Where screenshots/recordings land: the user's REAL
+/// Downloads folder — on Windows the known-folder path, so a
+/// relocated Downloads (folder redirection) is honoured
+/// instead of a stale $USERPROFILE\Downloads; ~/Downloads on
+/// macOS. Pictures/home only if Downloads resolution fails.
+fn downloads_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = dirs::download_dir() {
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    downloads_fallback(home_dir().as_deref())
+}
+
+fn downloads_fallback(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let home = home?;
     for name in ["Downloads", "Pictures"] {
         let dir = home.join(name);
@@ -14247,6 +14439,86 @@ fn spawn_recording_process(
         });
     }
     Ok((child, stderr_tail))
+}
+
+
+/// Full-dashboard screenshot job (v2.0.11): scrolls the
+/// dashboard top to bottom, captures each viewport, stitches
+/// one tall image, restores the original scroll position.
+struct ScreenshotJob {
+    /// When the next step may run (settle delay per stop).
+    settle_until: Instant,
+    /// Planned scroll offsets (points); empty until measured.
+    offsets: Vec<f32>,
+    next: usize,
+    captures: Vec<Arc<egui::ColorImage>>,
+    waiting_capture: bool,
+    original_offset: f32,
+    content_h: f32,
+    view_h: f32,
+    inner_top: f32,
+    measured: bool,
+    restore_until: Option<Instant>,
+}
+
+/// Scroll stops for a full-dashboard capture: one viewport
+/// at a time from the top, final stop exactly at the bottom
+/// (its overlap is dropped by the stitcher's filled-row mask).
+fn screenshot_offsets(content_h: f32, view_h: f32) -> Vec<f32> {
+    if view_h <= 0.0 || content_h <= view_h {
+        return vec![0.0];
+    }
+    let max = content_h - view_h;
+    let mut out = Vec::new();
+    let mut y = 0.0;
+    while y < max {
+        out.push(y);
+        y += view_h;
+    }
+    out.push(max);
+    out
+}
+
+/// Stitch viewport captures into one tall image: the fixed
+/// header (top `header_px` rows) appears once, from the first
+/// capture; each capture's rows below the header map to
+/// content rows at its scroll offset. First capture wins on
+/// overlap, so the final partial step never duplicates rows.
+fn stitch_captures(
+    captures: &[Arc<egui::ColorImage>],
+    offsets: &[f32],
+    header_px: usize,
+    content_h_px: usize,
+    scale: f32,
+) -> egui::ColorImage {
+    let width = captures.first().map(|c| c.size[0]).unwrap_or(0);
+    let height = header_px + content_h_px;
+    let mut pixels = vec![Color32::BLACK; width * height];
+    let mut filled = vec![false; height];
+    for (i, cap) in captures.iter().enumerate() {
+        let cap_h = cap.size[1];
+        let offset_px = (offsets.get(i).copied().unwrap_or(0.0) * scale).round() as usize;
+        for src_y in 0..cap_h {
+            let dst_y = if i == 0 && src_y < header_px {
+                src_y
+            } else if src_y >= header_px {
+                header_px + offset_px + (src_y - header_px)
+            } else {
+                continue; // header rows of later captures
+            };
+            if dst_y >= height || filled[dst_y] {
+                continue;
+            }
+            let src_row = &cap.pixels[src_y * width..(src_y + 1) * width];
+            pixels[dst_y * width..(dst_y + 1) * width].copy_from_slice(src_row);
+            filled[dst_y] = true;
+        }
+    }
+    egui::ColorImage {
+        size: [width, height],
+        source_size: egui::vec2(width as f32, height as f32),
+        pixels,
+    }
 }
 
 impl eframe::App for App {
@@ -16061,16 +16333,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("Pictures")).unwrap();
         assert_eq!(
-            downloads_dir(Some(&base)),
+            downloads_fallback(Some(&base)),
             Some(base.join("Pictures"))
         );
         std::fs::create_dir_all(base.join("Downloads")).unwrap();
         assert_eq!(
-            downloads_dir(Some(&base)),
+            downloads_fallback(Some(&base)),
             Some(base.join("Downloads"))
         );
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(downloads_dir(None), None);
+        assert_eq!(downloads_fallback(None), None);
     }
 
 
@@ -16114,6 +16386,44 @@ mod tests {
             ffmpeg_failure_reason("Could not find tag for codec pcm_alaw").unwrap(),
             "Audio codec cannot be stored in MP4"
         );
+    }
+
+
+    #[test]
+    fn screenshot_offsets_and_stitch() {
+        assert_eq!(screenshot_offsets(500.0, 800.0), vec![0.0]);
+        assert_eq!(screenshot_offsets(800.0, 800.0), vec![0.0]);
+        assert_eq!(
+            screenshot_offsets(2000.0, 800.0),
+            vec![0.0, 800.0, 1200.0]
+        );
+        assert_eq!(
+            screenshot_offsets(1600.0, 800.0),
+            vec![0.0, 800.0]
+        );
+        // Synthetic captures: width 2, header 1px, viewport
+        // content 3px, content total 7px, scale 1.
+        // Capture rows encode their content row in red.
+        let mk = |rows: &[u8]| {
+            Arc::new(egui::ColorImage {
+                size: [2, rows.len()],
+                source_size: egui::vec2(2.0, rows.len() as f32),
+                pixels: rows
+                    .iter()
+                    .flat_map(|r| [Color32::from_rgb(*r, 0, 0); 2])
+                    .collect(),
+            })
+        };
+        // header=99, then content rows 0,1,2 / 3,4,5 / 4,5,6
+        let caps = vec![
+            mk(&[99, 0, 1, 2]),
+            mk(&[99, 3, 4, 5]),
+            mk(&[99, 4, 5, 6]),
+        ];
+        let out = stitch_captures(&caps, &[0.0, 3.0, 4.0], 1, 7, 1.0);
+        assert_eq!(out.size, [2, 8]);
+        let reds: Vec<u8> = (0..8).map(|y| out.pixels[y * 2].r()).collect();
+        assert_eq!(reds, vec![99, 0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -18436,6 +18746,7 @@ mod tests {
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
+        let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         // No bridge thread in tests: poll_bridge would just find
         // the channel disconnected. The sender is dropped here.
         let (_bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
@@ -18537,7 +18848,11 @@ mod tests {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
-            screenshot_due: None,
+            screenshot_job: None,
+            screenshot_scroll_override: None,
+            screenshot_img_tx,
+            screenshot_img_rx,
+            dash_scroll_metrics: None,
             recordings: HashMap::new(),
             screenshot_tx,
             screenshot_rx,

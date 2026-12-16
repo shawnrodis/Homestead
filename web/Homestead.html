@@ -514,6 +514,7 @@
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
+          <button class="btn" id="btn-reinstall">Reinstall latest</button>
           <a class="btn primary hidden" id="btn-download-update" href="#" download>Download the new version</a>
         </div>
         <p class="hint" style="margin-top:10px">A web page can't overwrite its own file: save the
@@ -1937,7 +1938,7 @@ function renderUpdateUi() {
   }
 }
 
-async function checkForUpdate(manual) {
+async function checkForUpdate(manual, reinstall) {
   var st = loadUpdateStore();
   st.lastCheck = Date.now();               /* attempt-based throttle */
   saveUpdateStore(st);
@@ -1950,7 +1951,21 @@ async function checkForUpdate(manual) {
     if (!info) throw new Error("unexpected response");
     S.updateInfo = info;
     S.updateError = null;
-    if (manual && !isNewerVersion(info.version, APP_VERSION)) {
+    if (reinstall) {
+      if (isNewerVersion(APP_VERSION, info.version)) {
+        toast("Latest release " + info.version + " is older than your " +
+          APP_VERSION + " — not reinstalling", true);
+      } else {
+        toast("Downloading version " + info.version +
+          " — save it over your old copy and reload");
+        var a = document.createElement("a");
+        a.href = info.htmlUrl;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } else if (manual && !isNewerVersion(info.version, APP_VERSION)) {
       toast("You're on the latest version");
     }
   } catch (e) {
@@ -3582,6 +3597,7 @@ function init() {
      the throttled silent launch check. */
   $("upd-current").textContent = APP_VERSION;
   $("btn-check-update").addEventListener("click", function () { checkForUpdate(true); });
+  $("btn-reinstall").addEventListener("click", function () { checkForUpdate(true, true); });
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();

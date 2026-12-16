@@ -23,6 +23,10 @@ flate2 = "1.1"
 # PNG encoding for the dashboard screenshot (Settings ->
 # Diagnostics). Already in the tree transitively via eframe.
 png = "0.18"
+# Real user Downloads folder (Windows known-folder
+# redirection via SHGetKnownFolderPath; ~/Downloads on macOS)
+# for screenshots/recordings. Already transitive via eframe.
+dirs = "6"
 
 # HomeKit (HAP) thermostat control — pure-Rust, cross-platform pieces
 # only (no OS-specific or Apple-specific dependency). The HAP controller
