@@ -149,6 +149,12 @@
      in its stored position. No port numbers or internals in
      user-facing copy. */
   .tstat-row{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:10px}
+  /* Bigger mode buttons filling the tile (v2.0.11 patch) */
+  .tstat-modes{display:flex; gap:8px; flex-wrap:wrap; margin-top:10px}
+  .tstat-modes .btn{
+    flex:1 1 84px; padding:11px 10px; font-size:15px;
+    display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  }
   .tstat-row:first-child{margin-top:0}
   .tstat-row .spacer{flex:1}
   .tstat-line{font-size:14px}
@@ -2245,7 +2251,7 @@ function modeIconSvg(mode) {
     cool: '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M12 3l-2 2.5M12 3l2 2.5M12 21l-2-2.5M12 21l2-2.5"/>',
     auto: '<path d="M20 12a8 8 0 0 1-13.9 5.3M4 12a8 8 0 0 1 13.9-5.3"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/>'
   };
-  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px" aria-hidden="true">' + (paths[mode] || "") + "</svg>";
+  return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none" aria-hidden="true">' + (paths[mode] || "") + "</svg>";
 }
 
 function tstatBusy() { return TSTAT.fetchBusy || TSTAT.actionBusy || TSTAT.setBusy; }
@@ -2690,9 +2696,9 @@ function renderThermostatSection(idx, total) {
     }
     if (TSTAT.actionBusy) card.appendChild(el("div", "tstat-note", "Working…"));
     if (st) {
-      var modes = el("div", "tstat-row");
+      var modes = el("div", "tstat-modes");
       [["Off", "off"], ["Heat", "heat"], ["Cool", "cool"], ["Auto", "auto"]].forEach(function (m) {
-        var b = el("button", "btn small" + (st.mode === m[0] ? " primary" : ""));
+        var b = el("button", "btn" + (st.mode === m[0] ? " primary" : ""));
         b.innerHTML = modeIconSvg(m[1]) + "<span>" + m[0] + "</span>";
         b.addEventListener("click", function () { tstatSet({ mode: m[1] }); });
         modes.appendChild(b);

@@ -11672,8 +11672,12 @@ impl App {
                 }
                 });
                 // Block B: mode buttons (Off / Heat / Cool / Auto).
+                // Bigger buttons filling the tile (v2.0.11 patch,
+                // Shawn: mode icons confirmed, make them fill
+                // the tile better): equal quarters of a 400pt
+                // block, 42pt tall, 22pt icons, 15pt text.
                 ui.vertical(|ui| {
-                ui.set_width(300.0);
+                ui.set_width(400.0);
                 ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -11683,17 +11687,8 @@ impl App {
                         let selected = st.target_mode == mode;
                         // Icon + text button, painter-drawn
                         // (same composition as car controls).
-                        let text_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                label.to_string(),
-                                FontId::proportional(13.0),
-                                pal.text,
-                            )
-                            .size()
-                            .x;
                         let (rect, resp) = ui.allocate_exact_size(
-                            vec2(text_w + 40.0, 28.0),
+                            vec2(94.0, 42.0),
                             Sense::click(),
                         );
                         let painter = ui.painter().clone();
@@ -11704,24 +11699,24 @@ impl App {
                         } else {
                             pal.card
                         };
-                        painter.rect_filled(rect, CornerRadius::same(7), fill);
+                        painter.rect_filled(rect, CornerRadius::same(9), fill);
                         painter.rect_stroke(
                             rect,
-                            CornerRadius::same(7),
+                            CornerRadius::same(9),
                             Stroke::new(1.0, pal.border),
                             egui::StrokeKind::Inside,
                         );
                         let fg = if selected { Color32::WHITE } else { pal.text };
                         let icon_rect = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 6.0, rect.center().y - 8.0),
-                            vec2(16.0, 16.0),
+                            egui::pos2(rect.left() + 11.0, rect.center().y - 11.0),
+                            vec2(22.0, 22.0),
                         );
                         Self::mode_icon(&painter, icon_rect, mode, fg);
                         painter.text(
-                            egui::pos2(rect.left() + 27.0, rect.center().y),
+                            egui::pos2(rect.left() + 40.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             label,
-                            FontId::proportional(13.0),
+                            FontId::proportional(15.0),
                             fg,
                         );
                         if resp.clicked() {

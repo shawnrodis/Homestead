@@ -207,6 +207,10 @@ instructions below.)
     longer cut off at the right edge: the text wraps inside its own
     space and the buttons wrap to a second row when the window is too
     narrow for both, at any width or orientation (all editions).
+  - **Bigger thermostat Mode buttons.** The Off/Heat/Cool/Auto
+    buttons are larger — taller, with bigger icons and text,
+    sharing the tile width evenly — so they fill the Thermostat
+    tile better (all editions).
   - **Tapo secure-login hash variants.** Newer Tapo camera firmware
     (e.g. C200/C110/C210 fw 1.4.4+) changed the secure login's
     `device_confirm` to a SHA1 chain and reports the secure-login
