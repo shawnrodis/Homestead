@@ -247,6 +247,11 @@ field feedback):
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
+- Voltage disclaimer: the Car tile voltage carries an
+  asterisk — DroneMobile measures at the module's
+  connection point, which reads lower than true battery
+  voltage; actual voltage is somewhat higher. (No
+  calibration offset; thresholds unchanged.)
 - Car controls (desktop): Lock, Unlock, Remote start,
   Stop engine, and Open trunk hide behind a collapsed
   "Controls" disclosure at the Car tile's bottom. Every

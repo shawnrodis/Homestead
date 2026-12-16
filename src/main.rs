@@ -11224,7 +11224,7 @@ impl App {
                                 pal.text
                             };
                             ui.label(
-                                RichText::new(format!("{voltage:.1} V"))
+                                RichText::new(format!("{voltage:.1} V*"))
                                     .size(30.0)
                                     .strong()
                                     .color(color),
@@ -11264,6 +11264,12 @@ impl App {
                         Self::temp_gauge(ui, &pal, lit, &[]);
                     });
                 }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("* DroneMobile measures voltage at the module's connection point, which reads lower than true battery voltage — actual voltage is somewhat higher.")
+                        .size(11.0)
+                        .color(pal.dim),
+                );
                 // Status block: car diagram beside the lock line
                 // and the remaining status facts.
                 let mut facts: Vec<String> = Vec::new();
@@ -14061,7 +14067,7 @@ impl App {
                         let car_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
                             ui.label(
-                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored.")
+                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
