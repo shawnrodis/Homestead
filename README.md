@@ -219,6 +219,17 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-16** (same-version patch, **Mac first** —
+  Windows/web pending Shawn's go-ahead; Mac field report —
+  shrinking the camera widget cropped the feed): **camera video
+  is contain-fit, never cropped.** The whole 16:9 feed is always
+  visible inside the widget at any size — the video shrinks
+  maintaining aspect ratio with clean letterbox/pillarbox bars
+  instead of crop-filling (which cut off the top/sides). The
+  ▶ Watch player gets the same treatment (its old height cap
+  stretched wide windows). Camera controls (name, stream
+  quality, frame rate, Watch/Record, edit tools) wrap and
+  reflow cleanly at narrow/short widget sizes.
 - **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — left/right pull bars grew the camera both
   ways): **resize axes decoupled.** A camera's video height was
