@@ -229,7 +229,10 @@ instructions below.)
   ▶ Watch player gets the same treatment (its old height cap
   stretched wide windows). Camera controls (name, stream
   quality, frame rate, Watch/Record, edit tools) wrap and
-  reflow cleanly at narrow/short widget sizes.
+  reflow cleanly at narrow/short widget sizes, and a
+  wide+short widget (dragged wider, top/bottom shrunk) moves
+  them into a column on the right of the video instead of
+  below it.
 - **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — left/right pull bars grew the camera both
   ways): **resize axes decoupled.** A camera's video height was

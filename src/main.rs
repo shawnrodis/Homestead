@@ -1230,6 +1230,17 @@ const FULL_UV: egui::Rect = egui::Rect {
     min: egui::pos2(0.0, 0.0),
     max: egui::pos2(1.0, 1.0),
 };
+/// Responsive camera layout (Shawn 2026-12-16): a
+/// wide+short widget (dragged wider, top/bottom shrunk)
+/// puts the contain-fit video left and the controls
+/// (name/stream/frame rate/Watch/Record) in a column on
+/// the right; narrow or tall widgets keep controls
+/// below the video. One clean breakpoint, no overlap.
+fn camera_side_controls(content_w: f32, video_h: f32) -> bool {
+    content_w >= 760.0 && video_h <= content_w * 0.45
+}
+const CAM_SIDE_W: f32 = 284.0;
+const CAM_SIDE_GAP: f32 = 16.0;
 
 /// Pack wide tiles into rows by hand (v2.0.11 patch): egui's
 /// horizontal_wrapped placer under-reports these tiles'
@@ -15021,14 +15032,20 @@ impl App {
             .recordings
             .get(id)
             .map(|r| (r.started.elapsed(), r.stopping));
+        let content_w = (card_w - 2.0 * pad_x - 2.0).max(80.0);
+        let video_h = if show_video {
+            camera_video_height(&self.cfg.layout, id, content_w, self.grid_metrics.0)
+        } else { 0.0 };
+        let side_controls = show_video && camera_side_controls(content_w, video_h);
+        let editing = self.editing;
         Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(radius))
             .inner_margin(Margin { left: pad_x as i8, right: pad_x as i8, top: pad_top as i8, bottom: pad_bot as i8 })
             .show(ui, |ui| {
-                ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
-                ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
                 if fill_h > 0.0 {
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
                     // outer margin (0.27 did not count the stroke), so enforce
@@ -15038,18 +15055,34 @@ impl App {
                     ui.set_min_height((fill_h - pad_top - pad_bot - 2.0).max(0.0));
                 }
                 // ---------- live video (replaces the icon header) ----------
+                let mut controls_rect: Option<egui::Rect> = None;
                 if show_video {
-                    let vw = (card_w - 2.0 * pad_x - 2.0).max(80.0);
                     // Height tier scales the video AREA;
                     // the frame is contain-fit inside it
                     // (whole feed visible, letterbox/
                     // pillarbox, never cropped). Locked
                     // height (axis decoupling) wins over
                     // aspect-coupled natural height.
-                    let vh = camera_video_height(
-                        &self.cfg.layout, id, vw, self.grid_metrics.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(vw, vh), Sense::click());
+                    // Wide+short: video left, controls column
+                    // right (responsive layout).
+                    let vh = video_h;
+                    let (rect, resp) = if side_controls {
+                        let total_h = vh.max(if editing { 560.0 } else { 380.0 });
+                        let (total, _) = ui.allocate_exact_size(
+                            vec2(content_w, total_h), Sense::hover());
+                        let vw = (content_w - CAM_SIDE_W - CAM_SIDE_GAP).max(240.0);
+                        let rect = egui::Rect::from_min_size(
+                            pos2(total.left(), total.center().y - vh / 2.0),
+                            vec2(vw, vh));
+                        controls_rect = Some(egui::Rect::from_min_size(
+                            pos2(total.right() - CAM_SIDE_W, total.top()),
+                            vec2(CAM_SIDE_W, total_h)));
+                        let resp = ui.interact(
+                            rect, egui::Id::new(("cam-video", id)), Sense::click());
+                        (rect, resp)
+                    } else {
+                        ui.allocate_exact_size(vec2(content_w, vh), Sense::click())
+                    };
                     // Cloned: the Retry buttons below need &mut ui.
                     let painter = ui.painter().clone();
                     painter.rect_filled(rect, CornerRadius::same(8), Color32::BLACK);
@@ -15192,8 +15225,24 @@ impl App {
                             self.paused_cams.insert(id.to_string());
                         }
                     }
-                    ui.add_space(10.0);
+                    if !side_controls {
+                        ui.add_space(10.0);
+                    }
                 }
+                // Wide+short: controls render into the right
+                // column; otherwise straight below the video.
+                let mut side_ui;
+                let ui = match controls_rect {
+                    Some(cr) => {
+                        side_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(cr)
+                                .layout(Layout::top_down(Align::Min)));
+                        side_ui.set_width(CAM_SIDE_W);
+                        &mut side_ui
+                    }
+                    None => ui,
+                };
                 // ---------- top row ----------
                 let mut cam_two_row = false;
                 ui.horizontal(|ui| {
@@ -21187,7 +21236,7 @@ mod tests {
             let mut app = test_app(Vec::new());
             app.editing = true;
             app.cfg.cameras = vec![Camera {
-                id: "cam:test".into(), name: "Parking Lot".into(),
+                id: "test".into(), name: "Parking Lot".into(),
                 user: String::new(), password: String::new(),
                 host: "192.0.2.1".into(), port: 554,
                 template: "tapo1".into(), path: String::new(),
@@ -21210,6 +21259,45 @@ mod tests {
                           && r.top() < size.y),
                     "{size:?} htier {htier} shape off-screen {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn camera_responsive_side_controls() {
+        // Wide+short -> controls right; narrow/tall -> below.
+        assert!(camera_side_controls(1400.0, 350.0));
+        assert!(camera_side_controls(800.0, 360.0));
+        assert!(!camera_side_controls(1400.0, 788.0)); // natural 16:9
+        assert!(!camera_side_controls(500.0, 150.0)); // narrow
+        assert!(!camera_side_controls(900.0, 900.0)); // tall
+        // Render wide+short (height tier 0 = 45%): Watch
+        // sits in the right column, name above it there.
+        let mut app = test_app(Vec::new());
+        app.cfg.cameras = vec![Camera {
+            id: "test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        app.cfg.layout.widget_heights.insert("cam:test".into(), 0);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1100.0), 4);
+        let texts = drawn_texts(&out);
+        let watch = texts.iter().find(|t| t.0.contains("Watch"))
+            .expect("Watch missing");
+        assert!(watch.1.x > 1000.0,
+            "Watch should be in right column, at {:?}", watch.1);
+        let name = texts.iter().find(|t| t.0 == "Parking Lot")
+            .expect("name missing");
+        assert!(name.1.x > 1000.0 && name.1.y < watch.1.y,
+            "name should head the right column: {:?} vs {:?}", name.1, watch.1);
+        for cs in &out.shapes {
+            let r = cs.shape.visual_bounding_rect();
+            assert!(!(r.is_finite() && r.right() > 1473.0 && r.top() < 1100.0),
+                "shape off-screen {r:?}");
         }
     }
 
