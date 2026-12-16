@@ -27,6 +27,12 @@ png = "0.18"
 # redirection via SHGetKnownFolderPath; ~/Downloads on macOS)
 # for screenshots/recordings. Already transitive via eframe.
 dirs = "6"
+# Tapo local camera API (KLAP + legacy AES): AES-CBC + hashes.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+md-5 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
 
 # HomeKit (HAP) thermostat control — pure-Rust, cross-platform pieces
 # only (no OS-specific or Apple-specific dependency). The HAP controller

@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod hap;
 mod bridge;
 mod drone;
+mod tapo;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -465,6 +466,17 @@ struct Config {
     /// this field load fine. The account password is never stored.
     #[serde(default)]
     car: Option<crate::drone::CarConfig>,
+    /// Tapo account for local camera controls (v2.0.11 patch).
+    /// Password stored obfuscated like the account password.
+    #[serde(default)]
+    tapo: Option<TapoCfg>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct TapoCfg {
+    email: String,
+    /// Obfuscated (XOR + base64), like other stored passwords.
+    password: String,
 }
 
 /// Auto-update bookkeeping (mirrors the web edition's slc_update).
@@ -5905,15 +5917,27 @@ struct App {
     /// Last "this window is here" monitor device logged, so
     /// detection changes log once, not per frame.
     last_monitor_marker: Option<String>,
-    screenshot_tx: Sender<Result<std::path::PathBuf, String>>,
-    screenshot_rx: Receiver<Result<std::path::PathBuf, String>>,
+    screenshot_tx: Sender<Result<String, String>>,
+    screenshot_rx: Receiver<Result<String, String>>,
     car_tx: Sender<CarResult>,
     car_rx: Receiver<CarResult>,
+    tapo_email: String,
+    tapo_password: String,
+    tapo_states: HashMap<String, crate::tapo::TapoState>,
+    tapo_busy: HashSet<String>,
+    tapo_tx: Sender<TapoResult>,
+    tapo_rx: Receiver<TapoResult>,
     /// Web-edition bridge requests (see bridge.rs). Drained once per
     /// frame in poll_net and answered through the same thermostat
     /// spawns as the desktop tile — never a parallel session.
     bridge_rx: Receiver<bridge::BridgeJob>,
     bridge_pending: Option<BridgePending>,
+}
+
+struct TapoResult {
+    cam_id: String,
+    state: Result<crate::tapo::TapoState, String>,
+    toast: Option<(String, bool)>,
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -6025,7 +6049,8 @@ impl App {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
-        let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
+        let (tapo_tx, tapo_rx) = channel::<TapoResult>();
+        let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
         let mut app = App {
@@ -6146,6 +6171,12 @@ impl App {
             screenshot_rx,
             car_tx,
             car_rx,
+            tapo_email: String::new(),
+            tapo_password: String::new(),
+            tapo_states: HashMap::new(),
+            tapo_busy: HashSet::new(),
+            tapo_tx,
+            tapo_rx,
             bridge_rx,
             bridge_pending: None,
         };
@@ -9026,13 +9057,12 @@ impl App {
             match result {
                 Ok(path) => {
                     crate::hap::tstat_log(&format!(
-                        "Dashboard screenshot saved: {}",
-                        path.display()
+                        "Screenshots saved: {path}"
                     ));
-                    self.toast(format!("Dashboard screenshot saved to {}", path.display()), false);
+                    self.toast(format!("Screenshots saved to {path}"), false);
                 }
                 Err(e) => {
-                    crate::hap::tstat_log(&format!("Dashboard screenshot failed: {e}"));
+                    crate::hap::tstat_log(&format!("Screenshot failed: {e}"));
                     self.toast(format!("Screenshot failed: {e}"), true);
                 }
             }
@@ -9146,20 +9176,34 @@ impl App {
             content_h_px,
             scale,
         );
-        let stitched = match &job.dashboard_image {
-            Some(dash) => concat_images(dash, &settings_img, 24),
-            None => settings_img,
-        };
+        // Two separate PNGs (Shawn's call after field test):
+        // dashboard and settings, same timestamp.
+        let dashboard_img = job.dashboard_image.clone();
         let tx = self.screenshot_tx.clone();
         thread::spawn(move || {
             let result = downloads_dir()
                 .ok_or_else(|| "could not find your Downloads folder".to_string())
                 .and_then(|dir| {
-                    save_screenshot_png(
-                        &stitched,
+                    let now = chrono::Local::now();
+                    let mut saved = Vec::new();
+                    if let Some(dash) = &dashboard_img {
+                        saved.push(save_screenshot_png(
+                            dash,
+                            &dir,
+                            &screenshot_filename(now),
+                        )?);
+                    }
+                    saved.push(save_screenshot_png(
+                        &settings_img,
                         &dir,
-                        &screenshot_filename(chrono::Local::now()),
-                    )
+                        &settings_screenshot_filename(now),
+                    )?);
+                    Ok(saved
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                        .into())
                 });
             let _ = tx.send(result);
         });
@@ -9179,6 +9223,91 @@ impl App {
             dashboard_image: None,
             dash_original_offset: job.dash_original_offset,
         });
+    }
+
+    fn tapo_credentials(&self) -> Option<(String, String)> {
+        self.cfg.tapo.as_ref().map(|t| (t.email.clone(), deobfuscate(&t.password)))
+    }
+
+    fn spawn_tapo_fetch(&mut self, cam_id: &str) {
+        if self.tapo_busy.contains(cam_id) {
+            return;
+        }
+        let Some((email, password)) = self.tapo_credentials() else { return };
+        let Some(ci) = self.camera_index(cam_id) else { return };
+        let host = self.cfg.cameras[ci].host.clone();
+        self.tapo_busy.insert(cam_id.to_string());
+        let tx = self.tapo_tx.clone();
+        let cam_id = cam_id.to_string();
+        thread::spawn(move || {
+            let state = crate::tapo::TapoCamera::connect(&host, &email, &password)
+                .map(|mut cam| cam.state())
+                .map_err(|e| e.human());
+            let _ = tx.send(TapoResult { cam_id, state, toast: None });
+        });
+    }
+
+    fn spawn_tapo_set(&mut self, cam_id: &str, kind: &'static str, value: bool) {
+        if self.tapo_busy.contains(cam_id) {
+            return;
+        }
+        let Some((email, password)) = self.tapo_credentials() else { return };
+        let Some(ci) = self.camera_index(cam_id) else { return };
+        let cam_name = self.cfg.cameras[ci].name.clone();
+        let host = self.cfg.cameras[ci].host.clone();
+        // Optimistic paint; verify by re-reading state after.
+        if let Some(state) = self.tapo_states.get_mut(cam_id) {
+            match kind {
+                "privacy" => state.privacy = Some(value),
+                "motion" => state.motion = Some(value),
+                _ => state.alarm = Some(value),
+            }
+        }
+        self.tapo_busy.insert(cam_id.to_string());
+        let tx = self.tapo_tx.clone();
+        let cam_id = cam_id.to_string();
+        thread::spawn(move || {
+            let result = crate::tapo::TapoCamera::connect(&host, &email, &password)
+                .and_then(|mut cam| {
+                    match kind {
+                        "privacy" => cam.set_privacy(value)?,
+                        "motion" => cam.set_motion(value)?,
+                        _ => cam.set_alarm(value)?,
+                    }
+                    Ok(cam.state())
+                })
+                .map_err(|e| e.human());
+            let toast = match &result {
+                Ok(_) => None,
+                Err(e) => Some((format!("{cam_name} {kind}: {e}"), true)),
+            };
+            let _ = tx.send(TapoResult { cam_id, state: result, toast });
+        });
+    }
+
+    fn poll_tapo(&mut self) {
+        while let Ok(result) = self.tapo_rx.try_recv() {
+            self.tapo_busy.remove(&result.cam_id);
+            match result.state {
+                Ok(state) => {
+                    crate::hap::tstat_log(&format!(
+                        "Tapo {}: connected via {}, privacy {:?}, motion {:?}, alarm {:?}",
+                        result.cam_id, state.transport, state.privacy, state.motion, state.alarm
+                    ));
+                    self.tapo_states.insert(result.cam_id, state);
+                }
+                Err(e) => {
+                    crate::hap::tstat_log(&format!("Tapo {}: {e}", result.cam_id));
+                    if let Some((msg, is_error)) = result.toast {
+                        self.toast(msg, is_error);
+                    } else {
+                        self.toast(e, true);
+                    }
+                    // Force a refetch next render to revert optimism.
+                    self.tapo_states.remove(&result.cam_id);
+                }
+            }
+        }
     }
 
     fn start_recording(&mut self, item_id: &str) {
@@ -9708,6 +9837,7 @@ impl App {
     fn poll_net(&mut self) {
         self.poll_bridge();
         self.poll_car();
+        self.poll_tapo();
         while let Ok(msg) = self.tstat_rx.try_recv() {
             match msg {
                 TstatResult::Discovered(devs) => {
@@ -10690,8 +10820,12 @@ impl App {
                 // paragraph — status, gauge, mode, setpoint,
                 // fan fill the row and wrap when narrow.
                 ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(18.0, 10.0);
-                ui.label(RichText::new(Self::thermostat_status_line(&st)).size(14.0).strong());
+                ui.spacing_mut().item_spacing = vec2(28.0, 12.0);
+                // Block A: status + indoor gauge.
+                ui.vertical(|ui| {
+                ui.set_width(330.0);
+                ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
+                ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
                 // (v2.0.11), same segmented style as the Car tile.
                 // Auto mode marks its heat-to / cool-to pair when
@@ -10725,7 +10859,12 @@ impl App {
                         );
                     });
                 }
-                // Mode buttons (Off / Heat / Cool / Auto).
+                });
+                // Block B: mode buttons (Off / Heat / Cool / Auto).
+                ui.vertical(|ui| {
+                ui.set_width(250.0);
+                ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     for (label, mode) in
                         [("Off", 0u8), ("Heat", 1), ("Cool", 2), ("Auto", 3)]
@@ -10750,6 +10889,12 @@ impl App {
                         }
                     }
                 });
+                });
+                // Block C: setpoint.
+                ui.vertical(|ui| {
+                ui.set_width(230.0);
+                ui.label(RichText::new("Setpoint").size(12.5).color(pal.dim));
+                ui.add_space(4.0);
                 // Setpoint −/+ in 1°F steps. Auto mode adjusts its
                 // heat-to / cool-to pair instead of the main setpoint.
                 if st.target_mode == 3 {
@@ -10826,7 +10971,12 @@ impl App {
                         }
                     });
                 }
-                // Fan Auto / On, when the accessory exposes a fan.
+                });
+                // Block D: fan Auto / On, when exposed.
+                ui.vertical(|ui| {
+                ui.set_width(170.0);
+                ui.label(RichText::new("Fan control").size(12.5).color(pal.dim));
+                ui.add_space(4.0);
                 if let Some(fan_on) = st.fan_on {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Fan").size(14.0));
@@ -10852,6 +11002,7 @@ impl App {
                         }
                     });
                 }
+                });
                 });
             });
     }
@@ -11005,6 +11156,85 @@ impl App {
     /// so it renders identically on Windows and Mac): closed
     /// shackle + green when locked, open shackle + orange when
     /// unlocked. Roughly text-height.
+    /// Painter icon for a car-control button (v2.0.11 patch,
+    /// motifs echoing DroneMobile, drawn fresh): padlock
+    /// closed/open, power symbol, power+stop square, car
+    /// side profile with raised trunk lid.
+    fn car_command_icon(painter: &egui::Painter, rect: egui::Rect, cmd: crate::drone::CarCommand, color: Color32) {
+        use crate::drone::CarCommand as C;
+        let stroke = Stroke::new(1.8, color);
+        let c = rect.center();
+        match cmd {
+            C::Lock | C::Unlock => {
+                let locked = cmd == C::Lock;
+                let (center, start, end) = if locked {
+                    (egui::pos2(c.x, rect.top() + 7.0), std::f32::consts::PI, 0.0)
+                } else {
+                    (egui::pos2(c.x + 1.5, rect.top() + 6.0), std::f32::consts::PI * 0.95, -std::f32::consts::PI * 0.30)
+                };
+                let points: Vec<egui::Pos2> = (0..=16)
+                    .map(|i| {
+                        let a = start + (end - start) * (i as f32 / 16.0);
+                        egui::pos2(center.x + 4.5 * a.cos(), center.y - 4.5 * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+                let body = egui::Rect::from_min_size(egui::pos2(c.x - 6.0, rect.top() + 7.0), vec2(12.0, 9.0));
+                painter.rect_filled(body, CornerRadius::same(2), color);
+                painter.circle_filled(egui::pos2(c.x, rect.top() + 10.5), 1.6, Color32::from_rgb(0x1a, 0x1a, 0x22));
+                painter.line_segment(
+                    [egui::pos2(c.x, rect.top() + 11.5), egui::pos2(c.x, rect.top() + 13.5)],
+                    Stroke::new(1.6, Color32::from_rgb(0x1a, 0x1a, 0x22)),
+                );
+            }
+            C::RemoteStart | C::RemoteStop => {
+                // Power symbol: arc + vertical bar.
+                let points: Vec<egui::Pos2> = (0..=24)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2 + 0.7
+                            + (std::f32::consts::TAU - 1.4) * (i as f32 / 24.0);
+                        egui::pos2(c.x + 6.0 * a.cos(), c.y + 1.0 + 6.0 * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+                painter.line_segment(
+                    [egui::pos2(c.x, rect.top() + 1.5), egui::pos2(c.x, c.y + 1.0)],
+                    stroke,
+                );
+                if cmd == C::RemoteStop {
+                    // Filled stop square distinguishes Stop.
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(egui::pos2(c.x, c.y + 3.5), vec2(5.0, 5.0)),
+                        CornerRadius::same(1),
+                        color,
+                    );
+                }
+            }
+            C::OpenTrunk => {
+                // Side-profile car, trunk lid raised at rear.
+                let y = rect.bottom() - 4.0;
+                let body = vec![
+                    egui::pos2(rect.left() + 1.0, y),
+                    egui::pos2(rect.left() + 1.0, y - 4.0),
+                    egui::pos2(rect.left() + 5.0, y - 4.5),
+                    egui::pos2(rect.left() + 7.5, y - 8.0),
+                    egui::pos2(rect.right() - 5.0, y - 8.0),
+                    egui::pos2(rect.right() - 2.5, y - 4.5),
+                    egui::pos2(rect.right() - 1.0, y - 4.0),
+                    egui::pos2(rect.right() - 1.0, y),
+                ];
+                painter.add(egui::Shape::line(body, stroke));
+                // Raised trunk lid from rear deck.
+                painter.line_segment(
+                    [egui::pos2(rect.left() + 4.5, y - 4.5), egui::pos2(rect.left() + 0.5, y - 10.0)],
+                    stroke,
+                );
+                painter.circle_filled(egui::pos2(rect.left() + 4.5, y), 1.8, color);
+                painter.circle_filled(egui::pos2(rect.right() - 4.5, y), 1.8, color);
+            }
+        }
+    }
+
     fn lock_icon(ui: &mut Ui, pal: &Palette, locked: bool) {
         let color = if locked { OK_GREEN } else { GAUGE_ORANGE };
         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -11199,7 +11429,11 @@ impl App {
                 // and wrap when narrow. Controls stay below,
                 // clearly separated.
                 ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(22.0, 10.0);
+                ui.spacing_mut().item_spacing = vec2(32.0, 12.0);
+                // Block A: vehicle + voltage + footnote
+                // (footnote wraps inside this block only).
+                ui.vertical(|ui| {
+                ui.set_width(350.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(v.display_name()).size(15.0).strong());
                     if let Some(updated) = v.updated_at_ms {
@@ -11248,8 +11482,18 @@ impl App {
                     }
                 });
 
-                // Cabin temperature: numeric readout + segmented
-                // gauge on the same grid as the voltage gauge.
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("* DroneMobile measures voltage at the module's connection point, which reads lower than true battery voltage — actual voltage is somewhat higher.")
+                        .size(11.0)
+                        .color(pal.dim),
+                );
+                });
+                // Block B: cabin temperature + gauge.
+                ui.vertical(|ui| {
+                ui.set_width(270.0);
+                ui.label(RichText::new("Cabin").size(12.5).color(pal.dim));
+                ui.add_space(4.0);
                 if let Some(temp_c) = v.cabin_temp_c {
                     let temp_f = crate::drone::cabin_temp_f(temp_c);
                     ui.add_space(6.0);
@@ -11263,12 +11507,12 @@ impl App {
                         Self::temp_gauge(ui, &pal, lit, &[]);
                     });
                 }
+                });
+                // Block C: diagram + lock/engine/panels status.
+                ui.vertical(|ui| {
+                ui.set_width(330.0);
+                ui.label(RichText::new("Status").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("* DroneMobile measures voltage at the module's connection point, which reads lower than true battery voltage — actual voltage is somewhat higher.")
-                        .size(11.0)
-                        .color(pal.dim),
-                );
                 // Status block: car diagram beside the lock line
                 // and the remaining status facts.
                 let mut facts: Vec<String> = Vec::new();
@@ -11322,6 +11566,7 @@ impl App {
                     });
                 }
                 });
+                });
                 if waking {
                     ui.add_space(6.0);
                     ui.label(
@@ -11372,10 +11617,47 @@ impl App {
                             crate::drone::CarCommand::RemoteStop,
                             crate::drone::CarCommand::OpenTrunk,
                         ] {
-                            if ui
-                                .add_enabled(!busy, Button::new(cmd.label()).small())
-                                .clicked()
-                            {
+                            // Icon + text button, painter-drawn.
+                            let label = cmd.label();
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    label.to_string(),
+                                    FontId::proportional(12.5),
+                                    pal.text,
+                                )
+                                .size()
+                                .x;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(text_w + 44.0, 28.0),
+                                if busy { Sense::hover() } else { Sense::click() },
+                            );
+                            let painter = ui.painter().clone();
+                            let fill = if resp.hovered() && !busy {
+                                pal.border
+                            } else {
+                                pal.card
+                            };
+                            painter.rect_filled(rect, CornerRadius::same(7), fill);
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let icon_rect = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 7.0, rect.center().y - 8.0),
+                                vec2(18.0, 16.0),
+                            );
+                            Self::car_command_icon(&painter, icon_rect, cmd, pal.text);
+                            painter.text(
+                                egui::pos2(rect.left() + 30.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(12.5),
+                                pal.text,
+                            );
+                            if resp.clicked() && !busy {
                                 chosen = Some(cmd);
                             }
                         }
@@ -13139,6 +13421,64 @@ impl App {
                         }
                     }
                 });
+                // Tapo local controls (v2.0.11 patch): only
+                // when a Tapo account is connected; toggles
+                // reflect actual camera state, unsupported
+                // controls stay hidden.
+                if self.cfg.tapo.is_some() && (cam.template == "tapo1" || cam.template == "tapo2") {
+                    if !self.tapo_states.contains_key(id) && !self.tapo_busy.contains(id) {
+                        self.spawn_tapo_fetch(id);
+                    }
+                    if let Some(state) = self.tapo_states.get(id).cloned() {
+                        ui.add_space(8.0);
+                        let busy = self.tapo_busy.contains(id);
+                        let mut chosen: Option<(&'static str, bool)> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for (kind, label, value) in [
+                                ("privacy", "Privacy", state.privacy),
+                                ("motion", "Motion", state.motion),
+                                ("alarm", "Alarm", state.alarm),
+                            ] {
+                                if let Some(on) = value {
+                                    let text = if on {
+                                        RichText::new(format!("{label}: on")).strong().color(Color32::WHITE)
+                                    } else {
+                                        RichText::new(format!("{label}: off"))
+                                    };
+                                    let btn = Button::new(text).small();
+                                    let resp = if on {
+                                        ui.add_enabled(!busy, btn.fill(accent))
+                                    } else {
+                                        ui.add_enabled(!busy, btn)
+                                    };
+                                    if resp.clicked() {
+                                        chosen = Some((kind, !on));
+                                    }
+                                }
+                            }
+                            if busy {
+                                ui.label(RichText::new("…").color(pal.dim));
+                            }
+                        });
+                        if let Some((kind, value)) = chosen {
+                            self.spawn_tapo_set(id, kind, value);
+                        }
+                        if state.model.is_some() || state.firmware.is_some() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}{}",
+                                    state.model.as_deref().unwrap_or(""),
+                                    state.firmware.as_ref().map(|f| format!(" · fw {f}")).unwrap_or_default()
+                                ))
+                                .size(11.5)
+                                .color(pal.dim),
+                            );
+                        }
+                    } else if self.tapo_busy.contains(id) {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Tapo controls loading…").size(12.0).color(pal.dim));
+                    }
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -13949,7 +14289,7 @@ impl App {
                                 }
                             });
                             ui.label(
-                                RichText::new("Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom) into one tall PNG in your Downloads folder, then restores your view and scroll positions. The settings part may show your account email and device details. Saved locally only — never uploaded.")
+                                RichText::new("Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom) as two tall PNGs in your Downloads folder, then restores your view and scroll positions. The settings part may show your account email and device details. Saved locally only — never uploaded.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -14171,6 +14511,44 @@ impl App {
                             );
                             ui.scroll_to_rect(rect, Some(Align::TOP));
                         }
+                        // ---- Tapo cameras (local API) ----
+                        Self::settings_panel(ui, &pal, "Tapo cameras (local controls)", |ui| {
+                            ui.label(
+                                RichText::new("Privacy mode, motion detection and alarm toggles on Tapo camera tiles, over each camera's local network API (KLAP or legacy, auto-detected) — no cloud. Use your Tapo account email and password. If connection fails, enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab). Desktop only; the web edition has no Tapo controls.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                            ui.add_space(8.0);
+                            if let Some(tapo) = self.cfg.tapo.clone() {
+                                ui.label(RichText::new(format!("Connected as {}", tapo.email)).size(13.5));
+                                ui.add_space(6.0);
+                                if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                    self.cfg.tapo = None;
+                                    self.tapo_states.clear();
+                                    self.save();
+                                    self.toast("Tapo account disconnected", false);
+                                }
+                            } else {
+                                Self::field_label(ui, &pal, "Tapo account email");
+                                ui.add(TextEdit::singleline(&mut self.tapo_email).hint_text("you@example.com").desired_width(ui.available_width()));
+                                ui.add_space(6.0);
+                                Self::field_label(ui, &pal, "Tapo account password");
+                                ui.add(TextEdit::singleline(&mut self.tapo_password).password(true).desired_width(ui.available_width()));
+                                ui.add_space(8.0);
+                                if ui.add(Button::new("Connect")).clicked() {
+                                    let email = self.tapo_email.trim().to_string();
+                                    if email.is_empty() || self.tapo_password.is_empty() {
+                                        self.toast("Enter your Tapo email and password", true);
+                                    } else {
+                                        self.cfg.tapo = Some(TapoCfg { email, password: obfuscate(&self.tapo_password) });
+                                        self.tapo_password.clear();
+                                        self.tapo_states.clear();
+                                        self.save();
+                                        self.toast("Tapo account saved — camera tiles will load controls", false);
+                                    }
+                                }
+                            }
+                        });
                         // ---- Hidden devices ----
                         Self::settings_panel(ui, &pal, "Hidden devices", |ui| {
                             ui.label(
@@ -14732,6 +15110,10 @@ impl App {
 /// Timestamped dashboard-screenshot filename (v2.0.11).
 fn screenshot_filename(now: chrono::DateTime<chrono::Local>) -> String {
     format!("homestead-dashboard-{}.png", now.format("%Y%m%d-%H%M%S"))
+}
+
+fn settings_screenshot_filename(now: chrono::DateTime<chrono::Local>) -> String {
+    format!("homestead-settings-{}.png", now.format("%Y%m%d-%H%M%S"))
 }
 
 /// Where screenshots/recordings land: the user's REAL
@@ -19346,7 +19728,8 @@ mod tests {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
-        let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
+        let (tapo_tx, tapo_rx) = channel::<TapoResult>();
+        let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         // No bridge thread in tests: poll_bridge would just find
         // the channel disconnected. The sender is dropped here.
@@ -19465,6 +19848,12 @@ mod tests {
             screenshot_rx,
             car_tx,
             car_rx,
+            tapo_email: String::new(),
+            tapo_password: String::new(),
+            tapo_states: HashMap::new(),
+            tapo_busy: HashSet::new(),
+            tapo_tx,
+            tapo_rx,
             bridge_rx,
             bridge_pending: None,
         }

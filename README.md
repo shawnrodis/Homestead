@@ -207,7 +207,7 @@ instructions below.)
 - **Dashboard screenshot.** Settings → Diagnostics log gains
   "Save full screenshot" (desktop only): it captures the
   entire dashboard AND all of Settings, scrolling each top
-  to bottom, into one tall timestamped PNG in your Downloads
+  to bottom, as two tall timestamped PNGs in your Downloads
   folder (your actual Downloads folder, including Windows
   folder redirection), then restores your view and scroll
   positions — for updating documentation pictures. The
@@ -243,7 +243,7 @@ field feedback):
   session on the card's stream is refused, and the
   diagnostics log now records the sanitized ffmpeg error.
 - Screenshot now captures the entire dashboard AND all of
-  Settings into one tall PNG, restoring view/scroll after.
+  Settings as two tall PNGs, restoring view/scroll after.
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
@@ -289,6 +289,20 @@ field feedback):
   icons across Lighting/groups/Ungrouped/Scenes/Pinned
   (web too), so rows shrink and short cards no longer
   balloon with dead space.
+- Thermostat/Car tiles recomposed as grouped blocks
+  (status/gauge, mode, setpoint, fan; vehicle/voltage/
+  footnote, cabin, diagram/status) that wrap as whole
+  units at any width/orientation — no split sentences,
+  heights hug content. Car control buttons gained
+  painter-drawn icons (padlocks, power, power+stop,
+  raised-trunk car) beside their labels.
+- Tapo local camera controls (desktop only): connect
+  your Tapo account in Settings → Tapo cameras; camera
+  tiles gain Privacy / Motion / Alarm toggles reflecting
+  actual state, over the camera's local API (KLAP and
+  legacy auth auto-detected, no cloud). If connection
+  fails, enable Third-Party Compatibility in the Tapo
+  app (Me → Tapo Lab). Model/firmware shown on tile.
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.
