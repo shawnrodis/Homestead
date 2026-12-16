@@ -126,6 +126,11 @@
     padding:9px 18px; background:var(--accent-soft); border-bottom:1px solid var(--card-border);
     font-size:13px; color:var(--text-dim);
   }
+  /* v2.0.11 patch field fix: the instruction text wraps inside its
+     own flex slot and the buttons wrap below it — text never
+     runs underneath the buttons, Done never clips. */
+  #editbar > span{flex:1 1 340px; min-width:0; line-height:1.45}
+  #editbar .btn{flex:none}
 
   /* ============ Dashboard ============ */
   main{max-width:1240px; margin:0 auto; padding:20px 18px 70px}
@@ -144,15 +149,21 @@
      in its stored position. No port numbers or internals in
      user-facing copy. */
   .tstat-row{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:10px}
+  /* Bigger mode buttons filling the tile (v2.0.11 patch) */
+  .tstat-modes{display:flex; gap:8px; flex-wrap:wrap; margin-top:10px}
+  .tstat-modes .btn{
+    flex:1 1 84px; padding:11px 10px; font-size:15px;
+    display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  }
   .tstat-row:first-child{margin-top:0}
   .tstat-row .spacer{flex:1}
   .tstat-line{font-size:14px}
   /* Indoor-temperature segmented gauge + setpoint marker
      (v2.0.11), same style/scale as the native tiles. */
   .tstat-gauge-row{display:flex; align-items:center; gap:8px; margin-top:10px; flex-wrap:wrap}
-  .tstat-gauge-label{font-size:12.5px; color:var(--text-dim)}
-  .tstat-gauge{position:relative; display:flex; gap:2px; width:196px; max-width:100%; padding:2px 0}
-  .tstat-gauge .seg{flex:1; height:14px; border-radius:2px; background:var(--track)}
+  .tstat-gauge-label{font-size:14px; color:var(--text-dim)}
+  .tstat-gauge{position:relative; display:flex; gap:3px; width:264px; max-width:100%; padding:3px 0}
+  .tstat-gauge .seg{flex:1; height:24px; border-radius:3px; background:var(--track)}
   .tstat-gauge .marker{position:absolute; top:0; bottom:0; width:2px; margin-left:-1px; background:var(--text); border-radius:1px}
   .tstat-note{font-size:12.5px; color:var(--text-dim); line-height:1.55; margin-top:10px}
   .tstat-log-pre{white-space:pre-wrap; word-break:break-all; font-size:12px; max-height:180px; overflow:auto; background:var(--card); border:1px solid var(--card-border); border-radius:8px; padding:8px; margin-top:8px}
@@ -295,15 +306,56 @@
   .cam-actions{display:flex; gap:8px; margin-top:13px}
   .cam-actions .btn{flex:1}
   .cam-actions a.btn{text-decoration:none; text-align:center}
-  /* Camera card sizes (v1.2.1, per-camera layout.camSizes): Normal is
-     one grid cell; Large spans 2 columns; Wide spans the whole row.
-     The 16:9 .cam-video inside follows the card's width. Guarded to
-     multi-column widths so a span never creates implicit columns on
-     a narrow (1-column) grid. */
+  /* Snap-resizable tiles (v2.0.11 patch): grid cards snap to column
+     spans 1/2/3/full (layout.widgetSizes; a legacy camera Size
+     reads as the equivalent span until first resized). Guarded
+     to multi-column widths so a span never creates implicit
+     columns on a narrow grid. */
   @media (min-width:560px){
-    .card.cam-large{grid-column:span 2}
-    .card.cam-wide{grid-column:1/-1}
+    .card.span-2{grid-column:span 2}
+    .card.span-full{grid-column:1/-1}
   }
+  @media (min-width:820px){
+    .card.span-3{grid-column:span 3}
+  }
+  /* Wide tiles (Thermostat / Weather) flow in one wrapping row
+     at snapped width tiers (40/55/70/85/100%): side by side in
+     landscape, stacked when narrow. */
+  .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
+  .wide-tile{position:relative; min-width:min(340px,100%); flex-grow:0; flex-shrink:1}
+  .wide-tile .section-head{margin-top:24px}
+  .wide-row:first-child .wide-tile .section-head{margin-top:2px}
+  /* Corner resize handle (Edit mode): drag snaps to size
+     steps; double-click resets. */
+  .resize-handle{
+    position:absolute; right:2px; bottom:2px; width:24px; height:24px;
+    cursor:nwse-resize; touch-action:none; z-index:5; border-radius:6px;
+    background:
+      linear-gradient(135deg, transparent 55%, var(--text-dim) 55%, var(--text-dim) 62%, transparent 62%),
+      linear-gradient(135deg, transparent 72%, var(--text-dim) 72%, var(--text-dim) 79%, transparent 79%),
+      linear-gradient(135deg, transparent 89%, var(--text-dim) 89%, var(--text-dim) 96%, transparent 96%);
+  }
+  .resize-handle:hover{background-color:var(--accent-soft)}
+  .resize-label{
+    position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
+    font-size:12.5px; font-weight:700; color:var(--accent);
+  }
+  /* Weather tile (v2.0.11 patch) */
+  .wx-card{display:flex; flex-wrap:wrap; gap:14px 26px}
+  .wx-main{min-width:200px}
+  .wx-now{display:flex; align-items:center; gap:12px}
+  .wx-temp{font-size:32px; font-weight:800; line-height:1.05}
+  .wx-cond{font-size:13.5px; color:var(--text-dim)}
+  .wx-place{font-size:13.5px; font-weight:700; margin-top:6px}
+  .wx-hl{font-size:12.5px; color:var(--text-dim)}
+  .wx-details{min-width:150px}
+  .wx-detail{display:flex; justify-content:space-between; gap:16px; font-size:12.5px; color:var(--text-dim); padding:2px 0}
+  .wx-detail b{color:var(--text); font-size:13.5px}
+  .wx-strip-label{font-size:12.5px; color:var(--text-dim); margin-bottom:4px}
+  .wx-strip{display:flex; gap:14px; flex-wrap:wrap}
+  .wx-point{display:flex; flex-direction:column; align-items:center; gap:2px; font-size:11px; color:var(--text-dim)}
+  .wx-point b{font-size:12.5px; color:var(--text)}
+  .wx-stale{font-size:11.5px; color:var(--text-dim); margin-top:6px}
   /* In-tile live feed (gateway embed — see gatewayTileEmbed) */
   .cam-video{position:relative; margin-bottom:12px; border-radius:10px; overflow:hidden; background:#000; aspect-ratio:16/9}
   .cam-video img, .cam-video video{width:100%; height:100%; object-fit:cover; display:block; border:0}
@@ -448,7 +500,7 @@
     </header>
     <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
-      <span>✎ <b>Edit mode</b> — drag cards to reorder within a section, rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
+      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
@@ -580,6 +632,28 @@
       </div>
 
       <div class="panel">
+        <h3>Weather</h3>
+        <div class="field">
+          <label class="checkline"><input type="checkbox" id="set-weather-enabled"> Show the Weather tile on the dashboard</label>
+        </div>
+        <div class="field">
+          <label for="set-weather-loc">Location (optional)</label>
+          <input type="text" id="set-weather-loc" placeholder="City, ZIP code, or lat, lon — blank = locate by IP">
+          <p class="hint" id="weather-status"></p>
+          <div>
+            <button class="btn" id="btn-weather-apply">Apply</button>
+            <button class="btn" id="btn-weather-clear">Clear</button>
+            <button class="btn" id="btn-weather-refresh">Refresh now</button>
+          </div>
+        </div>
+        <p class="hint" style="margin-bottom:0">Privacy: with no location set, this page asks
+        ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions
+        from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above
+        to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last
+        reading is kept in this browser for instant/offline display.</p>
+      </div>
+
+      <div class="panel">
         <h3>Hidden devices</h3>
         <p class="hint">Devices and cameras you hid with the ✕ on their card. They stay hidden until you bring them back here.</p>
         <div id="hidden-list"></div>
@@ -629,9 +703,13 @@
         or <code>/stream2</code> (standard) — or pick “Custom path” for other RTSP cameras. Camera
         cards sit alongside your devices and can be pinned, grouped and reordered just like them;
         unassigned cameras live in the built-in <b>Cameras</b> section — the first section by
-        default — until you assign them to a group of your own. In Edit mode each camera card has a
-        <b>Size</b> choice: Normal (one grid cell), Large (two columns wide) or Wide (the full row),
-        and the video area follows the card's width. Their passwords are stored in this browser with the same light
+        default — until you assign them to a group of your own. In Edit mode any tile can be
+        resized by dragging its bottom-right corner — sizes snap to steps, never freeform:
+        device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the
+        old camera Normal/Large/Wide choice; an existing camera size carries over as the
+        equivalent step), and the Thermostat and Weather tiles snap to width steps
+        (40/55/70/85/100%). Double-click a corner to reset that tile. The video area follows
+        the card's width. Their passwords are stored in this browser with the same light
         obfuscation as the saved login.</p>
         <p><b>Web edition.</b> You're using the web edition. Some features are only available in the
         Windows app — including live camera video built into the tiles (no gateway needed),
@@ -651,6 +729,14 @@
         Settings → Stream gateway &amp; cameras: the feed then plays inside each camera tile and in
         the ▶ Watch player. (The Windows edition of this app decodes RTSP itself with a bundled
         ffmpeg — no gateway needed there.)</p>
+        <p><b>Weather.</b> The Weather tile shows current conditions, an hourly strip and a
+        daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches
+        now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and
+        conditions from Open-Meteo — both free, no account or API key, and nothing else is
+        sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates
+        instead, which skips the IP lookup entirely. By default the tile sits beside the
+        Thermostat in landscape and stacks below it in portrait; drag either tile's corner in
+        Edit mode to change how they share the row.</p>
         <p><b>Limits.</b> Tuya rate-limits how often the device list can be fetched and how fast
         commands can be sent. When that happens this page quietly keeps showing the last known
         states, retries commands a moment later, and stretches its refresh interval until Tuya is
@@ -1176,7 +1262,7 @@ function autoSectionLabel(d) {
   return "Ungrouped";
 }
 
-function buildSections(devices, layout, editing, showThermostat) {
+function buildSections(devices, layout, editing, showThermostat, showWeather) {
   var hidden = {};
   (layout.hidden || []).forEach(function (id) { hidden[id] = true; });
   var visible = devices.filter(function (d) { return !hidden[d.id]; });
@@ -1200,6 +1286,9 @@ function buildSections(devices, layout, editing, showThermostat) {
      edit bar (showThermostat covers both). Unpaired, no section
      at all: no card, no "Not paired" text on the dashboard. */
   if (showThermostat) sections.push({ key: "thermostat", orderKey: "thermostat", title: "Thermostat", kind: "thermostat", groupId: null, devices: [] });
+  /* v2.0.11 patch: Weather slots right after Thermostat so the two
+     share one flowing row in landscape and stack in portrait. */
+  if (showWeather) sections.push({ key: "weather", orderKey: "weather", title: "Weather", kind: "weather", groupId: null, devices: [] });
   var cameras = normal.filter(function (d) { return !assignedToRealGroup(d) && d.isCamera; });
   sections.push({ key: "cameras", orderKey: "cameras", title: "Cameras", kind: "cameras", groupId: null, devices: orderSectionItems(cameras, so["cameras"], layout) });
   var pinned = normal.filter(function (d) { return pinSet[d.id]; });
@@ -1218,7 +1307,7 @@ function buildSections(devices, layout, editing, showThermostat) {
   sections.push({ key: "ungrouped", orderKey: "ungrouped", title: "Ungrouped", kind: "ungrouped", groupId: null, devices: orderSectionItems(ungrouped, so["ungrouped"], layout) });
   if (scenes.length) sections.push({ key: "scenes", orderKey: "scenes", title: "Scenes", kind: "scenes", groupId: null, devices: orderSectionItems(scenes, so["scenes"], layout) });
   var kept = sections.filter(function (s) {
-    return s.devices.length > 0 || s.kind === "thermostat" || (editing && (s.kind === "group" || s.kind === "lighting" || s.kind === "cameras"));
+    return s.devices.length > 0 || s.kind === "thermostat" || s.kind === "weather" || (editing && (s.kind === "group" || s.kind === "lighting" || s.kind === "cameras"));
   });
   return orderSections(kept, layout.sectionSeq || []);
 }
@@ -1239,13 +1328,14 @@ function buildSections(devices, layout, editing, showThermostat) {
    order by group list order). */
 function sectionDefaultRank(orderKey) {
   if (orderKey === "thermostat") return 0;
-  if (orderKey === "cameras") return 1;
-  if (orderKey === "pinned") return 2;
-  if (orderKey === "lighting") return 3;
-  if (orderKey.indexOf("group:") === 0) return 4;
-  if (orderKey === "ungrouped") return 5;
-  if (orderKey === "scenes") return 6;
-  return 7;
+  if (orderKey === "weather") return 1;
+  if (orderKey === "cameras") return 2;
+  if (orderKey === "pinned") return 3;
+  if (orderKey === "lighting") return 4;
+  if (orderKey.indexOf("group:") === 0) return 5;
+  if (orderKey === "ungrouped") return 6;
+  if (orderKey === "scenes") return 7;
+  return 8;
 }
 
 function effectiveSectionSeq(orderKeys, storedSeq) {
@@ -1304,7 +1394,7 @@ function storedOnlyKeys(storedSeq, eff) {
    (unfiltered) section list so hidden-by-search sections keep their
    relative places. */
 function moveSection(orderKey, dir) {
-  var sections = buildSections(allItems(), S.layout, true, TSTAT.view === "paired" || TSTAT.pairingOpen);
+  var sections = buildSections(allItems(), S.layout, true, TSTAT.view === "paired" || TSTAT.pairingOpen, WEATHER.enabled);
   S.layout.sectionSeq = movedSectionSeq(S.layout.sectionSeq || [], sections, orderKey, dir);
   saveLayout();
   renderAll();
@@ -1552,7 +1642,7 @@ function defaultPrefs() {
   };
 }
 function defaultLayout() {
-  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {} };
+  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {} };
 }
 /* Normalise a stored layout (pure). Migrates the old Favorites list into
    Pins; the old global device order is retired — name order is the default
@@ -1572,6 +1662,11 @@ function migrateLayout(raw) {
   if (!L.camSizes || typeof L.camSizes !== "object" || Array.isArray(L.camSizes)) L.camSizes = {};
   Object.keys(L.camSizes).forEach(function (k) {
     if (L.camSizes[k] !== "large" && L.camSizes[k] !== "wide") delete L.camSizes[k];
+  });
+  /* v2.0.11 patch: snap-resize tiers. */
+  if (!L.widgetSizes || typeof L.widgetSizes !== "object" || Array.isArray(L.widgetSizes)) L.widgetSizes = {};
+  Object.keys(L.widgetSizes).forEach(function (k) {
+    if (typeof L.widgetSizes[k] !== "number") delete L.widgetSizes[k];
   });
   delete L.favs;
   delete L.order;
@@ -1616,6 +1711,62 @@ function repairCameraIds(cameras) {
 function camSizeOf(layout, id) {
   var v = layout && layout.camSizes ? layout.camSizes[id] : null;
   return (v === "large" || v === "wide") ? v : "normal";
+}
+
+/* Snap-resizable widgets (v2.0.11 patch) — discrete tiers only,
+   mirroring the desktop editions. Wide tiles snap to width
+   percents; grid cards to column spans (255 = full row). */
+var WIDE_TIERS = [40, 55, 70, 85, 100];
+var GRID_FULL = 255;
+function snapWideTier(frac) {
+  var pct = frac * 100, best = WIDE_TIERS[0];
+  WIDE_TIERS.forEach(function (t) {
+    if (Math.abs(t - pct) < Math.abs(best - pct)) best = t;
+  });
+  return best;
+}
+function wideDefaultTier(key) {
+  return key === "thermostat" ? 55 : (key === "weather" ? 40 : 100);
+}
+function wideTierOf(layout, key) {
+  var t = layout && layout.widgetSizes ? layout.widgetSizes[key] : null;
+  if (typeof t !== "number") return wideDefaultTier(key);
+  return WIDE_TIERS.indexOf(t) >= 0 ? t : snapWideTier(t / 100);
+}
+function snapGridTier(colsF) {
+  if (colsF < 1.5) return 1;
+  if (colsF < 2.5) return 2;
+  if (colsF < 3.5) return 3;
+  return GRID_FULL;
+}
+/* A grid card's span tier, with the legacy camera Size
+   migration: Normal=1, Large=2, Wide=full. */
+function gridTierOf(layout, id) {
+  var t = layout && layout.widgetSizes ? layout.widgetSizes[id] : null;
+  if (typeof t === "number") return (t === 1 || t === 2 || t === 3 || t === GRID_FULL) ? t : 1;
+  if (String(id).indexOf("cam:") === 0) {
+    var sz = camSizeOf(layout, id);
+    return sz === "large" ? 2 : (sz === "wide" ? GRID_FULL : 1);
+  }
+  return 1;
+}
+
+/* Weather (v2.0.11 patch): WMO code -> [icon kind, label]. */
+function weatherCondition(code) {
+  var map = {
+    0: ["clear", "Clear"], 1: ["partly", "Mainly clear"], 2: ["partly", "Partly cloudy"],
+    3: ["cloudy", "Overcast"], 45: ["fog", "Fog"], 48: ["fog", "Fog"],
+    51: ["drizzle", "Drizzle"], 53: ["drizzle", "Drizzle"], 55: ["drizzle", "Drizzle"],
+    56: ["drizzle", "Freezing drizzle"], 57: ["drizzle", "Freezing drizzle"],
+    61: ["rain", "Light rain"], 63: ["rain", "Rain"], 65: ["rain", "Heavy rain"],
+    66: ["rain", "Freezing rain"], 67: ["rain", "Freezing rain"],
+    71: ["snow", "Light snow"], 73: ["snow", "Snow"], 75: ["snow", "Heavy snow"],
+    77: ["snow", "Snow grains"], 80: ["rain", "Light showers"], 81: ["rain", "Showers"],
+    82: ["rain", "Violent showers"], 85: ["snow", "Snow showers"], 86: ["snow", "Snow showers"],
+    95: ["storm", "Thunderstorm"], 96: ["storm", "Thunderstorm with hail"],
+    99: ["storm", "Thunderstorm with hail"]
+  };
+  return map[code] || ["cloudy", "Unknown"];
 }
 function proxyCfg() { return { preset: S.prefs.proxyPreset, custom: S.prefs.proxyCustom }; }
 
@@ -2025,7 +2176,7 @@ function doColor(device, hex) {
 function isEditing() { return document.body.classList.contains("editing"); }
 
 function sectionsModel() {
-  return buildSections(filterDevices(allItems(), S.layout, S.query), S.layout, isEditing(), TSTAT.view === "paired" || TSTAT.pairingOpen);
+  return buildSections(filterDevices(allItems(), S.layout, S.query), S.layout, isEditing(), TSTAT.view === "paired" || TSTAT.pairingOpen, WEATHER.enabled);
 }
 function sectionByKey(key) {
   var secs = sectionsModel();
@@ -2035,7 +2186,7 @@ function sectionByKey(key) {
 /* The section's full membership (ignoring the search filter) — group
    controls always act on the whole section, not the filtered view. */
 function fullSectionByKey(key) {
-  var secs = buildSections(allItems(), S.layout, isEditing(), TSTAT.view === "paired" || TSTAT.pairingOpen);
+  var secs = buildSections(allItems(), S.layout, isEditing(), TSTAT.view === "paired" || TSTAT.pairingOpen, WEATHER.enabled);
   for (var i = 0; i < secs.length; i++) if (secs[i].key === key) return secs[i];
   return null;
 }
@@ -2100,7 +2251,7 @@ function modeIconSvg(mode) {
     cool: '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M12 3l-2 2.5M12 3l2 2.5M12 21l-2-2.5M12 21l2-2.5"/>',
     auto: '<path d="M20 12a8 8 0 0 1-13.9 5.3M4 12a8 8 0 0 1 13.9-5.3"/><path d="M18.5 3v4h-4M5.5 21v-4h4"/>'
   };
-  return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px" aria-hidden="true">' + (paths[mode] || "") + "</svg>";
+  return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none" aria-hidden="true">' + (paths[mode] || "") + "</svg>";
 }
 
 function tstatBusy() { return TSTAT.fetchBusy || TSTAT.actionBusy || TSTAT.setBusy; }
@@ -2545,9 +2696,9 @@ function renderThermostatSection(idx, total) {
     }
     if (TSTAT.actionBusy) card.appendChild(el("div", "tstat-note", "Working…"));
     if (st) {
-      var modes = el("div", "tstat-row");
+      var modes = el("div", "tstat-modes");
       [["Off", "off"], ["Heat", "heat"], ["Cool", "cool"], ["Auto", "auto"]].forEach(function (m) {
-        var b = el("button", "btn small" + (st.mode === m[0] ? " primary" : ""));
+        var b = el("button", "btn" + (st.mode === m[0] ? " primary" : ""));
         b.innerHTML = modeIconSvg(m[1]) + "<span>" + m[0] + "</span>";
         b.addEventListener("click", function () { tstatSet({ mode: m[1] }); });
         modes.appendChild(b);
@@ -2641,6 +2792,344 @@ function tstatRender() {
   }
 }
 
+
+/* ---------------- Weather (v2.0.11 patch) ----------------
+   Location by IP (ipwho.is, fallback ipapi.co) or a manual
+   city/ZIP/coordinates override via Open-Meteo geocoding;
+   conditions from Open-Meteo. No key, no account. The last
+   reading is cached in localStorage ("weather") so the tile
+   renders instantly and survives offline. Refresh ~30 min. */
+var WEATHER = { enabled: true, loc: "", cached: null, busy: false, error: null, lastAttempt: 0 };
+function loadWeather() {
+  var w = slcGet("weather", null) || {};
+  WEATHER.enabled = w.enabled !== false;
+  WEATHER.loc = typeof w.loc === "string" ? w.loc : "";
+  WEATHER.cached = w.cached || null;
+}
+function saveWeather() {
+  slcSet("weather", { enabled: WEATHER.enabled, loc: WEATHER.loc, cached: WEATHER.cached });
+}
+function wxFetchJson(url) {
+  return fetch(url).then(function (r) {
+    return r.json().catch(function () { throw new Error("Weather service returned an unreadable response (HTTP " + r.status + ")"); });
+  });
+}
+function wxPlaceLabel(city, region) {
+  if (city && region) return city + ", " + region;
+  return city || region || "Current location";
+}
+function wxResolvePlace() {
+  var q = (WEATHER.loc || "").trim();
+  if (q) {
+    var m = q.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (m) {
+      var lat = parseFloat(m[1]), lon = parseFloat(m[2]);
+      if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) {
+        return Promise.resolve({ label: lat.toFixed(2) + ", " + lon.toFixed(2), latitude: lat, longitude: lon });
+      }
+    }
+    return wxFetchJson("https://geocoding-api.open-meteo.com/v1/search?name=" + encodeURIComponent(q) + "&count=1&language=en&format=json")
+      .then(function (j) {
+        var r = j && j.results && j.results[0];
+        if (!r) throw new Error("Location not found — try a city name or ZIP code");
+        return { label: wxPlaceLabel(r.name, r.admin1), latitude: r.latitude, longitude: r.longitude };
+      });
+  }
+  return wxFetchJson("https://ipwho.is/").then(function (j) {
+    if (!j || j.success === false || typeof j.latitude !== "number") throw new Error("IP location lookup failed");
+    return { label: wxPlaceLabel(j.city, j.region_code || j.region), latitude: j.latitude, longitude: j.longitude };
+  }).catch(function (firstErr) {
+    return wxFetchJson("https://ipapi.co/json/").then(function (j) {
+      if (!j || j.error || typeof j.latitude !== "number") throw firstErr;
+      return { label: wxPlaceLabel(j.city, j.region_code || j.region), latitude: j.latitude, longitude: j.longitude };
+    });
+  });
+}
+function wxParseForecast(j, place) {
+  var cur = j && j.current;
+  if (!cur || typeof cur.temperature_2m !== "number") throw new Error("Weather service returned no current conditions");
+  var daily = (j.daily && j.daily.time || []).slice(0, 5).map(function (date, i) {
+    return { date: date, code: j.daily.weather_code[i], high: j.daily.temperature_2m_max[i], low: j.daily.temperature_2m_min[i] };
+  });
+  var times = (j.hourly && j.hourly.time) || [];
+  var start = 0;
+  for (var i = 0; i < times.length; i++) { if (times[i].slice(0, 13) >= String(cur.time).slice(0, 13)) { start = i; break; } }
+  var hourly = times.slice(start, start + 8).map(function (t, k) {
+    return { time: t, temp: j.hourly.temperature_2m[start + k], code: j.hourly.weather_code[start + k] };
+  });
+  return {
+    place: place.label, temp: cur.temperature_2m, feels: cur.apparent_temperature,
+    humidity: cur.relative_humidity_2m, wind: cur.wind_speed_10m,
+    code: cur.weather_code, isDay: cur.is_day !== 0,
+    high: daily.length ? daily[0].high : cur.temperature_2m,
+    low: daily.length ? daily[0].low : cur.temperature_2m,
+    hourly: hourly, daily: daily, fetchedMs: Date.now()
+  };
+}
+function weatherRefresh() {
+  if (WEATHER.busy || !WEATHER.enabled) return;
+  WEATHER.busy = true;
+  WEATHER.lastAttempt = Date.now();
+  wxResolvePlace().then(function (place) {
+    var url = "https://api.open-meteo.com/v1/forecast?latitude=" + place.latitude.toFixed(4) +
+      "&longitude=" + place.longitude.toFixed(4) +
+      "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m" +
+      "&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+      "&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=5";
+    return wxFetchJson(url).then(function (j) { return wxParseForecast(j, place); });
+  }).then(function (reading) {
+    WEATHER.busy = false;
+    WEATHER.error = null;
+    WEATHER.cached = reading;
+    saveWeather();
+    refreshWeatherTile();
+  }).catch(function (e) {
+    WEATHER.busy = false;
+    WEATHER.error = (e && e.message) || "Weather request failed";
+    refreshWeatherTile();
+  });
+}
+function maybeWeather() {
+  if (!WEATHER.enabled || WEATHER.busy) return;
+  var now = Date.now();
+  var age = WEATHER.cached ? now - WEATHER.cached.fetchedMs : null;
+  var attemptAge = WEATHER.lastAttempt ? now - WEATHER.lastAttempt : null;
+  var due = (age === null && attemptAge === null) ||
+    (age === null && attemptAge >= 600000) ||
+    (age !== null && age >= 1800000 && (attemptAge === null || attemptAge >= 600000));
+  if (due) weatherRefresh();
+}
+/* Inline SVG condition icon (drawn shapes, no emoji). */
+function weatherIconSvg(kind, isDay, size) {
+  var sun = "#f5b821", cloud = "#9aa7bd", dark = "#6b788f", rain = "#38bdf8";
+  var sunSvg = isDay
+    ? '<g stroke="' + sun + '" stroke-width="2.2" stroke-linecap="round">' +
+      [0,45,90,135,180,225,270,315].map(function (a) {
+        var r = a * Math.PI / 180;
+        return '<line x1="' + (26 + Math.cos(r) * 13.5) + '" y1="' + (26 + Math.sin(r) * 13.5) +
+          '" x2="' + (26 + Math.cos(r) * 17.5) + '" y2="' + (26 + Math.sin(r) * 17.5) + '"/>';
+      }).join("") + '</g><circle cx="26" cy="26" r="10" fill="' + sun + '"/>'
+    : '<path d="M34 8 A19 19 0 1 0 34 44 A15 15 0 1 1 34 8 Z" fill="' + sun + '"/>';
+  function cloudSvg(cx, cy, w, col) {
+    var h = w * 0.52;
+    return '<g fill="' + col + '">' +
+      '<circle cx="' + (cx - w * 0.24) + '" cy="' + (cy + h * 0.12) + '" r="' + (h * 0.52) + '"/>' +
+      '<circle cx="' + (cx + w * 0.05) + '" cy="' + (cy - h * 0.22) + '" r="' + (h * 0.68) + '"/>' +
+      '<circle cx="' + (cx + w * 0.30) + '" cy="' + (cy + h * 0.14) + '" r="' + (h * 0.46) + '"/>' +
+      '<rect x="' + (cx - w * 0.48) + '" y="' + (cy + h * 0.05) + '" width="' + (w * 0.96) +
+      '" height="' + (h * 0.43) + '" rx="' + (h * 0.2) + '"/></g>';
+  }
+  var inner = "";
+  if (kind === "clear") inner = sunSvg;
+  else if (kind === "partly") {
+    inner = '<g transform="translate(-9,-9) scale(0.72)">' + sunSvg + '</g>' + cloudSvg(30, 34, 34, cloud);
+  } else if (kind === "cloudy") inner = cloudSvg(26, 26, 40, cloud);
+  else if (kind === "fog") {
+    inner = cloudSvg(26, 18, 36, cloud) +
+      [34, 41, 48].map(function (y) {
+        return '<line x1="11" y1="' + y + '" x2="41" y2="' + y + '" stroke="' + dark + '" stroke-width="2.4" stroke-linecap="round"/>';
+      }).join("");
+  } else if (kind === "drizzle" || kind === "rain") {
+    var drops = kind === "drizzle" ? [15, 26, 37] : [12.5, 21.5, 30.5, 39.5];
+    inner = cloudSvg(26, 17, 38, dark) + drops.map(function (x) {
+      return '<line x1="' + x + '" y1="35" x2="' + (x - 3) + '" y2="45" stroke="' + rain + '" stroke-width="2.4" stroke-linecap="round"/>';
+    }).join("");
+  } else if (kind === "snow") {
+    inner = cloudSvg(26, 17, 38, cloud) + [14, 26, 38].map(function (x) {
+      return '<g stroke="' + rain + '" stroke-width="1.8" stroke-linecap="round">' +
+        [0, 60, 120].map(function (a) {
+          var r = a * Math.PI / 180, dx = Math.cos(r) * 4.5, dy = Math.sin(r) * 4.5;
+          return '<line x1="' + (x - dx) + '" y1="' + (40 - dy) + '" x2="' + (x + dx) + '" y2="' + (40 + dy) + '"/>';
+        }).join("") + '</g>';
+    }).join("");
+  } else if (kind === "storm") {
+    inner = cloudSvg(26, 16, 40, dark) +
+      '<polygon points="29,30 21,41 26.5,41 23,50 33,37 27.5,37" fill="' + sun + '"/>';
+  }
+  return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 52 52" aria-hidden="true">' + inner + '</svg>';
+}
+function wxHourLabel(iso) {
+  var h = parseInt(String(iso).split("T")[1], 10) || 0;
+  if (h === 0) return "12 AM";
+  if (h < 12) return h + " AM";
+  if (h === 12) return "12 PM";
+  return (h - 12) + " PM";
+}
+function wxWeekday(isoDate) {
+  var p = String(isoDate).split("-").map(Number);
+  if (p.length !== 3) return "";
+  return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay()];
+}
+function renderWeatherSection(idx, total) {
+  var wrap = el("div", "section");
+  wrap.dataset.sectionKey = "weather";
+  wrap.id = "weather-section";
+  var collapsed = !!S.layout.collapsed["weather"];
+  var head = el("div", "section-head static" + (collapsed ? " collapsed" : ""));
+  head.appendChild(el("span", "chev", "▾"));
+  head.appendChild(el("h2", null, "Weather"));
+  head.appendChild(el("span", "spacer"));
+  if (isEditing()) {
+    var mvUp = el("button", "btn small", "↑");
+    mvUp.title = "Move section up"; mvUp.disabled = (idx === 0);
+    mvUp.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("weather", -1); });
+    var mvDn = el("button", "btn small", "↓");
+    mvDn.title = "Move section down"; mvDn.disabled = (idx === total - 1);
+    mvDn.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("weather", 1); });
+    head.appendChild(mvUp); head.appendChild(mvDn);
+  }
+  var refresh = el("button", "btn small", WEATHER.busy ? "Updating…" : "↻ Refresh");
+  refresh.disabled = WEATHER.busy;
+  refresh.addEventListener("click", function (ev) { ev.stopPropagation(); weatherRefresh(); refreshWeatherTile(); });
+  head.appendChild(refresh);
+  head.addEventListener("click", function () {
+    S.layout.collapsed["weather"] = !collapsed;
+    saveLayout(); renderAll();
+  });
+  wrap.appendChild(head);
+  if (collapsed) return wrap;
+  var card = el("div", "card");
+  var r = WEATHER.cached;
+  if (!r) {
+    if (WEATHER.error) {
+      card.appendChild(el("div", "tstat-error", WEATHER.error));
+      card.appendChild(el("div", "tstat-note", "Press ↻ Refresh to try again, or set a location in Settings → Weather."));
+    } else {
+      card.appendChild(el("div", "tstat-note", "Loading weather…"));
+    }
+    wrap.appendChild(card);
+    return wrap;
+  }
+  var cond = weatherCondition(r.code);
+  var box = el("div", "wx-card");
+  var main = el("div", "wx-main");
+  var now = el("div", "wx-now");
+  var icon = el("span"); icon.innerHTML = weatherIconSvg(cond[0], r.isDay, 52);
+  now.appendChild(icon);
+  var nowText = el("div");
+  nowText.appendChild(el("div", "wx-temp", Math.round(r.temp) + "°F"));
+  nowText.appendChild(el("div", "wx-cond", cond[1]));
+  now.appendChild(nowText);
+  main.appendChild(now);
+  main.appendChild(el("div", "wx-place", r.place));
+  main.appendChild(el("div", "wx-hl", "H " + Math.round(r.high) + "°  L " + Math.round(r.low) + "°"));
+  box.appendChild(main);
+  var details = el("div", "wx-details");
+  [["Feels like", Math.round(r.feels) + "°F"], ["Humidity", Math.round(r.humidity) + "%"],
+   ["Wind", Math.round(r.wind) + " mph"]].forEach(function (pair) {
+    var row = el("div", "wx-detail");
+    row.appendChild(el("span", null, pair[0]));
+    row.appendChild(el("b", null, pair[1]));
+    details.appendChild(row);
+  });
+  var ageMin = Math.max(0, Math.floor((Date.now() - r.fetchedMs) / 60000));
+  if (WEATHER.error || ageMin >= 35) {
+    details.appendChild(el("div", "wx-stale",
+      "Last updated " + ageMin + " min ago" + (WEATHER.error ? " — refresh failed" : "")));
+  }
+  box.appendChild(details);
+  if (r.hourly && r.hourly.length) {
+    var hb = el("div");
+    hb.appendChild(el("div", "wx-strip-label", "Hourly"));
+    var strip = el("div", "wx-strip");
+    r.hourly.slice(0, 6).forEach(function (h) {
+      var pt = el("div", "wx-point");
+      pt.appendChild(el("span", null, wxHourLabel(h.time)));
+      var ic = el("span"); ic.innerHTML = weatherIconSvg(weatherCondition(h.code)[0], true, 22);
+      pt.appendChild(ic);
+      pt.appendChild(el("b", null, Math.round(h.temp) + "°"));
+      strip.appendChild(pt);
+    });
+    hb.appendChild(strip);
+    box.appendChild(hb);
+  }
+  if (r.daily && r.daily.length > 1) {
+    var db = el("div");
+    db.appendChild(el("div", "wx-strip-label", "Daily"));
+    var dstrip = el("div", "wx-strip");
+    r.daily.slice(0, 5).forEach(function (d, i) {
+      var pt = el("div", "wx-point");
+      pt.appendChild(el("span", null, i === 0 ? "Today" : wxWeekday(d.date)));
+      var ic = el("span"); ic.innerHTML = weatherIconSvg(weatherCondition(d.code)[0], true, 22);
+      pt.appendChild(ic);
+      pt.appendChild(el("b", null, Math.round(d.high) + "°/" + Math.round(d.low) + "°"));
+      dstrip.appendChild(pt);
+    });
+    db.appendChild(dstrip);
+    box.appendChild(db);
+  }
+  card.appendChild(box);
+  wrap.appendChild(card);
+  return wrap;
+}
+function refreshWeatherTile() {
+  var old = $("weather-section");
+  if (!old) return;
+  var sections = sectionsModel();
+  var idx = 0;
+  for (var i = 0; i < sections.length; i++) {
+    if (sections[i].kind === "weather") { idx = i; break; }
+  }
+  old.replaceWith(renderWeatherSection(idx, sections.length || 1));
+}
+
+/* Snap-resize corner handle (v2.0.11 patch, Edit mode): drag snaps
+   to discrete tiers with a live preview; double-click resets
+   to the default. `tile` is the element being resized. */
+function attachResizeHandle(tile, key, wide) {
+  var handle = el("div", "resize-handle");
+  handle.title = "Drag to resize (snaps to size steps) — double-click to reset";
+  tile.appendChild(handle);
+  handle.addEventListener("dblclick", function (ev) {
+    ev.preventDefault(); ev.stopPropagation();
+    delete S.layout.widgetSizes[key];
+    delete S.layout.camSizes[key];
+    saveLayout(); renderAll();
+    toast("Size reset to default");
+  });
+  handle.addEventListener("pointerdown", function (ev) {
+    ev.preventDefault(); ev.stopPropagation();
+    var startLeft = tile.getBoundingClientRect().left;
+    var dash = $("dash");
+    var avail = dash ? dash.clientWidth - 36 : tile.parentElement.clientWidth;
+    var grid = tile.parentElement;
+    var label = el("div", "resize-label", "");
+    tile.appendChild(label);
+    tile.style.outline = "2px solid var(--accent)";
+    var wasDraggable = tile.draggable;
+    tile.draggable = false;
+    function onMove(mv) {
+      if (wide) {
+        var tier = snapWideTier((mv.clientX - startLeft) / Math.max(1, avail));
+        S.layout.widgetSizes[key] = tier;
+        tile.style.flexBasis = "calc(" + tier + "% - 7px)";
+        label.textContent = tier + "%";
+      } else {
+        var cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length || 1;
+        var gap = parseFloat(getComputedStyle(grid).columnGap) || 14;
+        var unit = (grid.clientWidth + gap) / cols;
+        var gtier = snapGridTier((mv.clientX - startLeft + gap) / unit);
+        S.layout.widgetSizes[key] = gtier;
+        delete S.layout.camSizes[key];
+        tile.classList.remove("span-2", "span-3", "span-full");
+        if (gtier === 2) tile.classList.add("span-2");
+        else if (gtier === 3) tile.classList.add("span-3");
+        else if (gtier === GRID_FULL) tile.classList.add("span-full");
+        label.textContent = gtier === GRID_FULL ? "Full row" : gtier + " col";
+      }
+    }
+    function onUp() {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      tile.draggable = wasDraggable;
+      saveLayout();
+      renderAll();
+    }
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+  });
+}
+
 function renderAll() {
   var dash = $("dash");
   dash.innerHTML = "";
@@ -2648,17 +3137,39 @@ function renderAll() {
   /* The thermostat is a section in the sequence now, like Cameras
      and Lighting — it renders in its stored position, not as a
      fixed block above. First render kicks off the bridge check. */
-  sections.forEach(function (sec, i) {
-    if (sec.kind === "thermostat") dash.appendChild(renderThermostatSection(i, sections.length));
-    else dash.appendChild(renderSection(sec, i, sections.length));
-  });
+  /* Wide tiles (Thermostat / Weather) flow in one wrapping
+     row at their snapped width tiers (v2.0.11 patch). */
+  var i = 0;
+  while (i < sections.length) {
+    var sec = sections[i];
+    if (sec.kind === "thermostat" || sec.kind === "weather") {
+      var row = el("div", "wide-row");
+      while (i < sections.length &&
+             (sections[i].kind === "thermostat" || sections[i].kind === "weather")) {
+        var wsec = sections[i];
+        var tile = el("div", "wide-tile");
+        tile.style.flexBasis = "calc(" + wideTierOf(S.layout, wsec.key) + "% - 7px)";
+        tile.appendChild(wsec.kind === "thermostat"
+          ? renderThermostatSection(i, sections.length)
+          : renderWeatherSection(i, sections.length));
+        if (isEditing()) attachResizeHandle(tile, wsec.key, true);
+        row.appendChild(tile);
+        i++;
+      }
+      dash.appendChild(row);
+    } else {
+      dash.appendChild(renderSection(sec, i, sections.length));
+      i++;
+    }
+  }
+  maybeWeather();
   /* v2.0.11: the edit bar's "+ Add thermostat" is always
      visible in edit mode, paired or not (discoverability). */
   if (!TSTAT.started) {
     TSTAT.started = true;
     tstatFetchStatus();
   }
-  var hasDevices = sections.some(function (s) { return s.kind !== "thermostat"; });
+  var hasDevices = sections.some(function (s) { return s.kind !== "thermostat" && s.kind !== "weather"; });
   if (!hasDevices) {
     dash.appendChild(el("div", "empty-note", "No devices to show. Press ↻ Refresh, or unhide devices in Settings."));
   }
@@ -2855,13 +3366,10 @@ function bindSlider(s, fmt, onCommit) {
 }
 
 function renderCard(d, sec) {
-  /* v1.2.1: camera card size class (span in the CSS grid). */
-  var sizeCls = "";
-  if (d.isCamera) {
-    var sz = camSizeOf(S.layout, d.id);
-    if (sz === "large") sizeCls = " cam-large";
-    else if (sz === "wide") sizeCls = " cam-wide";
-  }
+  /* v2.0.11 patch: snap-resize span class for every grid card
+     (legacy camera Size migrates to the equivalent span). */
+  var tier = gridTierOf(S.layout, d.id);
+  var sizeCls = tier === 2 ? " span-2" : (tier === 3 ? " span-3" : (tier === GRID_FULL ? " span-full" : ""));
   var card = el("div", "card" + (d.state && d.online ? " on" : "") + (!d.online ? " offline" : "") + sizeCls);
   card.dataset.devid = d.id;
   if (isEditing()) {
@@ -2887,6 +3395,7 @@ function renderCard(d, sec) {
     toast(displayName(d) + " hidden — bring it back from Settings");
   });
   card.appendChild(hideBtn);
+  if (isEditing()) attachResizeHandle(card, d.id, false);
 
   if (d.isCamera) { fillCameraCard(card, d, sec); return card; }
 
@@ -3157,21 +3666,10 @@ function cameraEditTools(d, sec) {
   down.addEventListener("click", function () { moveWithinSection(d.id, sec, 1); });
   r3.appendChild(up); r3.appendChild(down);
   box.appendChild(r3);
-  /* v1.2.1: card size — Normal (1 cell) / Large (2 columns) /
-     Wide (full row), persisted per camera in layout.camSizes. */
+  /* v2.0.11 patch: the old Size choice is replaced by the corner
+     resize handle (snaps to 1/2/3 columns or full row). */
   var r4 = el("div", "row");
-  r4.appendChild(el("span", "drag-handle", "Size"));
-  var sizeSel = el("select");
-  [["normal", "Normal"], ["large", "Large"], ["wide", "Wide"]].forEach(function (pair) {
-    var o = el("option", null, pair[1]); o.value = pair[0]; sizeSel.appendChild(o);
-  });
-  sizeSel.value = camSizeOf(S.layout, d.id);
-  sizeSel.addEventListener("change", function () {
-    if (sizeSel.value === "normal") delete S.layout.camSizes[d.id];
-    else S.layout.camSizes[d.id] = sizeSel.value;
-    saveLayout(); renderAll();
-  });
-  r4.appendChild(sizeSel);
+  r4.appendChild(el("span", "hint", "Resize: drag the card's bottom-right corner (snaps to 1/2/3 columns or full row; double-click to reset)."));
   box.appendChild(r4);
   return box;
 }
@@ -3183,6 +3681,7 @@ function deleteCamera(id) {
   delete S.layout.assign[id];
   delete S.layout.alias[id];
   delete S.layout.camSizes[id];
+  delete S.layout.widgetSizes[id];
   Object.keys(S.layout.sectionOrder).forEach(function (k) {
     S.layout.sectionOrder[k] = S.layout.sectionOrder[k].filter(function (x) { return x !== id; });
     if (!S.layout.sectionOrder[k].length) delete S.layout.sectionOrder[k];
@@ -3581,6 +4080,12 @@ function renderSettings() {
   $("set-gw-url").value = S.prefs.gatewayUrl;
   $("set-gw-type").value = S.prefs.gatewayType;
   $("set-previews").checked = S.prefs.previews !== false;
+  $("set-weather-enabled").checked = WEATHER.enabled;
+  $("set-weather-loc").value = WEATHER.loc;
+  $("weather-status").textContent = WEATHER.cached
+    ? "Showing weather for " + WEATHER.cached.place + " (" + Math.round(WEATHER.cached.temp) + "°F, " +
+      weatherCondition(WEATHER.cached.code)[1] + ")."
+    : (WEATHER.error || "");
   var creds = loadCreds();
   $("saved-login-info").textContent = creds
     ? "A login is saved for " + creds.userName + " in this browser (used for silent re-login when the session expires)."
@@ -3613,7 +4118,8 @@ function setEditing(on) {
   renderAll();
 }
 function init() {
-  loadPrefs(); loadLayout(); loadCameras();
+  loadPrefs(); loadLayout(); loadCameras(); loadWeather();
+  setInterval(maybeWeather, 60000);
   fillProxySelect($("li-proxy-preset"));
   fillProxySelect($("set-proxy-preset"));
   bindProxyUI("li"); bindProxyUI("set");
@@ -3651,6 +4157,21 @@ function init() {
   });
   $("set-previews").addEventListener("change", function (ev) {
     S.prefs.previews = ev.target.checked; savePrefs(); renderAll();
+  });
+  $("set-weather-enabled").addEventListener("change", function (ev) {
+    WEATHER.enabled = ev.target.checked; saveWeather(); renderAll();
+    if (WEATHER.enabled) weatherRefresh();
+  });
+  $("btn-weather-apply").addEventListener("click", function () {
+    WEATHER.loc = $("set-weather-loc").value.trim(); saveWeather();
+    weatherRefresh(); toast("Weather location updated");
+  });
+  $("btn-weather-clear").addEventListener("click", function () {
+    WEATHER.loc = ""; $("set-weather-loc").value = ""; saveWeather();
+    weatherRefresh(); toast("Weather location cleared — locating by IP");
+  });
+  $("btn-weather-refresh").addEventListener("click", function () {
+    weatherRefresh(); toast("Refreshing weather…");
   });
   /* Snap to monitor (v1.3.0): the button exists only where the
      Window Management API does. */
