@@ -341,9 +341,12 @@
       linear-gradient(135deg, transparent 89%, var(--text-dim) 89%, var(--text-dim) 96%, transparent 96%);
   }
   .resize-handle:hover{background-color:var(--accent-soft)}
-  .resize-edge-r{position:absolute; right:0; top:28px; bottom:28px; width:10px; cursor:ew-resize; touch-action:none; z-index:5; border-radius:5px}
-  .resize-edge-b{position:absolute; left:28px; right:28px; bottom:0; height:10px; cursor:ns-resize; touch-action:none; z-index:5; border-radius:5px}
-  .resize-edge-r:hover,.resize-edge-b:hover{background-color:var(--accent-soft)}
+  .resize-edge-r,.resize-edge-l{position:absolute; top:30px; bottom:30px; width:16px; cursor:ew-resize; touch-action:none; z-index:5; border-radius:5px}
+  .resize-edge-r{right:-8px} .resize-edge-l{left:-8px}
+  .resize-edge-b,.resize-edge-t{position:absolute; left:30px; right:30px; height:16px; cursor:ns-resize; touch-action:none; z-index:5; border-radius:5px}
+  .resize-edge-b{bottom:-8px} .resize-edge-t{top:-8px}
+  .resize-corner{position:absolute; width:30px; height:30px; touch-action:none; z-index:6; border-radius:6px}
+  .resize-corner:hover,.resize-edge-r:hover,.resize-edge-l:hover,.resize-edge-b:hover,.resize-edge-t:hover{background-color:var(--accent-soft)}
   .resize-label{
     position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
     font-size:12.5px; font-weight:700; color:var(--accent);
@@ -509,7 +512,7 @@
     </header>
     <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
-      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
+      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
@@ -717,7 +720,7 @@
         cards sit alongside your devices and can be pinned, grouped and reordered just like them;
         unassigned cameras live in the built-in <b>Cameras</b> section — the first section by
         default — until you assign them to a group of your own. In Edit mode any tile can be
-        resized by dragging its corner (both axes), right edge (width only) or bottom edge (height only, wide tiles) — sizes snap to steps, never freeform:
+        resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform:
         device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the
         old camera Normal/Large/Wide choice; an existing camera size carries over as the
         equivalent step), and the Thermostat and Weather tiles snap to width steps
@@ -1758,7 +1761,7 @@ function heightTierOf(layout, key) {
   return (typeof t === "number") ? Math.max(0, Math.min(3, t)) : 0;
 }
 function snapHeightTier(h) {
-  return h < 240 ? 0 : (h < 365 ? 1 : (h < 500 ? 2 : 3));
+  return h < 210 ? 0 : (h < 360 ? 1 : (h < 475 ? 2 : 3));
 }
 function heightTierLabel(t) {
   return ["Compact", "Tall", "Taller", "Fill row"][t] || "Compact";
@@ -3112,14 +3115,32 @@ function refreshWeatherTile() {
    to discrete tiers with a live preview; double-click resets
    to the default. `tile` is the element being resized. */
 function attachResizeHandle(tile, key, wide) {
-  /* Corner = both axes; right edge = width only; bottom
-     edge = height only (wide tiles, v2.0.12 patch). */
-  var modes = wide ? [0, 1, 2] : [0];
-  modes.forEach(function (mode) {
-  var handle = el("div", mode === 0 ? "resize-handle" : (mode === 1 ? "resize-edge-r" : "resize-edge-b"));
-  handle.title = mode === 2
+  /* All edges + corners (2026-12-16): corners = both
+     axes, top/bottom = height only (wide tiles),
+     left/right = width only. Delta-anchored drag with
+     16px hit areas straddling the edge; the old 10px
+     bottom strip + 240px threshold felt dead. */
+  var defs = [
+    { mode: 1, cls: "resize-edge-r" },
+    { mode: 4, cls: "resize-edge-l" }
+  ];
+  if (wide) {
+    defs.push({ mode: 2, cls: "resize-edge-b" });
+    defs.push({ mode: 3, cls: "resize-edge-t" });
+  }
+  [[5, "left:-15px;top:-15px;cursor:nwse-resize"],
+   [6, "right:-15px;top:-15px;cursor:nesw-resize"],
+   [7, "left:-15px;bottom:-15px;cursor:nesw-resize"],
+   [0, "right:-15px;bottom:-15px;cursor:nwse-resize"]].forEach(function (c) {
+    defs.push({ mode: c[0], cls: "resize-corner", style: c[1] });
+  });
+  defs.forEach(function (def) {
+  var mode = def.mode;
+  var handle = el("div", def.cls);
+  if (def.style) handle.style.cssText = def.style;
+  handle.title = (mode === 2 || mode === 3)
     ? "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size"
-    : (mode === 1 ? "Drag to change width only — double-click to reset size"
+    : (mode === 1 || mode === 4 ? "Drag to change width only — double-click to reset size"
                   : "Drag to resize (snaps to size steps) — double-click to reset");
   tile.appendChild(handle);
   handle.addEventListener("dblclick", function (ev) {
@@ -3133,8 +3154,8 @@ function attachResizeHandle(tile, key, wide) {
   handle.addEventListener("pointerdown", function (ev) {
     ev.preventDefault(); ev.stopPropagation();
     var rect0 = tile.getBoundingClientRect();
-    var startLeft = rect0.left;
-    var startTop = rect0.top;
+    var startW = rect0.width, startH = rect0.height;
+    var startX = ev.clientX, startY = ev.clientY;
     var dash = $("dash");
     var avail = dash ? dash.clientWidth - 36 : tile.parentElement.clientWidth;
     var grid = tile.parentElement;
@@ -3143,16 +3164,20 @@ function attachResizeHandle(tile, key, wide) {
     tile.style.outline = "2px solid var(--accent)";
     var wasDraggable = tile.draggable;
     tile.draggable = false;
+    var dxSign = (mode === 1 || mode === 0 || mode === 6) ? 1 : (mode === 4 || mode === 5 || mode === 7) ? -1 : 0;
+    var dySign = (mode === 2 || mode === 0 || mode === 7) ? 1 : (mode === 3 || mode === 5 || mode === 6) ? -1 : 0;
     function onMove(mv) {
+      var w = Math.max(1, startW + dxSign * (mv.clientX - startX));
+      var h = startH + dySign * (mv.clientY - startY);
       if (wide) {
-        if (mode !== 2) {
-          var tier = snapWideTier((mv.clientX - startLeft) / Math.max(1, avail));
+        if (dxSign !== 0) {
+          var tier = snapWideTier(w / Math.max(1, avail));
           S.layout.widgetSizes[key] = tier;
           tile.style.flexBasis = "calc(" + tier + "% - 7px)";
           tile.style.flexGrow = String(tier);
         }
-        if (mode !== 1) {
-          var ht = snapHeightTier(mv.clientY - startTop);
+        if (dySign !== 0) {
+          var ht = snapHeightTier(h);
           if (!S.layout.widgetHeights) S.layout.widgetHeights = {};
           if (ht === 0) delete S.layout.widgetHeights[key];
           else S.layout.widgetHeights[key] = ht;
@@ -3161,11 +3186,11 @@ function attachResizeHandle(tile, key, wide) {
         }
         label.textContent = wideTierOf(S.layout, key) + "% · " +
           heightTierLabel(heightTierOf(S.layout, key));
-      } else {
+      } else if (dxSign !== 0) {
         var cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length || 1;
         var gap = parseFloat(getComputedStyle(grid).columnGap) || 14;
         var unit = (grid.clientWidth + gap) / cols;
-        var gtier = snapGridTier((mv.clientX - startLeft + gap) / unit);
+        var gtier = snapGridTier((w + gap) / unit);
         S.layout.widgetSizes[key] = gtier;
         delete S.layout.camSizes[key];
         tile.classList.remove("span-2", "span-3", "span-full");

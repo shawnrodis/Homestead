@@ -1017,7 +1017,46 @@ fn height_tier_label(tier: u8) -> &'static str {
 }
 /// Snap a dragged tile height (pt) to a height tier.
 fn snap_height_tier(h: f32) -> u8 {
-    if h < 240.0 { 0 } else if h < 365.0 { 1 } else if h < 500.0 { 2 } else { 3 }
+    if h < 210.0 { 0 } else if h < 360.0 { 1 } else if h < 475.0 { 2 } else { 3 }
+}
+/// Resize handle modes: 0 bottom-right corner, 1 right,
+/// 2 bottom, 3 top, 4 left, 5 top-left, 6 top-right,
+/// 7 bottom-left. Corners resize both axes; top/bottom
+/// height only; left/right width only (Shawn's spec,
+/// 2026-12-16). Returns (width tier, height tier) for a
+/// pointer delta from drag start, anchored on the tile's
+/// size at drag start so the tile growing under the
+/// pointer can't feed back into the measurement. Height
+/// tier is None for grid cards (row height is automatic).
+fn resize_delta_tiers(
+    mode: u8,
+    start_size: egui::Vec2,
+    delta: egui::Vec2,
+    wide: bool,
+    avail: f32,
+    grid_unit: f32,
+    grid_gap: f32,
+) -> (Option<u8>, Option<u8>) {
+    let dx_sign = match mode { 1 | 0 | 6 | 7 => 1.0, 4 | 5 => -1.0, _ => 0.0 };
+    let dy_sign = match mode { 2 | 0 | 7 => 1.0, 3 | 5 | 6 => -1.0, _ => 0.0 };
+    // Bottom-left corner: width grows leftward.
+    let dx_sign = if mode == 7 { -1.0 } else { dx_sign };
+    let width = if dx_sign == 0.0 {
+        None
+    } else {
+        let w = (start_size.x + dx_sign * delta.x).max(1.0);
+        Some(if wide {
+            snap_wide_tier(w / avail.max(1.0))
+        } else {
+            snap_grid_tier((w + grid_gap) / grid_unit.max(1.0))
+        })
+    };
+    let height = if wide && dy_sign != 0.0 {
+        Some(snap_height_tier(start_size.y + dy_sign * delta.y))
+    } else {
+        None
+    };
+    (width, height)
 }
 /// Target tile height for a tier; Fill matches the row.
 fn height_target(tier: u8, row_h: f32) -> f32 {
@@ -6307,12 +6346,25 @@ struct App {
     // Snap-resize drag (v2.0.11 patch): (widget key, tile left edge
     // at drag start, is-wide-tile). Grid metrics of the last
     // rendered section, for span snapping from the handle.
-    resize_drag: Option<(String, f32, bool, u8, f32)>, // key, left, wide, mode (0 corner/1 right/2 bottom), top
+    resize_drag: Option<ResizeDrag>,
     /// Last rendered wide-tile heights, for Fill-row sizing.
     wide_tile_heights: HashMap<String, f32>,
     /// Current wide card's (height tier, target card height).
     wide_card_target: (u8, f32),
     grid_metrics: (f32, usize, f32, f32), // avail, cols, card_w, gap
+}
+
+/// In-flight snap-resize drag: anchored on the tile size
+/// and pointer position at drag start (delta-based, so
+/// every edge behaves the same and a short pull crosses
+/// the first tier instead of dying in a dead zone).
+#[derive(Clone)]
+struct ResizeDrag {
+    key: String,
+    wide: bool,
+    mode: u8,
+    start_size: egui::Vec2,
+    start_pointer: egui::Pos2,
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -11216,7 +11268,7 @@ impl App {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                                 .size(13.0)
                                                 .color(pal.dim),
                                         )
@@ -11231,7 +11283,7 @@ impl App {
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                     .size(13.0)
                                     .color(pal.dim),
                             )
@@ -11353,87 +11405,77 @@ impl App {
         ctx.request_repaint_after(Duration::from_secs(30));
     }
 
-    /// Snap-resize corner handle (v2.0.11 patch, Edit mode only):
-    /// drag to resize in discrete tiers — wide tiles snap to
-    /// width percents, grid cards to column spans — with the
-    /// snapped size previewed live as the layout reflows.
-    /// Double-click resets to the default tier. `rect` is the
-    /// tile's frame rect from this frame; `avail` the full
-    /// dashboard width (wide tiles).
+    /// Snap-resize handles (Edit mode only): every edge
+    /// and corner — corners resize both axes, top/bottom
+    /// height only, left/right width only — snapping to
+    /// discrete tiers with the snapped size previewed live
+    /// as the layout reflows. Double-click resets to the
+    /// default tier. `rect` is the tile's frame rect from
+    /// this frame; `avail` the full dashboard width.
+    ///
+    /// Field fix 2026-12-16: the bottom handle was a 10pt
+    /// strip inside the tile edge and the first height
+    /// tier needed a ~70pt pull past the tile bottom, so
+    /// dragging Weather down appeared to do nothing.
+    /// Handles are now 16pt, straddling the edge, and the
+    /// drag is delta-anchored with a reachable threshold.
     fn resize_handle(&mut self, ui: &mut Ui, key: &str, rect: egui::Rect, wide: bool, avail: f32) {
         if !self.editing {
             return;
         }
         let pal = self.pal();
         let accent = self.accent();
-        // Handles (v2.0.12 patch): corner = both axes,
-        // right edge = width only, bottom edge = height
-        // only (wide tiles). Grid cards keep corner only.
-        let mut handles: Vec<(u8, egui::Rect, &'static str)> = vec![(
-            0,
-            egui::Rect::from_min_size(
-                egui::pos2(rect.right() - 22.0, rect.bottom() - 22.0),
-                vec2(22.0, 22.0),
-            ),
-            "Drag to resize (snaps to size steps) — double-click to reset",
-        )];
+        const T: f32 = 16.0; // hit thickness, straddling the edge
+        const C: f32 = 30.0; // corner hit size
+        let edge_x = egui::Rangef::new(rect.left() + C, rect.right() - C);
+        let edge_y = egui::Rangef::new(rect.top() + C, rect.bottom() - C);
+        // Edges first, corners last so corners win overlaps.
+        let mut handles: Vec<(u8, egui::Rect, &'static str, egui::CursorIcon)> = vec![
+            (1, egui::Rect::from_min_max(egui::pos2(rect.right() - T / 2.0, edge_y.min), egui::pos2(rect.right() + T / 2.0, edge_y.max)),
+             "Drag to change width only — double-click to reset size", egui::CursorIcon::ResizeHorizontal),
+            (4, egui::Rect::from_min_max(egui::pos2(rect.left() - T / 2.0, edge_y.min), egui::pos2(rect.left() + T / 2.0, edge_y.max)),
+             "Drag to change width only — double-click to reset size", egui::CursorIcon::ResizeHorizontal),
+        ];
         if wide {
-            handles.push((
-                1,
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.right() - 10.0, rect.top() + 24.0),
-                    egui::pos2(rect.right(), rect.bottom() - 24.0),
-                ),
-                "Drag to change width only — double-click to reset size",
-            ));
-            handles.push((
-                2,
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 24.0, rect.bottom() - 10.0),
-                    egui::pos2(rect.right() - 24.0, rect.bottom()),
-                ),
-                "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size",
-            ));
+            handles.push((2, egui::Rect::from_min_max(egui::pos2(edge_x.min, rect.bottom() - T / 2.0), egui::pos2(edge_x.max, rect.bottom() + T / 2.0)),
+             "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size", egui::CursorIcon::ResizeVertical));
+            handles.push((3, egui::Rect::from_min_max(egui::pos2(edge_x.min, rect.top() - T / 2.0), egui::pos2(edge_x.max, rect.top() + T / 2.0)),
+             "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size", egui::CursorIcon::ResizeVertical));
+        }
+        for (mode, cx, cy, cursor) in [
+            (5u8, rect.left(), rect.top(), egui::CursorIcon::ResizeNwSe),
+            (6, rect.right(), rect.top(), egui::CursorIcon::ResizeNeSw),
+            (7, rect.left(), rect.bottom(), egui::CursorIcon::ResizeNeSw),
+            (0, rect.right(), rect.bottom(), egui::CursorIcon::ResizeNwSe),
+        ] {
+            handles.push((mode, egui::Rect::from_center_size(egui::pos2(cx, cy), vec2(C, C)),
+             "Drag to resize (snaps to size steps) — double-click to reset", cursor));
         }
         let painter = ui.painter().clone();
-        for (mode, handle, hover) in handles {
+        for (mode, handle, hover, cursor) in handles {
             if handle.width() < 8.0 || handle.height() < 8.0 {
                 continue;
             }
             let resp = ui
-                .interact(
-                    handle,
-                    egui::Id::new(("resize-handle", key, mode)),
-                    Sense::drag(),
-                )
-                .on_hover_text(hover);
+                .interact(handle, egui::Id::new(("resize-handle", key, mode)), Sense::drag())
+                .on_hover_text(hover)
+                .on_hover_cursor(cursor);
             let grip = if resp.hovered() || resp.dragged() { accent } else { pal.dim };
+            let ctr = handle.center();
             match mode {
-                0 => {
-                    for i in 0..3 {
-                        let off = 5.0 + i as f32 * 5.0;
-                        painter.line_segment(
-                            [
-                                egui::pos2(handle.right() - off, handle.bottom() - 3.0),
-                                egui::pos2(handle.right() - 3.0, handle.bottom() - off),
-                            ],
-                            Stroke::new(1.8, grip),
-                        );
-                    }
-                }
-                1 => {
-                    let x = handle.center().x;
-                    painter.line_segment(
-                        [egui::pos2(x, handle.center().y - 16.0), egui::pos2(x, handle.center().y + 16.0)],
-                        Stroke::new(2.4, grip),
-                    );
-                }
+                1 | 4 => { painter.line_segment([egui::pos2(ctr.x, ctr.y - 16.0), egui::pos2(ctr.x, ctr.y + 16.0)], Stroke::new(2.4, grip)); }
+                2 | 3 => { painter.line_segment([egui::pos2(ctr.x - 16.0, ctr.y), egui::pos2(ctr.x + 16.0, ctr.y)], Stroke::new(2.4, grip)); }
                 _ => {
-                    let y = handle.center().y;
-                    painter.line_segment(
-                        [egui::pos2(handle.center().x - 16.0, y), egui::pos2(handle.center().x + 16.0, y)],
-                        Stroke::new(2.4, grip),
-                    );
+                    // Corner grip: two diagonal ticks toward the corner.
+                    let sx = if mode == 5 || mode == 7 { -1.0 } else { 1.0 };
+                    let sy = if mode == 5 || mode == 6 { -1.0 } else { 1.0 };
+                    for i in 0..2 {
+                        let off = 4.0 + i as f32 * 5.0;
+                        painter.line_segment(
+                            [egui::pos2(ctr.x + sx * (off + 5.0), ctr.y + sy * off),
+                             egui::pos2(ctr.x + sx * off, ctr.y + sy * (off + 5.0))],
+                            Stroke::new(1.8, grip));
+                    }
                 }
             }
             if resp.double_clicked() {
@@ -11446,66 +11488,46 @@ impl App {
                 return;
             }
             if resp.drag_started() {
-                self.resize_drag = Some((key.to_string(), rect.left(), wide, mode, rect.top()));
+                if let Some(p) = resp.interact_pointer_pos() {
+                    self.resize_drag = Some(ResizeDrag {
+                        key: key.to_string(), wide, mode,
+                        start_size: rect.size(), start_pointer: p,
+                    });
+                }
             }
-            let dragging_this = self
-                .resize_drag
-                .as_ref()
-                .map(|(k, _, _, m, _)| k == key && *m == mode)
-                .unwrap_or(false);
+            let dragging_this = self.resize_drag.as_ref()
+                .map(|d| d.key == key && d.mode == mode).unwrap_or(false);
             if dragging_this && resp.dragged() {
-                if let (Some((_, start_left, _, _, start_top)), Some(pos)) =
-                    (self.resize_drag.clone(), resp.interact_pointer_pos())
-                {
-                    if mode != 2 {
-                        if wide {
-                            let tier = snap_wide_tier((pos.x - start_left) / avail.max(1.0));
-                            self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
-                        } else {
-                            let (_, _cols, card_w, gap) = self.grid_metrics;
-                            let unit = (card_w + gap).max(1.0);
-                            let tier = snap_grid_tier((pos.x - start_left + gap) / unit);
-                            self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
-                            self.cfg.layout.cam_sizes.remove(key);
-                        }
+                if let (Some(drag), Some(pos)) = (self.resize_drag.clone(), resp.interact_pointer_pos()) {
+                    let (_, _cols, card_w, gap) = self.grid_metrics;
+                    let (wtier, htier) = resize_delta_tiers(
+                        mode, drag.start_size, pos - drag.start_pointer,
+                        wide, avail, card_w + gap, gap);
+                    if let Some(tier) = wtier {
+                        self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
+                        if !wide { self.cfg.layout.cam_sizes.remove(key); }
                     }
-                    if wide && mode != 1 {
-                        let htier = snap_height_tier(pos.y - start_top);
-                        if htier == 0 {
-                            self.cfg.layout.widget_heights.remove(key);
-                        } else {
-                            self.cfg.layout.widget_heights.insert(key.to_string(), htier);
-                        }
+                    if let Some(ht) = htier {
+                        if ht == 0 { self.cfg.layout.widget_heights.remove(key); }
+                        else { self.cfg.layout.widget_heights.insert(key.to_string(), ht); }
                     }
                     ui.ctx().request_repaint();
                 }
             }
             if dragging_this {
                 let label = if wide {
-                    format!(
-                        "{}% · {}",
-                        wide_tier_of(&self.cfg.layout, key),
-                        height_tier_label(height_tier_of(&self.cfg.layout, key))
-                    )
+                    format!("{}% · {}", wide_tier_of(&self.cfg.layout, key),
+                        height_tier_label(height_tier_of(&self.cfg.layout, key)))
                 } else {
                     match grid_tier_of(&self.cfg.layout, key) {
                         GRID_FULL => "Full row".to_string(),
                         t => format!("{t} col"),
                     }
                 };
-                painter.rect_stroke(
-                    rect.shrink(1.0),
-                    CornerRadius::same(R_CARD),
-                    Stroke::new(2.0, accent),
-                    egui::StrokeKind::Inside,
-                );
-                painter.text(
-                    egui::pos2(rect.right() - 26.0, rect.bottom() - 12.0),
-                    Align2::RIGHT_CENTER,
-                    label,
-                    FontId::proportional(12.5),
-                    accent,
-                );
+                painter.rect_stroke(rect.shrink(1.0), CornerRadius::same(R_CARD),
+                    Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+                painter.text(egui::pos2(rect.right() - 26.0, rect.bottom() - 12.0),
+                    Align2::RIGHT_CENTER, label, FontId::proportional(12.5), accent);
                 if resp.drag_stopped() {
                     self.resize_drag = None;
                     self.save();
@@ -16405,7 +16427,7 @@ impl App {
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
-                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its corner (both axes), right edge (width only) or bottom edge (height only, wide tiles) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
+                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
                                 "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
@@ -20692,6 +20714,28 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
         assert_eq!(height_tier_of(&back, "weather"), 3);
         assert_eq!(height_tier_of(&back, "car"), 0);
+        // All-edge drag simulation (2026-12-16 field fix):
+        // compact Weather section ~300x175 in a 1200pt row.
+        // A modest 50pt pull on ANY vertical edge/corner
+        // must reach Tall — the old 240pt absolute
+        // threshold made the bottom drag feel dead.
+        let start = vec2(300.0, 175.0);
+        let t = |mode, dx, dy| resize_delta_tiers(mode, start, vec2(dx, dy), true, 1200.0, 214.0, 14.0);
+        assert_eq!(t(2, 0.0, 50.0), (None, Some(1))); // bottom down
+        assert_eq!(t(3, 0.0, -50.0), (None, Some(1))); // top up
+        assert_eq!(t(2, 0.0, 200.0).1, Some(2)); // bottom further
+        assert_eq!(t(2, 0.0, 340.0).1, Some(3)); // bottom to Fill
+        assert_eq!(t(1, 200.0, 0.0), (Some(40), None)); // right wider
+        assert_eq!(t(4, -200.0, 0.0), (Some(40), None)); // left wider
+        assert_eq!(t(0, 200.0, 50.0), (Some(40), Some(1))); // BR corner both
+        assert_eq!(t(5, -200.0, -50.0), (Some(40), Some(1))); // TL corner both
+        assert_eq!(t(6, 200.0, -50.0), (Some(40), Some(1))); // TR corner both
+        assert_eq!(t(7, -200.0, 50.0), (Some(40), Some(1))); // BL corner both
+        // Grid cards: left/right/corners change span, no height.
+        let g = |mode, dx| resize_delta_tiers(mode, vec2(200.0, 150.0), vec2(dx, 80.0), false, 1200.0, 214.0, 14.0);
+        assert_eq!(g(1, 220.0), (Some(2), None));
+        assert_eq!(g(4, -220.0), (Some(2), None));
+        assert_eq!(g(0, 440.0), (Some(3), None));
 
         for (htier, want) in [(0u8, None), (1, Some("Hourly")), (2, Some("Daily")), (3, Some("Daily"))] {
             let mut app = test_app(Vec::new());

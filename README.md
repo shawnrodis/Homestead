@@ -219,6 +219,16 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-16** (same-version patch, all editions;
+  Mac field report — Weather bottom-edge drag did nothing):
+  - **Resize handles on every edge and corner.** Corners resize
+    both axes, top/bottom edges height only, left/right edges
+    width only (grid cards: left/right + corners for span).
+    The old bottom handle was a 10pt strip inside the tile edge
+    and the first height tier needed a ~70pt pull past the tile
+    bottom, so a normal drag appeared dead. Handles are now
+    16pt, straddling the edge, with cursor feedback, and drags
+    are delta-anchored so a ~50pt pull reaches Tall.
 - **Patched again 2026-12-16** (same-version patch, all editions):
   - **Vertical tile expansion.** Wide tiles (Thermostat / Weather /
     Car) gain Edit-mode edge handles beside the corner: right edge
