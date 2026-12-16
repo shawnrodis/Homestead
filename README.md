@@ -308,6 +308,8 @@ field feedback):
 - Record button redrawn: centered red dot + label.
 - Group brightness presets 1/25/50/75/100% beside the
   overall brightness slider (native + web).
+- Update check on every opening (background, silent
+  unless a newer version exists), native + web.
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.

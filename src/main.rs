@@ -6223,11 +6223,11 @@ impl App {
             app.ensure_tray();
         }
         app.apply_style(&cc.egui_ctx);
-        // Silent auto-update check, throttled to once per 24 h
-        // (attempt-based, like the web edition).
-        if now_ms() - app.cfg.update.last_check_ms >= UPDATE_PERIOD_MS {
-            app.spawn_update_check(false);
-        }
+        // Silent auto-update check on every opening
+        // (v2.0.11 patch, Shawn's direction): background,
+        // non-blocking; toast only when newer exists.
+        app.spawn_update_check(false);
+        crate::hap::tstat_log("Update check on open started");
         // Restore: fresh saved session → dashboard; else saved creds → silent login.
         if let Some(s) = saved_session {
             if now_ms() < s.expires_at_ms - 60_000 {
@@ -13838,7 +13838,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "You're running version {}. The app checks GitHub for updates at most once a day; you can also check now.",
+                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)

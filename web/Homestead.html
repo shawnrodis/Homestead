@@ -510,7 +510,7 @@
       <div class="panel">
         <h3>App updates</h3>
         <p class="hint">You're running version <b id="upd-current">2.0.11</b>. This page checks
-        GitHub for updates at most once a day; you can also check now.</p>
+        GitHub for updates each time it opens; you can also check now.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
@@ -3655,7 +3655,7 @@ function init() {
   });
   renderUpdateUi();
   var updSt = loadUpdateStore();
-  if (Date.now() - (updSt.lastCheck || 0) >= UPDATE_PERIOD_MS) checkForUpdate(false);
+  checkForUpdate(false); /* every page load (v2.0.11 patch) */
   $("set-density").addEventListener("change", function (ev) { S.prefs.density = ev.target.value; savePrefs(); applyPrefs(); });
   $("btn-forget").addEventListener("click", function () {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
