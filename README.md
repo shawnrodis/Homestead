@@ -205,14 +205,15 @@ instructions below.)
   stopping (or quitting) finalizes the file cleanly. The web
   edition has no record button.
 - **Dashboard screenshot.** Settings → Diagnostics log gains
-  "Save dashboard screenshot" (desktop only): it returns to
-  the dashboard, scrolls it top to bottom capturing each
-  part, and saves one tall timestamped PNG of the entire
-  dashboard to your Downloads folder (your actual Downloads
-  folder, including Windows folder redirection), then
-  restores your scroll position — for updating documentation
-  pictures. Saved locally only, never uploaded. The web
-  edition has no screenshot button.
+  "Save full screenshot" (desktop only): it captures the
+  entire dashboard AND all of Settings, scrolling each top
+  to bottom, into one tall timestamped PNG in your Downloads
+  folder (your actual Downloads folder, including Windows
+  folder redirection), then restores your view and scroll
+  positions — for updating documentation pictures. The
+  settings part may show account email/device details.
+  Saved locally only, never uploaded. The web edition has
+  no screenshot button.
 - **Reinstall latest.** Settings → App updates gains a
   "Reinstall latest" button beside "Check for updates" (all
   editions): it downloads and installs the newest published
@@ -241,9 +242,8 @@ field feedback):
   retries once on the camera's other stream if a second
   session on the card's stream is refused, and the
   diagnostics log now records the sanitized ffmpeg error.
-- Dashboard screenshot now captures the entire dashboard:
-  it scrolls top to bottom, stitches one tall PNG, and
-  restores your scroll position.
+- Screenshot now captures the entire dashboard AND all of
+  Settings into one tall PNG, restoring view/scroll after.
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.

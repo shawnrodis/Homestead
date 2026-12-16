@@ -5898,6 +5898,8 @@ struct App {
     /// Last dashboard scroll metrics: (offset, content height,
     /// viewport height, viewport top) in points.
     dash_scroll_metrics: Option<(f32, f32, f32, f32)>,
+    settings_scroll_metrics: Option<(f32, f32, f32, f32)>,
+    settings_scroll_override: Option<f32>,
     /// In-flight camera recordings by item id ("cam:<id>").
     recordings: HashMap<String, Recording>,
     /// Last "this window is here" monitor device logged, so
@@ -6136,6 +6138,8 @@ impl App {
             screenshot_img_tx,
             screenshot_img_rx,
             dash_scroll_metrics: None,
+            settings_scroll_metrics: None,
+            settings_scroll_override: None,
             recordings: HashMap::new(),
             last_monitor_marker: None,
             screenshot_tx,
@@ -9010,6 +9014,9 @@ impl App {
             inner_top: 0.0,
             measured: false,
             restore_until: None,
+            settings_phase: false,
+            dashboard_image: None,
+            dash_original_offset: 0.0,
         });
     }
 
@@ -9048,6 +9055,7 @@ impl App {
         if let Some(until) = job.restore_until {
             if now >= until {
                 self.screenshot_scroll_override = None;
+                self.settings_scroll_override = None;
                 self.screenshot_job = None;
             }
             return;
@@ -9056,8 +9064,12 @@ impl App {
             return;
         }
         if !job.measured {
-            let Some((offset, content_h, view_h, inner_top)) = self.dash_scroll_metrics
-            else {
+            let metrics = if job.settings_phase {
+                self.settings_scroll_metrics
+            } else {
+                self.dash_scroll_metrics
+            };
+            let Some((offset, content_h, view_h, inner_top)) = metrics else {
                 return;
             };
             job.original_offset = offset;
@@ -9067,7 +9079,8 @@ impl App {
             job.offsets = screenshot_offsets(content_h, view_h);
             job.measured = true;
             crate::hap::tstat_log(&format!(
-                "Dashboard screenshot: {} stops, content {:.0}pt, viewport {:.0}pt",
+                "Screenshot {}: {} stops, content {:.0}pt, viewport {:.0}pt",
+                if job.settings_phase { "settings" } else { "dashboard" },
                 job.offsets.len(),
                 content_h,
                 view_h
@@ -9075,8 +9088,17 @@ impl App {
         }
         if job.next < job.offsets.len() {
             let offset = job.offsets[job.next];
-            if self.screenshot_scroll_override != Some(offset) {
-                self.screenshot_scroll_override = Some(offset);
+            let current_override = if job.settings_phase {
+                self.settings_scroll_override
+            } else {
+                self.screenshot_scroll_override
+            };
+            if current_override != Some(offset) {
+                if job.settings_phase {
+                    self.settings_scroll_override = Some(offset);
+                } else {
+                    self.screenshot_scroll_override = Some(offset);
+                }
                 job.settle_until = now + Duration::from_millis(350);
                 return;
             }
@@ -9087,19 +9109,47 @@ impl App {
             });
             return;
         }
-        // All stops captured: stitch + save, restore scroll.
-        let job = self.screenshot_job.take().unwrap();
-        self.screenshot_scroll_override = Some(job.original_offset);
+        // All stops captured for this phase.
+        let mut job = self.screenshot_job.take().unwrap();
+        if !job.settings_phase {
+            // Dashboard done: stitch, then capture Settings.
+            let scale = ctx.pixels_per_point();
+            let header_px = (job.inner_top * scale).round() as usize;
+            let content_h_px = (job.content_h * scale).round() as usize;
+            job.dashboard_image = Some(stitch_captures(
+                &job.captures,
+                &job.offsets,
+                header_px,
+                content_h_px,
+                scale,
+            ));
+            job.dash_original_offset = job.original_offset;
+            job.settings_phase = true;
+            job.offsets = Vec::new();
+            job.next = 0;
+            job.captures = Vec::new();
+            job.measured = false;
+            job.settle_until = now + Duration::from_millis(800);
+            self.screenshot_scroll_override = Some(job.dash_original_offset);
+            self.view = View::Settings;
+            self.screenshot_job = Some(job);
+            return;
+        }
+        self.settings_scroll_override = Some(job.original_offset);
         let scale = ctx.pixels_per_point();
         let header_px = (job.inner_top * scale).round() as usize;
         let content_h_px = (job.content_h * scale).round() as usize;
-        let stitched = stitch_captures(
+        let settings_img = stitch_captures(
             &job.captures,
             &job.offsets,
             header_px,
             content_h_px,
             scale,
         );
+        let stitched = match &job.dashboard_image {
+            Some(dash) => concat_images(dash, &settings_img, 24),
+            None => settings_img,
+        };
         let tx = self.screenshot_tx.clone();
         thread::spawn(move || {
             let result = downloads_dir()
@@ -9125,6 +9175,9 @@ impl App {
             inner_top: 0.0,
             measured: true,
             restore_until: Some(now + Duration::from_millis(400)),
+            settings_phase: true,
+            dashboard_image: None,
+            dash_original_offset: job.dash_original_offset,
         });
     }
 
@@ -13295,9 +13348,16 @@ impl App {
     fn view_settings(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let accent = self.accent();
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let mut scroll_area = ScrollArea::vertical().auto_shrink([false, false]);
+        if self.screenshot_job.is_some() {
+            scroll_area = scroll_area.scroll_bar_visibility(
+                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+            );
+        }
+        if let Some(offset) = self.settings_scroll_override {
+            scroll_area = scroll_area.vertical_scroll_offset(offset);
+        }
+        let scroll_out = scroll_area.show(ui, |ui| {
                 let max_w = 760.0_f32.min(ui.available_width());
                 let x_off = ((ui.available_width() - max_w) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
@@ -13884,12 +13944,12 @@ impl App {
                                 if ui.add(Button::new("Clear").small()).clicked() {
                                     crate::hap::tstat_log_clear();
                                 }
-                                if ui.add(Button::new("Save dashboard screenshot").small()).clicked() {
+                                if ui.add(Button::new("Save full screenshot").small()).clicked() {
                                     self.start_dashboard_screenshot();
                                 }
                             });
                             ui.label(
-                                RichText::new("Screenshot returns to the dashboard, scrolls it top to bottom capturing each part, and saves one tall PNG of the entire dashboard to your Downloads folder, then restores your scroll position. Saved locally only — never uploaded.")
+                                RichText::new("Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom) into one tall PNG in your Downloads folder, then restores your view and scroll positions. The settings part may show your account email and device details. Saved locally only — never uploaded.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -14165,6 +14225,12 @@ impl App {
                     });
                 });
             });
+        self.settings_scroll_metrics = Some((
+            scroll_out.state.offset().y,
+            scroll_out.content_size.y,
+            scroll_out.inner_rect.height(),
+            scroll_out.inner_rect.top(),
+        ));
     }
 
     /// The big in-app player (v1.2.0): a 960×540 ffmpeg pump for one
@@ -14919,6 +14985,34 @@ struct ScreenshotJob {
     inner_top: f32,
     measured: bool,
     restore_until: Option<Instant>,
+    /// Second phase: capturing Settings after the dashboard.
+    settings_phase: bool,
+    dashboard_image: Option<egui::ColorImage>,
+    dash_original_offset: f32,
+}
+
+/// Stack two stitched captures vertically with a separator
+/// band (dashboard above, settings below).
+fn concat_images(
+    a: &egui::ColorImage,
+    b: &egui::ColorImage,
+    sep_px: usize,
+) -> egui::ColorImage {
+    let width = a.size[0].max(b.size[0]);
+    let height = a.size[1] + sep_px + b.size[1];
+    let mut pixels = vec![Color32::from_rgb(0x11, 0x11, 0x18); width * height];
+    for (img, y0) in [(a, 0usize), (b, a.size[1] + sep_px)] {
+        for y in 0..img.size[1] {
+            let src = &img.pixels[y * img.size[0]..(y + 1) * img.size[0]];
+            pixels[(y0 + y) * width..(y0 + y) * width + img.size[0]]
+                .copy_from_slice(src);
+        }
+    }
+    egui::ColorImage {
+        size: [width, height],
+        source_size: egui::vec2(width as f32, height as f32),
+        pixels,
+    }
 }
 
 /// Scroll stops for a full-dashboard capture: one viewport
@@ -19363,6 +19457,8 @@ mod tests {
             screenshot_img_tx,
             screenshot_img_rx,
             dash_scroll_metrics: None,
+            settings_scroll_metrics: None,
+            settings_scroll_override: None,
             recordings: HashMap::new(),
             last_monitor_marker: None,
             screenshot_tx,
