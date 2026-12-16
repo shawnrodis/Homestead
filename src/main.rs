@@ -5770,6 +5770,13 @@ struct App {
     /// that never reports back is not woken in a loop.
     car_last_wake_attempt: Option<Instant>,
     settings_jump_car: bool,
+    /// Dashboard screenshot (v2.0.11): when set, the app has
+    /// returned to the dashboard and will request an egui
+    /// screenshot once this instant passes (layout/camera
+    /// settle delay). Results arrive on screenshot_rx.
+    screenshot_due: Option<Instant>,
+    screenshot_tx: Sender<Result<std::path::PathBuf, String>>,
+    screenshot_rx: Receiver<Result<std::path::PathBuf, String>>,
     car_tx: Sender<CarResult>,
     car_rx: Receiver<CarResult>,
     /// Web-edition bridge requests (see bridge.rs). Drained once per
@@ -5888,6 +5895,7 @@ impl App {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
+        let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
         let mut app = App {
             session: cfg.session.clone(),
@@ -5991,6 +5999,9 @@ impl App {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
+            screenshot_due: None,
+            screenshot_tx,
+            screenshot_rx,
             car_tx,
             car_rx,
             bridge_rx,
@@ -8710,6 +8721,55 @@ impl App {
         self.view = View::Settings;
         self.settings_jump_car = true;
     }
+
+    /// Dashboard screenshot (v2.0.11): leave Settings, return to
+    /// the dashboard, and capture it once tiles have had ~800 ms
+    /// to settle. Captures the dashboard as currently shown
+    /// (window size/scroll position) — arrange first for docs
+    /// pictures.
+    fn start_dashboard_screenshot(&mut self) {
+        self.view = View::Dashboard;
+        self.screenshot_due = Some(Instant::now() + Duration::from_millis(800));
+    }
+
+    fn poll_screenshot(&mut self, ctx: &egui::Context) {
+        if let Some(due) = self.screenshot_due {
+            if Instant::now() >= due {
+                self.screenshot_due = None;
+                let tx = self.screenshot_tx.clone();
+                ctx.request_screenshot(move |image| {
+                    let result = screenshot_dir(home_dir().as_deref())
+                        .ok_or_else(|| "could not find your home folder".to_string())
+                        .and_then(|dir| {
+                            save_screenshot_png(
+                                &image,
+                                &dir,
+                                &screenshot_filename(chrono::Local::now()),
+                            )
+                        });
+                    let _ = tx.send(result);
+                });
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        if let Ok(result) = self.screenshot_rx.try_recv() {
+            match result {
+                Ok(path) => {
+                    crate::hap::tstat_log(&format!(
+                        "Dashboard screenshot saved: {}",
+                        path.display()
+                    ));
+                    self.toast(format!("Dashboard screenshot saved to {}", path.display()), false);
+                }
+                Err(e) => {
+                    crate::hap::tstat_log(&format!("Dashboard screenshot failed: {e}"));
+                    self.toast(format!("Screenshot failed: {e}"), true);
+                }
+            }
+        }
+    }
+
 
     fn maybe_poll_car(&mut self, ctx: &egui::Context) {
         if self.cfg.car.is_none()
@@ -12921,7 +12981,15 @@ impl App {
                                 if ui.add(Button::new("Clear").small()).clicked() {
                                     crate::hap::tstat_log_clear();
                                 }
+                                if ui.add(Button::new("Save dashboard screenshot").small()).clicked() {
+                                    self.start_dashboard_screenshot();
+                                }
                             });
+                            ui.label(
+                                RichText::new("Screenshot returns to the dashboard, waits a moment for tiles to settle, and saves a PNG of the dashboard as currently shown (window size and scroll position) to your Downloads folder. Saved locally only — never uploaded.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
                             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut log_text)
@@ -13649,10 +13717,68 @@ impl App {
     }
 }
 
+
+/// Timestamped dashboard-screenshot filename (v2.0.11).
+fn screenshot_filename(now: chrono::DateTime<chrono::Local>) -> String {
+    format!("homestead-dashboard-{}.png", now.format("%Y%m%d-%H%M%S"))
+}
+
+/// Where dashboard screenshots land: Downloads when it exists,
+/// else Pictures, else the home folder itself.
+fn screenshot_dir(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let home = home?;
+    for name in ["Downloads", "Pictures"] {
+        let dir = home.join(name);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    Some(home.to_path_buf())
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Encode an egui screenshot as PNG into `dir`. Local save
+/// only — the image is never uploaded anywhere (it may contain
+/// camera tiles and personal layout).
+fn save_screenshot_png(
+    image: &egui::ColorImage,
+    dir: &std::path::Path,
+    filename: &str,
+) -> Result<std::path::PathBuf, String> {
+    let path = dir.join(filename);
+    let file = std::fs::File::create(&path)
+        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, image.size[0] as u32, image.size[1] as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("could not write PNG header: {e}"))?;
+    let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+    for px in &image.pixels {
+        rgba.extend_from_slice(&px.to_array());
+    }
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| format!("could not write PNG data: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("could not finish PNG: {e}"))?;
+    Ok(path)
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_style(ui.ctx());
         self.poll_net();
+        self.poll_screenshot(ui.ctx());
         // Tray + close behaviour (v1.2.1): poll tray events, turn a
         // close into a hide when close-to-tray is on.
         self.handle_window_chrome(ui.ctx(), frame);
@@ -15413,6 +15539,37 @@ mod tests {
         );
     }
 
+
+
+    #[test]
+    fn screenshot_filename_and_dir() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 15, 19, 52, 7)
+            .unwrap();
+        assert_eq!(
+            screenshot_filename(now),
+            "homestead-dashboard-20261215-195207.png"
+        );
+        // Downloads wins, then Pictures, then home itself.
+        let base = std::env::temp_dir().join(format!(
+            "homestead-shot-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("Pictures")).unwrap();
+        assert_eq!(
+            screenshot_dir(Some(&base)),
+            Some(base.join("Pictures"))
+        );
+        std::fs::create_dir_all(base.join("Downloads")).unwrap();
+        assert_eq!(
+            screenshot_dir(Some(&base)),
+            Some(base.join("Downloads"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(screenshot_dir(None), None);
+    }
 
     #[test]
     fn thermostat_gauge_mapping() {
@@ -17733,6 +17890,7 @@ mod tests {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
+        let (screenshot_tx, screenshot_rx) = channel::<Result<std::path::PathBuf, String>>();
         // No bridge thread in tests: poll_bridge would just find
         // the channel disconnected. The sender is dropped here.
         let (_bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
@@ -17834,6 +17992,9 @@ mod tests {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
+            screenshot_due: None,
+            screenshot_tx,
+            screenshot_rx,
             car_tx,
             car_rx,
             bridge_rx,

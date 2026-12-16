@@ -20,6 +20,9 @@ serde_json = "1.0"
 # built without its gzip feature, so src/drone.rs gunzips defensively
 # if a response ever arrives compressed anyway.
 flate2 = "1.1"
+# PNG encoding for the dashboard screenshot (Settings ->
+# Diagnostics). Already in the tree transitively via eframe.
+png = "0.18"
 
 # HomeKit (HAP) thermostat control — pure-Rust, cross-platform pieces
 # only (no OS-specific or Apple-specific dependency). The HAP controller

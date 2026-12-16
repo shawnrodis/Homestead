@@ -191,6 +191,14 @@ instructions below.)
   panel. The web edit bar keeps its "+ Add thermostat"
   shortcut visible the same way (no Car button on web — the
   Car tile is desktop-only).
+- **Dashboard screenshot.** Settings → Diagnostics log gains
+  "Save dashboard screenshot" (desktop only): it returns to
+  the dashboard, waits a moment for tiles to settle, and
+  saves a timestamped PNG of the dashboard as currently shown
+  (window size and scroll position — arrange first) to your
+  Downloads folder, for updating documentation pictures.
+  Saved locally only, never uploaded. The web edition has no
+  screenshot button.
 - **Warm/cool white presets.** The Warm white swatch now sets
   true white mode at 4000K and Cool white at 6500K on
   colour-temperature devices and groups (all editions);
