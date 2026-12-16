@@ -46,12 +46,16 @@ pub enum TapoError {
 impl TapoError {
     pub fn human(&self) -> String {
         match self {
+            // The camera ANSWERED with an auth/protocol error:
+            // never advise enabling Third-Party Compatibility
+            // here (field 2026-12-15: it was already on, proven
+            // by screenshot; the guidance was simply wrong).
             TapoError::AuthRejected(detail) => format!(
-                "Tapo sign-in rejected ({detail}) — check the account email/password, and enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab) if it's off. Not retrying automatically; reconnect in Settings → Tapo cameras after fixing."
+                "Tapo sign-in rejected ({detail}) — check the account email/password. Not retrying automatically; reconnect in Settings → Tapo cameras after fixing."
             ),
             TapoError::Unreachable(e) => format!("Camera unreachable on the local network ({e})."),
             TapoError::Unsupported(e) => format!(
-                "Camera didn't answer the Tapo local API ({e}). Enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab) and try again."
+                "Tapo local API sign-in failed ({e}). Not retrying automatically; reconnect in Settings → Tapo cameras after fixing."
             ),
             TapoError::Camera(e) => format!("Camera error: {e}"),
         }
@@ -67,6 +71,17 @@ impl TapoError {
     /// is appropriate. Everything else waits for user action.
     pub fn is_network(&self) -> bool {
         matches!(self, TapoError::Unreachable(_))
+    }
+
+    /// Prefix the detail with which protocol/step produced
+    /// it, preserving the variant (classification).
+    pub fn context(self, prefix: &str) -> Self {
+        match self {
+            TapoError::AuthRejected(d) => TapoError::AuthRejected(format!("{prefix}: {d}")),
+            TapoError::Unreachable(d) => TapoError::Unreachable(format!("{prefix}: {d}")),
+            TapoError::Unsupported(d) => TapoError::Unsupported(format!("{prefix}: {d}")),
+            TapoError::Camera(d) => TapoError::Camera(format!("{prefix}: {d}")),
+        }
     }
 
     /// Safe diagnostic detail (protocol/status/error code).
@@ -595,7 +610,8 @@ fn legacy_connect(
         &format!("https://{host}/"),
         &json!({"method": "login", "params": {"encrypt_type": "3", "username": user, "cnonce": probe_cnonce}}),
         &[],
-    )?;
+    )
+    .map_err(|e| e.context("legacy secure probe"))?;
     let secure = is_secure_challenge(&probe);
     if !secure {
         // Plain hashed-password login. Older camera firmware
@@ -647,7 +663,10 @@ fn legacy_connect(
                 last_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
             )));
         }
-        return Err(TapoError::Unsupported("legacy login refused".to_string()));
+        return Err(TapoError::Unsupported(format!(
+            "legacy login refused (HTTP {last_status}, error_code {})",
+            last_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+        )));
     }
     // Secure flow: cnonce -> nonce/device_confirm -> digest
     // login. Username is the account email on most cameras,
@@ -668,7 +687,14 @@ fn legacy_connect(
         let data = &resp["result"]["data"];
         let (Some(nonce), Some(device_confirm)) = (data["nonce"].as_str(), data["device_confirm"].as_str())
         else {
-            return Err(TapoError::Unsupported("secure login challenge missing".to_string()));
+            last_err = Some(TapoError::Unsupported(format!(
+                "legacy secure login (username {username_kind}): challenge missing, error_code {}",
+                resp["error_code"]
+                    .as_i64()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into())
+            )));
+            continue;
         };
         let (nonce, device_confirm) = (nonce.to_string(), device_confirm.to_string());
         let matched = match_device_confirm(pass, &cnonce, &nonce, &device_confirm);
@@ -784,6 +810,24 @@ pub struct TapoCamera {
     transport: Transport,
 }
 
+/// Combine the legacy + KLAP failures into one error that
+/// names EVERY protocol attempted and its result (field bug
+/// 2026-12-15: a legacy Unsupported was silently dropped and
+/// only the KLAP detail shown, hiding the real path).
+/// Classification: auth if either refused credentials;
+/// network only if BOTH were unreachable (backoff-safe);
+/// otherwise unsupported/protocol.
+fn combine_connect_errors(legacy: TapoError, klap: TapoError) -> TapoError {
+    let detail = format!("{}; {}", legacy.detail(), klap.detail());
+    if legacy.is_auth() || klap.is_auth() {
+        TapoError::AuthRejected(detail)
+    } else if legacy.is_network() && klap.is_network() {
+        TapoError::Unreachable(detail)
+    } else {
+        TapoError::Unsupported(detail)
+    }
+}
+
 impl TapoCamera {
     pub fn connect(host: &str, user: &str, pass: &str) -> Result<Self, TapoError> {
         // The camera hashes the account email exactly as
@@ -810,19 +854,7 @@ impl TapoCamera {
                     host: host.to_string(),
                     transport: Transport::Klap(session),
                 }),
-                Err(klap_err) => Err(
-                    if legacy_err.is_auth() || klap_err.is_auth() {
-                        TapoError::AuthRejected(format!(
-                            "{}; {}",
-                            legacy_err.detail(),
-                            klap_err.detail()
-                        ))
-                    } else if legacy_err.is_network() {
-                        legacy_err
-                    } else {
-                        klap_err
-                    },
-                ),
+                Err(klap_err) => Err(combine_connect_errors(legacy_err, klap_err)),
             },
         }
     }
@@ -1098,13 +1130,36 @@ mod tests {
     }
 
     #[test]
-    fn error_wording_guides_third_party() {
-        assert!(TapoError::AuthRejected("KLAP v1".into())
+    fn connect_errors_name_every_protocol() {
+        let e = combine_connect_errors(
+            TapoError::Unsupported("legacy secure probe: non-JSON response (HTTP 200)".into()),
+            TapoError::Unsupported("KLAP v1: handshake1 error_code -40401".into()),
+        );
+        assert!(matches!(e, TapoError::Unsupported(_)));
+        assert!(e.detail().contains("legacy secure probe"));
+        assert!(e.detail().contains("KLAP v1"));
+        let e = combine_connect_errors(
+            TapoError::AuthRejected("legacy secure device_confirm mismatch".into()),
+            TapoError::Unsupported("KLAP v1: not supported".into()),
+        );
+        assert!(e.is_auth());
+        assert!(e.detail().contains("legacy"));
+        assert!(e.detail().contains("KLAP"));
+    }
+
+    #[test]
+    fn error_wording_never_blames_third_party() {
+        // Camera answered with an auth/protocol error and
+        // compatibility was proven ON (field 2026-12-15):
+        // the message must not advise enabling it.
+        assert!(!TapoError::AuthRejected("KLAP v1".into())
+            .human()
+            .contains("Third-Party Compatibility"));
+        assert!(!TapoError::Unsupported("legacy: x; KLAP v1: y".into())
             .human()
             .contains("Third-Party Compatibility"));
         assert!(TapoError::AuthRejected("x".into()).is_auth());
         assert!(!TapoError::AuthRejected("x".into()).is_network());
         assert!(TapoError::Unreachable("x".into()).is_network());
-        assert!(TapoError::Unsupported("x".into()).human().contains("Tapo Lab"));
     }
 }

@@ -431,6 +431,24 @@ field feedback):
   beneath it, Colour temperature slider with the colour
   swatches beneath it (native + web).
 
+- **Patched again 2026-12-15** (field screenshot — widgets
+  must never go off screen): the wide-tile row
+  (Thermostat/Weather/Car) used egui's wrapped placer,
+  which under-reported tile widths and placed all three on
+  one overflowing row — Weather clipped at the right edge
+  and Car pushed entirely off-screen. Rows are now packed
+  by hand so widths + gaps never exceed the dashboard;
+  tiles wrap or shrink (the 340pt minimum yields to the
+  viewport), inner blocks clamp to their tile, group-header
+  panels clamp and wrap, and the web wide tiles cap at
+  100% width. Mode buttons and cabin/indoor gauges fill
+  their tiles vertically (taller buttons/segments). Tapo:
+  sign-in errors now name every protocol attempted (a
+  legacy failure was silently dropped behind the KLAP
+  detail) and never advise enabling Third-Party
+  Compatibility when the camera answered with an
+  auth/protocol error.
+
 ## What's new in 2.0.10
 
 - **Car tile forced refresh.** Refresh now truly wakes the car

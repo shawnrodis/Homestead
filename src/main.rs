@@ -987,6 +987,45 @@ fn wide_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
     }
 }
 
+/// Width of one wide tile at `tier` percent of `avail`:
+/// the 340pt minimum yields to the viewport — a tile is
+/// NEVER wider than the dashboard (Shawn, 2026-12-15:
+/// "Widgets should never be able to go off screen").
+fn wide_tile_width(tier: u8, avail: f32) -> f32 {
+    let avail = avail.max(0.0);
+    (tier as f32 / 100.0 * avail).clamp(340.0_f32.min(avail), avail)
+}
+
+/// Pack wide tiles into rows by hand (v2.0.11 patch): egui's
+/// horizontal_wrapped placer under-reports these tiles'
+/// desired widths, so it placed Thermostat + Weather + Car
+/// on one overflowing row — Weather clipped at the right
+/// edge and Car pushed entirely off-screen (field bug
+/// 2026-12-15). Rows are computed here instead: a tile joins
+/// the current row only if widths + gaps fit `avail`,
+/// otherwise it wraps to the next row. Every row's total
+/// width is <= avail by construction.
+fn pack_wide_rows(tiers: &[u8], avail: f32, gap: f32) -> Vec<Vec<(usize, f32)>> {
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut row: Vec<(usize, f32)> = Vec::new();
+    let mut used = 0.0f32;
+    for (idx, &tier) in tiers.iter().enumerate() {
+        let w = wide_tile_width(tier, avail);
+        let need = if row.is_empty() { w } else { used + gap + w };
+        if !row.is_empty() && need > avail + 0.5 {
+            rows.push(std::mem::take(&mut row));
+            used = w;
+        } else {
+            used = need;
+        }
+        row.push((idx, w));
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// Snap a dragged grid width (in column units) to a span tier:
 /// 1 / 2 / 3 / full. `cols` caps the numeric tiers.
 fn snap_grid_tier(cols_f: f32) -> u8 {
@@ -11253,11 +11292,12 @@ impl App {
                     return;
                 };
                 let (cond, cond_label) = crate::weather::condition_for_code(r.code);
+                let inner_w = ui.available_width();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
                     // Block A: icon + current temperature.
                     ui.vertical(|ui| {
-                        ui.set_width(210.0);
+                        ui.set_width(210.0_f32.min(inner_w));
                         ui.horizontal(|ui| {
                             Self::weather_icon(ui, cond, r.is_day, 52.0);
                             ui.vertical(|ui| {
@@ -11284,7 +11324,7 @@ impl App {
                     });
                     // Block B: details.
                     ui.vertical(|ui| {
-                        ui.set_width(150.0);
+                        ui.set_width(150.0_f32.min(inner_w));
                         for (k, v) in [
                             ("Feels like", format!("{:.0}°F", r.feels_f)),
                             ("Humidity", format!("{:.0}%", r.humidity)),
@@ -11626,6 +11666,10 @@ impl App {
                     return;
                 };
                 let set_f = crate::hap::c_to_f(st.target_temp_c);
+                // Blocks clamp to the tile's inner width so a
+                // narrow snapped tile wraps blocks instead of
+                // painting past the tile (off-screen rule).
+                let inner_w = ui.available_width();
                 // Flow layout (v2.0.11 patch): blocks wrap
                 // across the full width like words in a
                 // paragraph — status, gauge, mode, setpoint,
@@ -11634,7 +11678,7 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
                 // Block A: status + indoor gauge.
                 ui.vertical(|ui| {
-                ui.set_width(340.0);
+                ui.set_width(340.0_f32.min(inner_w));
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
                 ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
@@ -11677,7 +11721,7 @@ impl App {
                 // the tile better): equal quarters of a 400pt
                 // block, 42pt tall, 22pt icons, 15pt text.
                 ui.vertical(|ui| {
-                ui.set_width(400.0);
+                ui.set_width(400.0_f32.min(inner_w));
                 ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -11687,8 +11731,9 @@ impl App {
                         let selected = st.target_mode == mode;
                         // Icon + text button, painter-drawn
                         // (same composition as car controls).
+                        let btn_w = ((400.0_f32.min(inner_w) - 24.0) / 4.0).max(56.0);
                         let (rect, resp) = ui.allocate_exact_size(
-                            vec2(94.0, 42.0),
+                            vec2(btn_w, 58.0),
                             Sense::click(),
                         );
                         let painter = ui.painter().clone();
@@ -11708,12 +11753,12 @@ impl App {
                         );
                         let fg = if selected { Color32::WHITE } else { pal.text };
                         let icon_rect = egui::Rect::from_min_size(
-                            egui::pos2(rect.left() + 11.0, rect.center().y - 11.0),
-                            vec2(22.0, 22.0),
+                            egui::pos2(rect.left() + 13.0, rect.center().y - 13.0),
+                            vec2(26.0, 26.0),
                         );
                         Self::mode_icon(&painter, icon_rect, mode, fg);
                         painter.text(
-                            egui::pos2(rect.left() + 40.0, rect.center().y),
+                            egui::pos2(rect.left() + 46.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             label,
                             FontId::proportional(15.0),
@@ -11730,7 +11775,7 @@ impl App {
                 });
                 // Block C: setpoint.
                 ui.vertical(|ui| {
-                ui.set_width(270.0);
+                ui.set_width(270.0_f32.min(inner_w));
                 ui.label(RichText::new("Setpoint").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Setpoint −/+ in 1°F steps. Auto mode adjusts its
@@ -11856,7 +11901,7 @@ impl App {
                 // (field screenshot 2026-12-15).
                 if let Some(fan_on) = st.fan_on {
                 ui.vertical(|ui| {
-                ui.set_width(150.0);
+                ui.set_width(150.0_f32.min(inner_w));
                 ui.label(RichText::new("Fan control").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 {
@@ -11969,13 +12014,13 @@ impl App {
         let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = n as f32 * seg_w + (n - 1) as f32 * gap;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
             let x = rect.left() + i as f32 * (seg_w + gap);
             let seg = egui::Rect::from_min_size(
                 egui::pos2(x, rect.top() + 3.0),
-                vec2(seg_w, 24.0),
+                vec2(seg_w, 38.0),
             );
             let fill = if i < lit { lit_color } else { pal.track };
             painter.rect_filled(seg, CornerRadius::same(2), fill);
@@ -11997,13 +12042,13 @@ impl App {
         let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = n as f32 * seg_w + (n - 1) as f32 * gap;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
             let x = rect.left() + i as f32 * (seg_w + gap);
             let seg = egui::Rect::from_min_size(
                 egui::pos2(x, rect.top() + 3.0),
-                vec2(seg_w, 24.0),
+                vec2(seg_w, 38.0),
             );
             let fill = if i < lit {
                 let (r, g, b) =
@@ -12392,6 +12437,7 @@ impl App {
                     return;
                 };
 
+                let inner_w = ui.available_width();
                 // Flow layout (v2.0.11 patch): blocks wrap
                 // across the full width like words — header,
                 // voltage, cabin, diagram/status fill the row
@@ -12402,7 +12448,7 @@ impl App {
                 // Block A: vehicle + voltage + footnote
                 // (footnote wraps inside this block only).
                 ui.vertical(|ui| {
-                ui.set_width(350.0);
+                ui.set_width(350.0_f32.min(inner_w));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(v.display_name()).size(15.0).strong());
                     if let Some(updated) = v.updated_at_ms {
@@ -12463,7 +12509,7 @@ impl App {
                 // temperature over a full-width segmented bar,
                 // balanced with the voltage readout beside it.
                 ui.vertical(|ui| {
-                ui.set_width(300.0);
+                ui.set_width(300.0_f32.min(inner_w));
                 ui.label(RichText::new("Cabin").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 if let Some(temp_c) = v.cabin_temp_c {
@@ -12480,7 +12526,7 @@ impl App {
                 });
                 // Block C: diagram + lock/engine/panels status.
                 ui.vertical(|ui| {
-                ui.set_width(330.0);
+                ui.set_width(330.0_f32.min(inner_w));
                 ui.label(RichText::new("Status").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Status block: car diagram beside the lock line
@@ -12770,6 +12816,7 @@ impl App {
         let wide = |k: &SectionKind| {
             matches!(k, SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car)
         };
+        let avail = avail.min(ui.available_width()).max(0.0);
         let mut i = 0;
         while i < sections.len() {
             if wide(&sections[i].kind) {
@@ -12778,25 +12825,35 @@ impl App {
                     i += 1;
                 }
                 let run: Vec<Section> = sections[start..i].to_vec();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
-                    for sec in &run {
-                        let tier = wide_tier_of(&self.cfg.layout, &sec.key) as f32 / 100.0;
-                        let w = (tier * avail).clamp(340.0_f32.min(avail), avail);
-                        let mut tile_rect = egui::Rect::NOTHING;
-                        ui.vertical(|ui| {
-                            ui.set_width(w);
-                            let top = ui.cursor().top();
-                            let left = ui.cursor().left();
-                            self.section_view(ui, sec, avail);
-                            tile_rect = egui::Rect::from_min_max(
-                                egui::pos2(left, top),
-                                egui::pos2(left + w, ui.cursor().top()),
-                            );
-                        });
-                        self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail);
-                    }
-                });
+                let tiers: Vec<u8> = run
+                    .iter()
+                    .map(|sec| wide_tier_of(&self.cfg.layout, &sec.key))
+                    .collect();
+                // Manual row packing (see pack_wide_rows): no
+                // row can exceed the viewport, so no widget
+                // ever goes off screen and no section (Car)
+                // is pushed out of view.
+                for row in pack_wide_rows(&tiers, avail, 14.0) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
+                        for (idx, w) in row {
+                            let sec = &run[idx];
+                            let mut tile_rect = egui::Rect::NOTHING;
+                            ui.vertical(|ui| {
+                                ui.set_width(w);
+                                ui.set_max_width(w);
+                                let top = ui.cursor().top();
+                                let left = ui.cursor().left();
+                                self.section_view(ui, sec, w);
+                                tile_rect = egui::Rect::from_min_max(
+                                    egui::pos2(left, top),
+                                    egui::pos2(left + w, ui.cursor().top()),
+                                );
+                            });
+                            self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail);
+                        }
+                    });
+                }
             } else {
                 self.section_view(ui, &sections[i], avail);
                 i += 1;
@@ -13000,7 +13057,8 @@ impl App {
             .corner_radius(CornerRadius::same(R_CARD))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 32.0).max(200.0));
+                ui.set_width((ui.available_width() - 32.0).clamp(0.0, ui.available_width()));
+                let group_inner_w = ui.available_width();
                 // v1.2.3 (Bug A): each control group is ONE
                 // unbreakable vertical mini-panel of uniform
                 // height (GROUP_PANEL_H); the wrapped placer
@@ -13043,7 +13101,7 @@ impl App {
                     // under it.
                     if devs.iter().any(|d| d.has_brightness) {
                         ui.allocate_ui_with_layout(
-                            vec2(GROUP_SLIDER_W, GROUP_PANEL_H + 36.0),
+                            vec2(GROUP_SLIDER_W.min(group_inner_w), GROUP_PANEL_H + 36.0),
                             Layout::top_down(Align::Min),
                             |ui| {
                             if devs.iter().any(|d| d.has_brightness) {
@@ -13055,15 +13113,15 @@ impl App {
                                 self.group_slider(
                                     ui, &sec2, "b", "Brightness", 1.0, 100.0, ui_avg as f32,
                                     |v| format!("{}%", v.round() as i64),
-                                    GroupKind::Brightness, GROUP_SLIDER_W,
+                                    GroupKind::Brightness, GROUP_SLIDER_W.min(group_inner_w),
                                 );
                             }
                             if devs.iter().any(|d| d.has_brightness) {
                                 // Brightness presets (v2.0.11 patch),
                                 // under the Brightness slider.
                                 ui.allocate_ui_with_layout(
-                                    vec2(GROUP_SLIDER_W, 30.0),
-                                    Layout::left_to_right(Align::Center),
+                                    vec2(GROUP_SLIDER_W.min(group_inner_w), 30.0),
+                                    Layout::left_to_right(Align::Center).with_main_wrap(true),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         for preset in [1i64, 25, 50, 75, 100] {
@@ -13087,7 +13145,7 @@ impl App {
                     }
                     if devs.iter().any(|d| d.has_temp) || has_color {
                         ui.allocate_ui_with_layout(
-                            vec2(GROUP_SWATCH_W, GROUP_PANEL_H + 36.0),
+                            vec2(GROUP_SWATCH_W.min(group_inner_w), GROUP_PANEL_H + 36.0),
                             Layout::top_down(Align::Min),
                             |ui| {
                             if devs.iter().any(|d| d.has_temp) {
@@ -13100,7 +13158,7 @@ impl App {
                                 self.group_slider(
                                     ui, &sec2, "t", "Colour temperature", 0.0, (TEMP_STOPS_K.len() - 1) as f32, stop as f32,
                                     |v| format!("{}K", temp_stop_kelvin(v.round() as i64)),
-                                    GroupKind::Temp, GROUP_SWATCH_W,
+                                    GroupKind::Temp, GROUP_SWATCH_W.min(group_inner_w),
                                 );
                             }
                             if has_color || devs.iter().any(|d| d.has_temp) {
@@ -13111,8 +13169,8 @@ impl App {
                                 // it used to open inside the wrapped row
                                 // and shove the strip around.)
                                 ui.allocate_ui_with_layout(
-                                    vec2(GROUP_SWATCH_W, 30.0),
-                                    Layout::left_to_right(Align::Center),
+                                    vec2(GROUP_SWATCH_W.min(group_inner_w), 30.0),
+                                    Layout::left_to_right(Align::Center).with_main_wrap(true),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         for (name, hex, kelvin) in SWATCHES {
@@ -20088,6 +20146,51 @@ mod tests {
         let done = texts.iter().find(|t| t.0 == "Done").expect("Done button drawn");
         assert!(done.1.x < 700.0, "Done clipped at x={}", done.1.x);
         assert!(texts.iter().any(|t| t.0.contains("Edit mode")));
+    }
+
+    #[test]
+    fn wide_rows_never_exceed_viewport() {
+        // Field bug 2026-12-15: Thermostat 55 + Weather 40 +
+        // Car 100 in egui's wrapped placer overflowed the
+        // right edge (Weather clipped, Car off-screen).
+        // Manual packing: every row fits, every tile present.
+        for avail in [2560.0f32, 1600.0, 1330.0, 1080.0, 900.0, 700.0, 480.0, 360.0, 300.0] {
+            for tiers in [
+                vec![55u8, 40, 100],
+                vec![100, 100, 100],
+                vec![85, 85],
+                vec![40, 40, 40, 40],
+                vec![70, 55, 40],
+            ] {
+                let rows = pack_wide_rows(&tiers, avail, 14.0);
+                let placed: Vec<usize> = rows.iter().flatten().map(|(i, _)| *i).collect();
+                assert_eq!(placed, (0..tiers.len()).collect::<Vec<_>>(),
+                    "avail={avail} tiers={tiers:?}");
+                for row in &rows {
+                    let total: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
+                        + 14.0 * (row.len() - 1) as f32;
+                    assert!(total <= avail + 0.5,
+                        "row {row:?} total {total} > avail {avail}");
+                    for (_, w) in row {
+                        assert!(*w <= avail, "tile {w} > avail {avail}");
+                    }
+                }
+            }
+        }
+        // Landscape: thermostat + weather share a row, car wraps.
+        let rows = pack_wide_rows(&[55, 40, 100], 1600.0, 14.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        // Portrait 1080: 594+14+432 = 1040 fits, car wraps.
+        let rows = pack_wide_rows(&[55, 40, 100], 1080.0, 14.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        // Narrow 700: 385+14+340(min) > 700, all stack.
+        let rows = pack_wide_rows(&[55, 40, 100], 700.0, 14.0);
+        assert_eq!(rows.len(), 3);
+        // Minimum yields to viewport.
+        assert_eq!(wide_tile_width(40, 300.0), 300.0);
+        assert_eq!(wide_tile_width(100, 300.0), 300.0);
     }
 
     #[test]
