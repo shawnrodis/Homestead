@@ -447,7 +447,10 @@ field feedback):
   legacy failure was silently dropped behind the KLAP
   detail) and never advise enabling Third-Party
   Compatibility when the camera answered with an
-  auth/protocol error.
+  auth/protocol error. Weather now defaults to a small
+  compact corner tile (25% tier: current temp, condition,
+  H/L, feels-like) beside the thermostat; details and
+  hourly/daily strips appear at larger snapped tiers.
 
 ## What's new in 2.0.10
 

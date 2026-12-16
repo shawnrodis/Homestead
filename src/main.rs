@@ -949,16 +949,17 @@ fn cam_size_of(layout: &LayoutCfg, item_id: &str) -> CamSize {
 // Discrete tiers ONLY — a drag never lands between steps.
 // Wide tiles (Thermostat / Weather / Car) snap to width
 // percents of the dashboard; grid cards snap to column spans.
-const WIDE_TIERS: [u8; 5] = [40, 55, 70, 85, 100];
+const WIDE_TIERS: [u8; 6] = [25, 40, 55, 70, 85, 100];
 const GRID_FULL: u8 = 255; // stored tier meaning "full row"
 
 fn wide_default_tier(key: &str) -> u8 {
-    // Thermostat 55 + Weather 40 fill one landscape row
-    // (Shawn: weather occupies the blank space beside the
-    // thermostat); Car keeps its full-width grouped blocks.
+    // Weather is a small compact corner tile beside the
+    // thermostat by default (Shawn, 2026-12-15); detail
+    // appears at larger snapped tiers. Car keeps its
+    // full-width grouped blocks.
     match key {
         "thermostat" => 55,
-        "weather" => 40,
+        "weather" => 25,
         _ => 100,
     }
 }
@@ -988,12 +989,12 @@ fn wide_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
 }
 
 /// Width of one wide tile at `tier` percent of `avail`:
-/// the 340pt minimum yields to the viewport — a tile is
+/// the 240pt minimum yields to the viewport — a tile is
 /// NEVER wider than the dashboard (Shawn, 2026-12-15:
 /// "Widgets should never be able to go off screen").
 fn wide_tile_width(tier: u8, avail: f32) -> f32 {
     let avail = avail.max(0.0);
-    (tier as f32 / 100.0 * avail).clamp(340.0_f32.min(avail), avail)
+    (tier as f32 / 100.0 * avail).clamp(240.0_f32.min(avail), avail)
 }
 
 /// Pack wide tiles into rows by hand (v2.0.11 patch): egui's
@@ -11321,8 +11322,18 @@ impl App {
                             .size(12.5)
                             .color(pal.dim),
                         );
+                        if inner_w < 380.0 {
+                            // Compact corner tile: feels-like
+                            // only; detail at larger tiers.
+                            ui.label(
+                                RichText::new(format!("Feels like {:.0}°F", r.feels_f))
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                        }
                     });
-                    // Block B: details.
+                    // Block B: details (larger tiers only).
+                    if inner_w >= 380.0 {
                     ui.vertical(|ui| {
                         ui.set_width(150.0_f32.min(inner_w));
                         for (k, v) in [
@@ -11350,8 +11361,9 @@ impl App {
                             );
                         }
                     });
+                    }
                     // Block C: hourly mini-forecast.
-                    if !r.hourly.is_empty() {
+                    if inner_w >= 380.0 && !r.hourly.is_empty() {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Hourly").size(12.5).color(pal.dim));
                             ui.add_space(4.0);
@@ -11381,7 +11393,7 @@ impl App {
                         });
                     }
                     // Block D: daily mini-forecast.
-                    if r.daily.len() > 1 {
+                    if inner_w >= 380.0 && r.daily.len() > 1 {
                         ui.vertical(|ui| {
                             ui.label(RichText::new("Daily").size(12.5).color(pal.dim));
                             ui.add_space(4.0);
@@ -20023,7 +20035,7 @@ mod tests {
     fn snap_resize_tiers() {
         // Wide tiles snap to the nearest percent tier, clamped
         // at both ends — never a freeform width.
-        assert_eq!(snap_wide_tier(0.0), 40);
+        assert_eq!(snap_wide_tier(0.0), 25);
         assert_eq!(snap_wide_tier(0.47), 40);
         assert_eq!(snap_wide_tier(0.48), 55);
         assert_eq!(snap_wide_tier(0.55), 55);
@@ -20035,7 +20047,7 @@ mod tests {
         // car full width.
         let layout = LayoutCfg::default();
         assert_eq!(wide_tier_of(&layout, "thermostat"), 55);
-        assert_eq!(wide_tier_of(&layout, "weather"), 40);
+        assert_eq!(wide_tier_of(&layout, "weather"), 25);
         assert_eq!(wide_tier_of(&layout, "car"), 100);
         // A hand-edited non-tier value snaps to a real tier.
         let mut layout = LayoutCfg::default();
@@ -20185,11 +20197,17 @@ mod tests {
         let rows = pack_wide_rows(&[55, 40, 100], 1080.0, 14.0);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
-        // Narrow 700: 385+14+340(min) > 700, all stack.
+        // Narrow 700: 385+14+280 > 700, all stack.
         let rows = pack_wide_rows(&[55, 40, 100], 700.0, 14.0);
         assert_eq!(rows.len(), 3);
+        // Default composition: thermostat 55 + compact
+        // weather 25 share even a portrait row; car wraps.
+        let rows = pack_wide_rows(&[55, 25, 100], 1080.0, 14.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
         // Minimum yields to viewport.
-        assert_eq!(wide_tile_width(40, 300.0), 300.0);
+        assert_eq!(wide_tile_width(40, 300.0), 240.0);
+        assert_eq!(wide_tile_width(40, 200.0), 200.0);
         assert_eq!(wide_tile_width(100, 300.0), 300.0);
     }
 

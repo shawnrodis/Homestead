@@ -322,7 +322,7 @@
      at snapped width tiers (40/55/70/85/100%): side by side in
      landscape, stacked when narrow. */
   .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
-  .wide-tile{position:relative; min-width:min(340px,100%); max-width:100%; flex-grow:0; flex-shrink:1}
+  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-grow:0; flex-shrink:1}
   .wide-tile .section-head{margin-top:24px}
   .wide-row:first-child .wide-tile .section-head{margin-top:2px}
   /* Corner resize handle (Edit mode): drag snaps to size
@@ -1716,7 +1716,7 @@ function camSizeOf(layout, id) {
 /* Snap-resizable widgets (v2.0.11 patch) — discrete tiers only,
    mirroring the desktop editions. Wide tiles snap to width
    percents; grid cards to column spans (255 = full row). */
-var WIDE_TIERS = [40, 55, 70, 85, 100];
+var WIDE_TIERS = [25, 40, 55, 70, 85, 100];
 var GRID_FULL = 255;
 function snapWideTier(frac) {
   var pct = frac * 100, best = WIDE_TIERS[0];
@@ -1726,7 +1726,7 @@ function snapWideTier(frac) {
   return best;
 }
 function wideDefaultTier(key) {
-  return key === "thermostat" ? 55 : (key === "weather" ? 40 : 100);
+  return key === "thermostat" ? 55 : (key === "weather" ? 25 : 100);
 }
 function wideTierOf(layout, key) {
   var t = layout && layout.widgetSizes ? layout.widgetSizes[key] : null;
@@ -3013,7 +3013,10 @@ function renderWeatherSection(idx, total) {
   main.appendChild(now);
   main.appendChild(el("div", "wx-place", r.place));
   main.appendChild(el("div", "wx-hl", "H " + Math.round(r.high) + "°  L " + Math.round(r.low) + "°"));
+  var wxCompact = wideTierOf(S.layout, "weather") < 40;
+  if (wxCompact) main.appendChild(el("div", "wx-hl", "Feels like " + Math.round(r.feels) + "°F"));
   box.appendChild(main);
+  if (wxCompact) { card.appendChild(box); wrap.appendChild(card); return wrap; }
   var details = el("div", "wx-details");
   [["Feels like", Math.round(r.feels) + "°F"], ["Humidity", Math.round(r.humidity) + "%"],
    ["Wind", Math.round(r.wind) + " mph"]].forEach(function (pair) {
