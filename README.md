@@ -36,8 +36,13 @@ customisable interface they always deserved.
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-dashboard.jpg" alt="The Homestead dashboard: Cameras, Lighting with group controls, and device cards" width="640">
-  <br><em>The dashboard itself — Cameras, the Lighting section with group-wide controls, and the device cards. (Camera feed blurred for privacy.)</em>
+  <img src="docs/screenshot-dashboard.jpg" alt="The Homestead dashboard: Thermostat, Weather, Car, Cameras, Lighting with group controls, and device cards" width="640">
+  <br><em>The dashboard itself — Thermostat with the compact Weather tile beside it, the Car tile, Cameras, the Lighting section with group-wide controls, and the device cards. (Camera feed and personal details blurred/redacted for privacy.)</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-settings.jpg" alt="Homestead Settings: appearance, updates, startup, connection, cameras, thermostat, car, weather, and help" width="640">
+  <br><em>Settings — appearance, updates, startup behaviour, camera gateway, thermostat pairing, DroneMobile car, and weather location. (Account and network details redacted for privacy.)</em>
 </p>
 
 ## Download
