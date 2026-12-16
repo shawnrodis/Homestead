@@ -163,7 +163,7 @@
   .tstat-gauge-row{display:flex; align-items:center; gap:8px; margin-top:10px; flex-wrap:wrap}
   .tstat-gauge-label{font-size:14px; color:var(--text-dim)}
   .tstat-gauge{position:relative; display:flex; gap:3px; width:264px; max-width:100%; padding:3px 0}
-  .tstat-gauge .seg{flex:1; height:24px; border-radius:3px; background:var(--track)}
+  .tstat-gauge .seg{flex:1; height:38px; border-radius:3px; background:var(--track)}
   .tstat-gauge .marker{position:absolute; top:0; bottom:0; width:2px; margin-left:-1px; background:var(--text); border-radius:1px}
   .tstat-note{font-size:12.5px; color:var(--text-dim); line-height:1.55; margin-top:10px}
   .tstat-log-pre{white-space:pre-wrap; word-break:break-all; font-size:12px; max-height:180px; overflow:auto; background:var(--card); border:1px solid var(--card-border); border-radius:8px; padding:8px; margin-top:8px}
@@ -322,7 +322,7 @@
      at snapped width tiers (40/55/70/85/100%): side by side in
      landscape, stacked when narrow. */
   .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
-  .wide-tile{position:relative; min-width:min(340px,100%); flex-grow:0; flex-shrink:1}
+  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-grow:0; flex-shrink:1}
   .wide-tile .section-head{margin-top:24px}
   .wide-row:first-child .wide-tile .section-head{margin-top:2px}
   /* Corner resize handle (Edit mode): drag snaps to size
@@ -362,7 +362,7 @@
   .cam-live-dot{position:absolute; top:8px; left:9px; display:flex; align-items:center; gap:5px; color:#fff; font-size:11px; font-weight:600; letter-spacing:.4px; text-shadow:0 1px 3px rgba(0,0,0,.7)}
   .cam-live-dot i{width:8px; height:8px; border-radius:50%; background:#e53935; display:block}
   .seg{display:flex; gap:6px; margin-top:12px}
-  .seg .btn{flex:1}
+  .seg .btn{flex:1; min-height:58px}
   .seg .btn.active{background:var(--accent); border-color:var(--accent); color:#fff}
   #modal-root:empty{display:none}
   .modal-scrim{
@@ -1716,7 +1716,7 @@ function camSizeOf(layout, id) {
 /* Snap-resizable widgets (v2.0.11 patch) — discrete tiers only,
    mirroring the desktop editions. Wide tiles snap to width
    percents; grid cards to column spans (255 = full row). */
-var WIDE_TIERS = [40, 55, 70, 85, 100];
+var WIDE_TIERS = [25, 40, 55, 70, 85, 100];
 var GRID_FULL = 255;
 function snapWideTier(frac) {
   var pct = frac * 100, best = WIDE_TIERS[0];
@@ -1726,7 +1726,7 @@ function snapWideTier(frac) {
   return best;
 }
 function wideDefaultTier(key) {
-  return key === "thermostat" ? 55 : (key === "weather" ? 40 : 100);
+  return key === "thermostat" ? 55 : (key === "weather" ? 25 : 100);
 }
 function wideTierOf(layout, key) {
   var t = layout && layout.widgetSizes ? layout.widgetSizes[key] : null;
@@ -3013,7 +3013,10 @@ function renderWeatherSection(idx, total) {
   main.appendChild(now);
   main.appendChild(el("div", "wx-place", r.place));
   main.appendChild(el("div", "wx-hl", "H " + Math.round(r.high) + "°  L " + Math.round(r.low) + "°"));
+  var wxCompact = wideTierOf(S.layout, "weather") < 40;
+  if (wxCompact) main.appendChild(el("div", "wx-hl", "Feels like " + Math.round(r.feels) + "°F"));
   box.appendChild(main);
+  if (wxCompact) { card.appendChild(box); wrap.appendChild(card); return wrap; }
   var details = el("div", "wx-details");
   [["Feels like", Math.round(r.feels) + "°F"], ["Humidity", Math.round(r.humidity) + "%"],
    ["Wind", Math.round(r.wind) + " mph"]].forEach(function (pair) {
