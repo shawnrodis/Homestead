@@ -20197,8 +20197,11 @@ mod tests {
         let rows = pack_wide_rows(&[55, 40, 100], 1080.0, 14.0);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
-        // Narrow 700: 385+14+280 > 700, all stack.
+        // Narrow 700: 385+14+280 = 679 fits; car wraps.
+        // At 500 the pair no longer fits and stacks.
         let rows = pack_wide_rows(&[55, 40, 100], 700.0, 14.0);
+        assert_eq!(rows.len(), 2);
+        let rows = pack_wide_rows(&[55, 40, 100], 500.0, 14.0);
         assert_eq!(rows.len(), 3);
         // Default composition: thermostat 55 + compact
         // weather 25 share even a portrait row; car wraps.
