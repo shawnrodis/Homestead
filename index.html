@@ -514,6 +514,7 @@
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
+          <button class="btn" id="btn-reinstall">Reinstall latest</button>
           <a class="btn primary hidden" id="btn-download-update" href="#" download>Download the new version</a>
         </div>
         <p class="hint" style="margin-top:10px">A web page can't overwrite its own file: save the
@@ -1937,7 +1938,7 @@ function renderUpdateUi() {
   }
 }
 
-async function checkForUpdate(manual) {
+async function checkForUpdate(manual, reinstall) {
   var st = loadUpdateStore();
   st.lastCheck = Date.now();               /* attempt-based throttle */
   saveUpdateStore(st);
@@ -1950,7 +1951,21 @@ async function checkForUpdate(manual) {
     if (!info) throw new Error("unexpected response");
     S.updateInfo = info;
     S.updateError = null;
-    if (manual && !isNewerVersion(info.version, APP_VERSION)) {
+    if (reinstall) {
+      if (isNewerVersion(APP_VERSION, info.version)) {
+        toast("Latest release " + info.version + " is older than your " +
+          APP_VERSION + " — not reinstalling", true);
+      } else {
+        toast("Downloading version " + info.version +
+          " — save it over your old copy and reload");
+        var a = document.createElement("a");
+        a.href = info.htmlUrl;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    } else if (manual && !isNewerVersion(info.version, APP_VERSION)) {
       toast("You're on the latest version");
     }
   } catch (e) {
@@ -2325,21 +2340,41 @@ function tstatStepperRow(label, valueF, which) {
 }
 
 
+/* Shared temperature gradient (v2.0.11 patch): normalized
+   0 cold -> 1 hot, blue -> cyan -> green -> yellow ->
+   orange -> red; same stops as the native tiles. */
+function tempGradient(frac) {
+  var stops = [[0, [37, 99, 235]], [0.25, [6, 182, 212]],
+    [0.5, [34, 197, 94]], [0.7, [234, 179, 8]],
+    [0.85, [249, 115, 22]], [1, [244, 63, 94]]];
+  var f = Math.min(1, Math.max(0, frac));
+  for (var i = 0; i < stops.length - 1; i++) {
+    var f0 = stops[i][0], c0 = stops[i][1];
+    var f1 = stops[i + 1][0], c1 = stops[i + 1][1];
+    if (f <= f1) {
+      var t = f1 > f0 ? (f - f0) / (f1 - f0) : 0;
+      var rgb = c0.map(function (a, j) {
+        return Math.round(a + (c1[j] - a) * t);
+      });
+      return "rgb(" + rgb.join(",") + ")";
+    }
+  }
+  return "rgb(244,63,94)";
+}
+
 /* Indoor-temperature gauge (v2.0.11): 14 segments, 40-100 °F
-   clamped, setpoint marker(s) on the same scale. Zones match
-   the native tile: blue <60, green 60-78, orange >78-90,
-   red >90. */
+   clamped, setpoint marker(s) on the same scale; lit
+   segments take the shared blue-to-red gradient colour at
+   their position, matching the native tiles. */
 function tstatGauge(indoorF, markersF) {
   var frac = Math.min(1, Math.max(0, (indoorF - 40) / 60));
   var lit = Math.round(frac * 14);
-  var color = indoorF < 60 ? "#38bdf8" : indoorF <= 78 ? "#22c55e"
-    : indoorF <= 90 ? "#f97316" : "#f43f5e";
   var row = el("div", "tstat-gauge-row");
   row.appendChild(el("span", "tstat-gauge-label", "Indoor"));
   var gauge = el("div", "tstat-gauge");
   for (var i = 0; i < 14; i++) {
     var seg = el("div", "seg");
-    if (i < lit) seg.style.background = color;
+    if (i < lit) seg.style.background = tempGradient((i + 0.5) / 14);
     gauge.appendChild(seg);
   }
   markersF.forEach(function (mf) {
@@ -3582,6 +3617,7 @@ function init() {
      the throttled silent launch check. */
   $("upd-current").textContent = APP_VERSION;
   $("btn-check-update").addEventListener("click", function () { checkForUpdate(true); });
+  $("btn-reinstall").addEventListener("click", function () { checkForUpdate(true, true); });
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();
