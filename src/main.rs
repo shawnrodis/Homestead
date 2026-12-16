@@ -1019,6 +1019,53 @@ fn height_tier_label(tier: u8) -> &'static str {
 fn snap_height_tier(h: f32) -> u8 {
     if h < 210.0 { 0 } else if h < 360.0 { 1 } else if h < 475.0 { 2 } else { 3 }
 }
+/// Resize pull-bar geometry (field fix 2026-12-16):
+/// (mode, hit rect, visible grip rect) for every handle.
+/// Grips and hit areas are INSET inside the card — the
+/// previous dim 2.4pt lines sat exactly on the card edge,
+/// half-clipped by the scroll/viewport edge on a
+/// full-width camera, so no pull bars were visible at
+/// all. Edge grips are accent pills; corner grips are
+/// L-marks drawn inside the corner rect.
+fn resize_grips(rect: egui::Rect, _wide: bool) -> Vec<(u8, egui::Rect, egui::Rect)> {
+    const T: f32 = 24.0; // hit thickness, inside the card
+    const C: f32 = 36.0; // corner hit size, inside the card
+    let pill_h = (rect.height() * 0.34).clamp(30.0, 52.0);
+    let pill_w = (rect.width() * 0.20).clamp(30.0, 52.0);
+    let cy = rect.center().y;
+    let cx = rect.center().x;
+    let mut grips = vec![
+        (1, egui::Rect::from_min_max(
+                egui::pos2(rect.right() - T, rect.top() + C),
+                egui::pos2(rect.right(), rect.bottom() - C)),
+            egui::Rect::from_center_size(egui::pos2(rect.right() - 11.0, cy), vec2(11.0, pill_h))),
+        (4, egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top() + C),
+                egui::pos2(rect.left() + T, rect.bottom() - C)),
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 11.0, cy), vec2(11.0, pill_h))),
+    ];
+    {
+        grips.push((2, egui::Rect::from_min_max(
+                egui::pos2(rect.left() + C, rect.bottom() - T),
+                egui::pos2(rect.right() - C, rect.bottom())),
+            egui::Rect::from_center_size(egui::pos2(cx, rect.bottom() - 11.0), vec2(pill_w, 11.0))));
+        grips.push((3, egui::Rect::from_min_max(
+                egui::pos2(rect.left() + C, rect.top()),
+                egui::pos2(rect.right() - C, rect.top() + T)),
+            egui::Rect::from_center_size(egui::pos2(cx, rect.top() + 11.0), vec2(pill_w, 11.0))));
+    }
+    for (mode, min) in [
+        (5u8, rect.min),
+        (6, egui::pos2(rect.right() - C, rect.top())),
+        (7, egui::pos2(rect.left(), rect.bottom() - C)),
+        (0, egui::pos2(rect.right() - C, rect.bottom() - C)),
+    ] {
+        let hit = egui::Rect::from_min_size(min, vec2(C, C));
+        grips.push((mode, hit, hit.shrink(5.0)));
+    }
+    grips
+}
+
 /// Resize handle modes: 0 bottom-right corner, 1 right,
 /// 2 bottom, 3 top, 4 left, 5 top-left, 6 top-right,
 /// 7 bottom-left. Corners resize both axes; top/bottom
@@ -1036,6 +1083,7 @@ fn resize_delta_tiers(
     avail: f32,
     grid_unit: f32,
     grid_gap: f32,
+    start_htier: u8,
 ) -> (Option<u8>, Option<u8>) {
     let dx_sign = match mode { 1 | 0 | 6 | 7 => 1.0, 4 | 5 => -1.0, _ => 0.0 };
     let dy_sign = match mode { 2 | 0 | 7 => 1.0, 3 | 5 | 6 => -1.0, _ => 0.0 };
@@ -1048,13 +1096,32 @@ fn resize_delta_tiers(
         Some(if wide {
             snap_wide_tier(w / avail.max(1.0))
         } else {
-            snap_grid_tier((w + grid_gap) / grid_unit.max(1.0))
+            // Step-wise grid tiers (field 2026-12-16): a
+            // full-row camera in a 5-column grid needed a
+            // ~400pt drag before width-based snapping left
+            // Full, so it felt stuck. Each ~110pt of drag
+            // now moves one tier (Full -> 3 -> 2 -> 1).
+            let start_tier = match snap_grid_tier(
+                (start_size.x + grid_gap) / grid_unit.max(1.0)) {
+                GRID_FULL => 4,
+                t => t as i32,
+            };
+            let step = (grid_unit * 0.45).clamp(60.0, 120.0);
+            let steps = (dx_sign * delta.x / step).round() as i32;
+            match (start_tier + steps).clamp(1, 4) {
+                4 => GRID_FULL,
+                t => t as u8,
+            }
         })
     };
-    let height = if wide && dy_sign != 0.0 {
+    let height = if dy_sign == 0.0 {
+        None
+    } else if wide {
         Some(snap_height_tier(start_size.y + dy_sign * delta.y))
     } else {
-        None
+        // Grid cards: one height tier per ~70pt of drag.
+        let steps = (dy_sign * delta.y / 70.0).round() as i32;
+        Some((start_htier as i32 + steps).clamp(0, 6) as u8)
     };
     (width, height)
 }
@@ -1065,6 +1132,41 @@ fn height_target(tier: u8, row_h: f32) -> f32 {
         2 => HEIGHT_TALLER,
         3 => row_h.max(HEIGHT_TALLER),
         _ => 0.0,
+    }
+}
+
+/// Grid-card height tiers (2026-12-16, Shawn: the
+/// left/right/top/bottom rule applies to camera and grid
+/// cards too, not just wide tiles). Stored in
+/// widget_heights as 0..=6 with 3 = natural; absent =
+/// natural. The factor scales a camera's video area
+/// height (crop-fill, never distorted) or a device
+/// card's minimum height.
+const GRID_HEIGHT_FACTORS: [f32; 7] = [0.45, 0.65, 0.85, 1.0, 1.35, 1.8, 2.4];
+fn grid_height_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
+    layout.widget_heights.get(key).copied().unwrap_or(3).min(6)
+}
+fn grid_height_factor(tier: u8) -> f32 {
+    GRID_HEIGHT_FACTORS[(tier.min(6)) as usize]
+}
+fn grid_height_label(tier: u8) -> String {
+    match tier {
+        3 => "Natural height".to_string(),
+        t if t < 3 => format!("Height {}%", (grid_height_factor(t) * 100.0) as i32),
+        t => format!("Height {}%", (grid_height_factor(t) * 100.0) as i32),
+    }
+}
+/// Crop-fill UVs for a 16:9 frame in a rect of another
+/// aspect: centre-crop, never stretch.
+fn crop_fill_uv(rect_w: f32, rect_h: f32) -> egui::Rect {
+    let src = 16.0 / 9.0;
+    let dst = (rect_w / rect_h.max(1.0)).max(0.01);
+    if dst > src {
+        let h = src / dst;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+    } else {
+        let w = dst / src;
+        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
     }
 }
 
@@ -6365,6 +6467,7 @@ struct ResizeDrag {
     mode: u8,
     start_size: egui::Vec2,
     start_pointer: egui::Pos2,
+    start_htier: u8,
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -11268,7 +11371,7 @@ impl App {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                            RichText::new("✎ Edit mode — drag cards to reorder, drag the accent pull bars on a tile's corners to resize both ways, its left/right pull bars for width only, or its top/bottom pull bars to expand vertically (Compact / Tall / Taller / Fill row; double-click a pull bar to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                                 .size(13.0)
                                                 .color(pal.dim),
                                         )
@@ -11283,7 +11386,7 @@ impl App {
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                RichText::new("✎ Edit mode — drag cards to reorder, drag the accent pull bars on a tile's corners to resize both ways, its left/right pull bars for width only, or its top/bottom pull bars to expand vertically (Compact / Tall / Taller / Fill row; double-click a pull bar to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                     .size(13.0)
                                     .color(pal.dim),
                             )
@@ -11425,34 +11528,27 @@ impl App {
         }
         let pal = self.pal();
         let accent = self.accent();
-        const T: f32 = 16.0; // hit thickness, straddling the edge
-        const C: f32 = 30.0; // corner hit size
-        let edge_x = egui::Rangef::new(rect.left() + C, rect.right() - C);
-        let edge_y = egui::Rangef::new(rect.top() + C, rect.bottom() - C);
         // Edges first, corners last so corners win overlaps.
-        let mut handles: Vec<(u8, egui::Rect, &'static str, egui::CursorIcon)> = vec![
-            (1, egui::Rect::from_min_max(egui::pos2(rect.right() - T / 2.0, edge_y.min), egui::pos2(rect.right() + T / 2.0, edge_y.max)),
-             "Drag to change width only — double-click to reset size", egui::CursorIcon::ResizeHorizontal),
-            (4, egui::Rect::from_min_max(egui::pos2(rect.left() - T / 2.0, edge_y.min), egui::pos2(rect.left() + T / 2.0, edge_y.max)),
-             "Drag to change width only — double-click to reset size", egui::CursorIcon::ResizeHorizontal),
-        ];
-        if wide {
-            handles.push((2, egui::Rect::from_min_max(egui::pos2(edge_x.min, rect.bottom() - T / 2.0), egui::pos2(edge_x.max, rect.bottom() + T / 2.0)),
-             "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size", egui::CursorIcon::ResizeVertical));
-            handles.push((3, egui::Rect::from_min_max(egui::pos2(edge_x.min, rect.top() - T / 2.0), egui::pos2(edge_x.max, rect.top() + T / 2.0)),
-             "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size", egui::CursorIcon::ResizeVertical));
-        }
-        for (mode, cx, cy, cursor) in [
-            (5u8, rect.left(), rect.top(), egui::CursorIcon::ResizeNwSe),
-            (6, rect.right(), rect.top(), egui::CursorIcon::ResizeNeSw),
-            (7, rect.left(), rect.bottom(), egui::CursorIcon::ResizeNeSw),
-            (0, rect.right(), rect.bottom(), egui::CursorIcon::ResizeNwSe),
-        ] {
-            handles.push((mode, egui::Rect::from_center_size(egui::pos2(cx, cy), vec2(C, C)),
-             "Drag to resize (snaps to size steps) — double-click to reset", cursor));
-        }
+        // Hit areas + grips inset inside the card (see
+        // resize_grips): visible accent pull bars, never
+        // clipped at the viewport edge, drawn after the
+        // card content so they sit above camera video.
+        let handles: Vec<(u8, egui::Rect, egui::Rect, &'static str, egui::CursorIcon)> =
+            resize_grips(rect, wide).into_iter().map(|(mode, hit, grip)| {
+                let (hover, cursor) = match mode {
+                    1 | 4 => ("Drag the pull bar to change width only — double-click to reset size",
+                              egui::CursorIcon::ResizeHorizontal),
+                    2 | 3 => ("Drag the pull bar to change height — double-click to reset size",
+                              egui::CursorIcon::ResizeVertical),
+                    5 | 0 => ("Drag the corner pull bar to resize (snaps to size steps) — double-click to reset",
+                              egui::CursorIcon::ResizeNwSe),
+                    _ => ("Drag the corner pull bar to resize (snaps to size steps) — double-click to reset",
+                          egui::CursorIcon::ResizeNeSw),
+                };
+                (mode, hit, grip, hover, cursor)
+            }).collect();
         let painter = ui.painter().clone();
-        for (mode, handle, hover, cursor) in handles {
+        for (mode, handle, grip_rect, hover, cursor) in handles {
             if handle.width() < 8.0 || handle.height() < 8.0 {
                 continue;
             }
@@ -11460,21 +11556,52 @@ impl App {
                 .interact(handle, egui::Id::new(("resize-handle", key, mode)), Sense::drag())
                 .on_hover_text(hover)
                 .on_hover_cursor(cursor);
-            let grip = if resp.hovered() || resp.dragged() { accent } else { pal.dim };
-            let ctr = handle.center();
+            let hot = resp.hovered() || resp.dragged();
             match mode {
-                1 | 4 => { painter.line_segment([egui::pos2(ctr.x, ctr.y - 16.0), egui::pos2(ctr.x, ctr.y + 16.0)], Stroke::new(2.4, grip)); }
-                2 | 3 => { painter.line_segment([egui::pos2(ctr.x - 16.0, ctr.y), egui::pos2(ctr.x + 16.0, ctr.y)], Stroke::new(2.4, grip)); }
+                1 | 4 | 2 | 3 => {
+                    // Accent pill with pale ticks: unmissable
+                    // against video or card alike.
+                    painter.rect_filled(grip_rect, CornerRadius::same(6), accent);
+                    painter.rect_stroke(grip_rect, CornerRadius::same(6),
+                        Stroke::new(1.5, pal.bg), egui::StrokeKind::Outside);
+                    if hot {
+                        painter.rect_stroke(grip_rect.expand(3.0), CornerRadius::same(8),
+                            Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+                    }
+                    let ctr = grip_rect.center();
+                    for off in [-7.0f32, 0.0, 7.0] {
+                        if mode == 1 || mode == 4 {
+                            painter.line_segment(
+                                [egui::pos2(ctr.x - 2.5, ctr.y + off),
+                                 egui::pos2(ctr.x + 2.5, ctr.y + off)],
+                                Stroke::new(2.0, Color32::WHITE));
+                        } else {
+                            painter.line_segment(
+                                [egui::pos2(ctr.x + off, ctr.y - 2.5),
+                                 egui::pos2(ctr.x + off, ctr.y + 2.5)],
+                                Stroke::new(2.0, Color32::WHITE));
+                        }
+                    }
+                }
                 _ => {
-                    // Corner grip: two diagonal ticks toward the corner.
-                    let sx = if mode == 5 || mode == 7 { -1.0 } else { 1.0 };
-                    let sy = if mode == 5 || mode == 6 { -1.0 } else { 1.0 };
-                    for i in 0..2 {
-                        let off = 4.0 + i as f32 * 5.0;
+                    // Corner L-mark hugging the inside corner.
+                    let sx = if mode == 5 || mode == 7 { 1.0 } else { -1.0 };
+                    let sy = if mode == 5 || mode == 6 { 1.0 } else { -1.0 };
+                    let corner = egui::pos2(
+                        if sx > 0.0 { grip_rect.left() } else { grip_rect.right() },
+                        if sy > 0.0 { grip_rect.top() } else { grip_rect.bottom() });
+                    let arm = 24.0;
+                    for (w, col) in [(8.0, pal.bg), (4.5, accent)] {
                         painter.line_segment(
-                            [egui::pos2(ctr.x + sx * (off + 5.0), ctr.y + sy * off),
-                             egui::pos2(ctr.x + sx * off, ctr.y + sy * (off + 5.0))],
-                            Stroke::new(1.8, grip));
+                            [corner, egui::pos2(corner.x + sx * arm, corner.y)],
+                            Stroke::new(w, col));
+                        painter.line_segment(
+                            [corner, egui::pos2(corner.x, corner.y + sy * arm)],
+                            Stroke::new(w, col));
+                    }
+                    if hot {
+                        painter.rect_stroke(grip_rect, CornerRadius::same(6),
+                            Stroke::new(2.0, accent), egui::StrokeKind::Inside);
                     }
                 }
             }
@@ -11492,6 +11619,11 @@ impl App {
                     self.resize_drag = Some(ResizeDrag {
                         key: key.to_string(), wide, mode,
                         start_size: rect.size(), start_pointer: p,
+                        start_htier: if wide {
+                            height_tier_of(&self.cfg.layout, key)
+                        } else {
+                            grid_height_tier_of(&self.cfg.layout, key)
+                        },
                     });
                 }
             }
@@ -11502,13 +11634,16 @@ impl App {
                     let (_, _cols, card_w, gap) = self.grid_metrics;
                     let (wtier, htier) = resize_delta_tiers(
                         mode, drag.start_size, pos - drag.start_pointer,
-                        wide, avail, card_w + gap, gap);
+                        wide, avail, card_w + gap, gap, drag.start_htier);
                     if let Some(tier) = wtier {
                         self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
                         if !wide { self.cfg.layout.cam_sizes.remove(key); }
                     }
                     if let Some(ht) = htier {
-                        if ht == 0 { self.cfg.layout.widget_heights.remove(key); }
+                        // Wide: 0 = Compact (absent). Grid: 3 =
+                        // Natural (absent); other tiers persist.
+                        let natural = if wide { ht == 0 } else { ht == 3 };
+                        if natural { self.cfg.layout.widget_heights.remove(key); }
                         else { self.cfg.layout.widget_heights.insert(key.to_string(), ht); }
                     }
                     ui.ctx().request_repaint();
@@ -11519,10 +11654,12 @@ impl App {
                     format!("{}% · {}", wide_tier_of(&self.cfg.layout, key),
                         height_tier_label(height_tier_of(&self.cfg.layout, key)))
                 } else {
-                    match grid_tier_of(&self.cfg.layout, key) {
+                    let w = match grid_tier_of(&self.cfg.layout, key) {
                         GRID_FULL => "Full row".to_string(),
                         t => format!("{t} col"),
-                    }
+                    };
+                    format!("{w} · {}", grid_height_label(
+                        grid_height_tier_of(&self.cfg.layout, key)))
                 };
                 painter.rect_stroke(rect.shrink(1.0), CornerRadius::same(R_CARD),
                     Stroke::new(2.0, accent), egui::StrokeKind::Inside);
@@ -14120,7 +14257,12 @@ impl App {
                                 if self.camera_index(&id).is_some() {
                                     self.camera_card(ui, &id, sec, cell_w, row_h);
                                 } else {
-                                    self.device_card(ui, &id, sec, cell_w, row_h);
+                                    // Height tier = minimum card
+                                    // height (natural 280pt base).
+                                    let want_h = 280.0 * grid_height_factor(
+                                        grid_height_tier_of(&self.cfg.layout, &id));
+                                    self.device_card(ui, &id, sec, cell_w,
+                                        row_h.max(want_h));
                                 }
                             }
                             None => {
@@ -14168,16 +14310,18 @@ impl App {
             // the card size (v1.2.1): a wider card's video is taller.
             let video = self.cfg.prefs.previews && self.ffmpeg_cached().is_some();
             format!(
-                "cam:{}:{}:{}:{}",
+                "cam:{}:{}:{}:{}:{}",
                 self.cfg.cameras[ci].template,
                 video,
                 self.paused_cams.contains(id),
-                grid_tier_of(&self.cfg.layout, id)
+                grid_tier_of(&self.cfg.layout, id),
+                grid_height_tier_of(&self.cfg.layout, id)
             )
         } else if let Some(di) = self.device_index(id) {
             let d = &self.devices[di];
             format!(
-                "dev:{}:{}:{}:{}:{}:{}:{}",
+                "dev:{}:{}:{}:{}:{}:{}:{}:{}",
+                grid_height_tier_of(&self.cfg.layout, id),
                 d.online,
                 d.brightness_pct.is_some(),
                 d.temp_slider.is_some(),
@@ -14767,7 +14911,10 @@ impl App {
                 // ---------- live video (replaces the icon header) ----------
                 if show_video {
                     let vw = (card_w - 2.0 * pad_x - 2.0).max(80.0);
-                    let vh = vw * 9.0 / 16.0;
+                    // Height tier scales the video area;
+                    // crop-fill UVs keep the frame undistorted.
+                    let vh = vw * 9.0 / 16.0
+                        * grid_height_factor(grid_height_tier_of(&self.cfg.layout, id));
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(vw, vh), Sense::click());
                     // Cloned: the Retry buttons below need &mut ui.
@@ -14785,7 +14932,7 @@ impl App {
                         painter.image(
                             tid,
                             rect,
-                            egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            crop_fill_uv(rect.width(), rect.height()),
                             Color32::WHITE,
                         );
                         if backoff {
@@ -20720,7 +20867,7 @@ mod tests {
         // must reach Tall — the old 240pt absolute
         // threshold made the bottom drag feel dead.
         let start = vec2(300.0, 175.0);
-        let t = |mode, dx, dy| resize_delta_tiers(mode, start, vec2(dx, dy), true, 1200.0, 214.0, 14.0);
+        let t = |mode, dx, dy| resize_delta_tiers(mode, start, vec2(dx, dy), true, 1200.0, 214.0, 14.0, 0);
         assert_eq!(t(2, 0.0, 50.0), (None, Some(1))); // bottom down
         assert_eq!(t(3, 0.0, -50.0), (None, Some(1))); // top up
         assert_eq!(t(2, 0.0, 200.0).1, Some(2)); // bottom further
@@ -20732,10 +20879,35 @@ mod tests {
         assert_eq!(t(6, 200.0, -50.0), (Some(40), Some(1))); // TR corner both
         assert_eq!(t(7, -200.0, 50.0), (Some(40), Some(1))); // BL corner both
         // Grid cards: left/right/corners change span, no height.
-        let g = |mode, dx| resize_delta_tiers(mode, vec2(200.0, 150.0), vec2(dx, 80.0), false, 1200.0, 214.0, 14.0);
-        assert_eq!(g(1, 220.0), (Some(2), None));
-        assert_eq!(g(4, -220.0), (Some(2), None));
-        assert_eq!(g(0, 440.0), (Some(3), None));
+        let g = |mode, dx| resize_delta_tiers(mode, vec2(200.0, 150.0), vec2(dx, 80.0), false, 1200.0, 214.0, 14.0, 3);
+        assert_eq!(g(1, 110.0), (Some(2), None));
+        assert_eq!(g(4, -110.0), (Some(2), None));
+        assert_eq!(g(0, 220.0), (Some(3), Some(4))); // corner: both axes
+        // Full-row camera in a 5-col grid shrinks stepwise
+        // with reachable drags (field 2026-12-16: width-
+        // based snapping needed ~400pt to leave Full).
+        let f = |mode, dx| resize_delta_tiers(mode, vec2(1456.0, 900.0), vec2(dx, 0.0), false, 1456.0, 294.0, 14.0, 3);
+        assert_eq!(f(1, -70.0), (Some(3), None));
+        assert_eq!(f(1, -190.0), (Some(2), None));
+        assert_eq!(f(4, 310.0), (Some(1), None));
+        assert_eq!(f(0, -70.0), (Some(3), Some(3))); // corner, no dy
+        // Camera/grid top/bottom = height tiers (Shawn
+        // 2026-12-16): bottom down grows, top up grows,
+        // bottom up shrinks below natural.
+        let h = |mode, dy| resize_delta_tiers(mode, vec2(1456.0, 900.0), vec2(0.0, dy), false, 1456.0, 294.0, 14.0, 3);
+        assert_eq!(h(2, 80.0), (None, Some(4)));
+        assert_eq!(h(3, -160.0), (None, Some(5)));
+        assert_eq!(h(2, -160.0), (None, Some(1)));
+        assert_eq!(h(2, -999.0), (None, Some(0)));
+        assert_eq!(grid_height_factor(3), 1.0);
+        assert!(grid_height_factor(6) > 2.0 && grid_height_factor(0) < 0.5);
+        // Crop-fill UVs centre-crop, never stretch.
+        let uv = crop_fill_uv(1600.0, 900.0);
+        assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
+        let uv = crop_fill_uv(800.0, 900.0); // taller rect: crop sides
+        assert!(uv.left() > 0.2 && uv.top() == 0.0);
+        let uv = crop_fill_uv(1600.0, 450.0); // shorter: crop top/bottom
+        assert!(uv.top() > 0.2 && uv.left() == 0.0);
 
         for (htier, want) in [(0u8, None), (1, Some("Hourly")), (2, Some("Daily")), (3, Some("Daily"))] {
             let mut app = test_app(Vec::new());
@@ -20795,6 +20967,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resize_pull_bars_visible_inside_full_width_camera() {
+        // Field 2026-12-16: full-width camera in Edit mode
+        // showed NO pull bars — dim lines on the card edge,
+        // half-clipped at the viewport. Grips must be
+        // accent pills inset inside the card, and drawn.
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 100.0), vec2(1456.0, 900.0));
+        let grips = resize_grips(rect, false);
+        assert_eq!(grips.len(), 8); // all edges + corners, grid too
+        for (mode, hit, grip) in &grips {
+            assert!(rect.contains_rect(*hit), "mode {mode} hit escapes card: {hit:?}");
+            assert!(rect.contains_rect(*grip), "mode {mode} grip escapes card: {grip:?}");
+            assert!(grip.width() >= 10.0 && grip.height() >= 10.0,
+                "mode {mode} grip too small: {grip:?}");
+        }
+        assert_eq!(resize_grips(rect, true).len(), 8);
+        // Headless render: editing + full-row camera draws
+        // accent pill shapes inside the viewport.
+        let mut app = test_app(Vec::new());
+        app.editing = true;
+        app.cfg.cameras = vec![Camera {
+            id: "cam:test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        let accent = app.accent();
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1200.0), 4);
+        let pills = out.shapes.iter().filter(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => r.fill == accent
+                && r.rect.width() >= 10.0 && r.rect.width() <= 14.0
+                && r.rect.height() >= 30.0 && r.rect.right() <= 1472.0,
+            _ => false,
+        }).count();
+        assert!(pills >= 2, "expected L/R accent pull-bar pills, got {pills}");
     }
 
     #[test]

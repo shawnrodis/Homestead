@@ -220,6 +220,24 @@ instructions below.)
 ## What's new in 2.0.12
 
 - **Patched again 2026-12-16** (same-version patch, all editions;
+  Mac field report — camera resized full-width, no pull bars
+  visible, couldn't shrink it back):
+  - **Visible accent pull bars on every resize handle.** The grips
+    were dim 2.4pt lines sitting exactly on the card edge,
+    half-clipped by the viewport on a full-width card. Pull bars
+    are now accent pills (edge centres) and L-marks (corners),
+    inset inside the card, drawn above card content including
+    camera video.
+  - **Full edge rule on camera and grid cards too.** Corners
+    resize both axes, left/right pull bars change width/span,
+    top/bottom pull bars change height: a camera's video area
+    scales through height tiers (45%–240% of natural, crop-fill,
+    never distorted), device/scene cards gain a minimum height.
+    Heights persist per card; double-click any pull bar resets.
+  - **Stepwise grid shrink.** A full-row card in a wide grid
+    needed a ~400pt drag before width snapping left Full; each
+    ~110pt of drag now moves one span tier (Full → 3 → 2 → 1).
+- **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — Weather bottom-edge drag did nothing):
   - **Resize handles on every edge and corner.** Corners resize
     both axes, top/bottom edges height only, left/right edges

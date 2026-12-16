@@ -341,12 +341,31 @@
       linear-gradient(135deg, transparent 89%, var(--text-dim) 89%, var(--text-dim) 96%, transparent 96%);
   }
   .resize-handle:hover{background-color:var(--accent-soft)}
-  .resize-edge-r,.resize-edge-l{position:absolute; top:30px; bottom:30px; width:16px; cursor:ew-resize; touch-action:none; z-index:5; border-radius:5px}
-  .resize-edge-r{right:-8px} .resize-edge-l{left:-8px}
-  .resize-edge-b,.resize-edge-t{position:absolute; left:30px; right:30px; height:16px; cursor:ns-resize; touch-action:none; z-index:5; border-radius:5px}
-  .resize-edge-b{bottom:-8px} .resize-edge-t{top:-8px}
-  .resize-corner{position:absolute; width:30px; height:30px; touch-action:none; z-index:6; border-radius:6px}
+  /* Visible accent pull bars, inset inside the card so a
+     full-width camera's bars are never clipped at the
+     viewport edge (field 2026-12-16). */
+  .resize-edge-r,.resize-edge-l{position:absolute; top:36px; bottom:36px; width:24px; cursor:ew-resize; touch-action:none; z-index:20; border-radius:5px}
+  .resize-edge-r{right:0} .resize-edge-l{left:0}
+  .resize-edge-b,.resize-edge-t{position:absolute; left:36px; right:36px; height:24px; cursor:ns-resize; touch-action:none; z-index:20; border-radius:5px}
+  .resize-edge-b{bottom:0} .resize-edge-t{top:0}
+  .resize-edge-r::after,.resize-edge-l::after{content:""; position:absolute; top:50%; transform:translateY(-50%); width:11px; height:48px; border-radius:6px; background:var(--accent); box-shadow:0 0 0 1.5px var(--bg)}
+  .resize-edge-r::after{right:6px} .resize-edge-l::after{left:6px}
+  .resize-edge-b::after,.resize-edge-t::after{content:""; position:absolute; left:50%; transform:translateX(-50%); width:48px; height:11px; border-radius:6px; background:var(--accent); box-shadow:0 0 0 1.5px var(--bg)}
+  .resize-edge-b::after{bottom:6px} .resize-edge-t::after{top:6px}
+  .resize-corner{position:absolute; width:36px; height:36px; touch-action:none; z-index:21; border-radius:6px}
+  .resize-corner::after{content:""; position:absolute; width:24px; height:24px; box-sizing:border-box}
+  .resize-corner-tl{left:0;top:0;cursor:nwse-resize} .resize-corner-tl::after{left:5px;top:5px;border-left:5px solid var(--accent);border-top:5px solid var(--accent);border-top-left-radius:8px}
+  .resize-corner-tr{right:0;top:0;cursor:nesw-resize} .resize-corner-tr::after{right:5px;top:5px;border-right:5px solid var(--accent);border-top:5px solid var(--accent);border-top-right-radius:8px}
+  .resize-corner-bl{left:0;bottom:0;cursor:nesw-resize} .resize-corner-bl::after{left:5px;bottom:5px;border-left:5px solid var(--accent);border-bottom:5px solid var(--accent);border-bottom-left-radius:8px}
+  .resize-corner-br{right:0;bottom:0;cursor:nwse-resize} .resize-corner-br::after{right:5px;bottom:5px;border-right:5px solid var(--accent);border-bottom:5px solid var(--accent);border-bottom-right-radius:8px}
   .resize-corner:hover,.resize-edge-r:hover,.resize-edge-l:hover,.resize-edge-b:hover,.resize-edge-t:hover{background-color:var(--accent-soft)}
+  /* Grid-card height tiers: camera video area scales
+     (object-fit:cover crop-fills), device cards get a
+     minimum height. Tier 3 = natural. */
+  .card.ghtier-0 .cam-video{aspect-ratio:16/4.05} .card.ghtier-1 .cam-video{aspect-ratio:16/5.85}
+  .card.ghtier-2 .cam-video{aspect-ratio:16/7.65} .card.ghtier-4 .cam-video{aspect-ratio:16/12.15}
+  .card.ghtier-5 .cam-video{aspect-ratio:16/16.2} .card.ghtier-6 .cam-video{aspect-ratio:16/21.6}
+  .card.ghtier-4{min-height:378px} .card.ghtier-5{min-height:504px} .card.ghtier-6{min-height:672px}
   .resize-label{
     position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
     font-size:12.5px; font-weight:700; color:var(--accent);
@@ -512,7 +531,7 @@
     </header>
     <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
-      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's corner to resize both ways, its left/right edges for width only, or its top/bottom edges to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
+      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag the accent pull bars on a tile's corners to resize both ways, its left/right pull bars for width only, or its top/bottom pull bars to change height (double-click a pull bar to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
@@ -3122,26 +3141,20 @@ function attachResizeHandle(tile, key, wide) {
      bottom strip + 240px threshold felt dead. */
   var defs = [
     { mode: 1, cls: "resize-edge-r" },
-    { mode: 4, cls: "resize-edge-l" }
+    { mode: 4, cls: "resize-edge-l" },
+    { mode: 2, cls: "resize-edge-b" },
+    { mode: 3, cls: "resize-edge-t" }
   ];
-  if (wide) {
-    defs.push({ mode: 2, cls: "resize-edge-b" });
-    defs.push({ mode: 3, cls: "resize-edge-t" });
-  }
-  [[5, "left:-15px;top:-15px;cursor:nwse-resize"],
-   [6, "right:-15px;top:-15px;cursor:nesw-resize"],
-   [7, "left:-15px;bottom:-15px;cursor:nesw-resize"],
-   [0, "right:-15px;bottom:-15px;cursor:nwse-resize"]].forEach(function (c) {
-    defs.push({ mode: c[0], cls: "resize-corner", style: c[1] });
-  });
+  [[5, "resize-corner resize-corner-tl"], [6, "resize-corner resize-corner-tr"],
+   [7, "resize-corner resize-corner-bl"], [0, "resize-corner resize-corner-br"]
+  ].forEach(function (c) { defs.push({ mode: c[0], cls: c[1] }); });
   defs.forEach(function (def) {
   var mode = def.mode;
   var handle = el("div", def.cls);
-  if (def.style) handle.style.cssText = def.style;
   handle.title = (mode === 2 || mode === 3)
-    ? "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size"
-    : (mode === 1 || mode === 4 ? "Drag to change width only — double-click to reset size"
-                  : "Drag to resize (snaps to size steps) — double-click to reset");
+    ? "Drag the pull bar to change height — double-click to reset size"
+    : (mode === 1 || mode === 4 ? "Drag the pull bar to change width only — double-click to reset size"
+                  : "Drag the corner pull bar to resize (snaps to size steps) — double-click to reset");
   tile.appendChild(handle);
   handle.addEventListener("dblclick", function (ev) {
     ev.preventDefault(); ev.stopPropagation();
@@ -3164,6 +3177,8 @@ function attachResizeHandle(tile, key, wide) {
     tile.style.outline = "2px solid var(--accent)";
     var wasDraggable = tile.draggable;
     tile.draggable = false;
+    var startGridH = (S.layout.widgetHeights && typeof S.layout.widgetHeights[key] === "number")
+      ? Math.min(6, S.layout.widgetHeights[key]) : 3;
     var dxSign = (mode === 1 || mode === 0 || mode === 6) ? 1 : (mode === 4 || mode === 5 || mode === 7) ? -1 : 0;
     var dySign = (mode === 2 || mode === 0 || mode === 7) ? 1 : (mode === 3 || mode === 5 || mode === 6) ? -1 : 0;
     function onMove(mv) {
@@ -3186,18 +3201,40 @@ function attachResizeHandle(tile, key, wide) {
         }
         label.textContent = wideTierOf(S.layout, key) + "% · " +
           heightTierLabel(heightTierOf(S.layout, key));
-      } else if (dxSign !== 0) {
+      } else {
         var cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length || 1;
         var gap = parseFloat(getComputedStyle(grid).columnGap) || 14;
         var unit = (grid.clientWidth + gap) / cols;
-        var gtier = snapGridTier((w + gap) / unit);
-        S.layout.widgetSizes[key] = gtier;
-        delete S.layout.camSizes[key];
-        tile.classList.remove("span-2", "span-3", "span-full");
-        if (gtier === 2) tile.classList.add("span-2");
-        else if (gtier === 3) tile.classList.add("span-3");
-        else if (gtier === GRID_FULL) tile.classList.add("span-full");
-        label.textContent = gtier === GRID_FULL ? "Full row" : gtier + " col";
+        if (dxSign !== 0) {
+          /* Stepwise tiers: full-row shrinks one tier per
+             ~110px drag instead of needing ~400px. */
+          var startTier = snapGridTier((startW + gap) / unit);
+          var startNum = startTier === GRID_FULL ? 4 : startTier;
+          var step = Math.max(60, Math.min(120, unit * 0.45));
+          var num = Math.max(1, Math.min(4,
+            startNum + Math.round(dxSign * (mv.clientX - startX) / step)));
+          var gtier = num === 4 ? GRID_FULL : num;
+          S.layout.widgetSizes[key] = gtier;
+          delete S.layout.camSizes[key];
+          tile.classList.remove("span-2", "span-3", "span-full");
+          if (gtier === 2) tile.classList.add("span-2");
+          else if (gtier === 3) tile.classList.add("span-3");
+          else if (gtier === GRID_FULL) tile.classList.add("span-full");
+        }
+        if (dySign !== 0) {
+          if (!S.layout.widgetHeights) S.layout.widgetHeights = {};
+          var ht2 = Math.max(0, Math.min(6,
+            startGridH + Math.round(dySign * (mv.clientY - startY) / 70)));
+          if (ht2 === 3) delete S.layout.widgetHeights[key];
+          else S.layout.widgetHeights[key] = ht2;
+          tile.className = tile.className.replace(/\bghtier-\d\b/g, "").trim();
+          if (ht2 !== 3) tile.classList.add("ghtier-" + ht2);
+        }
+        var curTier = gridTierOf(S.layout, key);
+        var curH = (S.layout.widgetHeights && typeof S.layout.widgetHeights[key] === "number")
+          ? S.layout.widgetHeights[key] : 3;
+        label.textContent = (curTier === GRID_FULL ? "Full row" : curTier + " col") +
+          " · Height " + [45,65,85,100,135,180,240][curH] + "%";
       }
     }
     function onUp() {
@@ -3462,6 +3499,9 @@ function renderCard(d, sec) {
   if (sec && sec.kind === "cameras" && sec.devices && sec.devices.length === 1 &&
       !(S.layout.widgetSizes && S.layout.widgetSizes[d.id])) tier = Math.max(tier, 3);
   var sizeCls = tier === 2 ? " span-2" : (tier === 3 ? " span-3" : (tier === GRID_FULL ? " span-full" : ""));
+  var ght = (S.layout.widgetHeights && typeof S.layout.widgetHeights[d.id] === "number")
+    ? Math.min(6, S.layout.widgetHeights[d.id]) : 3;
+  if (ght !== 3) sizeCls += " ghtier-" + ght;
   var card = el("div", "card" + (d.state && d.online ? " on" : "") + (!d.online ? " offline" : "") + sizeCls);
   card.dataset.devid = d.id;
   if (isEditing()) {
@@ -3761,7 +3801,7 @@ function cameraEditTools(d, sec) {
   /* v2.0.11 patch: the old Size choice is replaced by the corner
      resize handle (snaps to 1/2/3 columns or full row). */
   var r4 = el("div", "row");
-  r4.appendChild(el("span", "hint", "Resize: drag the card's bottom-right corner (snaps to 1/2/3 columns or full row; double-click to reset)."));
+  r4.appendChild(el("span", "hint", "Resize: drag the accent pull bars — corners both ways, left/right width (1/2/3 columns or full row), top/bottom height; double-click a pull bar to reset."));
   box.appendChild(r4);
   return box;
 }
