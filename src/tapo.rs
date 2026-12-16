@@ -469,10 +469,33 @@ fn legacy_connect(
             }
             last_status = status;
             last_code = resp["error_code"].as_i64().or(last_code);
+            // Inner code: -40404 = temporary lockout after
+            // repeated failed logins, with sec_left.
+            let inner = resp["result"]["data"]["code"]
+                .as_i64()
+                .or_else(|| resp["data"]["code"].as_i64());
+            if inner == Some(-40404) {
+                let sec = resp["result"]["data"]["sec_left"]
+                    .as_i64()
+                    .or_else(|| resp["data"]["sec_left"].as_i64());
+                return Err(TapoError::AuthRejected(format!(
+                    "camera temporarily locked after repeated failed sign-ins{} — wait before reconnecting",
+                    sec.map(|s| format!(" ({s}s left)")).unwrap_or_default()
+                )));
+            }
         }
         if last_status == 401 || last_code.is_some() {
+            // -40413: camera requires the encrypt_type "3"
+            // secure login flow (handled above when the
+            // challenge parses); reaching here means the
+            // challenge shape was unexpected.
+            let hint = if last_code == Some(-40413) {
+                " (camera requires secure login; challenge not recognised)"
+            } else {
+                ""
+            };
             return Err(TapoError::AuthRejected(format!(
-                "legacy login HTTP {last_status}, error_code {}",
+                "legacy login HTTP {last_status}, error_code {}{hint}",
                 last_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
             )));
         }
