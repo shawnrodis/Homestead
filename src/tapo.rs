@@ -30,8 +30,10 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TapoError {
-    /// Camera refused the credentials.
-    AuthRejected,
+    /// Camera refused the credentials. Detail is safe
+    /// metadata only (protocol + status/error code), never
+    /// the password or any hash of it.
+    AuthRejected(String),
     /// Camera unreachable / timed out / refused.
     Unreachable(String),
     /// Reached something, but not a Tapo local API we speak
@@ -44,14 +46,36 @@ pub enum TapoError {
 impl TapoError {
     pub fn human(&self) -> String {
         match self {
-            TapoError::AuthRejected => {
-                "Tapo sign-in rejected — check the account email/password, and enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab) if it's off.".to_string()
-            }
+            TapoError::AuthRejected(detail) => format!(
+                "Tapo sign-in rejected ({detail}) — check the account email/password, and enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab) if it's off. Not retrying automatically; reconnect in Settings → Tapo cameras after fixing."
+            ),
             TapoError::Unreachable(e) => format!("Camera unreachable on the local network ({e})."),
             TapoError::Unsupported(e) => format!(
                 "Camera didn't answer the Tapo local API ({e}). Enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab) and try again."
             ),
             TapoError::Camera(e) => format!("Camera error: {e}"),
+        }
+    }
+
+    /// Credentials were refused: never auto-retry (lockout
+    /// risk); wait for the user to reconnect/edit credentials.
+    pub fn is_auth(&self) -> bool {
+        matches!(self, TapoError::AuthRejected(_))
+    }
+
+    /// Transient network failure: capped exponential backoff
+    /// is appropriate. Everything else waits for user action.
+    pub fn is_network(&self) -> bool {
+        matches!(self, TapoError::Unreachable(_))
+    }
+
+    /// Safe diagnostic detail (protocol/status/error code).
+    pub fn detail(&self) -> String {
+        match self {
+            TapoError::AuthRejected(d)
+            | TapoError::Unreachable(d)
+            | TapoError::Unsupported(d)
+            | TapoError::Camera(d) => d.clone(),
         }
     }
 }
@@ -213,14 +237,33 @@ fn klap_connect(
     user: &str,
     pass: &str,
 ) -> Result<KlapSession, TapoError> {
-    let mut last_err = TapoError::Unsupported("no KLAP response".to_string());
+    let mut notes: Vec<String> = Vec::new();
+    let mut auth = false;
+    let mut network: Option<TapoError> = None;
     for version in [KlapVersion::V1, KlapVersion::V2] {
         match klap_handshake(client, host, user, pass, version) {
             Ok(session) => return Ok(session),
-            Err(e) => last_err = e,
+            Err(e) => {
+                auth |= e.is_auth();
+                if e.is_network() {
+                    network = Some(e.clone());
+                }
+                let v = match version {
+                    KlapVersion::V1 => 1,
+                    KlapVersion::V2 => 2,
+                };
+                notes.push(format!("KLAP v{v}: {}", e.detail()));
+            }
         }
     }
-    Err(last_err)
+    let detail = notes.join("; ");
+    if auth {
+        Err(TapoError::AuthRejected(detail))
+    } else if let Some(e) = network {
+        Err(e)
+    } else {
+        Err(TapoError::Unsupported(detail))
+    }
 }
 
 fn klap_handshake(
@@ -264,7 +307,9 @@ fn klap_handshake(
     let server_hash = &body[16..];
     let auth_hash = klap_auth_hash(version, user, pass);
     if klap_handshake1_hash(version, &local_seed, remote_seed, &auth_hash)[..] != server_hash[..] {
-        return Err(TapoError::AuthRejected);
+        return Err(TapoError::AuthRejected(
+            "handshake hash mismatch".to_string(),
+        ));
     }
     let payload = klap_handshake2_hash(version, &local_seed, remote_seed, &auth_hash);
     let mut req = client
@@ -373,19 +418,31 @@ fn legacy_connect(
             .map(|s| s.contains('3'))
             .unwrap_or(false);
     if !secure {
-        // Plain hashed-password login.
-        let (status, resp) = legacy_post(
-            client,
-            host,
-            &format!("https://{host}/"),
-            &json!({"method": "login", "params": {"hashed": true, "password": hashed_md5, "username": user}}),
-            &[],
-        )?;
-        if let Some(stok) = resp["result"]["stok"].as_str() {
-            return Ok(LegacySession { stok: stok.to_string(), secure: None });
+        // Plain hashed-password login. Older camera firmware
+        // expects the literal username "admin" here (pytapo
+        // behaviour), newer accepts the account email — try
+        // both before declaring the credentials rejected.
+        let mut last_code: Option<i64> = None;
+        let mut last_status = 0u16;
+        for username in [user, "admin"] {
+            let (status, resp) = legacy_post(
+                client,
+                host,
+                &format!("https://{host}/"),
+                &json!({"method": "login", "params": {"hashed": true, "password": hashed_md5, "username": username}}),
+                &[],
+            )?;
+            if let Some(stok) = resp["result"]["stok"].as_str() {
+                return Ok(LegacySession { stok: stok.to_string(), secure: None });
+            }
+            last_status = status;
+            last_code = resp["error_code"].as_i64().or(last_code);
         }
-        if status == 401 || resp["error_code"].as_i64().is_some() {
-            return Err(TapoError::AuthRejected);
+        if last_status == 401 || last_code.is_some() {
+            return Err(TapoError::AuthRejected(format!(
+                "legacy login HTTP {last_status}, error_code {}",
+                last_code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())
+            )));
         }
         return Err(TapoError::Unsupported("legacy login refused".to_string()));
     }
@@ -412,7 +469,9 @@ fn legacy_connect(
             ));
             device_confirm == format!("{confirm}{nonce}{cnonce}")
         })
-        .ok_or(TapoError::AuthRejected)?;
+        .ok_or_else(|| {
+            TapoError::AuthRejected("legacy secure device_confirm mismatch".to_string())
+        })?;
     let digest = hex_upper(&sha256(format!("{hashed_pass}{cnonce}{nonce}").as_bytes()));
     let (_, resp) = legacy_post(
         client,
@@ -428,10 +487,18 @@ fn legacy_connect(
     )?;
     let result = &resp["result"];
     let Some(stok) = result["stok"].as_str() else {
-        return Err(TapoError::AuthRejected);
+        return Err(TapoError::AuthRejected(format!(
+            "legacy secure login refused, error_code {}",
+            resp["error_code"]
+                .as_i64()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".into())
+        )));
     };
     if result["user_group"].as_str().map(|g| g != "root").unwrap_or(false) {
-        return Err(TapoError::AuthRejected);
+        return Err(TapoError::AuthRejected(
+            "legacy secure login: non-root user group".to_string(),
+        ));
     }
     let start_seq = result["start_seq"].as_i64().unwrap_or(0);
     let token = |kind: &str| -> [u8; 16] {
@@ -500,6 +567,12 @@ pub struct TapoCamera {
 
 impl TapoCamera {
     pub fn connect(host: &str, user: &str, pass: &str) -> Result<Self, TapoError> {
+        // The camera hashes the account email exactly as
+        // registered (lowercase); a pasted address with caps
+        // or stray spaces would hash differently and read as
+        // a wrong password. Password is used verbatim.
+        let user = user.trim().to_lowercase();
+        let user = user.as_str();
         let client = http_client()?;
         match klap_connect(&client, host, user, pass) {
             Ok(session) => Ok(TapoCamera {
@@ -513,13 +586,19 @@ impl TapoCamera {
                     host: host.to_string(),
                     transport: Transport::Legacy(session),
                 }),
-                Err(legacy_err) => Err(match (&klap_err, &legacy_err) {
-                    (TapoError::AuthRejected, _) | (_, TapoError::AuthRejected) => {
-                        TapoError::AuthRejected
-                    }
-                    (TapoError::Unreachable(_), _) => klap_err,
-                    _ => legacy_err,
-                }),
+                Err(legacy_err) => Err(
+                    if klap_err.is_auth() || legacy_err.is_auth() {
+                        TapoError::AuthRejected(format!(
+                            "{}; {}",
+                            klap_err.detail(),
+                            legacy_err.detail()
+                        ))
+                    } else if klap_err.is_network() {
+                        klap_err
+                    } else {
+                        legacy_err
+                    },
+                ),
             },
         }
     }
@@ -733,7 +812,12 @@ mod tests {
 
     #[test]
     fn error_wording_guides_third_party() {
-        assert!(TapoError::AuthRejected.human().contains("Third-Party Compatibility"));
+        assert!(TapoError::AuthRejected("KLAP v1".into())
+            .human()
+            .contains("Third-Party Compatibility"));
+        assert!(TapoError::AuthRejected("x".into()).is_auth());
+        assert!(!TapoError::AuthRejected("x".into()).is_network());
+        assert!(TapoError::Unreachable("x".into()).is_network());
         assert!(TapoError::Unsupported("x".into()).human().contains("Tapo Lab"));
     }
 }

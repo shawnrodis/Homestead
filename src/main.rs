@@ -5933,6 +5933,11 @@ struct App {
     tapo_password: String,
     tapo_states: HashMap<String, crate::tapo::TapoState>,
     tapo_busy: HashSet<String>,
+    /// Per-camera sign-in attempt gating (v2.0.11 patch):
+    /// auth rejection hard-stops until the user reconnects;
+    /// network errors back off exponentially (capped). The
+    /// tile render must never respawn sign-in per frame.
+    tapo_attempts: HashMap<String, TapoAttempt>,
     tstat_slider_f: Option<f32>,
     tapo_tx: Sender<TapoResult>,
     tapo_rx: Receiver<TapoResult>,
@@ -5945,8 +5950,29 @@ struct App {
 
 struct TapoResult {
     cam_id: String,
-    state: Result<crate::tapo::TapoState, String>,
+    state: Result<crate::tapo::TapoState, crate::tapo::TapoError>,
     toast: Option<(String, bool)>,
+}
+
+/// Sign-in attempt state for one camera (see tapo_attempts).
+#[derive(Default)]
+struct TapoAttempt {
+    /// Consecutive network failures (drives backoff).
+    failures: u32,
+    /// Earliest next automatic attempt (network errors only).
+    next_try: Option<Instant>,
+    /// Hard stop: credentials refused / unsupported — no
+    /// automatic retry until the user reconnects in Settings.
+    blocked: bool,
+    /// Last error shown, so toast+log fire once per change.
+    last_error: Option<String>,
+}
+
+/// Capped exponential backoff for Tapo network errors:
+/// 30s, 60s, 120s … max 15 min. Auth errors never retry.
+fn tapo_backoff_secs(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(5);
+    (30u64 << shift).min(900)
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -6185,6 +6211,7 @@ impl App {
             tapo_password: String::new(),
             tapo_states: HashMap::new(),
             tapo_busy: HashSet::new(),
+            tapo_attempts: HashMap::new(),
             tapo_tx,
             tapo_rx,
             bridge_rx,
@@ -6326,7 +6353,22 @@ impl App {
     }
 
     fn toast(&mut self, msg: impl Into<String>, err: bool) {
-        self.toasts.push(Toast { msg: msg.into(), err, at: Instant::now() });
+        let msg = msg.into();
+        // Dedupe: an identical toast already showing just
+        // refreshes its timer instead of stacking copies.
+        if let Some(existing) = self
+            .toasts
+            .iter_mut()
+            .find(|t| t.msg == msg && t.err == err)
+        {
+            existing.at = Instant::now();
+            return;
+        }
+        self.toasts.push(Toast { msg, err, at: Instant::now() });
+        // Cap the stack; oldest drops first.
+        while self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
     }
 
     fn save(&self) {
@@ -9243,6 +9285,16 @@ impl App {
         if self.tapo_busy.contains(cam_id) {
             return;
         }
+        if let Some(attempt) = self.tapo_attempts.get(cam_id) {
+            if attempt.blocked {
+                return;
+            }
+            if let Some(next) = attempt.next_try {
+                if Instant::now() < next {
+                    return;
+                }
+            }
+        }
         let Some((email, password)) = self.tapo_credentials() else { return };
         let Some(ci) = self.camera_index(cam_id) else { return };
         let host = self.cfg.cameras[ci].host.clone();
@@ -9251,8 +9303,7 @@ impl App {
         let cam_id = cam_id.to_string();
         thread::spawn(move || {
             let state = crate::tapo::TapoCamera::connect(&host, &email, &password)
-                .map(|mut cam| cam.state())
-                .map_err(|e| e.human());
+                .map(|mut cam| cam.state());
             let _ = tx.send(TapoResult { cam_id, state, toast: None });
         });
     }
@@ -9285,11 +9336,10 @@ impl App {
                         _ => cam.set_alarm(value)?,
                     }
                     Ok(cam.state())
-                })
-                .map_err(|e| e.human());
+                });
             let toast = match &result {
                 Ok(_) => None,
-                Err(e) => Some((format!("{cam_name} {kind}: {e}"), true)),
+                Err(e) => Some((format!("{cam_name} {kind}: {}", e.human()), true)),
             };
             let _ = tx.send(TapoResult { cam_id, state: result, toast });
         });
@@ -9300,21 +9350,56 @@ impl App {
             self.tapo_busy.remove(&result.cam_id);
             match result.state {
                 Ok(state) => {
-                    crate::hap::tstat_log(&format!(
-                        "Tapo {}: connected via {}, privacy {:?}, motion {:?}, alarm {:?}",
-                        result.cam_id, state.transport, state.privacy, state.motion, state.alarm
-                    ));
+                    let was_error = self
+                        .tapo_attempts
+                        .get(&result.cam_id)
+                        .map(|a| a.last_error.is_some())
+                        .unwrap_or(false);
+                    if was_error || !self.tapo_states.contains_key(&result.cam_id) {
+                        crate::hap::tstat_log(&format!(
+                            "Tapo {}: connected via {}, privacy {:?}, motion {:?}, alarm {:?}",
+                            result.cam_id, state.transport, state.privacy, state.motion,
+                            state.alarm
+                        ));
+                    }
+                    self.tapo_attempts.remove(&result.cam_id);
                     self.tapo_states.insert(result.cam_id, state);
                 }
                 Err(e) => {
-                    crate::hap::tstat_log(&format!("Tapo {}: {e}", result.cam_id));
-                    if let Some((msg, is_error)) = result.toast {
-                        self.toast(msg, is_error);
-                    } else {
-                        self.toast(e, true);
+                    let msg = e.human();
+                    // Toast + log once per state change, never
+                    // per retry (field bug 2026-12-15: ~150
+                    // identical toasts/log lines in minutes).
+                    let changed = self
+                        .tapo_attempts
+                        .get(&result.cam_id)
+                        .and_then(|a| a.last_error.as_deref())
+                        != Some(msg.as_str());
+                    if changed {
+                        crate::hap::tstat_log(&format!("Tapo {}: {msg}", result.cam_id));
+                        if let Some((toast_msg, is_error)) = result.toast {
+                            self.toast(toast_msg, is_error);
+                        } else {
+                            self.toast(msg.clone(), true);
+                        }
                     }
-                    // Force a refetch next render to revert optimism.
-                    self.tapo_states.remove(&result.cam_id);
+                    let attempt = self.tapo_attempts.entry(result.cam_id.clone()).or_default();
+                    attempt.last_error = Some(msg);
+                    if e.is_network() {
+                        attempt.failures += 1;
+                        let wait = tapo_backoff_secs(attempt.failures);
+                        attempt.next_try =
+                            Some(Instant::now() + Duration::from_secs(wait));
+                        attempt.blocked = false;
+                    } else {
+                        // Auth refused / unsupported / camera
+                        // error: hard stop. No automatic retry
+                        // (lockout risk) until the user
+                        // reconnects or edits credentials.
+                        attempt.blocked = true;
+                        attempt.next_try = None;
+                        self.tapo_states.remove(&result.cam_id);
+                    }
                 }
             }
         }
@@ -13536,6 +13621,16 @@ impl App {
                     if !self.tapo_states.contains_key(id) && !self.tapo_busy.contains(id) {
                         self.spawn_tapo_fetch(id);
                     }
+                    if !self.tapo_states.contains_key(id) {
+                        if let Some(err) = self
+                            .tapo_attempts
+                            .get(id)
+                            .and_then(|a| a.last_error.clone())
+                        {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(err).size(11.5).color(pal.dim));
+                        }
+                    }
                     if let Some(state) = self.tapo_states.get(id).cloned() {
                         ui.add_space(8.0);
                         let busy = self.tapo_busy.contains(id);
@@ -14632,6 +14727,7 @@ impl App {
                                 if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
                                     self.cfg.tapo = None;
                                     self.tapo_states.clear();
+                                    self.tapo_attempts.clear();
                                     self.save();
                                     self.toast("Tapo account disconnected", false);
                                 }
@@ -14650,6 +14746,7 @@ impl App {
                                         self.cfg.tapo = Some(TapoCfg { email, password: obfuscate(&self.tapo_password) });
                                         self.tapo_password.clear();
                                         self.tapo_states.clear();
+                                        self.tapo_attempts.clear();
                                         self.save();
                                         self.toast("Tapo account saved — camera tiles will load controls", false);
                                     }
@@ -16285,6 +16382,15 @@ mod tests {
                 "sent value reads back as the stop"
             );
         }
+    }
+
+    #[test]
+    fn tapo_backoff_is_capped_exponential() {
+        assert_eq!(tapo_backoff_secs(1), 30);
+        assert_eq!(tapo_backoff_secs(2), 60);
+        assert_eq!(tapo_backoff_secs(3), 120);
+        assert_eq!(tapo_backoff_secs(6), 900);
+        assert_eq!(tapo_backoff_secs(100), 900);
     }
 
     #[test]
@@ -19960,6 +20066,7 @@ mod tests {
             tapo_password: String::new(),
             tapo_states: HashMap::new(),
             tapo_busy: HashSet::new(),
+            tapo_attempts: HashMap::new(),
             tapo_tx,
             tapo_rx,
             bridge_rx,

@@ -322,6 +322,20 @@ field feedback):
   thermostat tile blocks were tightened and the empty
   "Fan control" header no longer shows when the
   thermostat exposes no fan.
+- **Patched again 2026-12-15** (field log): a rejected
+  Tapo sign-in retried roughly every second, stacking
+  identical error toasts (~150 attempts in minutes —
+  lockout risk). Now: one attempt per user action;
+  rejected credentials hard-stop with a single clear
+  error (with protocol/status detail) until you
+  reconnect in Settings; network errors back off
+  exponentially (30s → 15min cap); identical toasts
+  dedupe and the stack caps at four; the error also
+  shows quietly on the camera tile. Sign-in hardening:
+  account email is trimmed/lowercased before hashing
+  (the camera hashes it exactly as registered), and
+  legacy login also tries the older-firmware "admin"
+  username.
 
 ## What's new in 2.0.10
 
