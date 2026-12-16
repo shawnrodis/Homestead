@@ -184,6 +184,13 @@ instructions below.)
   unlocked — sits beside the lock status, and a compact
   top-down car diagram highlights any open door, hood, or
   trunk in orange. All text readouts remain.
+- **Edit-mode shortcuts.** The edit bar now always shows
+  "+ Add thermostat" and "+ Add car" (desktop) alongside
+  "+ New group" and "+ Add camera", even once paired/
+  connected; they jump straight to the relevant Settings
+  panel. The web edit bar keeps its "+ Add thermostat"
+  shortcut visible the same way (no Car button on web — the
+  Car tile is desktop-only).
 - **Thermostat temperature gauge.** The Thermostat tile
   (Windows, Mac, and web) gains a segmented
   indoor-temperature gauge, 40-100 °F, with a setpoint marker

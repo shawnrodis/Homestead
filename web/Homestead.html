@@ -2559,9 +2559,8 @@ function renderAll() {
     if (sec.kind === "thermostat") dash.appendChild(renderThermostatSection(i, sections.length));
     else dash.appendChild(renderSection(sec, i, sections.length));
   });
-  /* v2.0.2: the edit bar's "+ Add thermostat" mirrors "+ Add
-     camera" — it appears only while no thermostat is paired. */
-  $("btn-addthermostat").classList.toggle("hidden", TSTAT.view === "paired");
+  /* v2.0.11: the edit bar's "+ Add thermostat" is always
+     visible in edit mode, paired or not (discoverability). */
   if (!TSTAT.started) {
     TSTAT.started = true;
     tstatFetchStatus();
@@ -3507,11 +3506,20 @@ function init() {
   $("btn-doneedit").addEventListener("click", function () { setEditing(false); });
   $("btn-addgroup").addEventListener("click", addGroup);
   $("btn-addcamera").addEventListener("click", function () { openCameraDialog(null); });
-  /* v2.0.2: like "+ Add camera", but for the thermostat — shows
-     the section with the existing pairing UI (Discover devices →
-     Start pairing → code → Finish). Pairing itself still runs
-     through the desktop bridge, as before. */
-  $("btn-addthermostat").addEventListener("click", function () { TSTAT.pairingOpen = true; renderAll(); });
+  /* Like "+ Add camera", but for the thermostat — shows the
+     section with the existing pairing UI (Discover devices →
+     Start pairing → code → Finish), or scrolls to it when
+     already paired. Pairing runs through the desktop bridge. */
+  $("btn-addthermostat").addEventListener("click", function () {
+    TSTAT.pairingOpen = true;
+    if (S.layout.collapsed["thermostat"]) {
+      S.layout.collapsed["thermostat"] = false;
+      saveLayout();
+    }
+    renderAll();
+    var sec = $("tstat-section");
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   $("set-gw-url").addEventListener("change", function (ev) {
     S.prefs.gatewayUrl = ev.target.value.trim(); savePrefs();
   });

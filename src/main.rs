@@ -9736,18 +9736,18 @@ impl App {
                             if ui.add(Button::new("Done").fill(self.accent()).stroke(Stroke::new(1.0, self.accent()))).clicked() {
                                 self.set_editing(false);
                             }
-                            if ui.add(Button::new("+ Add camera")).clicked() {
-                                self.open_camera_form(None);
+                            // v2.0.11: thermostat/car shortcuts are
+                            // always visible in edit mode (even
+                            // once paired/connected) — they jump
+                            // to the Settings panel for each.
+                            if ui.add(Button::new("+ Add car")).clicked() {
+                                self.open_car_settings();
                             }
-                            if self.cfg.thermostat.is_none()
-                                && ui.add(Button::new("+ Add thermostat")).clicked()
-                            {
+                            if ui.add(Button::new("+ Add thermostat")).clicked() {
                                 self.open_thermostat_settings();
                             }
-                            if self.cfg.car.is_none()
-                                && ui.add(Button::new("+ Add car")).clicked()
-                            {
-                                self.open_car_settings();
+                            if ui.add(Button::new("+ Add camera")).clicked() {
+                                self.open_camera_form(None);
                             }
                             if ui.add(Button::new("+ New group")).clicked() {
                                 self.new_group = Some(String::new());
@@ -15461,8 +15461,8 @@ mod tests {
         app.open_thermostat_settings();
         assert!(matches!(app.view, View::Settings));
         assert!(app.settings_jump_thermostat);
-        // The button itself renders in the edit bar only while
-        // unpaired and editing.
+        // The button renders in the edit bar whenever editing
+        // (v2.0.11: always visible, paired or not).
         let mut app2 = gate_app();
         app2.editing = true;
         let ctx = egui::Context::default();
@@ -15475,7 +15475,7 @@ mod tests {
         let ctx3 = egui::Context::default();
         install_fonts(&ctx3);
         let texts3 = render_header(&mut app3, &ctx3, egui::vec2(1330.0, 200.0), 3);
-        assert!(!texts3.iter().any(|(t, _)| t.as_str() == "+ Add thermostat"));
+        assert!(texts3.iter().any(|(t, _)| t.as_str() == "+ Add thermostat"));
         let mut app4 = gate_app();
         let ctx4 = egui::Context::default();
         install_fonts(&ctx4);
@@ -16508,7 +16508,7 @@ mod tests {
     }
 
     #[test]
-    fn add_car_button_only_while_disconnected_and_routes_to_settings() {
+    fn add_car_button_always_in_edit_bar_and_routes_to_settings() {
         let mut app = test_app(vec![]);
         app.editing = true;
         let ctx = egui::Context::default();
@@ -16528,8 +16528,9 @@ mod tests {
         });
         connected.car_last_attempt = Some(Instant::now());
         let ctx = egui::Context::default();
+        // v2.0.11: still visible once connected.
         let texts = render_header(&mut connected, &ctx, egui::vec2(1330.0, 300.0), 3);
-        assert!(!texts.iter().any(|t| t.0.contains("+ Add car")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.0.contains("+ Add car")), "{texts:?}");
         let ctx = egui::Context::default();
         let texts = render_dashboard(&mut connected, &ctx, egui::vec2(1330.0, 1200.0), 3);
         assert!(texts.iter().any(|t| t.0 == "Car"), "{texts:?}");
