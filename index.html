@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.10">
+<meta name="version" content="2.0.11">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -147,6 +147,13 @@
   .tstat-row:first-child{margin-top:0}
   .tstat-row .spacer{flex:1}
   .tstat-line{font-size:14px}
+  /* Indoor-temperature segmented gauge + setpoint marker
+     (v2.0.11), same style/scale as the native tiles. */
+  .tstat-gauge-row{display:flex; align-items:center; gap:8px; margin-top:10px; flex-wrap:wrap}
+  .tstat-gauge-label{font-size:12.5px; color:var(--text-dim)}
+  .tstat-gauge{position:relative; display:flex; gap:2px; width:196px; max-width:100%; padding:2px 0}
+  .tstat-gauge .seg{flex:1; height:14px; border-radius:2px; background:var(--track)}
+  .tstat-gauge .marker{position:absolute; top:0; bottom:0; width:2px; margin-left:-1px; background:var(--text); border-radius:1px}
   .tstat-note{font-size:12.5px; color:var(--text-dim); line-height:1.55; margin-top:10px}
   .tstat-log-pre{white-space:pre-wrap; word-break:break-all; font-size:12px; max-height:180px; overflow:auto; background:var(--card); border:1px solid var(--card-border); border-radius:8px; padding:8px; margin-top:8px}
   .tstat-error{font-size:12.5px; color:var(--danger); margin-top:10px}
@@ -502,7 +509,7 @@
 
       <div class="panel">
         <h3>App updates</h3>
-        <p class="hint">You're running version <b id="upd-current">2.0.10</b>. This page checks
+        <p class="hint">You're running version <b id="upd-current">2.0.11</b>. This page checks
         GitHub for updates at most once a day; you can also check now.</p>
         <p class="hint" id="upd-status"></p>
         <div>
@@ -685,9 +692,14 @@ var ACCENTS = [
   { name: "Amber",  value: "#f59e0b" }, { name: "Rose",   value: "#f43f5e" },
   { name: "Violet", value: "#8b5cf6" }
 ];
-/* Colour swatches shown on colour-capable cards (whites + basics). */
+/* Colour swatches shown on colour/temp-capable cards (whites +
+   basics). The whites carry a Kelvin preset (v2.0.11): true
+   white mode at 4000K / 6500K on colour-temperature devices;
+   the hex is the closest blackbody RGB approximation, used as
+   chip colour and colour-only fallback. Mirrors Rust. */
 var SWATCHES = [
-  { name: "Warm white", hex: "#ffd9a0" }, { name: "Cool white", hex: "#eaf2ff" },
+  { name: "Warm white", hex: "#ffd1a3", kelvin: 4000 },
+  { name: "Cool white", hex: "#fffefa", kelvin: 6500 },
   { name: "Red", hex: "#ff2d2d" }, { name: "Orange", hex: "#ff7a00" },
   { name: "Yellow", hex: "#ffd400" }, { name: "Green", hex: "#22c55e" },
   { name: "Cyan", hex: "#00c2ff" }, { name: "Blue", hex: "#2456ff" },
@@ -982,7 +994,7 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.10";
+var APP_VERSION = "2.0.11";
 var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
@@ -1365,6 +1377,22 @@ function groupPlan(members, kind, value) {
     var tv = clamp(Math.round(value), 1000, 10000);
     devs.filter(function (d) { return d.hasTemp; })
       .forEach(function (d) { plan.push({ id: d.id, action: "colorTemperatureSet", value: tv }); });
+  } else if (kind === "white") {
+    // Warm/cool white preset: true white mode at the preset
+    // Kelvin where supported, RGB approximation otherwise.
+    var whsv = hexToHsv(value.hex);
+    var whue = whsv.h, wsat = Math.round(whsv.s * 100) / 100;
+    if (wsat < 0.02) { whue = 0; wsat = 0; }
+    devs.forEach(function (d) {
+      if (d.hasTemp) {
+        plan.push({ id: d.id, action: "colorTemperatureSet", value: tempKelvinToSlider(value.kelvin) });
+      } else if (d.hasColor) {
+        plan.push({
+          id: d.id, action: "colorSet",
+          value: { hue: whue, saturation: wsat, brightness: d.brightnessPct !== null && d.brightnessPct !== undefined ? d.brightnessPct : 100 }
+        });
+      }
+    });
   } else if (kind === "color") {
     var hsv = hexToHsv(value);
     var hue = hsv.h, sat = Math.round(hsv.s * 100) / 100;
@@ -2296,6 +2324,35 @@ function tstatStepperRow(label, valueF, which) {
   return row;
 }
 
+
+/* Indoor-temperature gauge (v2.0.11): 14 segments, 40-100 °F
+   clamped, setpoint marker(s) on the same scale. Zones match
+   the native tile: blue <60, green 60-78, orange >78-90,
+   red >90. */
+function tstatGauge(indoorF, markersF) {
+  var frac = Math.min(1, Math.max(0, (indoorF - 40) / 60));
+  var lit = Math.round(frac * 14);
+  var color = indoorF < 60 ? "#38bdf8" : indoorF <= 78 ? "#22c55e"
+    : indoorF <= 90 ? "#f97316" : "#f43f5e";
+  var row = el("div", "tstat-gauge-row");
+  row.appendChild(el("span", "tstat-gauge-label", "Indoor"));
+  var gauge = el("div", "tstat-gauge");
+  for (var i = 0; i < 14; i++) {
+    var seg = el("div", "seg");
+    if (i < lit) seg.style.background = color;
+    gauge.appendChild(seg);
+  }
+  markersF.forEach(function (mf) {
+    if (mf === null || mf === undefined) return;
+    var m = el("div", "marker");
+    m.style.left = (Math.min(1, Math.max(0, (mf - 40) / 60)) * 100) + "%";
+    gauge.appendChild(m);
+  });
+  row.appendChild(gauge);
+  row.appendChild(el("span", "tstat-gauge-label", "| setpoint"));
+  return row;
+}
+
 function renderThermostatSection(idx, total) {
   var wrap = el("div", "section");
   wrap.id = "tstat-section";
@@ -2408,6 +2465,13 @@ function renderThermostatSection(idx, total) {
     rb.addEventListener("click", tstatFetchStatus);
     top.appendChild(rb);
     card.appendChild(top);
+    if (st) {
+      var markers = (st.mode === "Auto" &&
+          (st.heat_to_f !== null && st.heat_to_f !== undefined ||
+           st.cool_to_f !== null && st.cool_to_f !== undefined))
+        ? [st.heat_to_f, st.cool_to_f] : [st.target_f];
+      card.appendChild(tstatGauge(st.temp_f, markers));
+    }
     if (TSTAT.actionBusy) card.appendChild(el("div", "tstat-note", "Working…"));
     if (st) {
       var modes = el("div", "tstat-row");
@@ -2516,9 +2580,8 @@ function renderAll() {
     if (sec.kind === "thermostat") dash.appendChild(renderThermostatSection(i, sections.length));
     else dash.appendChild(renderSection(sec, i, sections.length));
   });
-  /* v2.0.2: the edit bar's "+ Add thermostat" mirrors "+ Add
-     camera" — it appears only while no thermostat is paired. */
-  $("btn-addthermostat").classList.toggle("hidden", TSTAT.view === "paired");
+  /* v2.0.11: the edit bar's "+ Add thermostat" is always
+     visible in edit mode, paired or not (discoverability). */
   if (!TSTAT.started) {
     TSTAT.started = true;
     tstatFetchStatus();
@@ -2638,17 +2701,22 @@ function renderGroupControls(sec) {
   }
   // colour — swatches + picker, broadcast to colour-capable members
   var cMembers = devs.filter(function (d) { return d.hasColor; });
-  if (cMembers.length) {
+  if (cMembers.length || tMembers.length) {
     var swWrap = el("div", null);
     var swRow = el("div", "swatches");
     SWATCHES.forEach(function (swd) {
+      if (!cMembers.length && !swd.kelvin) return;
       var b = el("button", "swatch");
       b.style.background = swd.hex; b.title = swd.name;
-      b.addEventListener("click", function () { runGroupAction(sec, "color", swd.hex); });
+      b.addEventListener("click", function () {
+        if (swd.kelvin) runGroupAction(sec, "white", swd);
+        else runGroupAction(sec, "color", swd.hex);
+      });
       swRow.appendChild(b);
     });
     var gkey = "grp:" + sec.key;
     var more = el("button", "swatch", "🎨");
+    if (!cMembers.length) more.disabled = true;
     more.title = "More colours…";
     more.style.background = "conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)";
     more.addEventListener("click", function () {
@@ -2798,17 +2866,26 @@ function renderCard(d, sec) {
       bindSlider(ts, function (v) { return tempStopKelvin(v) + "K"; }, function (v) { doTemp(d, tempKelvinToSlider(tempStopKelvin(v))); });
       card.appendChild(ts.wrap);
     }
-    if (d.hasColor) {
+    if (d.hasColor || d.hasTemp) {
       var swRow = el("div", "swatches");
       var currentHex = (d.hue !== null) ? hsvToHex(d.hue, d.saturation || 0, 1) : null;
       SWATCHES.forEach(function (swd) {
-        var b = el("button", "swatch" + (currentHex === swd.hex ? " active" : ""));
+        if (!d.hasColor && !swd.kelvin) return;
+        var active = (swd.kelvin && d.hasTemp)
+          ? (d.colorMode === "white" && d.tempSlider !== null &&
+             tempStopKelvin(tempNearestStopIndex(tempSliderToKelvin(d.tempSlider))) === swd.kelvin)
+          : currentHex === swd.hex;
+        var b = el("button", "swatch" + (active ? " active" : ""));
         b.style.background = swd.hex; b.title = swd.name;
-        b.addEventListener("click", function () { doColor(d, swd.hex); });
+        b.addEventListener("click", function () {
+          if (swd.kelvin && d.hasTemp) doTemp(d, tempKelvinToSlider(swd.kelvin));
+          else doColor(d, swd.hex);
+        });
         swRow.appendChild(b);
       });
       var more = el("button", "swatch", "🎨");
       more.title = "More colours…";
+      if (!d.hasColor) more.disabled = true;
       more.style.background = "conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)";
       more.addEventListener("click", function () {
         S.openColorFor = (S.openColorFor === d.id) ? null : d.id;
@@ -3464,11 +3541,20 @@ function init() {
   $("btn-doneedit").addEventListener("click", function () { setEditing(false); });
   $("btn-addgroup").addEventListener("click", addGroup);
   $("btn-addcamera").addEventListener("click", function () { openCameraDialog(null); });
-  /* v2.0.2: like "+ Add camera", but for the thermostat — shows
-     the section with the existing pairing UI (Discover devices →
-     Start pairing → code → Finish). Pairing itself still runs
-     through the desktop bridge, as before. */
-  $("btn-addthermostat").addEventListener("click", function () { TSTAT.pairingOpen = true; renderAll(); });
+  /* Like "+ Add camera", but for the thermostat — shows the
+     section with the existing pairing UI (Discover devices →
+     Start pairing → code → Finish), or scrolls to it when
+     already paired. Pairing runs through the desktop bridge. */
+  $("btn-addthermostat").addEventListener("click", function () {
+    TSTAT.pairingOpen = true;
+    if (S.layout.collapsed["thermostat"]) {
+      S.layout.collapsed["thermostat"] = false;
+      saveLayout();
+    }
+    renderAll();
+    var sec = $("tstat-section");
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   $("set-gw-url").addEventListener("change", function (ev) {
     S.prefs.gatewayUrl = ev.target.value.trim(); savePrefs();
   });
