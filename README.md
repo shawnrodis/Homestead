@@ -215,6 +215,21 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched 2026-12-16** (same-version patch, all editions):
+  - **Resideo sign-in fixed.** Resideo migrated their sign-in to
+    Auth0's New Universal Login (identifier-first
+    `/u/login/identifier` → `/u/login/password`), which broke the
+    classic login dance ("sign-in page returned HTTP 302"), and
+    the app-scheme redirect bounced desktop browsers to
+    `myid.resideo.com/auth-error`. Direct sign-in now drives the
+    new flow (classic kept as fallback; a bot-detection security
+    challenge is reported as such and routed to browser sign-in),
+    and both flows use the registered https callback
+    (`login.resideo.com/ios/…/callback`), which lands readable in
+    the browser address bar for pasting back. If the security
+    challenge fails in Brave, disable Shields/ad-blocking for
+    `login.resideo.com` or use another browser.
+
 - **Resideo Connect cloud thermostat (Windows and Mac).** A second
   thermostat path beside HomeKit local control. HomeKit pairing is
   single-controller — only one computer can hold it — so a second

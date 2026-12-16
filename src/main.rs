@@ -15868,13 +15868,13 @@ impl App {
                                 if self.resideo_browser.is_some() {
                                     ui.add_space(8.0);
                                     ui.label(
-                                        RichText::new("Sign in on the Resideo page that opened in your browser. It will land on an address starting with com.resideo.firstalert:// that the browser cannot open — copy that whole address from the address bar (or the browser's error message) and paste it here:")
+                                        RichText::new("Sign in on the Resideo page that opened in your browser. It will land on a login.resideo.com/ios/…/callback address (a harmless error page) — copy that whole address from the address bar and paste it here. If Resideo's security challenge fails, disable Brave Shields / ad-blocking for login.resideo.com or use another browser:")
                                             .size(12.5),
                                     );
                                     ui.add_space(4.0);
                                     ui.add(
                                         TextEdit::singleline(&mut self.resideo_paste)
-                                            .hint_text("com.resideo.firstalert://…?code=…")
+                                            .hint_text("https://login.resideo.com/ios/…/callback?code=…")
                                             .desired_width(ui.available_width()),
                                     );
                                     ui.add_space(6.0);

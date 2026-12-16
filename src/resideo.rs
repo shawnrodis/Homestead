@@ -40,8 +40,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTH0_BASE: &str = "https://login.resideo.com";
 const OAUTH_CLIENT_ID: &str = "SRmiA7CaYi1JgivDZdzzoZu4X5VBogGt";
-const REDIRECT_URI: &str =
-    "com.resideo.firstalert://login.resideo.com/ios/com.resideo.firstalert/callback";
+// The https twin of the app's iOS custom scheme — both are
+// registered callbacks on the Auth0 client (verified by
+// homebridge-resideo-connect, 2026-12-03). The custom scheme
+// (com.resideo.firstalert://…) cannot be followed by a desktop
+// browser and Brave bounces it to myid.resideo.com/auth-error
+// (field failure 2026-12-16); the https twin lands in the
+// address bar with ?code=&state=, readable and pasteable. The
+// token exchange must send the identical redirect_uri.
+const REDIRECT_URI: &str = "https://login.resideo.com/ios/com.resideo.firstalert/callback";
 const AUDIENCE: &str = "https://resideo-prod.auth0.com/api/v2/";
 const SCOPE: &str = "openid profile email offline_access";
 const TENANT: &str = "resideo-prod";
@@ -474,7 +481,7 @@ pub fn parse_authorize_redirect(pasted: &str, expected_state: &str) -> ResideoRe
             return Ok(pieces[0].to_string());
         }
         return Err(ResideoError::rejected(
-            "That paste carries no sign-in code. Paste the full com.resideo.firstalert:// address your browser landed on.",
+            "That paste carries no sign-in code. Paste the full login.resideo.com/ios/…/callback address your browser landed on.",
         ));
     };
     if let Some(error) = query_param(redirect, "error") {
@@ -689,6 +696,13 @@ fn login(
         ResideoError::rejected("Resideo sign-in could not start (no state). Try browser sign-in below.")
     })?;
 
+    // Tenant migrated to New Universal Login (Dec 2026):
+    // /authorize redirects to /u/login/identifier instead of the
+    // classic /login page. Branch on where we were sent.
+    if location.contains("/u/login/") {
+        return login_new_universal(client, &mut jar, &location, email, password, &state, &verifier);
+    }
+
     // 2. /login page sets the _csrf cookie.
     let mut req = client
         .get(format!("{AUTH0_BASE}/login"))
@@ -833,6 +847,268 @@ fn login(
     // 6. Exchange code + PKCE verifier for tokens.
     let session = exchange_code(client, &auth_code, &verifier)?;
     log("resideo sign-in ok (email/password)");
+    Ok(session)
+}
+
+
+// --- New Universal Login (tenant migrated Dec 2026) ----------------------------
+//
+// Field failure 2026-12-16: /authorize now redirects to
+// /u/login/identifier?state=… (Auth0 New Universal Login,
+// identifier-first) instead of the classic /login?state=… page.
+// The classic step 2 then answers 302 and the old dance died with
+// "sign-in page returned HTTP 302". The new flow is plain form
+// posts: identifier -> password -> redirect chain to the
+// callback with ?code=. Bot detection may still demand a
+// security challenge a headless client cannot solve; that is
+// classified Captcha and routed to browser sign-in. The classic
+// dance below remains as fallback if the tenant flips back.
+
+fn absolute_url(location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        location.to_string()
+    } else {
+        format!("{AUTH0_BASE}{location}")
+    }
+}
+
+/// If a redirect location is the final callback, pull the code
+/// (verifying state) or surface its error. None = keep following.
+fn code_from_location(location: &str, expected_state: &str) -> Option<ResideoResult<String>> {
+    let is_callback = location.starts_with(REDIRECT_URI)
+        || location.contains("/ios/com.resideo.firstalert/callback");
+    if !is_callback {
+        return None;
+    }
+    if let Some(error) = query_param(location, "error") {
+        let desc = query_param(location, "error_description").unwrap_or_default();
+        return Some(Err(classify_auth_error(Some(&error), desc)));
+    }
+    let Some(code) = query_param(location, "code") else {
+        return Some(Err(ResideoError::rejected(
+            "Resideo sign-in finished without a code. Try browser sign-in below.",
+        )));
+    };
+    if query_param(location, "state").as_deref() != Some(expected_state) {
+        return Some(Err(ResideoError::rejected(
+            "Resideo sign-in state mismatch. Try again.",
+        )));
+    }
+    Some(Ok(code))
+}
+
+/// Classify a New Universal Login error page (identifier/password
+/// POST answering 400/200 with the form re-rendered).
+fn ul_page_error(body: &str, step: &str) -> ResideoError {
+    let lower = body.to_lowercase();
+    if lower.contains("security challenge") || lower.contains("captcha") {
+        return ResideoError::new(
+            ResideoErrorKind::Captcha,
+            "Resideo's bot detection blocked the direct sign-in (security challenge). Use “Sign in with browser” below instead — if the challenge fails there too, disable Brave Shields / ad-blocking for login.resideo.com or use another browser.",
+        );
+    }
+    if lower.contains("wrong email or password")
+        || lower.contains("password is incorrect")
+        || lower.contains("incorrect password")
+        || lower.contains("invalid_user_password")
+    {
+        return classify_auth_error(Some("invalid_user_password"), String::new());
+    }
+    if lower.contains("multi-factor")
+        || lower.contains("verification code")
+        || lower.contains("authenticator")
+        || lower.contains("/u/mfa")
+    {
+        return ResideoError::new(
+            ResideoErrorKind::Mfa,
+            "This account requires multi-factor authentication. Use “Sign in with browser” below so you can complete it on Resideo's page.",
+        );
+    }
+    if lower.contains("too many") || lower.contains("blocked") {
+        return classify_auth_error(Some("too_many_attempts"), String::new());
+    }
+    log(&format!("resideo new-login {step} page error (unclassified)"));
+    ResideoError::rejected(format!(
+        "Resideo sign-in stalled at the {step} step. Try browser sign-in below."
+    ))
+}
+
+fn ul_get(
+    client: &reqwest::blocking::Client,
+    jar: &mut CookieJar,
+    url: &str,
+) -> ResideoResult<reqwest::blocking::Response> {
+    let mut req = client.get(url).header("User-Agent", WEB_UA);
+    if let Some(cookie) = jar.header() {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req.send().map_err(|e| {
+        ResideoError::transient(format!(
+            "Could not reach Resideo during sign-in — check your internet connection. ({e})"
+        ))
+    })?;
+    jar.absorb(&resp);
+    Ok(resp)
+}
+
+fn ul_post_form(
+    client: &reqwest::blocking::Client,
+    jar: &mut CookieJar,
+    url: &str,
+    form: &[(&str, &str)],
+) -> ResideoResult<reqwest::blocking::Response> {
+    let mut req = client
+        .post(url)
+        .header("Origin", AUTH0_BASE)
+        .header("Referer", url)
+        .header("User-Agent", WEB_UA)
+        .form(form);
+    if let Some(cookie) = jar.header() {
+        req = req.header(reqwest::header::COOKIE, cookie);
+    }
+    let resp = req.send().map_err(|e| {
+        ResideoError::transient(format!(
+            "Could not reach Resideo during sign-in — check your internet connection. ({e})"
+        ))
+    })?;
+    jar.absorb(&resp);
+    Ok(resp)
+}
+
+fn location_of(resp: &reqwest::blocking::Response) -> String {
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Follow a redirect chain (resume/MFA hops) until the callback
+/// carries the code. A 200 page mid-chain is an MFA/challenge
+/// interstitial a headless client cannot complete.
+fn follow_to_code(
+    client: &reqwest::blocking::Client,
+    jar: &mut CookieJar,
+    mut location: String,
+    expected_state: &str,
+) -> ResideoResult<String> {
+    for _ in 0..12 {
+        if location.is_empty() {
+            break;
+        }
+        if let Some(result) = code_from_location(&location, expected_state) {
+            return result;
+        }
+        if location.contains("/u/mfa") || location.contains("auth-error") {
+            return Err(ul_page_error(&location, "verification"));
+        }
+        let resp = ul_get(client, jar, &absolute_url(&location))?;
+        if resp.status().is_redirection() {
+            location = location_of(&resp);
+            continue;
+        }
+        let body = resp.text().unwrap_or_default();
+        return Err(ul_page_error(&body, "verification"));
+    }
+    Err(ResideoError::rejected(
+        "Resideo sign-in did not finish (redirect loop). Try browser sign-in below.",
+    ))
+}
+
+fn login_new_universal(
+    client: &reqwest::blocking::Client,
+    jar: &mut CookieJar,
+    identifier_location: &str,
+    email: &str,
+    password: &str,
+    state: &str,
+    verifier: &str,
+) -> ResideoResult<AuthSession> {
+    // Identifier page -> hidden state -> POST username.
+    let identifier_url = absolute_url(identifier_location);
+    let resp = ul_get(client, jar, &identifier_url)?;
+    if !resp.status().is_success() {
+        return Err(ResideoError::rejected(format!(
+            "Resideo sign-in page returned HTTP {}. Try browser sign-in below.",
+            resp.status().as_u16()
+        )));
+    }
+    let body = resp.text().unwrap_or_default();
+    let ul_state = form_value(&body, "state")
+        .or_else(|| query_param(&identifier_url, "state"))
+        .ok_or_else(|| {
+            ResideoError::rejected(
+                "Resideo's sign-in page changed shape (no state). Use browser sign-in below.",
+            )
+        })?;
+    let resp = ul_post_form(
+        client,
+        jar,
+        &format!("{AUTH0_BASE}/u/login/identifier?state={}", url_encode(&ul_state)),
+        &[
+            ("state", &ul_state),
+            ("username", email),
+            ("allow-passkeys", "true"),
+            ("js-available", "true"),
+            ("webauthn-available", "false"),
+            ("is-brave", "false"),
+            ("webauthn-platform-available", "false"),
+            ("action", "default"),
+        ],
+    )?;
+    if !resp.status().is_redirection() {
+        let body = resp.text().unwrap_or_default();
+        return Err(ul_page_error(&body, "email"));
+    }
+    let password_location = location_of(&resp);
+    if let Some(result) = code_from_location(&password_location, state) {
+        let code = result?;
+        return exchange_code(client, &code, verifier);
+    }
+
+    // Password page -> POST password -> redirect chain to callback.
+    let password_url = absolute_url(&password_location);
+    let resp = ul_get(client, jar, &password_url)?;
+    if resp.status().is_redirection() {
+        let code = follow_to_code(client, jar, location_of(&resp), state)?;
+        return exchange_code(client, &code, verifier);
+    }
+    if !resp.status().is_success() {
+        return Err(ResideoError::rejected(format!(
+            "Resideo sign-in page returned HTTP {}. Try browser sign-in below.",
+            resp.status().as_u16()
+        )));
+    }
+    let body = resp.text().unwrap_or_default();
+    let ul_state = form_value(&body, "state")
+        .or_else(|| query_param(&password_url, "state"))
+        .ok_or_else(|| {
+            ResideoError::rejected(
+                "Resideo's sign-in page changed shape (no state). Use browser sign-in below.",
+            )
+        })?;
+    let resp = ul_post_form(
+        client,
+        jar,
+        &format!("{AUTH0_BASE}/u/login/password?state={}", url_encode(&ul_state)),
+        &[
+            ("state", &ul_state),
+            ("username", email),
+            ("password", password),
+            ("js-available", "true"),
+            ("webauthn-available", "false"),
+            ("is-brave", "false"),
+            ("webauthn-platform-available", "false"),
+            ("action", "default"),
+        ],
+    )?;
+    if !resp.status().is_redirection() {
+        let body = resp.text().unwrap_or_default();
+        return Err(ul_page_error(&body, "password"));
+    }
+    let code = follow_to_code(client, jar, location_of(&resp), state)?;
+    let session = exchange_code(client, &code, verifier)?;
+    log("resideo sign-in ok (email/password, new universal login)");
     Ok(session)
 }
 
@@ -1247,13 +1523,21 @@ mod tests {
             Some(pkce_challenge(&req.code_verifier).as_str())
         );
         assert_eq!(query_param(&req.url, "code_challenge_method").as_deref(), Some("S256"));
-        assert_eq!(query_param(&req.url, "redirect_uri").as_deref(), Some(REDIRECT_URI));
+        // Exact https-twin redirect (custom scheme bounces to
+        // myid.resideo.com/auth-error in desktop browsers).
+        assert_eq!(
+            query_param(&req.url, "redirect_uri").as_deref(),
+            Some("https://login.resideo.com/ios/com.resideo.firstalert/callback")
+        );
+        assert_eq!(query_param(&req.url, "client_id").as_deref(), Some(OAUTH_CLIENT_ID));
+        assert_eq!(query_param(&req.url, "response_type").as_deref(), Some("code"));
+        assert_eq!(query_param(&req.url, "audience").as_deref(), Some(AUDIENCE));
         assert_eq!(query_param(&req.url, "scope").as_deref(), Some(SCOPE));
     }
 
     #[test]
     fn parse_redirect_variants() {
-        let full = "com.resideo.firstalert://login.resideo.com/ios/com.resideo.firstalert/callback?code=abc123&state=xyz";
+        let full = "https://login.resideo.com/ios/com.resideo.firstalert/callback?code=abc123&state=xyz";
         assert_eq!(parse_authorize_redirect(full, "xyz").unwrap(), "abc123");
         // Wrapped in a browser console error line.
         let wrapped = format!("Failed to launch '{full}' because the scheme does not have a registered handler.");
@@ -1271,6 +1555,33 @@ mod tests {
         assert_eq!(err.kind, ResideoErrorKind::Mfa);
         assert!(parse_authorize_redirect("   ", "xyz").is_err());
         assert!(parse_authorize_redirect("hello world", "xyz").is_err());
+    }
+
+    #[test]
+    fn new_universal_login_helpers() {
+        // Hidden state extraction from identifier/password pages.
+        let page = r#"<input type="hidden" name="state" value="hKFo2Sabc"/>"#;
+        assert_eq!(form_value(page, "state").as_deref(), Some("hKFo2Sabc"));
+        // Final callback in a redirect chain yields the code.
+        let cb = "https://login.resideo.com/ios/com.resideo.firstalert/callback?code=c1&state=st";
+        assert_eq!(code_from_location(cb, "st").unwrap().unwrap(), "c1");
+        assert!(code_from_location(cb, "other").unwrap().is_err());
+        // Intermediate hops are not callbacks.
+        assert!(code_from_location("/authorize/resume?state=st", "st").is_none());
+        assert!(code_from_location("/u/login/password?state=st", "st").is_none());
+        // Error-page classification: challenge != wrong password.
+        assert_eq!(
+            ul_page_error("We couldn't load the security challenge.", "email").kind,
+            ResideoErrorKind::Captcha
+        );
+        assert_eq!(
+            ul_page_error("Wrong email or password.", "password").kind,
+            ResideoErrorKind::InvalidCredentials
+        );
+        assert_eq!(
+            ul_page_error("Enter the verification code", "password").kind,
+            ResideoErrorKind::Mfa
+        );
     }
 
     #[test]
