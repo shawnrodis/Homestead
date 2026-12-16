@@ -219,6 +219,17 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-16** (same-version patch, **Mac only** —
+  Windows/web still held; Mac field report — the camera widget
+  wouldn't shrink, only the video inside it): **camera widget
+  height follows the drag to small sizes.** The side-controls
+  layout floored the card at 560pt in Edit mode (380pt otherwise)
+  of dead space; that floor is gone (185/140pt compact minimums,
+  controls compact with secondary text hidden at short heights).
+  Grid height tiers now reach 16%/30%/55% of natural (was
+  45%/65%/85%) with finer drag steps, the locked height can go
+  to 80pt, and an explicitly-shrunk camera no longer inherits
+  the row's cached height. The whole feed stays contain-fit.
 - **Patched again 2026-12-16** (same-version patch, **Mac first** —
   Windows/web pending Shawn's go-ahead; Mac field report —
   shrinking the camera widget cropped the feed): **camera video

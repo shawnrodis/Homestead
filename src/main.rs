@@ -1130,7 +1130,7 @@ fn resize_delta_tiers(
         Some(snap_height_tier(start_size.y + dy_sign * delta.y))
     } else {
         // Grid cards: one height tier per ~70pt of drag.
-        let steps = (dy_sign * delta.y / 70.0).round() as i32;
+        let steps = (dy_sign * delta.y / 45.0).round() as i32;
         Some((start_htier as i32 + steps).clamp(0, 6) as u8)
     };
     (width, height)
@@ -1152,7 +1152,7 @@ fn height_target(tier: u8, row_h: f32) -> f32 {
 /// natural. The factor scales a camera's video area
 /// height (contain-fit, never cropped/distorted) or a device
 /// card's minimum height.
-const GRID_HEIGHT_FACTORS: [f32; 7] = [0.45, 0.65, 0.85, 1.0, 1.35, 1.8, 2.4];
+const GRID_HEIGHT_FACTORS: [f32; 7] = [0.16, 0.30, 0.55, 1.0, 1.35, 1.8, 2.4];
 fn grid_height_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
     layout.widget_heights.get(key).copied().unwrap_or(3).min(6)
 }
@@ -1170,7 +1170,7 @@ fn grid_height_label(tier: u8) -> String {
 fn locked_height(layout: &LayoutCfg, key: &str, avail: f32) -> Option<f32> {
     layout.widget_height_frac.get(key)
         .filter(|f| f.is_finite() && **f > 0.01)
-        .map(|f| (f * avail.max(1.0)).clamp(60.0, 4000.0))
+        .map(|f| (f * avail.max(1.0)).clamp(80.0, 4000.0))
 }
 /// Camera video-area height: locked height wins over the
 /// aspect-coupled natural height, so width-only drags
@@ -1206,7 +1206,7 @@ fn resize_lock_frac(
         }
     } else {
         let ratio = grid_height_factor(ht) / grid_height_factor(start_htier);
-        Some(Some((start_frac * ratio).clamp(0.02, 2.0)))
+        Some(Some((start_frac * ratio).clamp(80.0 / avail.max(1.0), 2.0)))
     }
 }
 /// Contain-fit rect for a 16:9 frame inside any area
@@ -14386,7 +14386,11 @@ impl App {
                                     }
                                 }
                                 if self.camera_index(&id).is_some() {
-                                    self.camera_card(ui, &id, sec, cell_w, row_h);
+                                    let explicit_h = self.cfg.layout
+                                        .widget_height_frac.contains_key(&id)
+                                        || grid_height_tier_of(&self.cfg.layout, &id) != 3;
+                                    self.camera_card(ui, &id, sec, cell_w,
+                                        if explicit_h { 0.0 } else { row_h });
                                 } else {
                                     // Height tier = minimum card
                                     // height (natural 280pt base).
@@ -15037,6 +15041,14 @@ impl App {
             camera_video_height(&self.cfg.layout, id, content_w, self.grid_metrics.0)
         } else { 0.0 };
         let side_controls = show_video && camera_side_controls(content_w, video_h);
+        // Short side layout: compact gaps, secondary text
+        // hidden, so the card can actually shrink to the
+        // dragged height instead of flooring at the
+        // controls column's natural height (field
+        // 2026-12-16: huge dead space, drag only shrank
+        // the inner video).
+        let short_controls = side_controls && video_h < 380.0;
+        let cspace = if short_controls { 4.0 } else { 10.0 };
         let editing = self.editing;
         Frame::new()
             .fill(pal.card)
@@ -15067,13 +15079,12 @@ impl App {
                     // right (responsive layout).
                     let vh = video_h;
                     let (rect, resp) = if side_controls {
-                        let total_h = vh.max(if editing { 560.0 } else { 380.0 });
+                        let total_h = vh.max(if editing { 185.0 } else { 140.0 });
                         let (total, _) = ui.allocate_exact_size(
                             vec2(content_w, total_h), Sense::hover());
                         let vw = (content_w - CAM_SIDE_W - CAM_SIDE_GAP).max(240.0);
                         let rect = egui::Rect::from_min_size(
-                            pos2(total.left(), total.center().y - vh / 2.0),
-                            vec2(vw, vh));
+                            total.min, vec2(vw, total_h));
                         controls_rect = Some(egui::Rect::from_min_size(
                             pos2(total.right() - CAM_SIDE_W, total.top()),
                             vec2(CAM_SIDE_W, total_h)));
@@ -15226,7 +15237,7 @@ impl App {
                         }
                     }
                     if !side_controls {
-                        ui.add_space(10.0);
+                        ui.add_space(cspace);
                     }
                 }
                 // Wide+short: controls render into the right
@@ -15249,7 +15260,7 @@ impl App {
                     if self.editing {
                         ui.label(RichText::new("⠿").color(pal.dim).size(16.0));
                     }
-                    let icon_size = if compact { 32.0 } else { 36.0 };
+                    let icon_size = if short_controls { 20.0 } else if compact { 32.0 } else { 36.0 };
                     if !show_video {
                         Frame::new()
                             .fill(pal.track)
@@ -15288,12 +15299,14 @@ impl App {
                                 egui::Label::new(RichText::new(cam.name.clone()).size(15.0).strong())
                                     .truncate(),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(camera_status_text(&cam)).size(12.5).color(pal.dim),
-                                )
-                                .truncate(),
-                            );
+                            if !short_controls {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(camera_status_text(&cam)).size(12.5).color(pal.dim),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -15356,7 +15369,7 @@ impl App {
                 }
                 // ---------- quality (Tapo templates) ----------
                 if cam.template == "tapo1" || cam.template == "tapo2" {
-                    ui.add_space(10.0);
+                    ui.add_space(cspace);
                     ui.horizontal_wrapped(|ui| {
                         for (tpl, label) in [("tapo1", "Stream 1 · HD"), ("tapo2", "Stream 2 · SD")] {
                             let active = cam.template == tpl;
@@ -15381,7 +15394,7 @@ impl App {
                 // more CPU). The choice is stored on the camera
                 // record, so it survives restarts; flipping it
                 // restarts the tile's pump via the source key.
-                ui.add_space(10.0);
+                ui.add_space(cspace);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Frame rate").size(12.5).color(pal.dim));
                     for (mode, label, tip) in [
@@ -15413,7 +15426,7 @@ impl App {
                     }
                 });
                 // ---------- actions ----------
-                ui.add_space(10.0);
+                ui.add_space(cspace);
                 ui.horizontal_wrapped(|ui| {
                     let watch = Button::new(
                         RichText::new("▶ Watch").size(14.0).color(Color32::WHITE),
@@ -15499,7 +15512,8 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(6.0);
+                if !short_controls {
+                ui.add_space(cspace * 0.6);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(Button::new("Open in external player").small())
@@ -15509,11 +15523,12 @@ impl App {
                         self.open_external_player(id);
                     }
                 });
+                }
                 // ---------- edit tools ----------
                 if self.editing {
-                    ui.add_space(10.0);
+                    ui.add_space(cspace);
                     ui.separator();
-                    ui.add_space(8.0);
+                    ui.add_space(cspace * 0.8);
                     ui.horizontal_wrapped(|ui| {
                         if ui.add(Button::new("✎ Edit").small()).clicked() {
                             self.open_camera_form(Some(id));
@@ -15525,7 +15540,7 @@ impl App {
                             self.delete_camera(id);
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(cspace * 0.6);
                     ui.horizontal_wrapped(|ui| {
                         let cur_assign = self.cfg.layout.assign.get(id).cloned();
                         let cur_label = match &cur_assign {
@@ -15578,7 +15593,7 @@ impl App {
                             self.toggle_pin(id);
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(cspace * 0.6);
                     ui.horizontal_wrapped(|ui| {
                         if ui.add(Button::new("↑ Move up").small()).clicked() {
                             self.move_in_section(sec, id, -1);
@@ -15593,12 +15608,14 @@ impl App {
                     // it snaps to 1 / 2 / 3 columns or the
                     // full row (a legacy Size setting reads as
                     // the equivalent tier until first resized).
-                    ui.add_space(6.0);
+                    if !short_controls {
+                    ui.add_space(cspace * 0.6);
                     ui.label(
                         RichText::new("Resize: drag the card's bottom-right corner (snaps to 1/2/3 columns or full row; double-click to reset).")
                             .size(12.0)
                             .color(pal.dim),
                     );
+                    }
                 }
             });
     }
@@ -21062,7 +21079,7 @@ mod tests {
         let g = |mode, dx| resize_delta_tiers(mode, vec2(200.0, 150.0), vec2(dx, 80.0), false, 1200.0, 214.0, 14.0, 3);
         assert_eq!(g(1, 110.0), (Some(2), None));
         assert_eq!(g(4, -110.0), (Some(2), None));
-        assert_eq!(g(0, 220.0), (Some(3), Some(4))); // corner: both axes
+        assert_eq!(g(0, 220.0), (Some(3), Some(5))); // corner: both axes
         // Full-row camera in a 5-col grid shrinks stepwise
         // with reachable drags (field 2026-12-16: width-
         // based snapping needed ~400pt to leave Full).
@@ -21075,9 +21092,10 @@ mod tests {
         // 2026-12-16): bottom down grows, top up grows,
         // bottom up shrinks below natural.
         let h = |mode, dy| resize_delta_tiers(mode, vec2(1456.0, 900.0), vec2(0.0, dy), false, 1456.0, 294.0, 14.0, 3);
-        assert_eq!(h(2, 80.0), (None, Some(4)));
-        assert_eq!(h(3, -160.0), (None, Some(5)));
-        assert_eq!(h(2, -160.0), (None, Some(1)));
+        assert_eq!(h(2, 45.0), (None, Some(4)));
+        assert_eq!(h(3, -90.0), (None, Some(5)));
+        assert_eq!(h(2, -90.0), (None, Some(1)));
+        assert_eq!(h(2, -135.0), (None, Some(0)));
         assert_eq!(h(2, -999.0), (None, Some(0)));
         assert_eq!(grid_height_factor(3), 1.0);
         assert!(grid_height_factor(6) > 2.0 && grid_height_factor(0) < 0.5);
@@ -21190,7 +21208,7 @@ mod tests {
         assert!((up - start_frac * 1.35).abs() < 0.001);
         let down = resize_lock_frac(3, false, start_frac, Some(2), 3, avail)
             .unwrap().unwrap();
-        assert!((down - start_frac * 0.85).abs() < 0.001);
+        assert!((down - start_frac * 0.55).abs() < 0.001);
         // Corner: height half applies (width handled apart).
         assert_eq!(resize_lock_frac(0, false, start_frac, Some(4), 3, avail),
                    resize_lock_frac(2, false, start_frac, Some(4), 3, avail));
@@ -21221,8 +21239,8 @@ mod tests {
             mode, vec2(1456.0, 900.0), vec2(dx, dy), false, avail, 308.0, 14.0, 3);
         assert_eq!(d(1, -190.0, 300.0), (Some(2), None));
         assert_eq!(d(4, 190.0, -300.0), (Some(2), None));
-        assert_eq!(d(2, 300.0, 80.0), (None, Some(4)));
-        assert_eq!(d(3, -300.0, -80.0), (None, Some(4)));
+        assert_eq!(d(2, 300.0, 45.0), (None, Some(4)));
+        assert_eq!(d(3, -300.0, -45.0), (None, Some(4)));
     }
 
     #[test]
@@ -21274,7 +21292,7 @@ mod tests {
         assert!(!camera_side_controls(1400.0, 788.0)); // natural 16:9
         assert!(!camera_side_controls(500.0, 150.0)); // narrow
         assert!(!camera_side_controls(900.0, 900.0)); // tall
-        // Render wide+short (height tier 0 = 45%): Watch
+        // Render wide+short (height tier 0 = 16%): Watch
         // sits in the right column, name above it there.
         let mut app = test_app(Vec::new());
             // CI runners may lack ffmpeg; previews must
@@ -21307,6 +21325,47 @@ mod tests {
             assert!(!(r.is_finite() && r.right() > 1473.0 && r.top() < 1100.0),
                 "shape off-screen {r:?}");
         }
+    }
+
+    #[test]
+    fn camera_widget_shrinks_to_small_height() {
+        // Field 2026-12-16: shrinking top/bottom only
+        // shrank the inner video; the widget floored at
+        // 560pt (editing) of dead space. Card height must
+        // follow the drag to a small tier.
+        let mut layout = LayoutCfg::default();
+        layout.widget_heights.insert("cam:x".into(), 0);
+        assert!(camera_video_height(&layout, "cam:x", 1400.0, 1456.0) < 150.0);
+        let frac = resize_lock_frac(2, false, 0.55, Some(0), 3, 1456.0)
+            .unwrap().unwrap();
+        assert!(frac * 1456.0 < 150.0, "lock frac {frac}");
+        // Render editing, full-row, smallest tier: the
+        // measured cell is short, controls still present
+        // in the right column.
+        let mut app = test_app(Vec::new());
+        app.ffmpeg_cache = Some((String::new(),
+            Some(std::path::PathBuf::from("/bin/true"))));
+        app.editing = true;
+        app.cfg.cameras = vec![Camera {
+            id: "test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        app.cfg.layout.widget_heights.insert("cam:test".into(), 0);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1100.0), 6);
+        let cell = app.cell_rects.iter()
+            .find(|(_, id, _)| id.as_deref() == Some("cam:test"))
+            .map(|(_, _, r)| *r).expect("camera cell");
+        assert!(cell.height() < 280.0,
+            "camera cell floored at {}pt", cell.height());
+        let texts = drawn_texts(&out);
+        assert!(texts.iter().any(|t| t.0.contains("Watch") && t.1.x > 1000.0),
+            "Watch missing from side column: {texts:?}");
     }
 
     #[test]
