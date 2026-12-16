@@ -336,6 +336,25 @@ field feedback):
   (the camera hashes it exactly as registered), and
   legacy login also tries the older-firmware "admin"
   username.
+- **Patched again 2026-12-15** (Tapo sign-in root cause):
+  cameras report `encrypt_type` as an array (`["3"]`), but
+  the secure-login probe only accepted the string form, so
+  the secure flow never ran and plain login failed with
+  error_code -40401; KLAP handshake1 likewise answered with
+  a small JSON error body (cameras speak the legacy secure
+  protocol natively). Now: array form accepted, legacy
+  secure login tried first (KLAP fallback), secure login
+  falls through email → "admin" username on device_confirm
+  mismatch, and handshake diagnostics log the response's
+  safe shape (status/content-type/error_code).
+- Thermostat Mode buttons gained painter-drawn icons
+  (Off = power, Heat = flame, Cool = snowflake, Auto =
+  circular arrows) beside their labels; web uses inline
+  SVG equivalents.
+- Lighting group header is now two aligned columns:
+  Brightness slider with the 1/25/50/75/100% presets
+  beneath it, Colour temperature slider with the colour
+  swatches beneath it (native + web).
 
 ## What's new in 2.0.10
 

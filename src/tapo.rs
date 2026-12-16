@@ -296,10 +296,29 @@ fn klap_handshake(
                 (name.trim() == "TP_SESSIONID").then(|| value.trim().to_string())
             })
         });
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
     let body = resp.bytes().map_err(map_reqwest)?;
     if body.len() != 48 {
+        // Cameras that don't speak KLAP answer handshake1
+        // with a small JSON error body instead of seed+hash.
+        // Log only its safe shape (status/content-type and
+        // the numeric error_code) — never the raw body.
+        let code = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v["error_code"]
+                    .as_i64()
+                    .or_else(|| v["result"]["data"]["code"].as_i64())
+            })
+            .map(|c| format!(", error_code {c}"))
+            .unwrap_or_default();
         return Err(TapoError::Unsupported(format!(
-            "handshake1 returned {} bytes",
+            "handshake1 HTTP 200, {} bytes, {content_type}{code} (not a KLAP seed+hash reply)",
             body.len()
         )));
     }
@@ -390,6 +409,22 @@ fn legacy_post(
     Ok((status, value))
 }
 
+
+/// Cameras report encrypt_type as an array (["3"]) in the
+/// handshake challenge; older firmware used a plain string.
+/// Accept both — checking only the string form silently
+/// skipped the secure flow and plain login then failed
+/// with error_code -40401 (field bug, 2026-12-15).
+fn encrypt_type_has_3(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('3'),
+        Value::Array(items) => items
+            .iter()
+            .any(|i| i.as_str().map(|s| s.contains('3')).unwrap_or(false)),
+        _ => false,
+    }
+}
+
 fn nonce_hex() -> String {
     let bytes: [u8; 8] = rand::random();
     hex_upper(&bytes)
@@ -413,10 +448,7 @@ fn legacy_connect(
         &[],
     )?;
     let secure = probe["error_code"].as_i64() == Some(-40413)
-        && probe["result"]["data"]["encrypt_type"]
-            .as_str()
-            .map(|s| s.contains('3'))
-            .unwrap_or(false);
+        && encrypt_type_has_3(&probe["result"]["data"]["encrypt_type"]);
     if !secure {
         // Plain hashed-password login. Older camera firmware
         // expects the literal username "admin" here (pytapo
@@ -446,70 +478,90 @@ fn legacy_connect(
         }
         return Err(TapoError::Unsupported("legacy login refused".to_string()));
     }
-    // Secure flow: cnonce -> nonce/device_confirm -> digest login.
-    let cnonce = nonce_hex();
-    let (_, resp) = legacy_post(
-        client,
-        host,
-        &format!("https://{host}/"),
-        &json!({"method": "login", "params": {"cnonce": cnonce, "encrypt_type": "3", "username": user}}),
-        &[],
-    )?;
-    let data = &resp["result"]["data"];
-    let (Some(nonce), Some(device_confirm)) = (data["nonce"].as_str(), data["device_confirm"].as_str())
-    else {
-        return Err(TapoError::Unsupported("secure login challenge missing".to_string()));
-    };
-    let (nonce, device_confirm) = (nonce.to_string(), device_confirm.to_string());
-    let hashed_pass = [hashed_sha.clone(), hashed_md5.clone()]
-        .into_iter()
-        .find(|candidate| {
-            let confirm = hex_upper(&sha256(
-                format!("{cnonce}{candidate}{nonce}").as_bytes(),
+    // Secure flow: cnonce -> nonce/device_confirm -> digest
+    // login. Username is the account email on most cameras,
+    // literal "admin" on some; device_confirm validation
+    // tells us which the camera expects, so a mismatch
+    // falls through to the other (one extra attempt only).
+    let mut last_err: Option<TapoError> = None;
+    for (username, username_kind) in [(user, "email"), ("admin", "admin")] {
+        // Secure flow: cnonce -> nonce/device_confirm -> digest login.
+        let cnonce = nonce_hex();
+        let (_, resp) = legacy_post(
+            client,
+            host,
+            &format!("https://{host}/"),
+            &json!({"method": "login", "params": {"cnonce": cnonce, "encrypt_type": "3", "username": username}}),
+            &[],
+        )?;
+        let data = &resp["result"]["data"];
+        let (Some(nonce), Some(device_confirm)) = (data["nonce"].as_str(), data["device_confirm"].as_str())
+        else {
+            return Err(TapoError::Unsupported("secure login challenge missing".to_string()));
+        };
+        let (nonce, device_confirm) = (nonce.to_string(), device_confirm.to_string());
+        let hashed_pass = [hashed_sha.clone(), hashed_md5.clone()]
+            .into_iter()
+            .find(|candidate| {
+                let confirm = hex_upper(&sha256(
+                    format!("{cnonce}{candidate}{nonce}").as_bytes(),
+                ));
+                device_confirm == format!("{confirm}{nonce}{cnonce}")
+            })
+            .ok_or_else(|| {
+                TapoError::AuthRejected(format!(
+                    "legacy secure device_confirm mismatch (username {username_kind})"
+                ))
+            });
+        let hashed_pass = match hashed_pass {
+            Ok(h) => h,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let digest = hex_upper(&sha256(format!("{hashed_pass}{cnonce}{nonce}").as_bytes()));
+        let (_, resp) = legacy_post(
+            client,
+            host,
+            &format!("https://{host}/"),
+            &json!({"method": "login", "params": {
+                "cnonce": cnonce,
+                "encrypt_type": "3",
+                "digest_passwd": format!("{digest}{cnonce}{nonce}"),
+                "username": username,
+            }}),
+            &[],
+        )?;
+        let result = &resp["result"];
+        let Some(stok) = result["stok"].as_str() else {
+            return Err(TapoError::AuthRejected(format!(
+                "legacy secure login refused, error_code {}",
+                resp["error_code"]
+                    .as_i64()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into())
+            )));
+        };
+        if result["user_group"].as_str().map(|g| g != "root").unwrap_or(false) {
+            return Err(TapoError::AuthRejected(
+                "legacy secure login: non-root user group".to_string(),
             ));
-            device_confirm == format!("{confirm}{nonce}{cnonce}")
-        })
-        .ok_or_else(|| {
-            TapoError::AuthRejected("legacy secure device_confirm mismatch".to_string())
-        })?;
-    let digest = hex_upper(&sha256(format!("{hashed_pass}{cnonce}{nonce}").as_bytes()));
-    let (_, resp) = legacy_post(
-        client,
-        host,
-        &format!("https://{host}/"),
-        &json!({"method": "login", "params": {
-            "cnonce": cnonce,
-            "encrypt_type": "3",
-            "digest_passwd": format!("{digest}{cnonce}{nonce}"),
-            "username": user,
-        }}),
-        &[],
-    )?;
-    let result = &resp["result"];
-    let Some(stok) = result["stok"].as_str() else {
-        return Err(TapoError::AuthRejected(format!(
-            "legacy secure login refused, error_code {}",
-            resp["error_code"]
-                .as_i64()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "none".into())
-        )));
-    };
-    if result["user_group"].as_str().map(|g| g != "root").unwrap_or(false) {
-        return Err(TapoError::AuthRejected(
-            "legacy secure login: non-root user group".to_string(),
-        ));
+        }
+        let start_seq = result["start_seq"].as_i64().unwrap_or(0);
+        let token = |kind: &str| -> [u8; 16] {
+            let hashed_key = hex_upper(&sha256(format!("{cnonce}{hashed_pass}{nonce}").as_bytes()));
+            let full = sha256(format!("{kind}{cnonce}{nonce}{hashed_key}").as_bytes());
+            full[..16].try_into().unwrap()
+        };
+        return Ok(LegacySession {
+            stok: stok.to_string(),
+            secure: Some((token("lsk"), token("ivb"), start_seq, cnonce, hashed_pass)),
+        });
     }
-    let start_seq = result["start_seq"].as_i64().unwrap_or(0);
-    let token = |kind: &str| -> [u8; 16] {
-        let hashed_key = hex_upper(&sha256(format!("{cnonce}{hashed_pass}{nonce}").as_bytes()));
-        let full = sha256(format!("{kind}{cnonce}{nonce}{hashed_key}").as_bytes());
-        full[..16].try_into().unwrap()
-    };
-    Ok(LegacySession {
-        stok: stok.to_string(),
-        secure: Some((token("lsk"), token("ivb"), start_seq, cnonce, hashed_pass)),
-    })
+    Err(last_err.unwrap_or_else(|| {
+        TapoError::AuthRejected("legacy secure login refused".to_string())
+    }))
 }
 
 fn legacy_request(
@@ -574,29 +626,34 @@ impl TapoCamera {
         let user = user.trim().to_lowercase();
         let user = user.as_str();
         let client = http_client()?;
-        match klap_connect(&client, host, user, pass) {
+        // Cameras speak the legacy secure (SslAes/stok)
+        // protocol natively; KLAP is primarily a plug/bulb
+        // protocol and many cameras answer its handshake1
+        // with a small JSON error body. Try legacy first so
+        // a KLAP non-answer never masks the real result.
+        match legacy_connect(&client, host, user, pass) {
             Ok(session) => Ok(TapoCamera {
                 client,
                 host: host.to_string(),
-                transport: Transport::Klap(session),
+                transport: Transport::Legacy(session),
             }),
-            Err(klap_err) => match legacy_connect(&client, host, user, pass) {
+            Err(legacy_err) => match klap_connect(&client, host, user, pass) {
                 Ok(session) => Ok(TapoCamera {
                     client,
                     host: host.to_string(),
-                    transport: Transport::Legacy(session),
+                    transport: Transport::Klap(session),
                 }),
-                Err(legacy_err) => Err(
-                    if klap_err.is_auth() || legacy_err.is_auth() {
+                Err(klap_err) => Err(
+                    if legacy_err.is_auth() || klap_err.is_auth() {
                         TapoError::AuthRejected(format!(
                             "{}; {}",
-                            klap_err.detail(),
-                            legacy_err.detail()
+                            legacy_err.detail(),
+                            klap_err.detail()
                         ))
-                    } else if klap_err.is_network() {
-                        klap_err
-                    } else {
+                    } else if legacy_err.is_network() {
                         legacy_err
+                    } else {
+                        klap_err
                     },
                 ),
             },
@@ -808,6 +865,14 @@ mod tests {
         assert_eq!(on_off(&parsed["lens_mask"]["lens_mask_info"]["enabled"]), Some(true));
         let err = json!({"result": {"responses": [{"error_code": -64303}]}});
         assert!(parse_execute_response(&err).is_err());
+    }
+
+    #[test]
+    fn encrypt_type_array_and_string() {
+        assert!(encrypt_type_has_3(&json!(["3"])));
+        assert!(encrypt_type_has_3(&json!("3")));
+        assert!(!encrypt_type_has_3(&json!(["1"])));
+        assert!(!encrypt_type_has_3(&json!(null)));
     }
 
     #[test]

@@ -10957,7 +10957,7 @@ impl App {
                 });
                 // Block B: mode buttons (Off / Heat / Cool / Auto).
                 ui.vertical(|ui| {
-                ui.set_width(225.0);
+                ui.set_width(300.0);
                 ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -10965,17 +10965,49 @@ impl App {
                         [("Off", 0u8), ("Heat", 1), ("Cool", 2), ("Auto", 3)]
                     {
                         let selected = st.target_mode == mode;
-                        let text = if selected {
-                            RichText::new(label).strong().color(Color32::WHITE)
+                        // Icon + text button, painter-drawn
+                        // (same composition as car controls).
+                        let text_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                label.to_string(),
+                                FontId::proportional(13.0),
+                                pal.text,
+                            )
+                            .size()
+                            .x;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(text_w + 40.0, 28.0),
+                            Sense::click(),
+                        );
+                        let painter = ui.painter().clone();
+                        let fill = if selected {
+                            self.accent()
+                        } else if resp.hovered() {
+                            pal.border
                         } else {
-                            RichText::new(label).strong()
+                            pal.card
                         };
-                        let btn = Button::new(text);
-                        let resp = if selected {
-                            ui.add(btn.fill(self.accent()))
-                        } else {
-                            ui.add(btn)
-                        };
+                        painter.rect_filled(rect, CornerRadius::same(7), fill);
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0, pal.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        let fg = if selected { Color32::WHITE } else { pal.text };
+                        let icon_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + 6.0, rect.center().y - 8.0),
+                            vec2(16.0, 16.0),
+                        );
+                        Self::mode_icon(&painter, icon_rect, mode, fg);
+                        painter.text(
+                            egui::pos2(rect.left() + 27.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(13.0),
+                            fg,
+                        );
                         if resp.clicked() {
                             self.tstat_tap(crate::hap::ThermostatChanges {
                                 target_mode: Some(mode),
@@ -11371,6 +11403,92 @@ impl App {
                 );
                 painter.circle_filled(egui::pos2(rect.left() + 4.5, y), 1.8, color);
                 painter.circle_filled(egui::pos2(rect.right() - 4.5, y), 1.8, color);
+            }
+        }
+    }
+
+
+    /// Painter icon for a thermostat mode button (v2.0.11
+    /// patch, same style as car-control icons): Off = power
+    /// symbol, Heat = flame, Cool = snowflake, Auto =
+    /// circular arrows.
+    fn mode_icon(painter: &egui::Painter, rect: egui::Rect, mode: u8, color: Color32) {
+        let stroke = Stroke::new(1.7, color);
+        let c = rect.center();
+        match mode {
+            0 => {
+                // Power symbol: arc + vertical bar.
+                let points: Vec<egui::Pos2> = (0..=24)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2 + 0.7
+                            + (std::f32::consts::TAU - 1.4) * (i as f32 / 24.0);
+                        egui::pos2(c.x + 5.5 * a.cos(), c.y + 1.0 + 5.5 * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, stroke));
+                painter.line_segment(
+                    [egui::pos2(c.x, rect.top() + 1.0), egui::pos2(c.x, c.y + 0.5)],
+                    stroke,
+                );
+            }
+            1 => {
+                // Flame: teardrop outline with inner flick.
+                let pts = vec![
+                    egui::pos2(c.x, rect.top() + 0.5),
+                    egui::pos2(c.x + 3.5, c.y - 1.0),
+                    egui::pos2(c.x + 5.0, c.y + 2.5),
+                    egui::pos2(c.x + 3.0, rect.bottom() - 1.0),
+                    egui::pos2(c.x - 3.0, rect.bottom() - 1.0),
+                    egui::pos2(c.x - 5.0, c.y + 2.5),
+                    egui::pos2(c.x - 3.5, c.y - 1.0),
+                    egui::pos2(c.x - 1.0, c.y - 3.5),
+                    egui::pos2(c.x, rect.top() + 0.5),
+                ];
+                painter.add(egui::Shape::line(pts, stroke));
+                painter.circle_filled(egui::pos2(c.x, c.y + 3.0), 1.6, color);
+            }
+            2 => {
+                // Snowflake: three crossed spokes with ticks.
+                for k in 0..3 {
+                    let a = std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::FRAC_PI_3;
+                    let (dx, dy) = (6.0 * a.cos(), 6.0 * a.sin());
+                    painter.line_segment(
+                        [egui::pos2(c.x - dx, c.y - dy), egui::pos2(c.x + dx, c.y + dy)],
+                        stroke,
+                    );
+                    for s in [-1.0f32, 1.0] {
+                        let tip = egui::pos2(c.x + s * dx, c.y + s * dy);
+                        for da in [0.7f32, -0.7] {
+                            let ta = a + if s > 0.0 { std::f32::consts::PI + da } else { da };
+                            painter.line_segment(
+                                [tip, egui::pos2(tip.x + 2.6 * ta.cos(), tip.y + 2.6 * ta.sin())],
+                                stroke,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Auto: two circular arrows.
+                for (start, sweep) in [(0.4f32, 2.2f32), (0.4 + std::f32::consts::PI, 2.2)] {
+                    let points: Vec<egui::Pos2> = (0..=16)
+                        .map(|i| {
+                            let a = start + sweep * (i as f32 / 16.0);
+                            egui::pos2(c.x + 5.5 * a.cos(), c.y + 5.5 * a.sin())
+                        })
+                        .collect();
+                    let tip = *points.last().unwrap();
+                    painter.add(egui::Shape::line(points, stroke));
+                    let ta = start + sweep;
+                    // Arrowhead at arc end, tangent direction.
+                    let tang = ta + std::f32::consts::FRAC_PI_2;
+                    for da in [2.6f32, -2.6] {
+                        painter.line_segment(
+                            [tip, egui::pos2(tip.x + 3.0 * (tang + da).cos(), tip.y + 3.0 * (tang + da).sin())],
+                            stroke,
+                        );
+                    }
+                }
             }
         }
     }
@@ -12153,103 +12271,125 @@ impl App {
                     // (v1.3.0): a group of nothing but colour-only
                     // strips gets no brightness slider at all —
                     // the API reports no brightness for them.
+                    // Two aligned columns (v2.0.11 patch):
+                    // Brightness slider with presets beneath,
+                    // Colour temperature slider with swatches
+                    // beneath — each control's accessories sit
+                    // under it.
                     if devs.iter().any(|d| d.has_brightness) {
-                        let avg = group_average(&b_vals).unwrap_or(100.0);
-                        // The header speaks the UI scale too
-                        // (v1.3.1), so it agrees with the cards:
-                        // average on the device scale, map once.
-                        let ui_avg = brightness_device_to_ui(avg.round() as i64);
-                        self.group_slider(
-                            ui, &sec2, "b", "Brightness", 1.0, 100.0, ui_avg as f32,
-                            |v| format!("{}%", v.round() as i64),
-                            GroupKind::Brightness,
-                        );
-                    }
-                    if devs.iter().any(|d| d.has_temp) {
-                        let avg = group_average(&t_vals).unwrap_or(TEMP_NEUTRAL_SLIDER as f64);
-                        // The group temp slider sits at the stop
-                        // nearest the members' average Kelvin
-                        // (v1.3.1) — its value is a stop index,
-                        // and a broadcast sends that exact stop.
-                        let stop = temp_stop_index(temp_slider_to_kelvin(avg.round() as i64));
-                        self.group_slider(
-                            ui, &sec2, "t", "Colour temperature", 0.0, (TEMP_STOPS_K.len() - 1) as f32, stop as f32,
-                            |v| format!("{}K", temp_stop_kelvin(v.round() as i64)),
-                            GroupKind::Temp,
-                        );
-                    }
-                    if devs.iter().any(|d| d.has_brightness) {
-                        // Brightness presets (v2.0.11 patch).
                         ui.allocate_ui_with_layout(
-                            vec2(240.0, GROUP_PANEL_H),
-                            Layout::left_to_right(Align::Center),
+                            vec2(GROUP_SLIDER_W, GROUP_PANEL_H + 36.0),
+                            Layout::top_down(Align::Min),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                for preset in [1i64, 25, 50, 75, 100] {
-                                    if ui
-                                        .add(Button::new(format!("{preset}%")).small())
-                                        .clicked()
-                                    {
-                                        self.group_broadcast(
-                                            &sec2,
-                                            GroupKind::Brightness,
-                                            preset,
-                                            None,
-                                        );
-                                    }
-                                }
+                            if devs.iter().any(|d| d.has_brightness) {
+                                let avg = group_average(&b_vals).unwrap_or(100.0);
+                                // The header speaks the UI scale too
+                                // (v1.3.1), so it agrees with the cards:
+                                // average on the device scale, map once.
+                                let ui_avg = brightness_device_to_ui(avg.round() as i64);
+                                self.group_slider(
+                                    ui, &sec2, "b", "Brightness", 1.0, 100.0, ui_avg as f32,
+                                    |v| format!("{}%", v.round() as i64),
+                                    GroupKind::Brightness, GROUP_SLIDER_W,
+                                );
+                            }
+                            if devs.iter().any(|d| d.has_brightness) {
+                                // Brightness presets (v2.0.11 patch),
+                                // under the Brightness slider.
+                                ui.allocate_ui_with_layout(
+                                    vec2(GROUP_SLIDER_W, 30.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        for preset in [1i64, 25, 50, 75, 100] {
+                                            if ui
+                                                .add(Button::new(format!("{preset}%")).small())
+                                                .clicked()
+                                            {
+                                                self.group_broadcast(
+                                                    &sec2,
+                                                    GroupKind::Brightness,
+                                                    preset,
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            }
                             },
                         );
                     }
-                    if has_color || devs.iter().any(|d| d.has_temp) {
-                        // Swatches: one unbreakable panel, one row,
-                        // vertically centred like its neighbours.
-                        // (The custom-colour picker renders BELOW
-                        // the strip now, inside this same frame —
-                        // it used to open inside the wrapped row
-                        // and shove the strip around.)
+                    if devs.iter().any(|d| d.has_temp) || has_color {
                         ui.allocate_ui_with_layout(
-                            vec2(GROUP_SWATCH_W, GROUP_PANEL_H),
-                            Layout::left_to_right(Align::Center),
+                            vec2(GROUP_SWATCH_W, GROUP_PANEL_H + 36.0),
+                            Layout::top_down(Align::Min),
                             |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                for (name, hex, kelvin) in SWATCHES {
-                                    // Temp-only groups get just the
-                                    // white presets.
-                                    if !has_color && kelvin.is_none() {
-                                        continue;
-                                    }
-                                    if swatch(ui, hex, name, false, pal.text) {
-                                        match kelvin {
-                                            Some(k) => self.group_broadcast(
-                                                &sec2,
-                                                GroupKind::WhitePreset,
-                                                k,
-                                                Some(hex.to_string()),
-                                            ),
-                                            None => self.group_broadcast(
-                                                &sec2,
-                                                GroupKind::Color,
-                                                0,
-                                                Some(hex.to_string()),
-                                            ),
+                            if devs.iter().any(|d| d.has_temp) {
+                                let avg = group_average(&t_vals).unwrap_or(TEMP_NEUTRAL_SLIDER as f64);
+                                // The group temp slider sits at the stop
+                                // nearest the members' average Kelvin
+                                // (v1.3.1) — its value is a stop index,
+                                // and a broadcast sends that exact stop.
+                                let stop = temp_stop_index(temp_slider_to_kelvin(avg.round() as i64));
+                                self.group_slider(
+                                    ui, &sec2, "t", "Colour temperature", 0.0, (TEMP_STOPS_K.len() - 1) as f32, stop as f32,
+                                    |v| format!("{}K", temp_stop_kelvin(v.round() as i64)),
+                                    GroupKind::Temp, GROUP_SWATCH_W,
+                                );
+                            }
+                            if has_color || devs.iter().any(|d| d.has_temp) {
+                                // Swatches under the Colour temperature
+                                // slider: one unbreakable row.
+                                // (The custom-colour picker renders BELOW
+                                // the strip now, inside this same frame —
+                                // it used to open inside the wrapped row
+                                // and shove the strip around.)
+                                ui.allocate_ui_with_layout(
+                                    vec2(GROUP_SWATCH_W, 30.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (name, hex, kelvin) in SWATCHES {
+                                            // Temp-only groups get just the
+                                            // white presets.
+                                            if !has_color && kelvin.is_none() {
+                                                continue;
+                                            }
+                                            if swatch(ui, hex, name, false, pal.text) {
+                                                match kelvin {
+                                                    Some(k) => self.group_broadcast(
+                                                        &sec2,
+                                                        GroupKind::WhitePreset,
+                                                        k,
+                                                        Some(hex.to_string()),
+                                                    ),
+                                                    None => self.group_broadcast(
+                                                        &sec2,
+                                                        GroupKind::Color,
+                                                        0,
+                                                        Some(hex.to_string()),
+                                                    ),
+                                                }
+                                            }
                                         }
-                                    }
-                                }
-                                let more = if has_color {
-                                    ui.add(Button::new("🎨").frame(false))
-                                        .on_hover_text("More colours…")
-                                } else {
-                                    ui.add_enabled(false, Button::new("🎨").frame(false))
-                                };
-                                if has_color && more.clicked() {
-                                    if self.open_color_for.as_deref() == Some(gkey.as_str()) {
-                                        self.open_color_for = None;
-                                    } else {
-                                        self.open_color_for = Some(gkey.clone());
-                                        self.color_pick.insert(gkey.clone(), Color32::WHITE);
-                                    }
-                                }
+                                        let more = if has_color {
+                                            ui.add(Button::new("🎨").frame(false))
+                                                .on_hover_text("More colours…")
+                                        } else {
+                                            ui.add_enabled(false, Button::new("🎨").frame(false))
+                                        };
+                                        if has_color && more.clicked() {
+                                            if self.open_color_for.as_deref() == Some(gkey.as_str()) {
+                                                self.open_color_for = None;
+                                            } else {
+                                                self.open_color_for = Some(gkey.clone());
+                                                self.color_pick.insert(gkey.clone(), Color32::WHITE);
+                                            }
+                                        }
+                                    },
+                                );
+                            }
                             },
                         );
                     }
@@ -12298,6 +12438,7 @@ impl App {
         avg: f32,
         fmt: impl Fn(f32) -> String,
         kind: GroupKind,
+        width: f32,
     ) {
         let pal = self.pal();
         let accent = self.accent();
@@ -12307,7 +12448,7 @@ impl App {
         // was the Bug A mechanism — the wrapped placer treated
         // the group as zero-height and interleaved the next
         // group's label into this one's slider row.
-        ui.allocate_ui_with_layout(vec2(GROUP_SLIDER_W, GROUP_PANEL_H), Layout::top_down(Align::Min), |ui| {
+        ui.allocate_ui_with_layout(vec2(width, GROUP_PANEL_H), Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).size(12.5).color(pal.dim));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -20438,7 +20579,9 @@ mod tests {
             tmin,
             tmax
         );
-        // Swatches: one straight row inside the strip band.
+        // Swatches: one straight row UNDER the Colour
+        // temperature slider (v2.0.11 two-column header),
+        // aligned with the temp column.
         // Filtered to the swatch radius (12) — the strip also
         // contains slider knobs (r=9, on the slider row below the
         // labels by design) and the All toggle's knob (r=10.5).
@@ -20463,7 +20606,7 @@ mod tests {
         }
         let mut centres: Vec<egui::Pos2> = swatches
             .into_iter()
-            .filter(|c| c.y >= bright.y && c.y <= bright.y + 42.0)
+            .filter(|c| c.y >= bright.y + 40.0 && c.y <= bright.y + 115.0 && c.x >= temp.x - 5.0)
             .collect();
         centres.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
         centres.dedup_by(|a, b| (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0);
