@@ -11634,7 +11634,7 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
                 // Block A: status + indoor gauge.
                 ui.vertical(|ui| {
-                ui.set_width(310.0);
+                ui.set_width(340.0);
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
                 ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
@@ -11663,10 +11663,10 @@ impl App {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Indoor").size(12.5).color(pal.dim));
+                        ui.label(RichText::new("Indoor").size(14.0).color(pal.dim));
                         Self::temp_gauge(ui, &pal, lit, &markers);
                         ui.label(
-                            RichText::new("| setpoint").size(12.5).color(pal.dim),
+                            RichText::new("| setpoint").size(14.0).color(pal.dim),
                         );
                     });
                 }
@@ -11965,17 +11965,17 @@ impl App {
         lit_color: Color32,
         markers: &[f32],
     ) {
-        let seg_w = 7.0;
-        let gap = 2.0;
+        let seg_w = 11.0; // v2.0.11 patch: gauges fill their block
+        let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = n as f32 * seg_w + (n - 1) as f32 * gap;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
             let x = rect.left() + i as f32 * (seg_w + gap);
             let seg = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top() + 2.0),
-                vec2(seg_w, 16.0),
+                egui::pos2(x, rect.top() + 3.0),
+                vec2(seg_w, 24.0),
             );
             let fill = if i < lit { lit_color } else { pal.track };
             painter.rect_filled(seg, CornerRadius::same(2), fill);
@@ -11993,17 +11993,17 @@ impl App {
     /// gradient: each lit segment takes the gradient colour
     /// at its position on the scale.
     fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32]) {
-        let seg_w = 7.0;
-        let gap = 2.0;
+        let seg_w = 11.0; // v2.0.11 patch: gauges fill their block
+        let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = n as f32 * seg_w + (n - 1) as f32 * gap;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
             let x = rect.left() + i as f32 * (seg_w + gap);
             let seg = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top() + 2.0),
-                vec2(seg_w, 16.0),
+                egui::pos2(x, rect.top() + 3.0),
+                vec2(seg_w, 24.0),
             );
             let fill = if i < lit {
                 let (r, g, b) =
@@ -12458,23 +12458,24 @@ impl App {
                         .color(pal.dim),
                 );
                 });
-                // Block B: cabin temperature + gauge.
+                // Block B: cabin temperature + gauge. The
+                // gauge fills the block (v2.0.11 patch): big
+                // temperature over a full-width segmented bar,
+                // balanced with the voltage readout beside it.
                 ui.vertical(|ui| {
-                ui.set_width(270.0);
+                ui.set_width(300.0);
                 ui.label(RichText::new("Cabin").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 if let Some(temp_c) = v.cabin_temp_c {
                     let temp_f = crate::drone::cabin_temp_f(temp_c);
+                    ui.label(
+                        RichText::new(format!("Cabin {temp_f:.0}°F"))
+                            .size(24.0)
+                            .strong(),
+                    );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("Cabin {temp_f:.0}°F"))
-                                .size(14.0)
-                                .strong(),
-                        );
-                        let (lit, _zone) = crate::drone::cabin_temp_gauge(temp_f);
-                        Self::temp_gauge(ui, &pal, lit, &[]);
-                    });
+                    let (lit, _zone) = crate::drone::cabin_temp_gauge(temp_f);
+                    Self::temp_gauge(ui, &pal, lit, &[]);
                 }
                 });
                 // Block C: diagram + lock/engine/panels status.

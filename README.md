@@ -211,6 +211,11 @@ instructions below.)
     buttons are larger — taller, with bigger icons and text,
     sharing the tile width evenly — so they fill the Thermostat
     tile better (all editions).
+  - **Bigger temperature gauges.** The Car tile's cabin-temperature
+    gauge and the Thermostat tile's indoor gauge use larger
+    segments and text so they fill their tile blocks, balanced
+    with the tile height (the Car voltage gauge grows with them;
+    web thermostat gauge likewise).
   - **Tapo secure-login hash variants.** Newer Tapo camera firmware
     (e.g. C200/C110/C210 fw 1.4.4+) changed the secure login's
     `device_confirm` to a SHA1 chain and reports the secure-login
