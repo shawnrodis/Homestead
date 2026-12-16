@@ -220,6 +220,17 @@ instructions below.)
 ## What's new in 2.0.12
 
 - **Patched again 2026-12-16** (same-version patch, **Mac only** —
+  Windows/web still held; Mac field screenshot — UI overlaps in
+  Edit mode with the camera shrunk far): **edit-mode compact
+  layout contained.** The camera side-controls column compacts
+  hard at short heights (small buttons, combined Edit/Delete/Pin
+  and group/move rows, secondary text hidden) and is clipped to
+  the card, so it can no longer overflow into the next section's
+  header. Resize pull bars and corner marks now hug the actual
+  card frame (not the section header above or spacing below)
+  and clip to card ∩ viewport, so grips never float over
+  Car/Cameras/Lighting headers or their move arrows.
+- **Patched again 2026-12-16** (same-version patch, **Mac only** —
   Windows/web still held; Mac field report — the camera widget
   wouldn't shrink, only the video inside it): **camera widget
   height follows the drag to small sizes.** The side-controls
