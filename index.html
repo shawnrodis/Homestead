@@ -319,7 +319,7 @@
     .card.span-3{grid-column:span 3}
   }
   /* Wide tiles (Thermostat / Weather) flow in one wrapping row
-     at snapped width tiers (40/55/70/85/100%): side by side in
+     at snapped width tiers (25/40/55/70/85/100%): side by side in
      landscape, stacked when narrow. */
   .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
   .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-grow:0; flex-shrink:1}
@@ -708,7 +708,7 @@
         device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the
         old camera Normal/Large/Wide choice; an existing camera size carries over as the
         equivalent step), and the Thermostat and Weather tiles snap to width steps
-        (40/55/70/85/100%). Double-click a corner to reset that tile. The video area follows
+        (25/40/55/70/85/100%). Double-click a corner to reset that tile. The video area follows
         the card's width. Their passwords are stored in this browser with the same light
         obfuscation as the saved login.</p>
         <p><b>Web edition.</b> You're using the web edition. Some features are only available in the
@@ -1726,7 +1726,7 @@ function snapWideTier(frac) {
   return best;
 }
 function wideDefaultTier(key) {
-  return key === "thermostat" ? 55 : (key === "weather" ? 25 : 100);
+  return key === "thermostat" ? 70 : (key === "weather" ? 25 : 100);
 }
 function wideTierOf(layout, key) {
   var t = layout && layout.widgetSizes ? layout.widgetSizes[key] : null;
