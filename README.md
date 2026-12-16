@@ -215,7 +215,7 @@ instructions below.)
 
 ## What's new in 2.0.12
 
-- **Patched 2026-12-16** (same-version patch, all editions):
+- **Patched 2026-12-16** (same-version patch, Windows + web assets swapped; Mac held at Shawn's direction):
   - **Resideo sign-in fixed.** Resideo migrated their sign-in to
     Auth0's New Universal Login (identifier-first
     `/u/login/identifier` → `/u/login/password`), which broke the
