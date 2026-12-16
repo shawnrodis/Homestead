@@ -5,8 +5,9 @@
 # Homestead
 
 A clean, modern dashboard for your **Smart Life / Tuya** devices — lights,
-plugs, switches and scenes — plus live RTSP cameras, a HomeKit
-thermostat, a DroneMobile car tile, and a weather tile, in editions
+plugs, switches and scenes — plus live RTSP cameras, a thermostat
+(HomeKit local, or Resideo Connect cloud), a DroneMobile car tile,
+and a weather tile, in editions
 that look and behave the same (desktop-only features are noted where
 they apply):
 
@@ -110,16 +111,32 @@ instructions below.)
   Downloads folder. Tiles are snap-resizable in Edit mode (see
   below), and the desktop camera tile's stream resolution follows
   its size. See [Camera video](#camera-video).
-- **HomeKit thermostat** — pair a HomeKit thermostat (e.g. Resideo
-  T6 Pro) and control mode, temperature, setpoint, and fan from its
-  dashboard tile, with icon mode buttons (Off/Heat/Cool/Auto), a
-  setpoint slider beside the −/+ stepper (desktop), and a segmented
-  indoor-temperature gauge with a setpoint marker on the same scale
-  (all editions). Before pairing, run HomeKit Reset on the unit
-  (Menu → Reset → HomeKit Reset → Yes): the unit only advertises
-  itself for pairing after a reset, even if HomeKit is already in
-  use elsewhere. Local-network only; your Resideo app and Alexa
-  control keep working untouched.
+- **Thermostat (HomeKit local, or Resideo Connect cloud)** — control
+  mode, temperature, setpoint, and fan from its dashboard tile, with
+  icon mode buttons (Off/Heat/Cool/Auto), a setpoint slider beside
+  the −/+ stepper (desktop), and a segmented indoor-temperature
+  gauge with a setpoint marker on the same scale. Two paths:
+  **HomeKit** — pair a HomeKit thermostat (e.g. Resideo T6 Pro) and
+  control it directly over your home network, no cloud. Before
+  pairing, run HomeKit Reset on the unit (Menu → Reset → HomeKit
+  Reset → Yes): the unit only advertises itself for pairing after a
+  reset, even if HomeKit is already in use elsewhere. HomeKit
+  pairing is single-controller, so only one computer can hold it.
+  **Resideo Connect cloud** (Windows and Mac, v2.0.12) — sign in
+  under Settings → Thermostat with the same email and password as
+  the Resideo Connect phone app (browser sign-in fallback for
+  CAPTCHA/multi-factor accounts), and that computer controls the
+  thermostat through Resideo's cloud from anywhere — the path for a
+  second computer that cannot pair. The tile uses HomeKit when this
+  computer is paired, the cloud otherwise, and says which. It uses
+  Resideo's unofficial app API (like the DroneMobile car tile), so
+  it can break when Resideo changes their service; your password is
+  never stored, only a sign-in token. Sign in separately on each
+  computer — do not copy the app config between machines. Your
+  Resideo app and Alexa control keep working untouched either way.
+  The web edition's thermostat tile works through the desktop app's
+  HomeKit bridge; the cloud path is desktop-only (Resideo's sign-in
+  and API don't accept calls from a browser page).
 - **Car (DroneMobile)** — a dashboard tile in the Windows and Mac
   editions showing battery voltage (segmented gauge plus number,
   with a low-battery warning), a padlock icon with lock/alarm
@@ -195,6 +212,31 @@ instructions below.)
   over HTTPS. "Keep me logged in" stores them only on your device
   (web: this browser's local storage; native apps: a JSON config in your
   user profile) so the app can silently re-login when the session expires.
+
+## What's new in 2.0.12
+
+- **Resideo Connect cloud thermostat (Windows and Mac).** A second
+  thermostat path beside HomeKit local control. HomeKit pairing is
+  single-controller — only one computer can hold it — so a second
+  machine previously had no thermostat tile at all. Now: sign in
+  under Settings → Thermostat with your Resideo Connect account
+  (the same email/password as the phone app; a browser sign-in
+  fallback covers CAPTCHA and multi-factor accounts), and the
+  Thermostat tile appears on that machine, driven through
+  Resideo's cloud — mode, setpoint slider, fan, humidity, and hold
+  status, polling about every 90 seconds. The tile prefers HomeKit
+  when this computer is paired and says which source it is using
+  ("via HomeKit (local)" / "via Resideo Connect (cloud)"). This
+  uses Resideo's unofficial app API, like the DroneMobile car
+  tile, so it can break when Resideo changes their service; your
+  password is never stored, only a sign-in token, and each
+  computer signs in separately. The web edition is version-bumped
+  only: Resideo's sign-in and API don't accept calls from a
+  browser page, so the web thermostat tile still works through
+  the desktop app's HomeKit bridge (documented in web Settings
+  and Help). API facts verified against the open-source
+  [ha-resideo](https://github.com/sfcodes/ha-resideo) client (MIT);
+  Homestead's implementation is its own.
 
 ## What's new in 2.0.11
 
@@ -1079,6 +1121,7 @@ Homestead/
 ├── src/hap.rs             # native HomeKit (HAP) thermostat client
 ├── src/bridge.rs          # loopback bridge for the web thermostat tile
 ├── src/drone.rs           # DroneMobile car tile client
+├── src/resideo.rs         # Resideo Connect cloud thermostat client
 ├── src/weather.rs         # weather tile (IP location + Open-Meteo)
 ├── build.rs               # embeds icon + admin-free manifest via windres
 ├── assets/

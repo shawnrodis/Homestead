@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod hap;
 mod bridge;
 mod drone;
+mod resideo;
 mod weather;
 
 // ---------------------------------------------------------------------------
@@ -471,6 +472,11 @@ struct Config {
     /// unpaired; old config files without this field load fine.
     #[serde(default)]
     thermostat: Option<crate::hap::ThermostatPairing>,
+    /// Resideo Connect cloud thermostat (v2.0.12): the second path
+    /// for machines that cannot hold the single HomeKit pairing.
+    /// None when not connected; the password is never stored.
+    #[serde(default)]
+    resideo: Option<crate::resideo::ResideoConfig>,
     /// DroneMobile car connection (v2.0.9; forced wake v2.0.10). None when not connected; old configs without
     /// this field load fine. The account password is never stored.
     #[serde(default)]
@@ -5044,6 +5050,39 @@ enum TstatResult {
     Failed(String),
 }
 
+/// Which thermostat path drives the tile (v2.0.12). HomeKit local
+/// wins when this machine holds the pairing; the Resideo Connect
+/// cloud fills in on machines that cannot pair (single-controller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TstatSource {
+    HomeKit,
+    Cloud,
+    None,
+}
+
+fn thermostat_source(homekit_paired: bool, cloud_connected: bool) -> TstatSource {
+    if homekit_paired {
+        TstatSource::HomeKit
+    } else if cloud_connected {
+        TstatSource::Cloud
+    } else {
+        TstatSource::None
+    }
+}
+
+/// Results from Resideo Connect cloud background threads. Fetch/set
+/// results also clear the shared thermostat busy flags (the cloud
+/// path serializes behind the same flags as HomeKit, which is what
+/// makes token refresh single-flight).
+enum ResideoResult {
+    SignedIn(crate::resideo::CloudOutcome),
+    SignInFailed(crate::resideo::ResideoError),
+    Fetched(crate::resideo::CloudOutcome),
+    FetchFailed(crate::resideo::ResideoError),
+    SetDone(crate::resideo::CloudOutcome),
+    SetFailed(crate::resideo::ResideoError),
+}
+
 /// Captcha-style arithmetic puzzle gating car commands
 /// (Shawn, 2026-12-15): deliberate friction against
 /// accidental presses, not security. Fresh per attempt.
@@ -6128,6 +6167,27 @@ struct App {
     /// view_settings, which scrolls the Thermostat (HomeKit)
     /// panel into view once, then clears it.
     settings_jump_thermostat: bool,
+    /// Resideo Connect cloud thermostat (v2.0.12): sign-in form
+    /// fields live at runtime only; the password is cleared as
+    /// soon as it is handed to a worker and is never persisted.
+    resideo_email: String,
+    resideo_password: String,
+    /// Sign-in (headless or browser completion) in flight.
+    resideo_busy: bool,
+    resideo_session: Option<crate::resideo::AuthSession>,
+    resideo_state: Option<crate::resideo::CloudThermostat>,
+    resideo_error: Option<String>,
+    resideo_needs_sign_in: bool,
+    /// Last cloud poll attempt + current cadence (90 s, backing
+    /// off to 300 s on failures).
+    resideo_last_attempt: Option<Instant>,
+    resideo_poll_interval_secs: u64,
+    /// Pending browser sign-in (authorize URL opened; awaiting the
+    /// pasted redirect) and its paste buffer.
+    resideo_browser: Option<crate::resideo::AuthorizeRequest>,
+    resideo_paste: String,
+    resideo_tx: Sender<ResideoResult>,
+    resideo_rx: Receiver<ResideoResult>,
     /// DroneMobile car (patched 2.0.8): sign-in form fields live at
     /// runtime only. The password and MFA code are cleared as soon
     /// as they are handed to a worker and are never persisted.
@@ -6317,6 +6377,7 @@ impl App {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
+        let (resideo_tx, resideo_rx) = channel::<ResideoResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
@@ -6404,6 +6465,23 @@ impl App {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
+            resideo_email: cfg
+                .resideo
+                .as_ref()
+                .map(|c| c.email.clone())
+                .unwrap_or_default(),
+            resideo_password: String::new(),
+            resideo_busy: false,
+            resideo_session: None,
+            resideo_state: None,
+            resideo_error: None,
+            resideo_needs_sign_in: false,
+            resideo_last_attempt: None,
+            resideo_poll_interval_secs: crate::resideo::POLL_INTERVAL_SECS,
+            resideo_browser: None,
+            resideo_paste: String::new(),
+            resideo_tx,
+            resideo_rx,
             car_email: cfg
                 .car
                 .as_ref()
@@ -8589,7 +8667,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -8759,6 +8837,187 @@ impl App {
                 Err(e) => TstatResult::Failed(format!("Pairing failed: {}", e)),
             });
         });
+    }
+
+    // ---------------- Resideo Connect cloud thermostat ----------------
+    // Second path beside HomeKit (v2.0.12): precedence HomeKit if
+    // paired on this machine, else cloud. Cloud fetch/set serialize
+    // behind the same thermostat busy flags, so operations never
+    // interleave and token refresh stays single-flight.
+
+    fn tstat_source(&self) -> TstatSource {
+        thermostat_source(self.cfg.thermostat.is_some(), self.cfg.resideo.is_some())
+    }
+
+    fn thermostat_available(&self) -> bool {
+        self.tstat_source() != TstatSource::None
+    }
+
+    fn spawn_resideo_sign_in(&mut self) {
+        if self.resideo_busy {
+            return;
+        }
+        let email = self.resideo_email.trim().to_string();
+        let password = std::mem::take(&mut self.resideo_password);
+        if email.is_empty() || password.is_empty() {
+            self.resideo_error =
+                Some("Enter your Resideo Connect email and password.".to_string());
+            return;
+        }
+        self.resideo_busy = true;
+        self.resideo_error = None;
+        let tx = self.resideo_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(match crate::resideo::sign_in(&email, &password) {
+                Ok(outcome) => ResideoResult::SignedIn(outcome),
+                Err(e) => ResideoResult::SignInFailed(e),
+            });
+        });
+    }
+
+    /// Open Resideo's sign-in page in the default browser; the user
+    /// pastes the redirect back into Settings to finish. This is
+    /// the CAPTCHA/MFA-proof path.
+    fn begin_resideo_browser_sign_in(&mut self) {
+        let request = crate::resideo::build_authorize_request();
+        match open_external(&request.url) {
+            Ok(()) => {
+                self.resideo_error = None;
+                self.resideo_browser = Some(request);
+                self.resideo_paste.clear();
+            }
+            Err(e) => {
+                self.resideo_error = Some(format!("Could not open your browser: {e}"));
+            }
+        }
+    }
+
+    fn spawn_resideo_browser_complete(&mut self) {
+        if self.resideo_busy {
+            return;
+        }
+        let Some(request) = self.resideo_browser.clone() else {
+            return;
+        };
+        let email = self.resideo_email.trim().to_string();
+        let pasted = self.resideo_paste.clone();
+        if pasted.trim().is_empty() {
+            self.resideo_error =
+                Some("Paste the redirect address from your browser first.".to_string());
+            return;
+        }
+        self.resideo_busy = true;
+        self.resideo_error = None;
+        let tx = self.resideo_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(
+                match crate::resideo::complete_browser_sign_in(&email, &pasted, &request) {
+                    Ok(outcome) => ResideoResult::SignedIn(outcome),
+                    Err(e) => ResideoResult::SignInFailed(e),
+                },
+            );
+        });
+    }
+
+    fn disconnect_resideo(&mut self) {
+        self.cfg.resideo = None;
+        self.resideo_session = None;
+        self.resideo_state = None;
+        self.resideo_browser = None;
+        self.resideo_paste.clear();
+        self.resideo_error = None;
+        self.resideo_needs_sign_in = false;
+        if self.tstat_source() == TstatSource::None {
+            self.tstat_state = None;
+            self.tstat_error = None;
+        }
+        self.save();
+        self.toast("Resideo Connect disconnected", false);
+    }
+
+    /// Adopt a cloud outcome: persist rotated token/device, keep
+    /// the session, and mirror the reading into the tile state.
+    fn adopt_resideo_outcome(&mut self, outcome: crate::resideo::CloudOutcome) {
+        self.cfg.resideo = Some(outcome.config);
+        self.resideo_session = Some(outcome.session);
+        self.resideo_needs_sign_in = false;
+        self.resideo_error = None;
+        self.resideo_poll_interval_secs = crate::resideo::POLL_INTERVAL_SECS;
+        if self.tstat_source() == TstatSource::Cloud {
+            self.tstat_state = Some(outcome.state.to_tile_state());
+            self.tstat_error = None;
+            self.tstat_last_fetch = Some(Instant::now());
+        }
+        self.resideo_state = Some(outcome.state);
+        self.save();
+    }
+
+    fn note_resideo_error(&mut self, e: &crate::resideo::ResideoError) {
+        if e.kind == crate::resideo::ResideoErrorKind::NeedsSignIn {
+            self.resideo_needs_sign_in = true;
+            self.resideo_session = None;
+        }
+        self.resideo_poll_interval_secs = crate::resideo::POLL_BACKOFF_SECS;
+        self.resideo_error = Some(e.message.clone());
+    }
+
+    fn poll_resideo(&mut self) {
+        while let Ok(msg) = self.resideo_rx.try_recv() {
+            match msg {
+                ResideoResult::SignedIn(outcome) => {
+                    self.resideo_busy = false;
+                    self.resideo_browser = None;
+                    self.resideo_paste.clear();
+                    let name = outcome.state.name.clone();
+                    self.adopt_resideo_outcome(outcome);
+                    self.toast(
+                        &format!("Thermostat connected via Resideo Connect ({name})"),
+                        false,
+                    );
+                }
+                ResideoResult::SignInFailed(e) => {
+                    self.resideo_busy = false;
+                    self.note_resideo_error(&e);
+                }
+                ResideoResult::Fetched(outcome) => {
+                    self.tstat_fetch_busy = false;
+                    if self.tstat_revert_pending {
+                        self.tstat_revert_pending = false;
+                    }
+                    self.adopt_resideo_outcome(outcome);
+                }
+                ResideoResult::FetchFailed(e) => {
+                    self.tstat_fetch_busy = false;
+                    self.tstat_revert_pending = false;
+                    self.note_resideo_error(&e);
+                    if self.tstat_source() == TstatSource::Cloud {
+                        self.tstat_error = Some(e.message.clone());
+                    }
+                }
+                ResideoResult::SetDone(outcome) => {
+                    self.tstat_set_busy = false;
+                    self.tstat_revert_pending = false;
+                    self.adopt_resideo_outcome(outcome);
+                }
+                ResideoResult::SetFailed(e) => {
+                    self.tstat_set_busy = false;
+                    self.note_resideo_error(&e);
+                    if self.tstat_source() == TstatSource::Cloud {
+                        self.tstat_error = Some(format!(
+                            "Thermostat control failed: {}",
+                            e.message
+                        ));
+                    }
+                    // Revert the optimistic patch promptly, unless a
+                    // queued tap supersedes the re-fetch.
+                    if self.tstat_pending_set.is_none() {
+                        self.tstat_revert_pending = true;
+                        let _ = self.spawn_tstat_fetch();
+                    }
+                }
+            }
+            self.drain_tstat_pending_set();
+        }
     }
 
     // ---------------- DroneMobile car ----------------
@@ -9747,6 +10006,25 @@ impl App {
         if self.tstat_busy || self.tstat_fetch_busy || self.tstat_set_busy {
             return false;
         }
+        // Cloud path (v2.0.12): no HomeKit pairing on this machine,
+        // but Resideo Connect is signed in.
+        if self.tstat_source() == TstatSource::Cloud {
+            let Some(config) = self.cfg.resideo.clone() else {
+                return false;
+            };
+            self.tstat_fetch_busy = true;
+            self.tstat_last_fetch = Some(Instant::now());
+            self.resideo_last_attempt = Some(Instant::now());
+            let session = self.resideo_session.clone();
+            let tx = self.resideo_tx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(match crate::resideo::fetch_state(&config, session) {
+                    Ok(outcome) => ResideoResult::Fetched(outcome),
+                    Err(e) => ResideoResult::FetchFailed(e),
+                });
+            });
+            return true;
+        }
         let Some(pairing) = self.cfg.thermostat.clone() else {
             return false;
         };
@@ -9885,6 +10163,25 @@ impl App {
     fn spawn_tstat_set(&mut self, changes: crate::hap::ThermostatChanges) -> bool {
         if self.tstat_busy || self.tstat_fetch_busy || self.tstat_set_busy {
             return false;
+        }
+        // Cloud path (v2.0.12): same tile taps, Resideo writes.
+        if self.tstat_source() == TstatSource::Cloud {
+            let Some(config) = self.cfg.resideo.clone() else {
+                return false;
+            };
+            let prev = self.resideo_state.clone().unwrap_or_default();
+            self.tstat_set_busy = true;
+            let session = self.resideo_session.clone();
+            let tx = self.resideo_tx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(
+                    match crate::resideo::apply_changes(&config, session, &prev, &changes) {
+                        Ok(outcome) => ResideoResult::SetDone(outcome),
+                        Err(e) => ResideoResult::SetFailed(e),
+                    },
+                );
+            });
+            return true;
         }
         let Some(pairing) = self.cfg.thermostat.clone() else {
             return false;
@@ -10040,6 +10337,7 @@ impl App {
         self.poll_weather();
         self.poll_bridge();
         self.poll_car();
+        self.poll_resideo();
         while let Ok(msg) = self.tstat_rx.try_recv() {
             match msg {
                 TstatResult::Discovered(devs) => {
@@ -11502,7 +11800,7 @@ impl App {
     }
 
     fn thermostat_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
-        let paired = self.cfg.thermostat.is_some();
+        let paired = self.thermostat_available();
         let collapsed = self
             .cfg
             .layout
@@ -11586,7 +11884,15 @@ impl App {
         // behind a running operation instead of greying out; only
         // the action flag shows "Working…" — sets are silent since
         // v2.0.1 (the tile patches instantly instead).
-        let paired = self.cfg.thermostat.is_some();
+        let paired = self.thermostat_available();
+        let source = self.tstat_source();
+        let cloud_hold = if source == TstatSource::Cloud {
+            self.resideo_state
+                .as_ref()
+                .and_then(|c| c.setpoint_status.clone())
+        } else {
+            None
+        };
         let action_busy = self.tstat_busy;
         let state = self.tstat_state.clone();
         let error = self.tstat_error.clone();
@@ -11606,13 +11912,8 @@ impl App {
                 ui.set_width(content_w);
                 if !paired {
                     ui.label(
-                        RichText::new("Not paired — pair in Settings → Thermostat (HomeKit).")
+                        RichText::new("Not connected — pair over HomeKit or sign in to Resideo Connect in Settings → Thermostat.")
                             .size(13.0)
-                            .color(pal.dim),
-                    );
-                    ui.label(
-                        RichText::new("Control works on your home network only (local, no cloud).")
-                            .size(12.5)
                             .color(pal.dim),
                     );
                     return;
@@ -11664,6 +11965,22 @@ impl App {
                 ui.set_width(block_widths[0]);
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
+                ui.label(
+                    RichText::new(match source {
+                        TstatSource::Cloud => match cloud_hold.as_deref() {
+                            Some("PermanentHold") => {
+                                "via Resideo Connect (cloud) · permanent hold".to_string()
+                            }
+                            Some("TemporaryHold") | Some("HoldUntil") => {
+                                "via Resideo Connect (cloud) · temporary hold".to_string()
+                            }
+                            _ => "via Resideo Connect (cloud)".to_string(),
+                        },
+                        _ => "via HomeKit (local)".to_string(),
+                    })
+                    .size(11.5)
+                    .color(pal.dim),
+                );
                 ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
                 // (v2.0.11), same segmented style as the Car tile.
@@ -12937,7 +13254,7 @@ impl App {
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -13099,7 +13416,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -15253,9 +15570,10 @@ impl App {
                         });
                         // ---- Thermostat (HomeKit) ----
                         let tstat_panel_top = ui.cursor().top();
-                        Self::settings_panel(ui, &pal, "Thermostat (HomeKit)", |ui| {
+                        Self::settings_panel(ui, &pal, "Thermostat", |ui| {
+                            ui.label(RichText::new("HomeKit (local)").size(14.0).strong());
                             ui.label(
-                                RichText::new("Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat; away from home, use the Resideo app or Alexa.")
+                                RichText::new("Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -15432,6 +15750,149 @@ impl App {
                                 }
                             }
                             if let Some(e) = &self.tstat_error {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+                            }
+
+                            // ---- Resideo Connect (cloud, v2.0.12) ----
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Resideo Connect (cloud)").size(14.0).strong());
+                            ui.label(
+                                RichText::new("Sign in with the same email and password as the Resideo Connect phone app, and this computer controls the thermostat through Resideo's cloud — no HomeKit pairing needed, works from anywhere. When this computer is paired over HomeKit, the tile uses HomeKit and the cloud is only a fallback. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Your password is never stored — only a sign-in token. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                            ui.add_space(8.0);
+                            let cloud_connected = self.cfg.resideo.clone();
+                            if let Some(cfg) = &cloud_connected {
+                                if self.resideo_needs_sign_in {
+                                    ui.label(
+                                        RichText::new("Your Resideo Connect sign-in expired. Sign in again to resume the cloud thermostat.")
+                                            .size(13.5)
+                                            .color(DANGER),
+                                    );
+                                    ui.add_space(6.0);
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("Connected as {}", cfg.email))
+                                            .size(13.5),
+                                    );
+                                    if !cfg.device_name.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("Thermostat: {}", cfg.device_name))
+                                                .size(13.5),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(!self.resideo_busy, Button::new("↻ Refresh now"))
+                                            .clicked()
+                                        {
+                                            self.tstat_last_fetch = None;
+                                            if self.tstat_source() == TstatSource::Cloud {
+                                                self.spawn_tstat_fetch();
+                                            } else {
+                                                // HomeKit drives the tile;
+                                                // still verify the cloud
+                                                // sign-in with a fetch.
+                                                let config = cfg.clone();
+                                                let session = self.resideo_session.clone();
+                                                let tx = self.resideo_tx.clone();
+                                                self.tstat_fetch_busy = true;
+                                                thread::spawn(move || {
+                                                    let _ = tx.send(match crate::resideo::fetch_state(&config, session) {
+                                                        Ok(outcome) => ResideoResult::Fetched(outcome),
+                                                        Err(e) => ResideoResult::FetchFailed(e),
+                                                    });
+                                                });
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.resideo_busy,
+                                                Button::new(RichText::new("Disconnect").color(DANGER)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.disconnect_resideo();
+                                        }
+                                    });
+                                }
+                            }
+                            if cloud_connected.is_none() || self.resideo_needs_sign_in {
+                                Self::field_label(ui, &pal, "Resideo Connect email");
+                                ui.add(
+                                    TextEdit::singleline(&mut self.resideo_email)
+                                        .hint_text("you@example.com")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(6.0);
+                                Self::field_label(ui, &pal, "Password");
+                                ui.add(
+                                    TextEdit::singleline(&mut self.resideo_password)
+                                        .password(true)
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!self.resideo_busy, Button::new("Sign in"))
+                                        .clicked()
+                                    {
+                                        self.spawn_resideo_sign_in();
+                                    }
+                                    if ui
+                                        .add_enabled(!self.resideo_busy, Button::new("Sign in with browser"))
+                                        .on_hover_text("Opens Resideo's own sign-in page — use this if direct sign-in is blocked by a CAPTCHA or your account uses multi-factor authentication")
+                                        .clicked()
+                                    {
+                                        self.begin_resideo_browser_sign_in();
+                                    }
+                                    if self.resideo_busy {
+                                        ui.label(RichText::new("Working…").size(12.5).color(pal.dim));
+                                    }
+                                    if cloud_connected.is_some()
+                                        && ui
+                                            .add_enabled(
+                                                !self.resideo_busy,
+                                                Button::new(RichText::new("Disconnect").color(DANGER)),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.disconnect_resideo();
+                                    }
+                                });
+                                if self.resideo_browser.is_some() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Sign in on the Resideo page that opened in your browser. It will land on an address starting with com.resideo.firstalert:// that the browser cannot open — copy that whole address from the address bar (or the browser's error message) and paste it here:")
+                                            .size(12.5),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.resideo_paste)
+                                            .hint_text("com.resideo.firstalert://…?code=…")
+                                            .desired_width(ui.available_width()),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(!self.resideo_busy, Button::new("Complete sign-in"))
+                                            .clicked()
+                                        {
+                                            self.spawn_resideo_browser_complete();
+                                        }
+                                        if ui.add(Button::new("Cancel")).clicked() {
+                                            self.resideo_browser = None;
+                                            self.resideo_paste.clear();
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(e) = &self.resideo_error {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
                             }
@@ -16758,10 +17219,17 @@ impl eframe::App for App {
         self.maybe_autorefresh(ui.ctx());
         // Thermostat autorefresh — independent of the Tuya session:
         // piggybacks the same interval while on the dashboard.
-        if self.view == View::Dashboard && self.cfg.thermostat.is_some() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy {
+        // Cloud-sourced tiles poll the Resideo shadow every ~90 s
+        // instead (backing off on failures).
+        if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy {
+            let interval = if self.tstat_source() == TstatSource::Cloud {
+                self.resideo_poll_interval_secs
+            } else {
+                self.cfg.prefs.interval
+            };
             let due = self
                 .tstat_last_fetch
-                .map(|t| t.elapsed() >= Duration::from_secs(self.cfg.prefs.interval))
+                .map(|t| t.elapsed() >= Duration::from_secs(interval))
                 .unwrap_or(true);
             if due {
                 self.spawn_tstat_fetch();
@@ -17380,7 +17848,16 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.11");
+        assert_eq!(APP_VERSION, "2.0.12");
+    }
+
+    #[test]
+    fn thermostat_source_precedence() {
+        // HomeKit local wins when paired; cloud fills in otherwise.
+        assert_eq!(thermostat_source(true, true), TstatSource::HomeKit);
+        assert_eq!(thermostat_source(true, false), TstatSource::HomeKit);
+        assert_eq!(thermostat_source(false, true), TstatSource::Cloud);
+        assert_eq!(thermostat_source(false, false), TstatSource::None);
     }
 
     #[test]
@@ -21294,6 +21771,7 @@ mod tests {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
+        let (resideo_tx, resideo_rx) = channel::<ResideoResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         // No bridge thread in tests: poll_bridge would just find
@@ -21389,6 +21867,19 @@ mod tests {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
+            resideo_email: String::new(),
+            resideo_password: String::new(),
+            resideo_busy: false,
+            resideo_session: None,
+            resideo_state: None,
+            resideo_error: None,
+            resideo_needs_sign_in: false,
+            resideo_last_attempt: None,
+            resideo_poll_interval_secs: crate::resideo::POLL_INTERVAL_SECS,
+            resideo_browser: None,
+            resideo_paste: String::new(),
+            resideo_tx,
+            resideo_rx,
             car_email: String::new(),
             car_password: String::new(),
             car_mfa_code: String::new(),
