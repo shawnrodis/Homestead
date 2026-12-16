@@ -104,9 +104,10 @@ instructions below.)
   use elsewhere. Local-network only; your Resideo app and Alexa
   control keep working untouched.
 - **Car (DroneMobile)** — a dashboard tile in the Windows and Mac
-  editions showing battery voltage (with a low-battery warning),
+  editions showing battery voltage (segmented gauge plus number,
+  with a low-battery warning),
   engine and lock/alarm state, doors/trunk/hood, cabin
-  temperature, mileage, and how fresh the reading is. Status is
+  temperature, and how fresh the reading is. Status is
   read-only — no lock, start, or trunk commands exist — but
   Refresh truly wakes the car for a fresh report, as does opening
   Homestead, and it auto-wakes every 2 hours while running when
@@ -149,6 +150,30 @@ instructions below.)
   over HTTPS. "Keep me logged in" stores them only on your device
   (web: this browser's local storage; native apps: a JSON config in your
   user profile) so the app can silently re-login when the session expires.
+
+## What's new in 2.0.11
+
+- **Car tile mileage removed.** The tile no longer shows a
+  mileage figure: DroneMobile's mileage value is
+  GPS-estimated distance accumulated since activation (a true
+  CAN-bus odometer reading only on supported modules and
+  installs), so it does not reflect the car's real odometer.
+  Everything else on the tile — battery voltage and
+  low-battery warning, engine and lock/alarm state,
+  doors/trunk/hood, cabin temperature, reading freshness, and
+  the launch/manual/2-hour forced refresh — is unchanged.
+  The web edition is version-bumped to 2.0.11 but still has
+  no Car tile (a browser page cannot hold the DroneMobile
+  sign-in/session; a web tile would need a desktop-app
+  bridge, not currently planned).
+- **Car tile voltage gauge.** A segmented bar gauge now sits
+  beside the voltage number, like the DroneMobile app's own
+  readout: 14 segments, lit count following a
+  state-of-charge-ish curve from 11.0 V (empty) to 12.7 V
+  (full), coloured on DroneMobile's own scheme: red at
+  11.6 V and below, orange above that, green at 12.0 V and
+  beyond. The numeric voltage and low-battery warning are
+  unchanged.
 
 ## What's new in 2.0.10
 

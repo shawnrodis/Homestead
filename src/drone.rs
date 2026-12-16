@@ -127,7 +127,6 @@ pub struct VehicleStatus {
     pub trunk_open: Option<bool>,
     pub hood_open: Option<bool>,
     pub cabin_temp_c: Option<f64>,
-    pub mileage_miles: Option<f64>,
     pub updated_at_ms: Option<i64>,
 }
 
@@ -1072,7 +1071,6 @@ pub fn parse_vehicle(v: &Value) -> Option<VehicleStatus> {
         trunk_open: value_bool(get_controller("trunk_open")),
         hood_open: value_bool(get_controller("hood_open")),
         cabin_temp_c: value_f64(get_controller("current_temperature")),
-        mileage_miles: value_f64(get_lks("mileage")),
         updated_at_ms: parse_timestamp_ms(get_lks("timestamp").or_else(|| v.get("last_updated"))),
     })
 }
@@ -1405,6 +1403,46 @@ pub fn forced_refresh(
     })
 }
 
+
+/// Segments in the Car tile's battery voltage gauge.
+pub const VOLTAGE_GAUGE_SEGMENTS: usize = 14;
+
+/// Colour zone for the voltage gauge, by resting-voltage health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoltageGaugeZone {
+    /// 11.6 V and below (DroneMobile's own red zone).
+    Red,
+    /// Above 11.6 V but below 12.0 V.
+    Orange,
+    /// 12.0 V and beyond, including charging voltage.
+    Green,
+}
+
+/// Map a battery voltage to (lit segments, colour zone) for the
+/// tile's segmented gauge. The fill is a state-of-charge-ish
+/// curve over 11.0 V (empty) to 12.7 V (full resting charge),
+/// clamped at both ends, so engine-running charging voltage
+/// (~13.8-14.4 V) simply pegs the gauge full. The curve is
+/// nonlinear (power 1.6) because resting voltage falls off
+/// faster than charge at the low end: 11.5 V lights ~2 of 14
+/// segments, matching the DroneMobile app's own readout.
+pub fn voltage_gauge(voltage: f64) -> (usize, VoltageGaugeZone) {
+    // Zone boundaries match the DroneMobile app's scheme:
+    // red <= 11.6 V, orange < 12.0 V, green >= 12.0 V. (The
+    // separate low-battery warning still uses the API flag or
+    // <= 11.8 V; the gauge colours are their own scale.)
+    let zone = if voltage <= 11.6 {
+        VoltageGaugeZone::Red
+    } else if voltage < 12.0 {
+        VoltageGaugeZone::Orange
+    } else {
+        VoltageGaugeZone::Green
+    };
+    let frac = ((voltage - 11.0) / (12.7 - 11.0)).clamp(0.0, 1.0);
+    let lit = (frac.powf(1.6) * VOLTAGE_GAUGE_SEGMENTS as f64).round() as usize;
+    (lit.min(VOLTAGE_GAUGE_SEGMENTS), zone)
+}
+
 pub fn cabin_temp_f(temp_c: f64) -> f64 {
     temp_c * 9.0 / 5.0 + 32.0
 }
@@ -1429,19 +1467,6 @@ pub fn updated_ago(updated_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
-pub fn format_mileage(miles: f64) -> String {
-    let rounded = miles.round() as i64;
-    let sign = if rounded < 0 { "-" } else { "" };
-    let digits = rounded.unsigned_abs().to_string();
-    let mut out = String::new();
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    format!("{sign}{out} mi")
-}
 
 #[cfg(test)]
 mod tests {
@@ -1544,7 +1569,6 @@ mod tests {
                 "low_battery": true,
                 "last_known_state": {
                     "timestamp": "2026-12-15T20:38:00Z",
-                    "mileage": 54321.4,
                     "controller": {
                         "engine_on": false,
                         "armed": true,
@@ -1567,7 +1591,27 @@ mod tests {
         assert_eq!(v.armed, Some(true));
         assert_eq!(v.hood_open, Some(true));
         assert_eq!(cabin_temp_f(v.cabin_temp_c.unwrap()), 77.0);
-        assert_eq!(format_mileage(v.mileage_miles.unwrap()), "54,321 mi");
+    }
+
+
+    #[test]
+    fn voltage_gauge_mapping() {
+        use VoltageGaugeZone::*;
+        // Empty at/below 11.0 V, red zone.
+        assert_eq!(voltage_gauge(11.0), (0, Red));
+        assert_eq!(voltage_gauge(10.4), (0, Red));
+        // 11.5 V lights ~2 segments, like the DroneMobile app.
+        assert_eq!(voltage_gauge(11.5), (2, Red));
+        // DroneMobile zone boundaries: red <= 11.6 V, orange
+        // above that, green >= 12.0 V.
+        assert_eq!(voltage_gauge(11.6).1, Red);
+        assert_eq!(voltage_gauge(11.7).1, Orange);
+        assert_eq!(voltage_gauge(11.9).1, Orange);
+        assert_eq!(voltage_gauge(12.0), (6, Green));
+        assert_eq!(voltage_gauge(12.4), (10, Green));
+        // Full at 12.7 V and pegged full at charging voltage.
+        assert_eq!(voltage_gauge(12.7), (14, Green));
+        assert_eq!(voltage_gauge(14.4), (14, Green));
     }
 
     #[test]

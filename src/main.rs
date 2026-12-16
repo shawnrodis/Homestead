@@ -10109,6 +10109,33 @@ impl App {
         ui.add_space(14.0);
     }
 
+    /// Segmented battery gauge beside the voltage number, in the
+    /// spirit of the DroneMobile app's readout: lit segments in
+    /// the zone colour, the rest dimmed to the track colour.
+    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64) {
+        let (lit, zone) = crate::drone::voltage_gauge(voltage);
+        let lit_color = match zone {
+            crate::drone::VoltageGaugeZone::Red => DANGER,
+            crate::drone::VoltageGaugeZone::Orange => Color32::from_rgb(0xf9, 0x73, 0x16),
+            crate::drone::VoltageGaugeZone::Green => OK_GREEN,
+        };
+        let seg_w = 7.0;
+        let gap = 2.0;
+        let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
+        let width = n as f32 * seg_w + (n - 1) as f32 * gap;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        let painter = ui.painter();
+        for i in 0..n {
+            let x = rect.left() + i as f32 * (seg_w + gap);
+            let seg = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top()),
+                vec2(seg_w, rect.height()),
+            );
+            let fill = if i < lit { lit_color } else { pal.track };
+            painter.rect_filled(seg, CornerRadius::same(2), fill);
+        }
+    }
+
     fn car_card(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let vehicle = self.selected_car_vehicle().cloned();
@@ -10177,6 +10204,7 @@ impl App {
                                     .strong()
                                     .color(color),
                             );
+                            Self::voltage_gauge(ui, &pal, voltage);
                             if v.low_battery() == Some(true) {
                                 ui.label(
                                     RichText::new("⚠ Low battery")
@@ -10225,9 +10253,6 @@ impl App {
                         "Cabin {:.0}°F",
                         crate::drone::cabin_temp_f(temp_c)
                     ));
-                }
-                if let Some(mileage) = v.mileage_miles {
-                    facts.push(crate::drone::format_mileage(mileage));
                 }
                 if !facts.is_empty() {
                     ui.add_space(4.0);
@@ -13969,7 +13994,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.10");
+        assert_eq!(APP_VERSION, "2.0.11");
     }
 
     #[test]
@@ -16255,7 +16280,6 @@ mod tests {
             trunk_open: Some(false),
             hood_open: Some(false),
             cabin_temp_c: Some(25.0),
-            mileage_miles: Some(12345.0),
             updated_at_ms: Some(now_ms() - 5 * 60 * 1000),
             ..Default::default()
         }];
@@ -16270,7 +16294,6 @@ mod tests {
             "Locked · alarm armed",
             "Doors closed",
             "Cabin 77°F",
-            "12,345 mi",
             "updated 5 min ago",
         ] {
             assert!(
