@@ -318,6 +318,12 @@ struct LayoutCfg {
     /// "large" | "wide"; absent = normal (one grid cell).
     #[serde(default)]
     cam_sizes: HashMap<String, String>,
+    /// Side-by-side section pairs (v2.0.11 patch): order_keys
+    /// paired into a two-column row to consolidate small
+    /// widgets (Thermostat + Car). Empty = every section
+    /// full width, exactly as before.
+    #[serde(default)]
+    section_pairs: Vec<[String; 2]>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -4129,6 +4135,71 @@ enum SectionKind {
     Ungrouped,
     Scenes,
 }
+
+/// The partner of a paired section, if any.
+fn paired_partner<'a>(pairs: &'a [[String; 2]], key: &str) -> Option<&'a str> {
+    pairs.iter().find_map(|[a, b]| {
+        if a == key {
+            Some(b.as_str())
+        } else if b == key {
+            Some(a.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+/// Pair two sections (any existing pairing involving either
+/// is replaced).
+fn pair_sections(pairs: &[[String; 2]], a: &str, b: &str) -> Vec<[String; 2]> {
+    let mut out: Vec<[String; 2]> = pairs
+        .iter()
+        .filter(|[x, y]| x != a && y != a && x != b && y != b)
+        .cloned()
+        .collect();
+    if a != b {
+        out.push([a.to_string(), b.to_string()]);
+    }
+    out
+}
+
+fn unpair_section(pairs: &[[String; 2]], key: &str) -> Vec<[String; 2]> {
+    pairs
+        .iter()
+        .filter(|[x, y]| x != key && y != key)
+        .cloned()
+        .collect()
+}
+
+/// Dashboard rows from the section order + pairings: a pair
+/// renders as one two-column row at its first member's
+/// position. When the window is too narrow (`wide` false)
+/// pairs stack as singles — the pairing itself is kept.
+fn section_rows(keys: &[String], pairs: &[[String; 2]], wide: bool) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut done: HashSet<String> = HashSet::new();
+    for key in keys {
+        if done.contains(key) {
+            continue;
+        }
+        done.insert(key.clone());
+        if wide {
+            if let Some(partner) = paired_partner(pairs, key) {
+                if keys.iter().any(|k| k == partner) && !done.contains(partner) {
+                    done.insert(partner.to_string());
+                    rows.push(vec![key.clone(), partner.to_string()]);
+                    continue;
+                }
+            }
+        }
+        rows.push(vec![key.clone()]);
+    }
+    rows
+}
+
+/// Two paired columns need roughly this much width before
+/// tiles crowd; below it pairs stack vertically.
+const PAIR_MIN_WIDTH: f32 = 720.0;
 
 #[derive(Clone)]
 struct Section {
@@ -10263,6 +10334,7 @@ impl App {
             }
             ui.label(RichText::new("Thermostat").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.pair_controls(ui, "thermostat");
                 if self.editing {
                     // Same move buttons as every other section
                     // (disabled at the ends); the order persists in
@@ -10558,6 +10630,7 @@ impl App {
             }
             ui.label(RichText::new("Car").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.pair_controls(ui, "car");
                 if self.editing {
                     if ui
                         .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
@@ -11130,8 +11203,44 @@ impl App {
                     });
                     return;
                 }
-                for sec in &sections {
-                    self.section_view(ui, sec, avail);
+                // Side-by-side section pairs (v2.0.11 patch):
+                // paired sections share a two-column row;
+                // narrow windows stack them, pairing kept.
+                let keys: Vec<String> =
+                    sections.iter().map(|s| s.order_key.clone()).collect();
+                let rows = section_rows(
+                    &keys,
+                    &self.cfg.layout.section_pairs,
+                    avail >= PAIR_MIN_WIDTH,
+                );
+                for row in rows {
+                    if row.len() == 2 {
+                        let gap = 14.0;
+                        let col_w = (avail - gap) / 2.0;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for key in &row {
+                                if let Some(sec) =
+                                    sections.iter().find(|s| &s.order_key == key)
+                                {
+                                    let sec = sec.clone();
+                                    ui.allocate_ui_with_layout(
+                                        vec2(col_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(col_w);
+                                            self.section_view(ui, &sec, col_w);
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                    } else if let Some(sec) =
+                        sections.iter().find(|s| s.order_key == row[0])
+                    {
+                        let sec = sec.clone();
+                        self.section_view(ui, &sec, avail);
+                    }
                 }
                 ui.add_space(50.0);
             });
@@ -11396,6 +11505,64 @@ impl App {
         });
     }
 
+
+    /// Edit-mode pair/unpair control for a section header
+    /// (v2.0.11 patch): "⧉ Pair" menu lists unpaired
+    /// sections; paired sections get "⧉ Unpair". A menu
+    /// rather than drag-and-drop — the dashboard already has
+    /// card dragging, and a second drag system on headers
+    /// proved the fragile path; this achieves the same
+    /// consolidation reliably.
+    fn pair_controls(&mut self, ui: &mut Ui, order_key: &str) {
+        if !self.editing {
+            return;
+        }
+        if paired_partner(&self.cfg.layout.section_pairs, order_key).is_some() {
+            if ui
+                .add(Button::new("⧉ Unpair").small())
+                .on_hover_text("Back to a full-width row")
+                .clicked()
+            {
+                self.cfg.layout.section_pairs =
+                    unpair_section(&self.cfg.layout.section_pairs, order_key);
+                self.save();
+            }
+            return;
+        }
+        let candidates: Vec<(String, String)> = self
+            .sections_cache
+            .iter()
+            .filter(|s| {
+                s.order_key != order_key
+                    && paired_partner(&self.cfg.layout.section_pairs, &s.order_key)
+                        .is_none()
+            })
+            .map(|s| (s.order_key.clone(), s.title.clone()))
+            .collect();
+        let mut chosen: Option<String> = None;
+        ui.menu_button("⧉ Pair", |ui| {
+            ui.label(
+                RichText::new("Show side by side with:")
+                    .size(12.5)
+                    .color(self.pal().dim),
+            );
+            for (key, title) in &candidates {
+                if ui.selectable_label(false, title).clicked() {
+                    chosen = Some(key.clone());
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Pair this section side by side with another");
+        if let Some(partner) = chosen {
+            self.cfg.layout.section_pairs =
+                pair_sections(&self.cfg.layout.section_pairs, order_key, &partner);
+            self.save();
+            self.toast("Sections paired side by side", false);
+        }
+    }
+
     fn section_view(&mut self, ui: &mut Ui, sec: &Section, avail: f32) {
         let pal = self.pal();
         let sec_top = ui.cursor().top();
@@ -11477,6 +11644,7 @@ impl App {
                         self.toast(format!("“{}” is back to name order", sec.title), false);
                     }
                 }
+                self.pair_controls(ui, &sec.order_key.clone());
                 if self.editing {
                     // Section reordering (v1.2.1): every section —
                     // built-ins included — can move; the resulting
@@ -16424,6 +16592,48 @@ mod tests {
         assert_eq!(out.size, [2, 8]);
         let reds: Vec<u8> = (0..8).map(|y| out.pixels[y * 2].r()).collect();
         assert_eq!(reds, vec![99, 0, 1, 2, 3, 4, 5, 6]);
+    }
+
+
+    #[test]
+    fn section_pairing_model() {
+        let keys: Vec<String> = ["thermostat", "car", "cameras", "lighting"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let pairs = pair_sections(&[], "thermostat", "car");
+        assert_eq!(paired_partner(&pairs, "car"), Some("thermostat"));
+        // Wide: pair shares the first member's row.
+        assert_eq!(
+            section_rows(&keys, &pairs, true),
+            vec![
+                vec!["thermostat".to_string(), "car".to_string()],
+                vec!["cameras".to_string()],
+                vec!["lighting".to_string()],
+            ]
+        );
+        // Narrow: stacked singles, pairing retained.
+        assert_eq!(section_rows(&keys, &pairs, false).len(), 4);
+        // Non-consecutive pair renders at first member.
+        let pairs2 = pair_sections(&[], "car", "lighting");
+        assert_eq!(
+            section_rows(&keys, &pairs2, true)[1],
+            vec!["car".to_string(), "lighting".to_string()]
+        );
+        // Re-pairing replaces; unpair clears; self-pair no-op.
+        let pairs3 = pair_sections(&pairs, "car", "cameras");
+        assert_eq!(paired_partner(&pairs3, "thermostat"), None);
+        assert_eq!(paired_partner(&pairs3, "cameras"), Some("car"));
+        assert!(unpair_section(&pairs3, "car").is_empty());
+        assert!(pair_sections(&[], "car", "car").is_empty());
+        // Persistence round-trip + old config without the field.
+        let mut layout = LayoutCfg::default();
+        layout.section_pairs = pairs.clone();
+        let json = serde_json::to_string(&layout).unwrap();
+        let back: LayoutCfg = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.section_pairs, pairs);
+        let old: LayoutCfg = serde_json::from_str("{}").unwrap();
+        assert!(old.section_pairs.is_empty());
     }
 
     #[test]

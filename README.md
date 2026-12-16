@@ -247,6 +247,13 @@ field feedback):
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
+- Side-by-side section pairing (desktop): in edit mode each
+  section header gains "⧉ Pair" — pair small widgets like
+  Thermostat + Car into a two-column row to consolidate
+  vertical space; "⧉ Unpair" restores full width. Pairing
+  persists across restarts; narrow windows stack paired
+  sections automatically without losing the pairing. Web
+  pairing is a follow-up.
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.
