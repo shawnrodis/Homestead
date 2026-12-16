@@ -279,13 +279,16 @@ field feedback):
   two corrective snaps for slow boot/display enumeration.
   Manually moving the window stops the check permanently —
   it never fights the user. Outcomes are logged.
-- Side-by-side section pairing (desktop): in edit mode each
-  section header gains "⧉ Pair" — pair small widgets like
-  Thermostat + Car into a two-column row to consolidate
-  vertical space; "⧉ Unpair" restores full width. Pairing
-  persists across restarts; narrow windows stack paired
-  sections automatically without losing the pairing. Web
-  pairing is a follow-up.
+- Thermostat + Car tiles are full-width with flow layout:
+  their blocks wrap across the width like words in a
+  paragraph (status, gauges, controls fill the row, wrap
+  when narrow), harmonized as siblings. (Side-by-side
+  widget pairing was tried and removed in this patch
+  cycle; old pairing data in configs is ignored.)
+- More compact device tiles: tighter card padding and
+  icons across Lighting/groups/Ungrouped/Scenes/Pinned
+  (web too), so rows shrink and short cards no longer
+  balloon with dead space.
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.
