@@ -121,11 +121,16 @@
     background:var(--bg); color:var(--text); font-size:13px; min-width:180px; outline:none;
   }
   header.app input[type=text]:focus{border-color:var(--accent)}
+  /* Inside the sticky app header, opaque: content scrolls
+     beneath cleanly, never overlapping headers/buttons. */
   #editbar{
     display:flex; align-items:center; gap:10px; flex-wrap:wrap;
-    padding:9px 18px; background:var(--accent-soft); border-bottom:1px solid var(--card-border);
+    flex:1 1 100%; margin:4px -18px -12px; padding:9px 18px;
+    background:color-mix(in srgb, var(--accent) 16%, var(--bg));
+    border-top:1px solid var(--card-border);
     font-size:13px; color:var(--text-dim);
   }
+  #editbar.hidden{display:none}
   /* v2.0.11 patch field fix: the instruction text wraps inside its
      own flex slot and the buttons wrap below it — text never
      runs underneath the buttons, Done never clips. */
@@ -528,8 +533,6 @@
         <button class="btn" id="btn-settings">⚙ Settings</button>
         <button class="btn" id="btn-logout">Log out</button>
       </div>
-    </header>
-    <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
       <span>✎ <b>Edit mode</b> — drag cards to reorder, drag the accent pull bars on a tile's corners to resize both ways, its left/right pull bars for width only, or its top/bottom pull bars to change height (double-click a pull bar to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
@@ -537,6 +540,8 @@
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
       <button class="btn small primary" id="btn-doneedit">Done</button>
     </div>
+    </header>
+    <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="update-banner" class="hidden">
       <span id="update-banner-text"></span>
       <span class="spacer"></span>
@@ -1680,7 +1685,7 @@ function defaultPrefs() {
   };
 }
 function defaultLayout() {
-  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {} };
+  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {}, widgetHeightFrac: {} };
 }
 /* Normalise a stored layout (pure). Migrates the old Favorites list into
    Pins; the old global device order is retired — name order is the default
@@ -1709,6 +1714,11 @@ function migrateLayout(raw) {
   if (!L.widgetHeights || typeof L.widgetHeights !== "object" || Array.isArray(L.widgetHeights)) L.widgetHeights = {};
   Object.keys(L.widgetHeights).forEach(function (k) {
     if (typeof L.widgetHeights[k] !== "number") delete L.widgetHeights[k];
+  });
+  /* Axis decoupling: locked height fraction of dash width. */
+  if (!L.widgetHeightFrac || typeof L.widgetHeightFrac !== "object" || Array.isArray(L.widgetHeightFrac)) L.widgetHeightFrac = {};
+  Object.keys(L.widgetHeightFrac).forEach(function (k) {
+    if (typeof L.widgetHeightFrac[k] !== "number" || !(L.widgetHeightFrac[k] > 0.01)) delete L.widgetHeightFrac[k];
   });
   delete L.favs;
   delete L.order;
@@ -3133,6 +3143,25 @@ function refreshWeatherTile() {
 /* Snap-resize corner handle (v2.0.11 patch, Edit mode): drag snaps
    to discrete tiers with a live preview; double-click resets
    to the default. `tile` is the element being resized. */
+function dashAvail() {
+  var dash = $("dash");
+  return dash ? Math.max(1, dash.clientWidth - 36) : 1200;
+}
+function lockedHeightPx(key) {
+  var f = S.layout.widgetHeightFrac && S.layout.widgetHeightFrac[key];
+  return (typeof f === "number" && f > 0.01)
+    ? Math.max(60, Math.min(4000, f * dashAvail())) : null;
+}
+/* Apply/clear the locked height on a live tile element. */
+function applyHeightLock(tile, wide, px) {
+  var vbox = tile.querySelector ? tile.querySelector(".cam-video") : null;
+  if (vbox) {
+    vbox.style.height = px ? px + "px" : "";
+    vbox.style.aspectRatio = px ? "auto" : "";
+  } else {
+    tile.style.minHeight = px ? px + "px" : "";
+  }
+}
 function attachResizeHandle(tile, key, wide) {
   /* All edges + corners (2026-12-16): corners = both
      axes, top/bottom = height only (wide tiles),
@@ -3160,6 +3189,7 @@ function attachResizeHandle(tile, key, wide) {
     ev.preventDefault(); ev.stopPropagation();
     delete S.layout.widgetSizes[key];
     if (S.layout.widgetHeights) delete S.layout.widgetHeights[key];
+    if (S.layout.widgetHeightFrac) delete S.layout.widgetHeightFrac[key];
     delete S.layout.camSizes[key];
     saveLayout(); renderAll();
     toast("Size reset to default");
@@ -3179,6 +3209,15 @@ function attachResizeHandle(tile, key, wide) {
     tile.draggable = false;
     var startGridH = (S.layout.widgetHeights && typeof S.layout.widgetHeights[key] === "number")
       ? Math.min(6, S.layout.widgetHeights[key]) : 3;
+    /* Axis decoupling: freeze current height (camera video
+       height, else tile height) as a fraction of dash width
+       so width-only drags cannot drag height along. */
+    var vbox0 = tile.querySelector ? tile.querySelector(".cam-video") : null;
+    var startLockH = vbox0 ? vbox0.getBoundingClientRect().height : startH;
+    var startFrac = (S.layout.widgetHeightFrac &&
+        typeof S.layout.widgetHeightFrac[key] === "number")
+      ? S.layout.widgetHeightFrac[key]
+      : Math.max(0.02, Math.min(2, startLockH / Math.max(1, avail)));
     var dxSign = (mode === 1 || mode === 0 || mode === 6) ? 1 : (mode === 4 || mode === 5 || mode === 7) ? -1 : 0;
     var dySign = (mode === 2 || mode === 0 || mode === 7) ? 1 : (mode === 3 || mode === 5 || mode === 6) ? -1 : 0;
     function onMove(mv) {
@@ -3198,6 +3237,20 @@ function attachResizeHandle(tile, key, wide) {
           else S.layout.widgetHeights[key] = ht;
           tile.classList.remove("htier-1", "htier-2", "htier-3");
           if (ht > 0) tile.classList.add("htier-" + ht);
+        }
+        if (!S.layout.widgetHeightFrac) S.layout.widgetHeightFrac = {};
+        if (dySign === 0) {
+          S.layout.widgetHeightFrac[key] = startFrac;
+          applyHeightLock(tile, true, startFrac * avail);
+        } else {
+          var htNow = heightTierOf(S.layout, key);
+          if (htNow === 1 || htNow === 2) {
+            S.layout.widgetHeightFrac[key] = (htNow === 1 ? 300 : 430) / avail;
+            applyHeightLock(tile, true, htNow === 1 ? 300 : 430);
+          } else {
+            delete S.layout.widgetHeightFrac[key];
+            applyHeightLock(tile, true, null);
+          }
         }
         label.textContent = wideTierOf(S.layout, key) + "% · " +
           heightTierLabel(heightTierOf(S.layout, key));
@@ -3229,6 +3282,19 @@ function attachResizeHandle(tile, key, wide) {
           else S.layout.widgetHeights[key] = ht2;
           tile.className = tile.className.replace(/\bghtier-\d\b/g, "").trim();
           if (ht2 !== 3) tile.classList.add("ghtier-" + ht2);
+        }
+        if (!S.layout.widgetHeightFrac) S.layout.widgetHeightFrac = {};
+        var factors = [0.45, 0.65, 0.85, 1, 1.35, 1.8, 2.4];
+        if (dySign === 0) {
+          S.layout.widgetHeightFrac[key] = startFrac;
+          applyHeightLock(tile, false, startFrac * avail);
+        } else {
+          var htG = (typeof S.layout.widgetHeights[key] === "number")
+            ? Math.min(6, S.layout.widgetHeights[key]) : 3;
+          var fracG = Math.max(0.02, Math.min(2,
+            startFrac * factors[htG] / factors[startGridH]));
+          S.layout.widgetHeightFrac[key] = fracG;
+          applyHeightLock(tile, false, fracG * avail);
         }
         var curTier = gridTierOf(S.layout, key);
         var curH = (S.layout.widgetHeights && typeof S.layout.widgetHeights[key] === "number")
@@ -3277,6 +3343,8 @@ function renderAll() {
         tile.style.flexGrow = String(tier);
         var htier = heightTierOf(S.layout, wsec.key);
         if (htier > 0) tile.classList.add("htier-" + htier);
+        var lockPxW = htier === 3 ? null : lockedHeightPx(wsec.key);
+        if (lockPxW) tile.style.minHeight = lockPxW + "px";
         tile.appendChild(wsec.kind === "thermostat"
           ? renderThermostatSection(runStart + ri, sections.length)
           : renderWeatherSection(runStart + ri, sections.length));
@@ -3529,7 +3597,14 @@ function renderCard(d, sec) {
   card.appendChild(hideBtn);
   if (isEditing()) attachResizeHandle(card, d.id, false);
 
-  if (d.isCamera) { fillCameraCard(card, d, sec); return card; }
+  if (d.isCamera) {
+    fillCameraCard(card, d, sec);
+    var lockPx = lockedHeightPx(d.id);
+    if (lockPx) applyHeightLock(card, false, lockPx);
+    return card;
+  }
+  var lockPxD = lockedHeightPx(d.id);
+  if (lockPxD) card.style.minHeight = lockPxD + "px";
 
   var top = el("div", "card-top");
   if (isEditing()) top.appendChild(el("span", "drag-handle", "⠿"));
