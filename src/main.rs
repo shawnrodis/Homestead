@@ -5925,6 +5925,7 @@ struct App {
     tapo_password: String,
     tapo_states: HashMap<String, crate::tapo::TapoState>,
     tapo_busy: HashSet<String>,
+    tstat_slider_f: Option<f32>,
     tapo_tx: Sender<TapoResult>,
     tapo_rx: Receiver<TapoResult>,
     /// Web-edition bridge requests (see bridge.rs). Drained once per
@@ -6171,6 +6172,7 @@ impl App {
             screenshot_rx,
             car_tx,
             car_rx,
+            tstat_slider_f: None,
             tapo_email: String::new(),
             tapo_password: String::new(),
             tapo_states: HashMap::new(),
@@ -10892,7 +10894,7 @@ impl App {
                 });
                 // Block C: setpoint.
                 ui.vertical(|ui| {
-                ui.set_width(230.0);
+                ui.set_width(300.0);
                 ui.label(RichText::new("Setpoint").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Setpoint −/+ in 1°F steps. Auto mode adjusts its
@@ -10970,6 +10972,27 @@ impl App {
                             });
                         }
                     });
+                    // Setpoint slider (v2.0.11 patch): 50-90F,
+                    // 1F steps; writes once on release.
+                    let mut slider_f = self.tstat_slider_f.unwrap_or(set_f as f32);
+                    let resp = ui.add(
+                        egui::Slider::new(&mut slider_f, 50.0..=90.0)
+                            .step_by(1.0)
+                            .suffix("°F")
+                            .text("Setpoint"),
+                    );
+                    if resp.dragged() || resp.changed() {
+                        self.tstat_slider_f = Some(slider_f);
+                    }
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        let target = self.tstat_slider_f.take().unwrap_or(slider_f);
+                        if (target - set_f as f32).abs() >= 0.5 {
+                            self.tstat_tap(crate::hap::ThermostatChanges {
+                                target_temp_c: Some(crate::hap::f_to_c(target as f64)),
+                                ..Default::default()
+                            });
+                        }
+                    }
                 }
                 });
                 // Block D: fan Auto / On, when exposed.
@@ -13409,10 +13432,39 @@ impl App {
                             );
                         }
                         None => {
-                            if ui
-                                .add(Button::new("⏺ Record").small())
+                            // Painter record button: red dot
+                            // centered with the label.
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(86.0, 26.0),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter().clone();
+                            painter.rect_filled(
+                                rect,
+                                CornerRadius::same(7),
+                                if resp.hovered() { pal.border } else { pal.card },
+                            );
+                            painter.rect_stroke(
+                                rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.circle_filled(
+                                egui::pos2(rect.left() + 15.0, rect.center().y),
+                                5.0,
+                                Color32::from_rgb(0xe5, 0x39, 0x35),
+                            );
+                            painter.text(
+                                egui::pos2(rect.left() + 26.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "Record",
+                                FontId::proportional(12.5),
+                                pal.text,
+                            );
+                            if resp
                                 .on_hover_text(
-                                    "Record this camera to an MP4 in Downloads (stream copy, tile playback unaffected)",
+                                    "Record this camera to an MP4 in Downloads (tile playback unaffected)",
                                 )
                                 .clicked()
                             {
@@ -19848,6 +19900,7 @@ mod tests {
             screenshot_rx,
             car_tx,
             car_rx,
+            tstat_slider_f: None,
             tapo_email: String::new(),
             tapo_password: String::new(),
             tapo_states: HashMap::new(),

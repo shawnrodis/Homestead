@@ -303,6 +303,9 @@ field feedback):
   legacy auth auto-detected, no cloud). If connection
   fails, enable Third-Party Compatibility in the Tapo
   app (Me → Tapo Lab). Model/firmware shown on tile.
+- Thermostat setpoint slider (50–90°F, 1°F steps) beside
+  the −/+ buttons, native + web; writes once on release.
+- Record button redrawn: centered red dot + label.
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.

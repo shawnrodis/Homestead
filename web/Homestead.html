@@ -2330,12 +2330,31 @@ function tstatForget() {
 
 function tstatStepperRow(label, valueF, which) {
   var row = el("div", "tstat-row");
-  row.appendChild(el("span", "tstat-line", label + " " + tstatRound(valueF) + "°F"));
+  var text = el("span", "tstat-line", label + " " + tstatRound(valueF) + "°F");
+  row.appendChild(text);
   var minus = el("button", "btn small", "−");
   minus.addEventListener("click", function () { tstatSetpoint(-1, which); });
   var plus = el("button", "btn small", "+");
   plus.addEventListener("click", function () { tstatSetpoint(1, which); });
   row.appendChild(minus); row.appendChild(plus);
+  /* Setpoint slider (v2.0.11 patch): 50-90F, 1F steps;
+     writes once on release (change), label live on input. */
+  var slider = el("input");
+  slider.type = "range"; slider.min = "50"; slider.max = "90"; slider.step = "1";
+  slider.value = String(tstatRound(valueF));
+  slider.style.flex = "1"; slider.style.minWidth = "140px";
+  slider.addEventListener("input", function () {
+    text.textContent = label + " " + slider.value + "°F";
+  });
+  slider.addEventListener("change", function () {
+    var patch = {};
+    var v = parseInt(slider.value, 10);
+    if (which === "heat") patch.heat_to_f = v;
+    else if (which === "cool") patch.cool_to_f = v;
+    else patch.target_f = v;
+    tstatSet(patch);
+  });
+  row.appendChild(slider);
   return row;
 }
 
