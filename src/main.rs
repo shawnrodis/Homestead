@@ -5775,6 +5775,8 @@ struct App {
     /// screenshot once this instant passes (layout/camera
     /// settle delay). Results arrive on screenshot_rx.
     screenshot_due: Option<Instant>,
+    /// In-flight camera recordings by item id ("cam:<id>").
+    recordings: HashMap<String, Recording>,
     screenshot_tx: Sender<Result<std::path::PathBuf, String>>,
     screenshot_rx: Receiver<Result<std::path::PathBuf, String>>,
     car_tx: Sender<CarResult>,
@@ -6000,6 +6002,7 @@ impl App {
             car_last_wake_attempt: None,
             settings_jump_car: false,
             screenshot_due: None,
+            recordings: HashMap::new(),
             screenshot_tx,
             screenshot_rx,
             car_tx,
@@ -8732,13 +8735,189 @@ impl App {
         self.screenshot_due = Some(Instant::now() + Duration::from_millis(800));
     }
 
+
+    /// Start recording a camera (v2.0.11): a separate ffmpeg
+    /// process stream-copies the card's configured stream
+    /// (Stream 1 HD / Stream 2 SD as selected on the card) to
+    /// an MP4 in Downloads. Tile playback is untouched.
+    fn start_recording(&mut self, item_id: &str) {
+        if self.recordings.contains_key(item_id) {
+            return;
+        }
+        let Some(ci) = self.camera_index(item_id) else { return };
+        let cam = self.cfg.cameras[ci].clone();
+        let Some(ff) = self.ffmpeg_path() else {
+            self.toast("Recording needs ffmpeg, which was not found", true);
+            return;
+        };
+        let Some(dir) = downloads_dir(home_dir().as_deref()) else {
+            self.toast("Recording failed: could not find your Downloads folder", true);
+            return;
+        };
+        let path = dir.join(recording_filename(&cam.name, chrono::Local::now()));
+        let url = build_rtsp_url(&cam);
+        let mut cmd = Command::new(&ff);
+        cmd.args(recording_args(&url, &path))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let stderr_tail: Arc<Mutex<Vec<String>>> =
+                    Arc::new(Mutex::new(Vec::new()));
+                if let Some(stderr) = child.stderr.take() {
+                    let tail = stderr_tail.clone();
+                    thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        let mut reader = BufReader::new(stderr);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let t = line.trim().to_string();
+                                    if t.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(mut v) = tail.lock() {
+                                        v.push(t);
+                                        if v.len() > 12 {
+                                            v.remove(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                crate::hap::tstat_log(&format!(
+                    "Recording started: {} -> {}",
+                    cam.name,
+                    path.display()
+                ));
+                self.toast(format!("Recording {}…", cam.name), false);
+                self.recordings.insert(
+                    item_id.to_string(),
+                    Recording {
+                        child,
+                        started: Instant::now(),
+                        path,
+                        cam_name: cam.name,
+                        stderr_tail,
+                        stopping: false,
+                    },
+                );
+            }
+            Err(e) => {
+                crate::hap::tstat_log(&format!(
+                    "Recording failed to start for {}: {e}",
+                    cam.name
+                ));
+                self.toast(
+                    format!("Recording failed to start for {}: {e}", cam.name),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Stop a recording gracefully: 'q' on ffmpeg's stdin
+    /// finalizes the MP4 (moov atom); poll_recordings reports
+    /// the saved file once the process exits.
+    fn stop_recording(&mut self, item_id: &str) {
+        if let Some(rec) = self.recordings.get_mut(item_id) {
+            if rec.stopping {
+                return;
+            }
+            rec.stopping = true;
+            if let Some(stdin) = rec.child.stdin.as_mut() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"q");
+                let _ = stdin.flush();
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self, item_id: &str) {
+        if self.recordings.contains_key(item_id) {
+            self.stop_recording(item_id);
+        } else {
+            self.start_recording(item_id);
+        }
+    }
+
+    fn poll_recordings(&mut self, ctx: &egui::Context) {
+        if self.recordings.is_empty() {
+            return;
+        }
+        // Elapsed-time tick on tiles/player.
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let mut finished: Vec<String> = Vec::new();
+        for (id, rec) in self.recordings.iter_mut() {
+            match rec.child.try_wait() {
+                Ok(Some(_)) => finished.push(id.clone()),
+                Ok(None) => {}
+                Err(_) => finished.push(id.clone()),
+            }
+        }
+        for id in finished {
+            let Some(rec) = self.recordings.remove(&id) else { continue };
+            let duration = rec.started.elapsed();
+            let size = std::fs::metadata(&rec.path).map(|m| m.len()).unwrap_or(0);
+            if rec.stopping && size > 0 {
+                crate::hap::tstat_log(&format!(
+                    "Recording saved: {} ({}s, {} bytes)",
+                    rec.path.display(),
+                    duration.as_secs(),
+                    size
+                ));
+                self.toast(
+                    format!(
+                        "Recording saved to {} ({} · {:.1} MB)",
+                        rec.path.display(),
+                        format_recording_elapsed(duration),
+                        size as f64 / 1_000_000.0
+                    ),
+                    false,
+                );
+            } else {
+                // ffmpeg exited on its own (camera unreachable,
+                // wrong credentials, …) or produced nothing.
+                let tail = rec
+                    .stderr_tail
+                    .lock()
+                    .map(|v| v.join(" "))
+                    .unwrap_or_default();
+                let reason = ffmpeg_failure_reason(&tail)
+                    .unwrap_or_else(|| "stream unavailable".to_string());
+                if size == 0 {
+                    let _ = std::fs::remove_file(&rec.path);
+                }
+                crate::hap::tstat_log(&format!(
+                    "Recording failed for {}: {reason}",
+                    rec.cam_name
+                ));
+                self.toast(
+                    format!("Recording failed for {}: {reason}", rec.cam_name),
+                    true,
+                );
+            }
+        }
+    }
+
     fn poll_screenshot(&mut self, ctx: &egui::Context) {
         if let Some(due) = self.screenshot_due {
             if Instant::now() >= due {
                 self.screenshot_due = None;
                 let tx = self.screenshot_tx.clone();
                 ctx.request_screenshot(move |image| {
-                    let result = screenshot_dir(home_dir().as_deref())
+                    let result = downloads_dir(home_dir().as_deref())
                         .ok_or_else(|| "could not find your home folder".to_string())
                         .and_then(|dir| {
                             save_screenshot_png(
@@ -11866,6 +12045,10 @@ impl App {
             (None, None, 0, None)
         };
         let in_player = self.player_for.as_deref() == Some(id);
+        let rec_elapsed = self
+            .recordings
+            .get(id)
+            .map(|r| (r.started.elapsed(), r.stopping));
         Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
@@ -11982,6 +12165,23 @@ impl App {
                             pos2(c.x + 8.0, c.y),
                             Align2::LEFT_CENTER,
                             "LIVE",
+                            FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    if let Some((elapsed, _)) = rec_elapsed {
+                        // REC indicator + elapsed, top-left
+                        // under the LIVE badge.
+                        let c = pos2(rect.left() + 11.0, rect.top() + 30.0);
+                        painter.circle_filled(
+                            c,
+                            4.0,
+                            Color32::from_rgb(0xe5, 0x39, 0x35),
+                        );
+                        painter.text(
+                            pos2(c.x + 8.0, c.y),
+                            Align2::LEFT_CENTER,
+                            format!("REC {}", format_recording_elapsed(elapsed)),
                             FontId::proportional(11.0),
                             Color32::WHITE,
                         );
@@ -12198,6 +12398,49 @@ impl App {
                     if ui.add(Button::new("Copy URL")).clicked() {
                         ui.ctx().copy_text(build_rtsp_url(&cam));
                         self.toast("Stream URL copied", false);
+                    }
+                    match rec_elapsed {
+                        Some((elapsed, stopping)) => {
+                            let label = if stopping {
+                                "⏹ Stopping…".to_string()
+                            } else {
+                                "⏹ Stop".to_string()
+                            };
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(label)
+                                            .color(Color32::from_rgb(0xe5, 0x39, 0x35)),
+                                    )
+                                    .small(),
+                                )
+                                .on_hover_text(
+                                    "Stop recording and save the MP4 to Downloads",
+                                )
+                                .clicked()
+                            {
+                                self.stop_recording(id);
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "● REC {}",
+                                    format_recording_elapsed(elapsed)
+                                ))
+                                .size(12.5)
+                                .color(Color32::from_rgb(0xe5, 0x39, 0x35)),
+                            );
+                        }
+                        None => {
+                            if ui
+                                .add(Button::new("⏺ Record").small())
+                                .on_hover_text(
+                                    "Record this camera to an MP4 in Downloads (stream copy, tile playback unaffected)",
+                                )
+                                .clicked()
+                            {
+                                self.start_recording(id);
+                            }
+                        }
                     }
                 });
                 ui.add_space(6.0);
@@ -13290,6 +13533,11 @@ impl App {
         let mut open_ext = false;
         let mut copy_url = false;
         let mut retry = false;
+        let mut rec_toggle = false;
+        let rec_elapsed = self
+            .recordings
+            .get(&item)
+            .map(|r| (r.started.elapsed(), r.stopping));
         let mut set_tpl: Option<String> = None;
         egui::Window::new(format!("▶ {}", cam.name))
             .collapsible(false)
@@ -13371,6 +13619,40 @@ impl App {
                         if ui.add(Button::new("Copy URL")).clicked() {
                             copy_url = true;
                         }
+                        match rec_elapsed {
+                            Some((elapsed, stopping)) => {
+                                if ui
+                                    .add(Button::new(
+                                        RichText::new(if stopping {
+                                            "⏹ Stopping…".to_string()
+                                        } else {
+                                            format!(
+                                                "⏹ Stop · ● REC {}",
+                                                format_recording_elapsed(elapsed)
+                                            )
+                                        })
+                                        .color(Color32::from_rgb(0xe5, 0x39, 0x35)),
+                                    ))
+                                    .on_hover_text(
+                                        "Stop recording and save the MP4 to Downloads",
+                                    )
+                                    .clicked()
+                                {
+                                    rec_toggle = true;
+                                }
+                            }
+                            None => {
+                                if ui
+                                    .add(Button::new("⏺ Record"))
+                                    .on_hover_text(
+                                        "Record this camera to an MP4 in Downloads",
+                                    )
+                                    .clicked()
+                                {
+                                    rec_toggle = true;
+                                }
+                            }
+                        }
                         if ui
                             .add(Button::new("Open in external player"))
                             .on_hover_text(
@@ -13421,6 +13703,9 @@ impl App {
         }
         if open_ext {
             self.open_external_player(&item);
+        }
+        if rec_toggle {
+            self.toggle_recording(&item);
         }
         if close {
             self.player_for = None;
@@ -13725,7 +14010,7 @@ fn screenshot_filename(now: chrono::DateTime<chrono::Local>) -> String {
 
 /// Where dashboard screenshots land: Downloads when it exists,
 /// else Pictures, else the home folder itself.
-fn screenshot_dir(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+fn downloads_dir(home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let home = home?;
     for name in ["Downloads", "Pictures"] {
         let dir = home.join(name);
@@ -13774,11 +14059,85 @@ fn save_screenshot_png(
     Ok(path)
 }
 
+
+/// One in-flight camera recording (v2.0.11): a dedicated
+/// ffmpeg process stream-copying the camera's RTSP feed to an
+/// MP4 in Downloads. Fully separate from the tile pump — its
+/// own connection, never touches playback.
+struct Recording {
+    child: std::process::Child,
+    started: Instant,
+    path: std::path::PathBuf,
+    cam_name: String,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
+    /// Stop requested (q sent): exit is expected and the file
+    /// is finalized, versus an early ffmpeg failure.
+    stopping: bool,
+}
+
+/// Filesystem-safe camera-name component for recording names.
+fn sanitize_filename_component(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let out = out.trim_matches('-').chars().take(40).collect::<String>();
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "camera".to_string() } else { out }
+}
+
+fn recording_filename(cam_name: &str, now: chrono::DateTime<chrono::Local>) -> String {
+    format!(
+        "homestead-{}-{}.mp4",
+        sanitize_filename_component(cam_name),
+        now.format("%Y%m%d-%H%M%S")
+    )
+}
+
+/// ffmpeg arguments for recording: TCP RTSP in, stream copy
+/// (no re-encode — near-zero CPU, original quality) into MP4.
+/// Audio copied when present (`0:a?` never fails when absent).
+/// The URL travels as a single argv, never through a shell,
+/// and is never logged.
+fn recording_args(url: &str, out: &std::path::Path) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-rtsp_transport".to_string(),
+        "tcp".to_string(),
+        "-i".to_string(),
+        url.to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "0:a?".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        "-y".to_string(),
+        out.to_string_lossy().to_string(),
+    ]
+}
+
+fn format_recording_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_style(ui.ctx());
         self.poll_net();
         self.poll_screenshot(ui.ctx());
+        self.poll_recordings(ui.ctx());
         // Tray + close behaviour (v1.2.1): poll tray events, turn a
         // close into a hide when close-to-tray is on.
         self.handle_window_chrome(ui.ctx(), frame);
@@ -13915,6 +14274,32 @@ impl Drop for App {
         // leaving decoders running behind us.
         for p in self.pumps.values() {
             p.stop();
+        }
+        // Finalize any in-flight recordings gracefully ('q'
+        // writes the MP4 moov atom) with a bounded wait, then
+        // kill — never leave a zombie ffmpeg behind.
+        for rec in self.recordings.values_mut() {
+            if let Some(stdin) = rec.child.stdin.as_mut() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"q");
+                let _ = stdin.flush();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for rec in self.recordings.values_mut() {
+            loop {
+                match rec.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = rec.child.kill();
+                            let _ = rec.child.wait();
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            }
         }
     }
 }
@@ -15559,16 +15944,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("Pictures")).unwrap();
         assert_eq!(
-            screenshot_dir(Some(&base)),
+            downloads_dir(Some(&base)),
             Some(base.join("Pictures"))
         );
         std::fs::create_dir_all(base.join("Downloads")).unwrap();
         assert_eq!(
-            screenshot_dir(Some(&base)),
+            downloads_dir(Some(&base)),
             Some(base.join("Downloads"))
         );
         let _ = std::fs::remove_dir_all(&base);
-        assert_eq!(screenshot_dir(None), None);
+        assert_eq!(downloads_dir(None), None);
+    }
+
+
+    #[test]
+    fn recording_filename_and_args() {
+        use chrono::TimeZone;
+        assert_eq!(sanitize_filename_component("Parking Lot"), "Parking-Lot");
+        assert_eq!(sanitize_filename_component("Front/Door: Cam!"), "FrontDoor-Cam");
+        assert_eq!(sanitize_filename_component("  "), "camera");
+        assert_eq!(sanitize_filename_component(""), "camera");
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 15, 20, 5, 9)
+            .unwrap();
+        assert_eq!(
+            recording_filename("Parking Lot", now),
+            "homestead-Parking-Lot-20261215-200509.mp4"
+        );
+        let args = recording_args(
+            "rtsp://user:pass@192.168.1.10:554/stream1",
+            std::path::Path::new("/home/x/Downloads/out.mp4"),
+        );
+        // Stream copy, optional audio, TCP, output last.
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(args.windows(2).any(|w| w == ["-rtsp_transport", "tcp"]));
+        assert_eq!(args.last().unwrap(), "/home/x/Downloads/out.mp4");
+        assert_eq!(format_recording_elapsed(Duration::from_secs(5)), "0:05");
+        assert_eq!(format_recording_elapsed(Duration::from_secs(125)), "2:05");
     }
 
     #[test]
@@ -17993,6 +18406,7 @@ mod tests {
             car_last_wake_attempt: None,
             settings_jump_car: false,
             screenshot_due: None,
+            recordings: HashMap::new(),
             screenshot_tx,
             screenshot_rx,
             car_tx,

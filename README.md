@@ -191,6 +191,16 @@ instructions below.)
   panel. The web edit bar keeps its "+ Add thermostat"
   shortcut visible the same way (no Car button on web — the
   Car tile is desktop-only).
+- **Camera recording.** Each camera tile (and the Watch
+  player) gains a Record/Stop button (desktop only): a
+  separate ffmpeg process stream-copies the card's configured
+  stream (Stream 1 HD / Stream 2 SD as selected) to a
+  timestamped MP4 in your Downloads folder — no re-encode,
+  audio included when the camera provides it, tile playback
+  unaffected, several cameras can record at once. A red
+  REC indicator with elapsed time shows while recording;
+  stopping (or quitting) finalizes the file cleanly. The web
+  edition has no record button.
 - **Dashboard screenshot.** Settings → Diagnostics log gains
   "Save dashboard screenshot" (desktop only): it returns to
   the dashboard, waits a moment for tiles to settle, and
