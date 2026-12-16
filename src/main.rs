@@ -21234,6 +21234,10 @@ mod tests {
                               (vec2(1472.0, 1100.0), 3),
                               (vec2(900.0, 1800.0), 6)] {
             let mut app = test_app(Vec::new());
+            // CI runners may lack ffmpeg; previews must
+            // still render for layout assertions.
+            app.ffmpeg_cache = Some((String::new(),
+                Some(std::path::PathBuf::from("/bin/true"))));
             app.editing = true;
             app.cfg.cameras = vec![Camera {
                 id: "test".into(), name: "Parking Lot".into(),
@@ -21273,6 +21277,10 @@ mod tests {
         // Render wide+short (height tier 0 = 45%): Watch
         // sits in the right column, name above it there.
         let mut app = test_app(Vec::new());
+            // CI runners may lack ffmpeg; previews must
+            // still render for layout assertions.
+            app.ffmpeg_cache = Some((String::new(),
+                Some(std::path::PathBuf::from("/bin/true"))));
         app.cfg.cameras = vec![Camera {
             id: "test".into(), name: "Parking Lot".into(),
             user: String::new(), password: String::new(),
