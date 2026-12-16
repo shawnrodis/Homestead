@@ -247,6 +247,18 @@ field feedback):
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
+- Monitor menu marker fixed: "This window is here" now
+  follows the monitor the window actually occupies
+  (MonitorFromWindow identity, physical-overlap fallback)
+  instead of a points-space test that broke under mixed
+  DPI — a scaled portrait display no longer reads as the
+  landscape primary. Detection changes are logged.
+- Startup-monitor self-check extended: after a maximized
+  launch the window is re-verified against the preferred
+  monitor for two minutes (outer bound three), with up to
+  two corrective snaps for slow boot/display enumeration.
+  Manually moving the window stops the check permanently —
+  it never fights the user. Outcomes are logged.
 - Side-by-side section pairing (desktop): in edit mode each
   section header gains "⧉ Pair" — pair small widgets like
   Thermostat + Car into a two-column row to consolidate

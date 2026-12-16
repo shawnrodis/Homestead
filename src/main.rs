@@ -1344,6 +1344,43 @@ fn monitor_index_at(monitors: &[MonitorInfo], point: [f32; 2]) -> Option<usize> 
     })
 }
 
+
+/// Which monitor the window is on, by HMONITOR identity
+/// (MonitorFromWindow) — authoritative under mixed DPI.
+/// The old points-space centre test divided each monitor's
+/// physical origin by its OWN scale, so a scaled portrait
+/// display's points rect overlapped the primary's and the
+/// marker stuck on the primary (field bug 2026-12-15).
+fn monitor_index_by_handle(monitors: &[MonitorInfo], handle: isize) -> Option<usize> {
+    if handle == 0 {
+        return None;
+    }
+    monitors.iter().position(|m| m.handle == handle)
+}
+
+/// Fallback: monitor with the largest overlap area with the
+/// window's physical-pixel rect (majority overlap, all in
+/// physical virtual-desktop coordinates — no scale maths).
+fn monitor_index_by_overlap_px(
+    monitors: &[MonitorInfo],
+    win: [i32; 4],
+) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    for (i, m) in monitors.iter().enumerate() {
+        let x0 = win[0].max(m.rect_px[0]);
+        let y0 = win[1].max(m.rect_px[1]);
+        let x1 = (win[0] + win[2]).min(m.rect_px[0] + m.rect_px[2]);
+        let y1 = (win[1] + win[3]).min(m.rect_px[1] + m.rect_px[3]);
+        if x1 > x0 && y1 > y0 {
+            let area = (x1 - x0) as i64 * (y1 - y0) as i64;
+            if best.map(|(_, a)| area > a).unwrap_or(true) {
+                best = Some((i, area));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Live display enumeration (Windows): EnumDisplayMonitors +
 /// GetMonitorInfoW for the rect/primary flag, GetDpiForMonitor
 /// for each display's own scale, EnumDisplayDevicesW for the
@@ -1508,14 +1545,19 @@ const SNAP_TIMEOUT: Duration = Duration::from_secs(3);
 /// first resolves, not at the first frame — a display that wakes
 /// late (a sleeping DisplayPort monitor at login) must not eat
 /// the whole budget before it even appears (v2.0.6 patch).
-const STARTUP_CHECK_WINDOW: Duration = Duration::from_secs(10);
+// v2.0.11 patch: extended from 10s — Shawn still saw rare
+// wrong-monitor boots, so the self-check now verifies for
+// two minutes after the target first resolves (covers slow
+// boot/display enumeration), with up to two re-armed snaps.
+// A user takeover still stops it permanently.
+const STARTUP_CHECK_WINDOW: Duration = Duration::from_secs(120);
 /// Outer bound for the launch check (v2.0.6 patch): the check
 /// never expires while the remembered display has not been seen
 /// at all, but it does not wait forever either — past this the
 /// display counts as gone and the window stays where Windows
 /// put it, per the help text. Bounds the surprise of a very
 /// late snap to the launch minute.
-const STARTUP_CHECK_OUTER_WINDOW: Duration = Duration::from_secs(60);
+const STARTUP_CHECK_OUTER_WINDOW: Duration = Duration::from_secs(180);
 /// How often the check re-probes for a not-yet-seen target
 /// display (v2.0.6 patch): enumeration every frame while the
 /// target is missing would run for up to the outer window, so
@@ -1620,7 +1662,7 @@ struct StartupCheckFacts {
 /// takeover, and must never be fought).
 fn startup_check_next(
     f: StartupCheckFacts,
-    rearm_used: bool,
+    rearms: u8,
     seen_maximized: bool,
     last_snap_failed: bool,
 ) -> (StartupCheckAction, bool) {
@@ -1641,7 +1683,7 @@ fn startup_check_next(
     if f.expired {
         return (ExpireUnresolved, seen_maximized);
     }
-    if !rearm_used {
+    if rearms < 2 {
         return (ArmSnap, seen_maximized);
     }
     (Wait, seen_maximized)
@@ -1752,8 +1794,8 @@ struct StartupCheckState {
     /// HMONITOR of the intended monitor once resolved from the
     /// device identity (0 = not resolved yet).
     target: isize,
-    /// The check's one re-arm has been spent.
-    rearm_used: bool,
+    /// Re-armed silent snaps spent (max 2, v2.0.11 patch).
+    rearms: u8,
     /// The window has been observed maximized during the check
     /// (arms the user-takeover rule).
     seen_maximized: bool,
@@ -1788,7 +1830,7 @@ impl Default for StartupCheckState {
             target_seen: false,
             last_target_probe: None,
             target: 0,
-            rearm_used: false,
+            rearms: 0,
             seen_maximized: false,
             prev_snap: false,
             settle_until: None,
@@ -5863,6 +5905,9 @@ struct App {
     dash_scroll_metrics: Option<(f32, f32, f32, f32)>,
     /// In-flight camera recordings by item id ("cam:<id>").
     recordings: HashMap<String, Recording>,
+    /// Last "this window is here" monitor device logged, so
+    /// detection changes log once, not per frame.
+    last_monitor_marker: Option<String>,
     screenshot_tx: Sender<Result<std::path::PathBuf, String>>,
     screenshot_rx: Receiver<Result<std::path::PathBuf, String>>,
     car_tx: Sender<CarResult>,
@@ -6094,6 +6139,7 @@ impl App {
             screenshot_img_rx,
             dash_scroll_metrics: None,
             recordings: HashMap::new(),
+            last_monitor_marker: None,
             screenshot_tx,
             screenshot_rx,
             car_tx,
@@ -7665,7 +7711,7 @@ impl App {
         };
         let (action, seen) = startup_check_next(
             facts,
-            self.startup_check.rearm_used,
+            self.startup_check.rearms,
             self.startup_check.seen_maximized,
             self.startup_check.last_snap_failed,
         );
@@ -7676,7 +7722,13 @@ impl App {
                 self.startup_check.active = false;
                 self.startup_check.last_snap_failed = false;
                 if action == StartupCheckAction::Resolve {
-                    crate::hap::tstat_log("startup monitor: resolved on target");
+                    crate::hap::tstat_log(
+                        "startup self-check: already on preferred monitor",
+                    );
+                } else {
+                    crate::hap::tstat_log(
+                        "startup self-check: skipped — user moved the window",
+                    );
                 }
             }
             StartupCheckAction::ExpireUnresolved => {
@@ -7685,7 +7737,7 @@ impl App {
                 self.startup_check.unresolved_monitor = cur;
                 self.startup_check.last_snap_failed = false;
                 crate::hap::tstat_log(&format!(
-                    "startup monitor: expired off target (target seen: {})",
+                    "startup self-check: preferred monitor absent or unreachable (target seen: {}) — staying put",
                     self.startup_check.target_seen
                 ));
             }
@@ -7713,7 +7765,7 @@ impl App {
                     // out (a missing display is a no-op).
                     return;
                 };
-                self.startup_check.rearm_used = true;
+                self.startup_check.rearms += 1;
                 self.startup_check.last_snap_failed = false;
                 self.snap_job = Some(SnapJob {
                     silent: true,
@@ -10182,6 +10234,7 @@ impl App {
                         #[cfg(target_os = "windows")]
                         {
                         let mut snap_choice: Option<String> = None;
+                        let mut marker_info: Option<String> = None;
                         ui.menu_button("🖥 Monitor", |ui| {
                             ui.set_min_width(264.0);
                             let monitors = enumerate_monitors();
@@ -10190,10 +10243,41 @@ impl App {
                                     RichText::new("No displays found").color(pal.dim),
                                 );
                             }
-                            let centre = ui.ctx().input(|i| {
-                                i.viewport().outer_rect.map(|r| [r.center().x, r.center().y])
+                            // Authoritative: MonitorFromWindow
+                            // handle identity; physical-rect
+                            // majority overlap as fallback. The
+                            // old egui-points centre test broke
+                            // under mixed DPI (scaled portrait
+                            // rect overlapped the primary).
+                            let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+                            let current = monitor_index_by_handle(
+                                &monitors,
+                                win32_window_monitor(hwnd),
+                            )
+                            .or_else(|| {
+                                let pos = win32_window_pos_px(hwnd);
+                                let size = win32_window_size_px(hwnd);
+                                monitor_index_by_overlap_px(
+                                    &monitors,
+                                    [pos[0], pos[1], size[0], size[1]],
+                                )
                             });
-                            let current = centre.and_then(|c| monitor_index_at(&monitors, c));
+                            if let Some(m) = current.and_then(|i| monitors.get(i)) {
+                                let pos = win32_window_pos_px(hwnd);
+                                let size = win32_window_size_px(hwnd);
+                                marker_info = Some(format!(
+                                    "{}|{} {}x{} {} window {}x{} at {},{}",
+                                    m.device,
+                                    m.name,
+                                    m.rect_px[2],
+                                    m.rect_px[3],
+                                    monitor_orientation(m),
+                                    size[0],
+                                    size[1],
+                                    pos[0],
+                                    pos[1]
+                                ));
+                            }
                             for (idx, m) in monitors.iter().enumerate() {
                                 let mut line2 = format!(
                                     "{} × {} · {}",
@@ -10214,6 +10298,16 @@ impl App {
                                 }
                             }
                         });
+                        if let Some(info) = marker_info {
+                            let (device, rest) =
+                                info.split_once('|').unwrap_or(("", &info));
+                            if self.last_monitor_marker.as_deref() != Some(device) {
+                                self.last_monitor_marker = Some(device.to_string());
+                                crate::hap::tstat_log(&format!(
+                                    "Monitor detection: window is on {rest}"
+                                ));
+                            }
+                        }
                         if let Some(dev) = snap_choice {
                             self.snap_to_monitor(ui.ctx(), &dev);
                         }
@@ -18296,6 +18390,38 @@ mod tests {
         assert_eq!(monitor_orientation(&mon(0, 0, 1080, 1920, 1.0, false)), "Portrait");
     }
 
+
+    #[test]
+    fn monitor_marker_mixed_dpi() {
+        // Shawn's desk: 2560x1440 landscape primary at 100%,
+        // 2160x3840 portrait right at 150%. Window maximized
+        // on the portrait panel.
+        let mut primary = mon(0, 0, 2560, 1440, 1.0, true);
+        primary.handle = 11;
+        let mut portrait = mon(2560, 0, 2160, 3840, 1.5, false);
+        portrait.handle = 22;
+        let mons = vec![primary, portrait];
+        // Handle identity is authoritative.
+        assert_eq!(monitor_index_by_handle(&mons, 22), Some(1));
+        assert_eq!(monitor_index_by_handle(&mons, 11), Some(0));
+        assert_eq!(monitor_index_by_handle(&mons, 0), None);
+        // Physical majority overlap agrees.
+        assert_eq!(
+            monitor_index_by_overlap_px(&mons, [2560, 0, 2160, 3840]),
+            Some(1)
+        );
+        assert_eq!(
+            monitor_index_by_overlap_px(&mons, [0, 0, 2560, 1440]),
+            Some(0)
+        );
+        // Straddling window: majority wins.
+        assert_eq!(
+            monitor_index_by_overlap_px(&mons, [2000, 0, 1600, 1000]),
+            Some(1)
+        );
+        assert_eq!(monitor_index_by_overlap_px(&mons, [9000, 0, 100, 100]), None);
+    }
+
     #[test]
     fn snap_point_px_is_interior_and_clamped() {
         // All values PHYSICAL pixels (v1.3.1): the point is what
@@ -18427,12 +18553,12 @@ mod tests {
             settle_passed: true,
             moved: false,
         };
-        assert_eq!(startup_check_next(calm, false, true, false), (ArmSnap, true));
+        assert_eq!(startup_check_next(calm, 0, true, false), (ArmSnap, true));
         // A snap in flight: observe only, even on the deadline.
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { snap_active: true, expired: true, ..calm },
-                false,
+                0,
                 true,
                 false
             ),
@@ -18443,7 +18569,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { on_target: true, expired: true, ..calm },
-                true,
+                2,
                 true,
                 false
             ),
@@ -18452,7 +18578,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { on_target: true, maximized: false, ..calm },
-                true,
+                2,
                 true,
                 false
             ),
@@ -18462,7 +18588,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { settle_passed: false, ..calm },
-                false,
+                0,
                 true,
                 false
             ),
@@ -18473,7 +18599,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { maximized: false, expired: true, ..calm },
-                false,
+                0,
                 true,
                 false
             ),
@@ -18484,7 +18610,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { maximized: false, ..calm },
-                false,
+                0,
                 true,
                 true
             ),
@@ -18495,7 +18621,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { maximized: false, moved: true, ..calm },
-                false,
+                0,
                 true,
                 true
             ),
@@ -18506,7 +18632,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { maximized: false, ..calm },
-                false,
+                0,
                 false,
                 false
             ),
@@ -18517,7 +18643,7 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { expired: true, ..calm },
-                true,
+                2,
                 true,
                 false
             ),
@@ -18528,16 +18654,16 @@ mod tests {
         assert_eq!(
             startup_check_next(
                 StartupCheckFacts { expired: true, ..calm },
-                false,
+                0,
                 true,
                 false
             ),
             (ExpireUnresolved, true)
         );
         // Re-arm spent and still off target: wait out the window.
-        assert_eq!(startup_check_next(calm, true, true, false), (Wait, true));
+        assert_eq!(startup_check_next(calm, 2, true, false), (Wait, true));
         // A maximized observation is remembered for later frames.
-        assert_eq!(startup_check_next(calm, false, false, false), (ArmSnap, true));
+        assert_eq!(startup_check_next(calm, 0, false, false), (ArmSnap, true));
     }
 
     #[test]
@@ -19064,6 +19190,7 @@ mod tests {
             screenshot_img_rx,
             dash_scroll_metrics: None,
             recordings: HashMap::new(),
+            last_monitor_marker: None,
             screenshot_tx,
             screenshot_rx,
             car_tx,
