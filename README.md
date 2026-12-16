@@ -5,7 +5,10 @@
 # Homestead
 
 A clean, modern dashboard for your **Smart Life / Tuya** devices — lights,
-plugs, switches and scenes — in editions that look and behave the same:
+plugs, switches and scenes — plus live RTSP cameras, a HomeKit
+thermostat, a DroneMobile car tile, and a weather tile, in editions
+that look and behave the same (desktop-only features are noted where
+they apply):
 
 - **Windows app** (this repo's Rust + egui program): a small native app
   with a per-user installer — no admin rights needed.
@@ -23,7 +26,7 @@ plugs, switches and scenes — in editions that look and behave the same:
 > you absolutely must have an APK version of this, wrap the web edition
 > yourself with [web-to-app](https://github.com/shiaho777/web-to-app).
 
-Both sign in to Tuya's cloud with the same account you use in the Smart Life
+All editions sign in to Tuya's cloud with the same account you use in the Smart Life
 (or Tuya Smart) app and control devices through Tuya's own API — the same
 approach as the classic Smart Life web dashboards, with the tidy,
 customisable interface they always deserved.
@@ -64,7 +67,7 @@ alternative, before first launch:
 on older macOS versions, right-click → Open does the same job.) One
 universal binary covers both Apple Silicon and Intel Macs.
 
-The installers are larger than they used to be (~100 MB) because they
+The installers are larger than they used to be (~47 MB) because they
 bundle ffmpeg for live camera video — see [Camera video](#camera-video)
 below. The web edition is the `Homestead-vX.Y.Z.html` asset on the
 same release. All editions share one version number and check for updates
@@ -74,7 +77,9 @@ instructions below.)
 ## Features
 
 - **Live dashboard** — every device and scene from your Smart Life / Tuya
-  account, with autorefresh (15s–2min) and manual refresh.
+  account, with always-on autorefresh that adjusts itself (30s when
+  things are healthy, stretching to five minutes while Tuya
+  rate-limits, then walking back down).
 - **Real controls** — on/off switches, brightness and colour-temperature
   sliders (2700K–6500K), colour swatches + full colour picker for colour
   lights and strips, one-tap scene running. Commands are optimistic and
@@ -86,25 +91,31 @@ instructions below.)
   you never use. Sections appear **Cameras → Pinned → Lighting → your
   groups → Ungrouped → Scenes** by default, and in Edit mode every
   section header has ↑/↓ buttons to move the section itself — your
-  arrangement is remembered.
+  arrangement is remembered. The Thermostat, Weather and Car
+  sections sit above Cameras by default.
 - **Automatic Lighting & Cameras sections** — unassigned bulbs and
   strips gather in a built-in **Lighting** section, and RTSP cameras in
   a built-in **Cameras** section; assigning anything to your own group
   always wins.
 - **Group controls** — the Lighting header (and any group containing a
   light) gets a master switch, average brightness / colour-temperature
-  sliders and colour swatches that broadcast to every member.
+  sliders and colour swatches that broadcast to every member, in two
+  aligned columns: brightness with 1/25/50/75/100% presets beneath it,
+  colour temperature with the swatches beneath it.
 - **RTSP cameras with live in-tile video** — add Tapo (or any RTSP)
   cameras in Edit mode; cards sit alongside devices with pinning,
   grouping and ordering, and the picture plays right inside the tile.
-  ▶ Watch opens a big player. Tiles are snap-resizable in Edit mode
-  (see below), and the Windows camera tile's stream resolution
-  follows its size.
-  See [Camera video](#camera-video).
+  ▶ Watch opens a big player, each tile has a 12 fps / Native
+  frame-rate switch, and desktop tiles can **record to MP4** in your
+  Downloads folder. Tiles are snap-resizable in Edit mode (see
+  below), and the desktop camera tile's stream resolution follows
+  its size. See [Camera video](#camera-video).
 - **HomeKit thermostat** — pair a HomeKit thermostat (e.g. Resideo
   T6 Pro) and control mode, temperature, setpoint, and fan from its
-  dashboard tile, with a segmented indoor-temperature gauge and
-  a setpoint marker on the same scale (all editions). Before pairing, run HomeKit Reset on the unit
+  dashboard tile, with icon mode buttons (Off/Heat/Cool/Auto), a
+  setpoint slider beside the −/+ stepper (desktop), and a segmented
+  indoor-temperature gauge with a setpoint marker on the same scale
+  (all editions). Before pairing, run HomeKit Reset on the unit
   (Menu → Reset → HomeKit Reset → Yes): the unit only advertises
   itself for pairing after a reset, even if HomeKit is already in
   use elsewhere. Local-network only; your Resideo app and Alexa
@@ -114,9 +125,12 @@ instructions below.)
   with a low-battery warning), a padlock icon with lock/alarm
   state, a top-down car diagram highlighting any open door,
   hood, or trunk, cabin temperature with its own gauge, and
-  how fresh the reading is. Status is
-  read-only — no lock, start, or trunk commands exist — but
-  Refresh truly wakes the car for a fresh report, as does opening
+  how fresh the reading is. Lock, Unlock, Remote start, Stop
+  engine and Open trunk hide behind a collapsed Controls
+  disclosure, each gated by a small arithmetic puzzle in a
+  confirmation naming the action and vehicle (no panic/aux/
+  location commands; hood is sensor-only). Refresh truly wakes
+  the car for a fresh report, as does opening
   Homestead, and it auto-wakes every 2 hours while running when
   the reading is stale. Each wake counts against DroneMobile's
   monthly command allowance (community-reported ~500/month,
@@ -127,15 +141,15 @@ instructions below.)
   the DroneMobile sign-in/session itself, and a web tile would
   need a local bridge through the desktop app, which is not
   currently planned.
-- **Weather tile** — current conditions, feels-like, humidity, wind,
-  today's high/low, an hourly strip and a daily outlook, in all
-  editions. Location comes from your IP address (ipwho.is, falling
+- **Weather tile** — a compact corner tile by default (current
+  temperature and condition, today's high/low, feels-like) sitting
+  beside the Thermostat tile; resize it larger for humidity, wind,
+  an hourly strip and a daily outlook. All editions. Location comes from your IP address (ipwho.is, falling
   back to ipapi.co) and conditions from Open-Meteo — both free, no
   account or API key. Settings → Weather can turn the tile off or
   pin a city, ZIP code or coordinates instead (skipping the IP
   lookup). It refreshes about every 30 minutes and keeps the last
-  reading for offline display. By default it sits beside the
-  Thermostat tile in landscape and stacks below it in portrait.
+  reading for offline display.
 - **Snap-resizable tiles** — in Edit mode, drag any tile's
   bottom-right corner to resize it; sizes **snap to steps**, never
   freeform. Device/scene/camera cards snap to 1, 2 or 3 columns or
@@ -165,11 +179,18 @@ instructions below.)
 - **Make it yours** — Dark / Light / **Black** (true-black) themes, 7
   accent colours, comfortable / compact card density, search box.
   Everything is remembered locally.
-- **Self-updating** — all editions check GitHub once a day for a newer
-  release; the Windows app downloads and launches the new installer
-  itself, the macOS app downloads the new `.dmg` and opens it (drag
-  into Applications to replace), and the web edition offers the new
-  file (and the hosted copy is always current).
+- **Self-updating** — all editions check GitHub for a newer release
+  every time they open (Settings → App updates can also check now,
+  and **Reinstall latest** fetches the newest published build even
+  when the version number is unchanged, so same-version patches are
+  picked up); the Windows app downloads and launches the new
+  installer itself, the macOS app downloads the new `.dmg` and opens
+  it (drag into Applications to replace), and the web edition offers
+  the new file (and the hosted copy is always current).
+- **Full screenshot (desktop)** — Settings → Diagnostics log can save
+  the entire dashboard and all of Settings as two tall PNGs in your
+  Downloads folder, for documentation pictures (saved locally only,
+  never uploaded).
 - **Private by design** — your credentials go only to Tuya's own servers
   over HTTPS. "Keep me logged in" stores them only on your device
   (web: this browser's local storage; native apps: a JSON config in your
@@ -966,10 +987,14 @@ field feedback):
 
 Camera tiles play **live video in place** — no external player needed:
 
-- **Windows app:** a bundled copy of **FFmpeg** decodes each camera's
-  RTSP stream. Tiles use the low-bandwidth stream (Tapo Stream 2) at a
-  small size; clicking a tile (or ▶ Watch) opens the big in-app player
-  at the quality picked on the card, with a quality switch. If a feed
+- **Windows and Mac apps:** a bundled copy of **FFmpeg** decodes each
+  camera's RTSP stream, paced by the camera's own frame timestamps
+  (as smooth as VLC; an even-interval pacer is the automatic
+  fallback). Tiles use the low-bandwidth stream (Tapo Stream 2) at a
+  small size and the card's chosen quality when larger; clicking a
+  tile (or ▶ Watch) opens the big in-app player at the quality
+  picked on the card, with a quality switch. Record saves the
+  card's stream to a timestamped MP4 in Downloads. If a feed
   drops, the tile quietly retries on its own. The app looks for ffmpeg
   beside its own exe first (that's where the installer puts it), then
   at the optional path in Settings → Stream gateway & cameras, then on
@@ -987,7 +1012,7 @@ from the [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) **FFmpeg
 FFmpeg is licensed under the **GNU GPL v3** — its full license text
 ships in the install folder (`licenses\FFmpeg-LICENSE.txt`, and in
 this repo under `licenses/`) — which is compatible with this project's
-own GPL-3.0. Bundling it is why the installer is ~100 MB.
+own GPL-3.0. Bundling it is why the installer is ~47 MB.
 
 ## Which region / platform?
 
@@ -1022,18 +1047,24 @@ The build script generates a small `.rc` (exe icon +
 the result directly, embedding the icon and the asInvoker manifest. Settings are stored at
 `%APPDATA%\Homestead\config.json`.
 
-## The two editions stay in step
+## The editions stay in step
 
-Both editions share one design system — same layout, colours, cards and
+All editions share one design system — same layout, colours, cards and
 behaviour rules — documented in [DESIGN.md](DESIGN.md). The web edition is
 at `web/Homestead.html`; it talks to the same Tuya API with the
-same value scales and control payloads as the Windows app.
+same value scales and control payloads as the desktop apps. Where a
+feature is desktop-only (Car tile, camera recording, screenshot), the
+web edition says so plainly instead of showing dead controls.
 
 ## Project layout
 
 ```
 Homestead/
-├── src/main.rs            # the whole Windows app (egui)
+├── src/main.rs            # the desktop app (egui; Windows + macOS)
+├── src/hap.rs             # native HomeKit (HAP) thermostat client
+├── src/bridge.rs          # loopback bridge for the web thermostat tile
+├── src/drone.rs           # DroneMobile car tile client
+├── src/weather.rs         # weather tile (IP location + Open-Meteo)
 ├── build.rs               # embeds icon + admin-free manifest via windres
 ├── assets/
 │   ├── Homestead.ico      # exe icon
