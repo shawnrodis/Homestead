@@ -322,7 +322,7 @@
      at snapped width tiers (25/40/55/70/85/100%): side by side in
      landscape, stacked when narrow. */
   .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
-  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-grow:0; flex-shrink:1}
+  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-shrink:1; box-sizing:border-box}
   .wide-tile .section-head{margin-top:24px}
   .wide-row:first-child .wide-tile .section-head{margin-top:2px}
   /* Corner resize handle (Edit mode): drag snaps to size
@@ -341,7 +341,8 @@
     font-size:12.5px; font-weight:700; color:var(--accent);
   }
   /* Weather tile (v2.0.11 patch) */
-  .wx-card{display:flex; flex-wrap:wrap; gap:14px 26px}
+  .wx-card{display:flex; flex-wrap:wrap; gap:14px 26px; justify-content:space-between}
+  .wx-card>*{flex:1 1 200px; min-width:min(200px,100%)}
   .wx-main{min-width:200px}
   .wx-now{display:flex; align-items:center; gap:12px}
   .wx-temp{font-size:32px; font-weight:800; line-height:1.05}
@@ -352,7 +353,7 @@
   .wx-detail{display:flex; justify-content:space-between; gap:16px; font-size:12.5px; color:var(--text-dim); padding:2px 0}
   .wx-detail b{color:var(--text); font-size:13.5px}
   .wx-strip-label{font-size:12.5px; color:var(--text-dim); margin-bottom:4px}
-  .wx-strip{display:flex; gap:14px; flex-wrap:wrap}
+  .wx-strip{display:flex; gap:14px; flex-wrap:wrap; justify-content:space-between}
   .wx-point{display:flex; flex-direction:column; align-items:center; gap:2px; font-size:11px; color:var(--text-dim)}
   .wx-point b{font-size:12.5px; color:var(--text)}
   .wx-stale{font-size:11.5px; color:var(--text-dim); margin-top:6px}
@@ -3013,7 +3014,7 @@ function renderWeatherSection(idx, total) {
   main.appendChild(now);
   main.appendChild(el("div", "wx-place", r.place));
   main.appendChild(el("div", "wx-hl", "H " + Math.round(r.high) + "°  L " + Math.round(r.low) + "°"));
-  var wxCompact = wideTierOf(S.layout, "weather") < 40;
+  var wxCompact = wideTierOf(S.layout, "weather") < 40 && window.__wxBesideThermostat !== false;
   if (wxCompact) main.appendChild(el("div", "wx-hl", "Feels like " + Math.round(r.feels) + "°F"));
   box.appendChild(main);
   if (wxCompact) { card.appendChild(box); wrap.appendChild(card); return wrap; }
@@ -3147,17 +3148,22 @@ function renderAll() {
     var sec = sections[i];
     if (sec.kind === "thermostat" || sec.kind === "weather") {
       var row = el("div", "wide-row");
+      var runStart = i;
       while (i < sections.length &&
-             (sections[i].kind === "thermostat" || sections[i].kind === "weather")) {
-        var wsec = sections[i];
+             (sections[i].kind === "thermostat" || sections[i].kind === "weather")) i++;
+      var run = sections.slice(runStart, i);
+      window.__wxBesideThermostat = run.some(function (x) { return x.kind === "thermostat"; });
+      for (var ri = 0; ri < run.length; ri++) {
+        var wsec = run[ri];
         var tile = el("div", "wide-tile");
-        tile.style.flexBasis = "calc(" + wideTierOf(S.layout, wsec.key) + "% - 7px)";
+        var tier = run.length === 1 ? 100 : wideTierOf(S.layout, wsec.key);
+        tile.style.flexBasis = "calc(" + tier + "% - 7px)";
+        tile.style.flexGrow = String(tier);
         tile.appendChild(wsec.kind === "thermostat"
-          ? renderThermostatSection(i, sections.length)
-          : renderWeatherSection(i, sections.length));
+          ? renderThermostatSection(runStart + ri, sections.length)
+          : renderWeatherSection(runStart + ri, sections.length));
         if (isEditing()) attachResizeHandle(tile, wsec.key, true);
         row.appendChild(tile);
-        i++;
       }
       dash.appendChild(row);
     } else {
@@ -3372,6 +3378,8 @@ function renderCard(d, sec) {
   /* v2.0.11 patch: snap-resize span class for every grid card
      (legacy camera Size migrates to the equivalent span). */
   var tier = gridTierOf(S.layout, d.id);
+  if (sec && sec.kind === "cameras" && sec.devices && sec.devices.length === 1 &&
+      !(S.layout.widgetSizes && S.layout.widgetSizes[d.id])) tier = Math.max(tier, 3);
   var sizeCls = tier === 2 ? " span-2" : (tier === 3 ? " span-3" : (tier === GRID_FULL ? " span-full" : ""));
   var card = el("div", "card" + (d.state && d.online ? " on" : "") + (!d.online ? " offline" : "") + sizeCls);
   card.dataset.devid = d.id;
