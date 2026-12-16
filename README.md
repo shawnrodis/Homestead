@@ -193,11 +193,13 @@ instructions below.)
   Car tile is desktop-only).
 - **Camera recording.** Each camera tile (and the Watch
   player) gains a Record/Stop button (desktop only): a
-  separate ffmpeg process stream-copies the card's configured
-  stream (Stream 1 HD / Stream 2 SD as selected) to a
-  timestamped MP4 in your Downloads folder — no re-encode,
-  audio included when the camera provides it, tile playback
-  unaffected, several cameras can record at once. A red
+  separate ffmpeg process records the card's configured
+  stream (Stream 1 HD / Stream 2 SD as selected; if the
+  camera refuses a second session on it, recording retries
+  once on the other stream) to a timestamped MP4 in your
+  Downloads folder — video copied without re-encoding, audio
+  converted to AAC when the camera provides it, tile
+  playback unaffected, several cameras can record at once. A red
   REC indicator with elapsed time shows while recording;
   stopping (or quitting) finalizes the file cleanly. The web
   edition has no record button.

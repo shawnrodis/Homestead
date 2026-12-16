@@ -3015,6 +3015,12 @@ fn ffmpeg_failure_reason(stderr_tail: &str) -> Option<String> {
         Some("Stream path not found (404)".to_string())
     } else if s.contains("connection reset") {
         Some("Connection reset by camera".to_string())
+    } else if s.contains("453") || s.contains("not enough bandwidth") {
+        Some("Camera refused another stream session (453)".to_string())
+    } else if s.contains("could not find tag for codec") {
+        Some("Audio codec cannot be stored in MP4".to_string())
+    } else if s.contains("invalid data found") {
+        Some("Camera sent an unreadable stream".to_string())
     } else {
         None
     }
@@ -8756,46 +8762,8 @@ impl App {
         };
         let path = dir.join(recording_filename(&cam.name, chrono::Local::now()));
         let url = build_rtsp_url(&cam);
-        let mut cmd = Command::new(&ff);
-        cmd.args(recording_args(&url, &path))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        match cmd.spawn() {
-            Ok(mut child) => {
-                let stderr_tail: Arc<Mutex<Vec<String>>> =
-                    Arc::new(Mutex::new(Vec::new()));
-                if let Some(stderr) = child.stderr.take() {
-                    let tail = stderr_tail.clone();
-                    thread::spawn(move || {
-                        use std::io::{BufRead, BufReader};
-                        let mut reader = BufReader::new(stderr);
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let t = line.trim().to_string();
-                                    if t.is_empty() {
-                                        continue;
-                                    }
-                                    if let Ok(mut v) = tail.lock() {
-                                        v.push(t);
-                                        if v.len() > 12 {
-                                            v.remove(0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
+        match spawn_recording_process(&ff, &url, &path) {
+            Ok((child, stderr_tail)) => {
                 crate::hap::tstat_log(&format!(
                     "Recording started: {} -> {}",
                     cam.name,
@@ -8808,9 +8776,11 @@ impl App {
                         child,
                         started: Instant::now(),
                         path,
-                        cam_name: cam.name,
+                        cam_name: cam.name.clone(),
                         stderr_tail,
                         stopping: false,
+                        fallback_url: recording_fallback_url(&cam),
+                        ffmpeg: ff,
                     },
                 );
             }
@@ -8888,25 +8858,75 @@ impl App {
                 );
             } else {
                 // ffmpeg exited on its own (camera unreachable,
-                // wrong credentials, …) or produced nothing.
+                // wrong credentials, session refusal, …) or
+                // produced nothing. Log the sanitized stderr
+                // tail — the first field failure was
+                // undiagnosable without it.
                 let tail = rec
                     .stderr_tail
                     .lock()
-                    .map(|v| v.join(" "))
+                    .map(|v| v.join(" | "))
                     .unwrap_or_default();
                 let reason = ffmpeg_failure_reason(&tail)
                     .unwrap_or_else(|| "stream unavailable".to_string());
+                crate::hap::tstat_log(&format!(
+                    "Recording failed for {}: {reason}; ffmpeg: {}",
+                    rec.cam_name,
+                    sanitize_ffmpeg_tail(&tail)
+                ));
                 if size == 0 {
                     let _ = std::fs::remove_file(&rec.path);
                 }
-                crate::hap::tstat_log(&format!(
-                    "Recording failed for {}: {reason}",
-                    rec.cam_name
-                ));
-                self.toast(
-                    format!("Recording failed for {}: {reason}", rec.cam_name),
-                    true,
-                );
+                // One automatic retry on the sibling Tapo
+                // stream: the tile pump may already hold the
+                // card's stream and the camera can refuse a
+                // second session on it.
+                let mut retried = false;
+                if duration < Duration::from_secs(15) {
+                    if let Some(fallback) = rec.fallback_url.clone() {
+                        match spawn_recording_process(&rec.ffmpeg, &fallback, &rec.path) {
+                            Ok((child, stderr_tail)) => {
+                                crate::hap::tstat_log(&format!(
+                                    "Recording retrying {} on the other camera stream",
+                                    rec.cam_name
+                                ));
+                                self.toast(
+                                    format!(
+                                        "Recording {} on the other camera stream…",
+                                        rec.cam_name
+                                    ),
+                                    false,
+                                );
+                                self.recordings.insert(
+                                    id.clone(),
+                                    Recording {
+                                        child,
+                                        started: Instant::now(),
+                                        path: rec.path.clone(),
+                                        cam_name: rec.cam_name.clone(),
+                                        stderr_tail,
+                                        stopping: false,
+                                        fallback_url: None,
+                                        ffmpeg: rec.ffmpeg.clone(),
+                                    },
+                                );
+                                retried = true;
+                            }
+                            Err(e) => {
+                                crate::hap::tstat_log(&format!(
+                                    "Recording retry failed to start for {}: {e}",
+                                    rec.cam_name
+                                ));
+                            }
+                        }
+                    }
+                }
+                if !retried {
+                    self.toast(
+                        format!("Recording failed for {}: {reason}", rec.cam_name),
+                        true,
+                    );
+                }
             }
         }
     }
@@ -14073,6 +14093,11 @@ struct Recording {
     /// Stop requested (q sent): exit is expected and the file
     /// is finalized, versus an early ffmpeg failure.
     stopping: bool,
+    /// Sibling-stream URL for the one automatic retry when
+    /// the camera refuses a second session on the card's
+    /// stream; consumed on use.
+    fallback_url: Option<String>,
+    ffmpeg: std::path::PathBuf,
 }
 
 /// Filesystem-safe camera-name component for recording names.
@@ -14100,11 +14125,14 @@ fn recording_filename(cam_name: &str, now: chrono::DateTime<chrono::Local>) -> S
     )
 }
 
-/// ffmpeg arguments for recording: TCP RTSP in, stream copy
-/// (no re-encode — near-zero CPU, original quality) into MP4.
-/// Audio copied when present (`0:a?` never fails when absent).
-/// The URL travels as a single argv, never through a shell,
-/// and is never logged.
+/// ffmpeg arguments for recording: TCP RTSP in, video stream
+/// copy (no re-encode — near-zero CPU, original quality) into
+/// MP4. Audio is re-encoded to AAC when present (`0:a?` never
+/// fails when absent): Tapo cameras send G.711 (pcm_alaw),
+/// which the MP4 muxer refuses to copy ("Could not find tag
+/// for codec pcm_alaw") — that killed the first field
+/// recording instantly. The URL travels as a single argv,
+/// never through a shell, and is never logged.
 fn recording_args(url: &str, out: &std::path::Path) -> Vec<String> {
     vec![
         "-hide_banner".to_string(),
@@ -14118,8 +14146,12 @@ fn recording_args(url: &str, out: &std::path::Path) -> Vec<String> {
         "0:v:0".to_string(),
         "-map".to_string(),
         "0:a?".to_string(),
-        "-c".to_string(),
+        "-c:v".to_string(),
         "copy".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        "64k".to_string(),
         "-avoid_negative_ts".to_string(),
         "make_zero".to_string(),
         "-y".to_string(),
@@ -14127,9 +14159,94 @@ fn recording_args(url: &str, out: &std::path::Path) -> Vec<String> {
     ]
 }
 
+
+/// Strip anything credential-bearing from an ffmpeg stderr
+/// tail before it reaches the diagnostics log: RTSP URLs
+/// (which embed the camera password) are replaced wholesale.
+fn sanitize_ffmpeg_tail(tail: &str) -> String {
+    tail.split_whitespace()
+        .map(|tok| {
+            if tok.contains("rtsp://") {
+                "[rtsp-url]"
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The other Tapo stream's URL, for the recording fallback:
+/// when the tile pump already holds the card's stream, some
+/// cameras refuse a second session on it, so recording
+/// retries once on the sibling stream. None for custom paths.
+fn recording_fallback_url(cam: &Camera) -> Option<String> {
+    match cam.template.as_str() {
+        "tapo1" => {
+            let mut c = cam.clone();
+            c.template = "tapo2".to_string();
+            Some(build_rtsp_url(&c))
+        }
+        "tapo2" => {
+            let mut c = cam.clone();
+            c.template = "tapo1".to_string();
+            Some(build_rtsp_url(&c))
+        }
+        _ => None,
+    }
+}
+
 fn format_recording_elapsed(d: Duration) -> String {
     let secs = d.as_secs();
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+
+/// Spawn one recording ffmpeg process + stderr-tail thread.
+fn spawn_recording_process(
+    ff: &Path,
+    url: &str,
+    path: &Path,
+) -> std::io::Result<(std::process::Child, Arc<Mutex<Vec<String>>>)> {
+    let mut cmd = Command::new(ff);
+    cmd.args(recording_args(url, path))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn()?;
+    let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let t = line.trim().to_string();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut v) = tail.lock() {
+                            v.push(t);
+                            if v.len() > 12 {
+                                v.remove(0);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok((child, stderr_tail))
 }
 
 impl eframe::App for App {
@@ -15976,12 +16093,27 @@ mod tests {
             std::path::Path::new("/home/x/Downloads/out.mp4"),
         );
         // Stream copy, optional audio, TCP, output last.
-        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert!(args.windows(2).any(|w| w == ["-map", "0:a?"]));
         assert!(args.windows(2).any(|w| w == ["-rtsp_transport", "tcp"]));
         assert_eq!(args.last().unwrap(), "/home/x/Downloads/out.mp4");
         assert_eq!(format_recording_elapsed(Duration::from_secs(5)), "0:05");
         assert_eq!(format_recording_elapsed(Duration::from_secs(125)), "2:05");
+        // Sanitized tail never carries RTSP credentials.
+        let tail = sanitize_ffmpeg_tail(
+            "rtsp://user:secret@192.168.1.10:554/stream1: 453 Not Enough Bandwidth",
+        );
+        assert!(!tail.contains("secret"));
+        assert!(tail.contains("453"));
+        assert_eq!(
+            ffmpeg_failure_reason("453 Not Enough Bandwidth").unwrap(),
+            "Camera refused another stream session (453)"
+        );
+        assert_eq!(
+            ffmpeg_failure_reason("Could not find tag for codec pcm_alaw").unwrap(),
+            "Audio codec cannot be stored in MP4"
+        );
     }
 
     #[test]
