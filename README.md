@@ -247,6 +247,12 @@ field feedback):
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
+- Temperature gauges (Car cabin + Thermostat indoor, web
+  included) now share one gradual blue-to-red gradient —
+  each lit segment takes the gradient colour at its
+  position, so both bars read as thermometers with
+  consistent colouring. Voltage keeps its DroneMobile
+  red/orange/green zones.
 - Monitor menu marker fixed: "This window is here" now
   follows the monitor the window actually occupies
   (MonitorFromWindow identity, physical-overlap fallback)

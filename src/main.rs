@@ -10539,7 +10539,7 @@ impl App {
                 // the accessory reports them.
                 {
                     let indoor_f = crate::hap::c_to_f(st.current_temp_c);
-                    let (lit, zone, marker) = Self::thermostat_gauge(indoor_f, set_f);
+                    let (lit, _zone, marker) = Self::thermostat_gauge(indoor_f, set_f);
                     let mut markers = vec![marker];
                     if st.target_mode == 3 {
                         markers.clear();
@@ -10560,13 +10560,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Indoor").size(12.5).color(pal.dim));
-                        Self::segmented_gauge(
-                            ui,
-                            &pal,
-                            lit,
-                            Self::temp_zone_color(zone),
-                            &markers,
-                        );
+                        Self::temp_gauge(ui, &pal, lit, &markers);
                         ui.label(
                             RichText::new("| setpoint").size(12.5).color(pal.dim),
                         );
@@ -10802,13 +10796,37 @@ impl App {
         }
     }
 
-    fn temp_zone_color(zone: crate::drone::TempGaugeZone) -> Color32 {
-        use crate::drone::TempGaugeZone::*;
-        match zone {
-            Blue => GAUGE_BLUE,
-            Green => OK_GREEN,
-            Orange => GAUGE_ORANGE,
-            Red => DANGER,
+    /// Temperature gauge with the shared blue-to-red
+    /// gradient: each lit segment takes the gradient colour
+    /// at its position on the scale.
+    fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32]) {
+        let seg_w = 7.0;
+        let gap = 2.0;
+        let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
+        let width = n as f32 * seg_w + (n - 1) as f32 * gap;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+        let painter = ui.painter();
+        for i in 0..n {
+            let x = rect.left() + i as f32 * (seg_w + gap);
+            let seg = egui::Rect::from_min_size(
+                egui::pos2(x, rect.top() + 2.0),
+                vec2(seg_w, 16.0),
+            );
+            let fill = if i < lit {
+                let (r, g, b) =
+                    crate::drone::temp_gradient_rgb((i as f64 + 0.5) / n as f64);
+                Color32::from_rgb(r, g, b)
+            } else {
+                pal.track
+            };
+            painter.rect_filled(seg, CornerRadius::same(2), fill);
+        }
+        for &frac in markers {
+            let x = rect.left() + frac.clamp(0.0, 1.0) * width;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                Stroke::new(2.0, pal.text),
+            );
         }
     }
 
@@ -11075,8 +11093,8 @@ impl App {
                                 .size(14.0)
                                 .strong(),
                         );
-                        let (lit, zone) = crate::drone::cabin_temp_gauge(temp_f);
-                        Self::segmented_gauge(ui, &pal, lit, Self::temp_zone_color(zone), &[]);
+                        let (lit, _zone) = crate::drone::cabin_temp_gauge(temp_f);
+                        Self::temp_gauge(ui, &pal, lit, &[]);
                     });
                 }
                 // Status block: car diagram beside the lock line

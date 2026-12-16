@@ -1473,6 +1473,38 @@ pub fn cabin_temp_gauge(temp_f: f64) -> (usize, TempGaugeZone) {
     (lit.min(VOLTAGE_GAUGE_SEGMENTS), zone)
 }
 
+
+/// Shared temperature gradient (v2.0.11 patch): normalized
+/// position 0 (cold) to 1 (hot) -> RGB, blue -> cyan ->
+/// green -> yellow -> orange -> red. BOTH temperature
+/// gauges (Car cabin 0-120 °F, Thermostat indoor 40-100 °F)
+/// colour each lit segment by its position on this one
+/// gradient, so the bar reads as a thermometer and the
+/// colouring is consistent between tiles (relative to each
+/// gauge's scale). The voltage gauge keeps its DroneMobile
+/// red/orange/green zones.
+pub fn temp_gradient_rgb(frac: f64) -> (u8, u8, u8) {
+    const STOPS: [(f64, (u8, u8, u8)); 6] = [
+        (0.0, (0x25, 0x63, 0xeb)),  // blue
+        (0.25, (0x06, 0xb6, 0xd4)), // cyan
+        (0.5, (0x22, 0xc5, 0x5e)),  // green
+        (0.7, (0xea, 0xb3, 0x08)),  // yellow
+        (0.85, (0xf9, 0x73, 0x16)), // orange
+        (1.0, (0xf4, 0x3f, 0x5e)),  // red
+    ];
+    let f = frac.clamp(0.0, 1.0);
+    for w in STOPS.windows(2) {
+        let (f0, c0) = w[0];
+        let (f1, c1) = w[1];
+        if f <= f1 {
+            let t = if f1 > f0 { (f - f0) / (f1 - f0) } else { 0.0 };
+            let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * t).round() as u8;
+            return (mix(c0.0, c1.0), mix(c0.1, c1.1), mix(c0.2, c1.2));
+        }
+    }
+    STOPS[5].1
+}
+
 pub fn cabin_temp_f(temp_c: f64) -> f64 {
     temp_c * 9.0 / 5.0 + 32.0
 }
@@ -1644,6 +1676,25 @@ mod tests {
         assert_eq!(voltage_gauge(14.4), (14, Green));
     }
 
+
+#[test]
+    fn temp_gradient_stops() {
+        assert_eq!(temp_gradient_rgb(0.0), (0x25, 0x63, 0xeb)); // blue
+        assert_eq!(temp_gradient_rgb(0.5), (0x22, 0xc5, 0x5e)); // green
+        assert_eq!(temp_gradient_rgb(1.0), (0xf4, 0x3f, 0x5e)); // red
+        // Clamping.
+        assert_eq!(temp_gradient_rgb(-1.0), temp_gradient_rgb(0.0));
+        assert_eq!(temp_gradient_rgb(2.0), temp_gradient_rgb(1.0));
+        // Hue progression: blue channel falls, red rises overall.
+        let cold = temp_gradient_rgb(0.1);
+        let mid = temp_gradient_rgb(0.5);
+        let hot = temp_gradient_rgb(0.95);
+        assert!(cold.2 > mid.2 && mid.2 > hot.2);
+        assert!(hot.0 > mid.0 && mid.0 >= cold.0);
+        // Midpoint of blue->cyan interpolates.
+        let q = temp_gradient_rgb(0.125);
+        assert!(q.2 > 0xd4 && q.2 < 0xeb);
+    }
 
     #[test]
     fn cabin_temp_gauge_mapping() {
