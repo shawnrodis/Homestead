@@ -304,7 +304,8 @@ field feedback):
   fails, enable Third-Party Compatibility in the Tapo
   app (Me → Tapo Lab). Model/firmware shown on tile.
 - Thermostat setpoint slider (50–90°F, 1°F steps) beside
-  the −/+ buttons, native + web; writes once on release.
+  the −/+ buttons (desktop; web keeps the −/+ stepper);
+  writes once on release.
 - Record button redrawn: centered red dot + label.
 - Group brightness presets 1/25/50/75/100% beside the
   overall brightness slider (native + web).
@@ -313,6 +314,14 @@ field feedback):
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.
+- **Patched again 2026-12-15** (field screenshot): the
+  thermostat setpoint slider rendered broken (floating
+  knob, invisible track, displaced value). It now uses
+  the app's own slim slider with a visible track, live
+  value in the −/+ row, and 50°F/90°F end labels; the
+  thermostat tile blocks were tightened and the empty
+  "Fan control" header no longer shows when the
+  thermostat exposes no fan.
 
 ## What's new in 2.0.10
 

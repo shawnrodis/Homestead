@@ -5597,6 +5597,9 @@ struct SliderOut {
     value: f32,
     changed: bool,
     released: bool,
+    /// A plain click (jump-to-position, no drag) — callers that
+    /// commit on release should commit on click too.
+    clicked: bool,
 }
 
 /// Slim slider matching the web edition: 22px tall, 6px track filled with
@@ -5616,7 +5619,12 @@ fn slim_slider(
         vec2(width, 22.0),
         if enabled { Sense::click_and_drag() } else { Sense::hover() },
     );
-    let mut out = SliderOut { value, changed: false, released: false };
+    let mut out = SliderOut {
+        value,
+        changed: false,
+        released: false,
+        clicked: enabled && resp.clicked(),
+    };
     if enabled && (resp.dragged() || resp.clicked()) {
         if let Some(pos) = resp.interact_pointer_pos() {
             let lo = rect.left() + 9.0;
@@ -10822,10 +10830,10 @@ impl App {
                 // paragraph — status, gauge, mode, setpoint,
                 // fan fill the row and wrap when narrow.
                 ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(28.0, 12.0);
+                ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
                 // Block A: status + indoor gauge.
                 ui.vertical(|ui| {
-                ui.set_width(330.0);
+                ui.set_width(310.0);
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
                 ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
@@ -10864,7 +10872,7 @@ impl App {
                 });
                 // Block B: mode buttons (Off / Heat / Cool / Auto).
                 ui.vertical(|ui| {
-                ui.set_width(250.0);
+                ui.set_width(225.0);
                 ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -10894,7 +10902,7 @@ impl App {
                 });
                 // Block C: setpoint.
                 ui.vertical(|ui| {
-                ui.set_width(300.0);
+                ui.set_width(270.0);
                 ui.label(RichText::new("Setpoint").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Setpoint −/+ in 1°F steps. Auto mode adjusts its
@@ -10955,9 +10963,12 @@ impl App {
                         });
                     }
                 } else {
+                    // Live slider value while dragging, else the
+                    // reported setpoint.
+                    let shown_f = self.tstat_slider_f.unwrap_or(set_f as f32);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Setpoint {:.0}°F", set_f)).size(14.0),
+                            RichText::new(format!("Setpoint {shown_f:.0}°F")).size(14.0),
                         );
                         if ui.add(Button::new("−")).clicked() {
                             self.tstat_tap(crate::hap::ThermostatChanges {
@@ -10972,20 +10983,31 @@ impl App {
                             });
                         }
                     });
+                    ui.add_space(2.0);
                     // Setpoint slider (v2.0.11 patch): 50-90F,
-                    // 1F steps; writes once on release.
-                    let mut slider_f = self.tstat_slider_f.unwrap_or(set_f as f32);
-                    let resp = ui.add(
-                        egui::Slider::new(&mut slider_f, 50.0..=90.0)
-                            .step_by(1.0)
-                            .suffix("°F")
-                            .text("Setpoint"),
+                    // 1F steps; writes once on release (or on a
+                    // click-to-jump). Uses the app's slim_slider —
+                    // egui's stock Slider rendered with an
+                    // invisible track and displaced value box
+                    // under this theme (field bug 2026-12-15).
+                    let out = slim_slider(
+                        ui,
+                        egui::Id::new("tstat-setpoint"),
+                        shown_f,
+                        50.0,
+                        90.0,
+                        true,
+                        self.accent(),
+                        pal.track,
                     );
-                    if resp.dragged() || resp.changed() {
-                        self.tstat_slider_f = Some(slider_f);
+                    if out.changed {
+                        self.tstat_slider_f = Some(out.value.round());
                     }
-                    if resp.drag_stopped() || resp.lost_focus() {
-                        let target = self.tstat_slider_f.take().unwrap_or(slider_f);
+                    if out.released || out.clicked {
+                        let target = self
+                            .tstat_slider_f
+                            .take()
+                            .unwrap_or_else(|| out.value.round());
                         if (target - set_f as f32).abs() >= 0.5 {
                             self.tstat_tap(crate::hap::ThermostatChanges {
                                 target_temp_c: Some(crate::hap::f_to_c(target as f64)),
@@ -10993,14 +11015,23 @@ impl App {
                             });
                         }
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("50°F").size(11.0).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new("90°F").size(11.0).color(pal.dim));
+                        });
+                    });
                 }
                 });
-                // Block D: fan Auto / On, when exposed.
+                // Block D: fan Auto / On, only when exposed —
+                // no empty "Fan control" header otherwise
+                // (field screenshot 2026-12-15).
+                if let Some(fan_on) = st.fan_on {
                 ui.vertical(|ui| {
-                ui.set_width(170.0);
+                ui.set_width(150.0);
                 ui.label(RichText::new("Fan control").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
-                if let Some(fan_on) = st.fan_on {
+                {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Fan").size(14.0));
                         for (label, on) in [("Auto", false), ("On", true)] {
@@ -11026,6 +11057,7 @@ impl App {
                     });
                 }
                 });
+                }
                 });
             });
     }
