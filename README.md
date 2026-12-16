@@ -247,6 +247,15 @@ field feedback):
 - Screenshots and recordings save to your actual Downloads
   folder, including Windows known-folder redirection,
   instead of assuming $USERPROFILE\Downloads.
+- Car controls (desktop): Lock, Unlock, Remote start,
+  Stop engine, and Open trunk hide behind a collapsed
+  "Controls" disclosure at the Car tile's bottom. Every
+  command requires solving a small arithmetic puzzle in a
+  confirmation naming the action and vehicle — deliberate
+  friction against accidental presses. Commands count
+  against DroneMobile's monthly cellular allowance; the
+  tile refreshes afterward to show the resulting state.
+  No panic/aux/location commands; hood is sensor-only.
 - Temperature gauges (Car cabin + Thermostat indoor, web
   included) now share one gradual blue-to-red gradient —
   each lit segment takes the gradient colour at its

@@ -4842,6 +4842,50 @@ enum TstatResult {
     Failed(String),
 }
 
+/// Captcha-style arithmetic puzzle gating car commands
+/// (Shawn, 2026-12-15): deliberate friction against
+/// accidental presses, not security. Fresh per attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandPuzzle {
+    a: i32,
+    b: i32,
+    subtract: bool,
+}
+
+impl CommandPuzzle {
+    fn from_seed(seed: u64) -> Self {
+        // Small LCG so generation is pure/testable.
+        let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u32
+        };
+        let a = 3 + (next() % 12) as i32;
+        let b = 2 + (next() % 11) as i32;
+        let subtract = next() % 2 == 1;
+        // Keep subtraction answers non-negative.
+        let (a, b) = if subtract && b > a { (b, a) } else { (a, b) };
+        CommandPuzzle { a, b, subtract }
+    }
+    fn answer(&self) -> i32 {
+        if self.subtract { self.a - self.b } else { self.a + self.b }
+    }
+    fn question(&self) -> String {
+        format!("What is {} {} {}?", self.a, if self.subtract { "−" } else { "+" }, self.b)
+    }
+    fn check(&self, input: &str) -> bool {
+        input.trim().parse::<i32>().map(|v| v == self.answer()).unwrap_or(false)
+    }
+}
+
+struct CarConfirm {
+    cmd: crate::drone::CarCommand,
+    vehicle_name: String,
+    puzzle: CommandPuzzle,
+    input: String,
+    error: Option<String>,
+}
+
 /// Results from DroneMobile background threads. Status is read-only;
 /// the only command ever sent is DEVICE_STATUS (wake for a fresh
 /// report, v2.0.10). These results carry sign-in state and vehicle
@@ -4883,6 +4927,18 @@ enum CarResult {
         error: String,
         needs_sign_in: bool,
         trigger: &'static str,
+    },
+    CommandDone {
+        config: crate::drone::CarConfig,
+        session: crate::drone::AuthSession,
+        vehicles: Vec<crate::drone::VehicleStatus>,
+        advanced: bool,
+        cmd: crate::drone::CarCommand,
+    },
+    CommandFailed {
+        error: String,
+        needs_sign_in: bool,
+        cmd: crate::drone::CarCommand,
     },
 }
 
@@ -5881,6 +5937,11 @@ struct App {
     /// shows "Waking car…" and Refresh is disabled (no double-spend
     /// against DroneMobile's monthly command allowance).
     car_waking: bool,
+    /// Car Controls disclosure expanded (collapsed by default;
+    /// buttons hidden until deliberately opened).
+    car_controls_open: bool,
+    car_confirm: Option<CarConfirm>,
+    car_command_busy: bool,
     /// The once-per-launch wake has been evaluated (after the first
     /// successful cached fetch of this run).
     car_launch_refresh_done: bool,
@@ -6130,6 +6191,9 @@ impl App {
             car_poll_interval_secs: 300,
             car_low_battery_state: None,
             car_waking: false,
+            car_controls_open: false,
+            car_confirm: None,
+            car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
@@ -8631,6 +8695,47 @@ impl App {
         true
     }
 
+    /// Send a puzzle-confirmed vehicle command (v2.0.11 patch).
+    /// Only reachable from the confirmation dialog after the
+    /// puzzle is solved — no other path sends commands.
+    fn spawn_car_command(&mut self, cmd: crate::drone::CarCommand) {
+        if self.car_busy || self.car_command_busy || self.car_needs_sign_in {
+            return;
+        }
+        let Some(config) = self.cfg.car.clone() else { return };
+        self.car_busy = true;
+        self.car_command_busy = true;
+        self.car_waking = true;
+        crate::hap::tstat_log(&format!("car command: {} sent", cmd.api_name()));
+        let session = self.car_session.clone();
+        let vehicle_id = config.vehicle_id.clone();
+        let tx = self.car_tx.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let msg = match crate::drone::send_car_command(
+                &client,
+                &config,
+                session,
+                vehicle_id.as_deref(),
+                cmd,
+            ) {
+                Ok(outcome) => CarResult::CommandDone {
+                    config: outcome.fetch.config,
+                    session: outcome.fetch.session,
+                    vehicles: outcome.fetch.vehicles,
+                    advanced: outcome.advanced,
+                    cmd,
+                },
+                Err(e) => CarResult::CommandFailed {
+                    needs_sign_in: e.kind == crate::drone::DroneErrorKind::NeedsSignIn,
+                    error: e.message,
+                    cmd,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
     /// Once per app launch, after the first successful cached fetch:
     /// wake the car for a fresh reading (Shawn, 2026-12-15 — booting
     /// the computer should refresh the tile), unless another client
@@ -8841,6 +8946,68 @@ impl App {
                     crate::hap::tstat_log(&format!(
                         "car forced refresh ({trigger}) failed: {error}"
                     ));
+                }
+                CarResult::CommandDone {
+                    config,
+                    session,
+                    vehicles,
+                    advanced,
+                    cmd,
+                } => {
+                    self.car_busy = false;
+                    self.car_waking = false;
+                    self.car_command_busy = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    let chosen_vehicle = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .and_then(|c| c.vehicle_id.clone());
+                    let mut config = config;
+                    config.vehicle_id = chosen_vehicle;
+                    self.cfg.car = Some(config);
+                    self.car_session = Some(session);
+                    self.car_needs_sign_in = false;
+                    self.car_poll_interval_secs = 300;
+                    self.car_last_attempt = Some(Instant::now());
+                    self.save();
+                    self.apply_car_vehicles(vehicles);
+                    crate::hap::tstat_log(&format!(
+                        "car command: {} done (fresh reading: {advanced})",
+                        cmd.api_name()
+                    ));
+                    self.toast(
+                        if advanced {
+                            format!("{} sent — tile updated", cmd.label())
+                        } else {
+                            format!(
+                                "{} sent — car has not reported back yet",
+                                cmd.label()
+                            )
+                        },
+                        false,
+                    );
+                }
+                CarResult::CommandFailed {
+                    error,
+                    needs_sign_in,
+                    cmd,
+                } => {
+                    self.car_busy = false;
+                    self.car_waking = false;
+                    self.car_command_busy = false;
+                    if self.cfg.car.is_none() {
+                        continue;
+                    }
+                    self.car_error = Some(error.clone());
+                    self.car_needs_sign_in = needs_sign_in;
+                    crate::hap::tstat_log(&format!(
+                        "car command: {} failed: {error}",
+                        cmd.api_name()
+                    ));
+                    self.toast(format!("{} failed: {error}", cmd.label()), true);
                 }
                 CarResult::FetchFailed {
                     error,
@@ -11173,9 +11340,163 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new(e).size(12.5).color(DANGER));
                 }
+                // Controls (v2.0.11 patch): collapsed by
+                // default, deliberately hard to reach; every
+                // button opens a puzzle confirmation.
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                let chev = if self.car_controls_open { "▾" } else { "▸" };
+                if ui
+                    .add(Button::new(format!("{chev} Controls")).frame(false).small())
+                    .on_hover_text("Lock, unlock, remote start, trunk — each needs a puzzle confirmation")
+                    .clicked()
+                {
+                    self.car_controls_open = !self.car_controls_open;
+                }
+                if self.car_controls_open {
+                    ui.add_space(4.0);
+                    let busy = self.car_command_busy || waking;
+                    let mut chosen: Option<crate::drone::CarCommand> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for cmd in [
+                            crate::drone::CarCommand::Lock,
+                            crate::drone::CarCommand::Unlock,
+                            crate::drone::CarCommand::RemoteStart,
+                            crate::drone::CarCommand::RemoteStop,
+                            crate::drone::CarCommand::OpenTrunk,
+                        ] {
+                            if ui
+                                .add_enabled(!busy, Button::new(cmd.label()).small())
+                                .clicked()
+                            {
+                                chosen = Some(cmd);
+                            }
+                        }
+                    });
+                    if busy {
+                        ui.label(
+                            RichText::new("Command in flight…")
+                                .size(12.5)
+                                .color(pal.dim),
+                        );
+                    }
+                    if let Some(cmd) = chosen {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0x9e3779b97f4a7c15);
+                        self.car_confirm = Some(CarConfirm {
+                            cmd,
+                            vehicle_name: v.display_name(),
+                            puzzle: CommandPuzzle::from_seed(seed),
+                            input: String::new(),
+                            error: None,
+                        });
+                    }
+                }
             });
         if open_settings {
             self.open_car_settings();
+        }
+    }
+
+    /// Puzzle confirmation dialog for car commands: names the
+    /// exact action + vehicle, notes the cellular allowance,
+    /// Confirm disabled until the arithmetic answer is right;
+    /// Enter with a wrong answer regenerates the puzzle and
+    /// sends nothing. Cancel is always available.
+    fn car_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.car_confirm.take() else { return };
+        let pal = self.pal();
+        let mut action: Option<&str> = None;
+        egui::Window::new("Are you sure?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} the {}?",
+                        confirm.cmd.label(),
+                        confirm.vehicle_name
+                    ))
+                    .size(15.0)
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("This sends a cellular command to the car and counts against DroneMobile's monthly command allowance (~500/month). Solve the puzzle to confirm — deliberate friction against accidental presses.")
+                        .size(12.5)
+                        .color(pal.dim),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new(confirm.puzzle.question()).size(14.0).strong());
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut confirm.input)
+                        .desired_width(120.0)
+                        .hint_text("Answer"),
+                );
+                let correct = confirm.puzzle.check(&confirm.input);
+                if resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !confirm.input.trim().is_empty()
+                    && !correct
+                {
+                    // Wrong answer: fresh puzzle, nothing sent.
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0x2545f4914f6cdd1d);
+                    confirm.puzzle = CommandPuzzle::from_seed(seed ^ 0x9e3779b9);
+                    confirm.input.clear();
+                    confirm.error =
+                        Some("Wrong answer — new puzzle, nothing sent.".to_string());
+                }
+                if let Some(e) = &confirm.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Cancel")).clicked() {
+                        action = Some("cancel");
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                correct,
+                                Button::new(
+                                    RichText::new(confirm.cmd.label())
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(DANGER),
+                            )
+                            .clicked()
+                        {
+                            action = Some("confirm");
+                        }
+                    });
+                });
+            });
+        match action {
+            Some("confirm") => {
+                // Re-verify at send time: no puzzle, no command.
+                if confirm.puzzle.check(&confirm.input) {
+                    self.spawn_car_command(confirm.cmd);
+                }
+            }
+            Some("cancel") => {
+                crate::hap::tstat_log(&format!(
+                    "car command: {} cancelled at puzzle",
+                    confirm.cmd.api_name()
+                ));
+            }
+            _ => {
+                self.car_confirm = Some(confirm);
+            }
         }
     }
 
@@ -13740,7 +14061,7 @@ impl App {
                         let car_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
                             ui.label(
-                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Status is read-only — no lock, start, or trunk commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored.")
+                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -14931,6 +15252,9 @@ impl eframe::App for App {
         }
         if self.player_for.is_some() {
             self.player_window(ui.ctx());
+        }
+        if self.car_confirm.is_some() {
+            self.car_confirm_window(ui.ctx());
         }
         self.drag_ghost(ui.ctx());
         self.show_toasts(ui.ctx());
@@ -16746,6 +17070,25 @@ mod tests {
         assert_eq!(back.section_pairs, pairs);
         let old: LayoutCfg = serde_json::from_str("{}").unwrap();
         assert!(old.section_pairs.is_empty());
+    }
+
+
+    #[test]
+    fn command_puzzle_gate() {
+        for seed in [0u64, 1, 42, 123456789, u64::MAX] {
+            let p = CommandPuzzle::from_seed(seed);
+            assert!(p.answer() >= 0);
+            assert!(p.check(&p.answer().to_string()));
+            assert!(p.check(&format!(" {} ", p.answer())));
+            assert!(!p.check(&(p.answer() + 1).to_string()));
+            assert!(!p.check(""));
+            assert!(!p.check("abc"));
+        }
+        // Fresh seeds give fresh puzzles (not all identical).
+        let qs: std::collections::HashSet<String> = (0..50u64)
+            .map(|s| CommandPuzzle::from_seed(s * 7919 + 13).question())
+            .collect();
+        assert!(qs.len() > 10);
     }
 
     #[test]
@@ -19199,6 +19542,9 @@ mod tests {
             car_poll_interval_secs: 300,
             car_low_battery_state: None,
             car_waking: false,
+            car_controls_open: false,
+            car_confirm: None,
+            car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,

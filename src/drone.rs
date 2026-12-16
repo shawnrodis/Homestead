@@ -1225,12 +1225,55 @@ pub fn timestamp_advanced(pre_ms: Option<i64>, new_ms: Option<i64>) -> bool {
 }
 
 fn device_status_payload(vehicle_device_key: &str) -> Value {
-    // The one and only command Homestead sends. device_type "2" is
-    // the DroneMobile controller module, per the reference client.
+    // device_type "2" is the DroneMobile controller module, per
+    // the reference client (field-verified v2.0.10).
     json!({
         "device_key": vehicle_device_key,
         "command": "DEVICE_STATUS",
         "device_type": "2",
+    })
+}
+
+/// Vehicle commands Shawn approved 2026-12-15 (lock, unlock,
+/// remote start/stop, trunk). Deliberately NO panic/aux/
+/// location, and no hood command exists (sensor-only).
+/// device_type "1" (vehicle) for these, per the reference
+/// client; DEVICE_STATUS alone uses "2" (controller).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarCommand {
+    Lock,
+    Unlock,
+    RemoteStart,
+    RemoteStop,
+    OpenTrunk,
+}
+
+impl CarCommand {
+    pub fn api_name(self) -> &'static str {
+        match self {
+            CarCommand::Lock => "ARM",
+            CarCommand::Unlock => "DISARM",
+            CarCommand::RemoteStart => "REMOTE_START",
+            CarCommand::RemoteStop => "REMOTE_STOP",
+            CarCommand::OpenTrunk => "TRUNK",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            CarCommand::Lock => "Lock",
+            CarCommand::Unlock => "Unlock",
+            CarCommand::RemoteStart => "Remote start",
+            CarCommand::RemoteStop => "Stop engine",
+            CarCommand::OpenTrunk => "Open trunk",
+        }
+    }
+}
+
+fn car_command_payload(vehicle_device_key: &str, cmd: CarCommand) -> Value {
+    json!({
+        "device_key": vehicle_device_key,
+        "command": cmd.api_name(),
+        "device_type": "1",
     })
 }
 
@@ -1253,19 +1296,19 @@ fn command_error(status: u16, body: &Value) -> DroneError {
         .filter(|s| !s.is_empty());
     match (status, detail) {
         (429, _) => DroneError::transient(
-            "DroneMobile is rate-limiting commands. The car was not woken; try again later.",
+            "DroneMobile is rate-limiting commands. Try again later.",
         ),
         (_, Some(detail)) => {
-            DroneError::transient(format!("DroneMobile refused the wake-up: {detail}"))
+            DroneError::transient(format!("DroneMobile refused the command: {detail}"))
         }
         (424, None) => DroneError::transient(
-            "DroneMobile could not reach the car for a fresh reading.",
+            "DroneMobile could not reach the car.",
         ),
         (s, None) if s >= 500 => DroneError::transient(
             "DroneMobile's command service is unavailable right now.",
         ),
         (s, None) => DroneError::transient(format!(
-            "DroneMobile wake-up failed (HTTP {s})."
+            "DroneMobile command failed (HTTP {s})."
         )),
     }
 }
@@ -1275,11 +1318,19 @@ fn send_device_status_once(
     session: &AuthSession,
     vehicle_device_key: &str,
 ) -> CommandSend {
+    send_command_once(client, session, &device_status_payload(vehicle_device_key))
+}
+
+fn send_command_once(
+    client: &reqwest::blocking::Client,
+    session: &AuthSession,
+    payload: &Value,
+) -> CommandSend {
     let resp = match client
         .post(COMMAND_URL)
         .header("Authorization", format!("Bearer {}", session.id_token))
         .header("Accept", "application/json")
-        .json(&device_status_payload(vehicle_device_key))
+        .json(payload)
         .timeout(Duration::from_secs(30))
         .send()
     {
@@ -1403,6 +1454,66 @@ pub fn forced_refresh(
     })
 }
 
+
+/// Send one approved vehicle command, then a DEVICE_STATUS
+/// wake, then wait for the vehicle timestamp to advance so
+/// the tile shows the resulting state. 401 -> one refresh +
+/// one retry of the command. Each command (and the wake)
+/// counts against the monthly cellular allowance.
+pub fn send_car_command(
+    client: &reqwest::blocking::Client,
+    stored: &CarConfig,
+    session: Option<AuthSession>,
+    vehicle_id: Option<&str>,
+    cmd: CarCommand,
+) -> Result<ForcedOutcome, DroneError> {
+    let mut outcome = fetch_vehicles(client, stored, session)?;
+    let vehicle = selected_vehicle(&outcome.vehicles, vehicle_id).ok_or_else(|| {
+        DroneError::transient("DroneMobile returned no vehicle to command.")
+    })?;
+    let pre_ms = vehicle.updated_at_ms;
+    let device_key = vehicle.device_key.clone().ok_or_else(|| {
+        DroneError::transient(
+            "DroneMobile did not provide a device key for this vehicle, so it cannot be commanded.",
+        )
+    })?;
+    let payload = car_command_payload(&device_key, cmd);
+    match send_command_once(client, &outcome.session, &payload) {
+        CommandSend::Sent => {}
+        CommandSend::Err(e) => return Err(e),
+        CommandSend::Unauthorized => {
+            outcome = fetch_vehicles(client, &outcome.config, None)?;
+            match send_command_once(client, &outcome.session, &payload) {
+                CommandSend::Sent => {}
+                CommandSend::Err(e) => return Err(e),
+                CommandSend::Unauthorized => {
+                    return Err(DroneError::needs_sign_in(
+                        "DroneMobile rejected the renewed sign-in. Sign in again in Settings → Car (DroneMobile).",
+                    ))
+                }
+            }
+        }
+    }
+    // Wake for a fresh report so the tile reflects the command.
+    let _ = send_device_status_once(client, &outcome.session, &device_key);
+    let mut latest = outcome;
+    let advanced = {
+        let mut fetch_ts = || -> Result<Option<i64>, DroneError> {
+            let next = fetch_vehicles(client, &latest.config, Some(latest.session.clone()))?;
+            let ts = selected_vehicle(&next.vehicles, vehicle_id)
+                .and_then(|v| v.updated_at_ms);
+            latest = next;
+            Ok(ts)
+        };
+        wait_for_advance(pre_ms, FORCED_WAIT_CHECKS, &mut fetch_ts, || {
+            std::thread::sleep(Duration::from_secs(FORCED_WAIT_POLL_SECS));
+        })?
+    };
+    Ok(ForcedOutcome {
+        fetch: latest,
+        advanced,
+    })
+}
 
 /// Segments in the Car tile's battery voltage gauge.
 pub const VOLTAGE_GAUGE_SEGMENTS: usize = 14;
@@ -1844,6 +1955,20 @@ mod tests {
         assert_eq!(payload["device_key"], "vehicle-device-key");
         assert_eq!(payload["command"], "DEVICE_STATUS");
         assert_eq!(payload["device_type"], "2");
+
+        // Vehicle commands: device_type "1", exact API names.
+        for (cmd, name) in [
+            (CarCommand::Lock, "ARM"),
+            (CarCommand::Unlock, "DISARM"),
+            (CarCommand::RemoteStart, "REMOTE_START"),
+            (CarCommand::RemoteStop, "REMOTE_STOP"),
+            (CarCommand::OpenTrunk, "TRUNK"),
+        ] {
+            let p = car_command_payload("key123", cmd);
+            assert_eq!(p["command"], name);
+            assert_eq!(p["device_type"], "1");
+            assert_eq!(p["device_key"], "key123");
+        }
         assert_eq!(payload.as_object().unwrap().len(), 3);
     }
 
