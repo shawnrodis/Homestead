@@ -12047,6 +12047,21 @@ impl App {
                             |v| format!("{}%", v.round() as i64),
                             GroupKind::Brightness,
                         );
+                    }
+                    if devs.iter().any(|d| d.has_temp) {
+                        let avg = group_average(&t_vals).unwrap_or(TEMP_NEUTRAL_SLIDER as f64);
+                        // The group temp slider sits at the stop
+                        // nearest the members' average Kelvin
+                        // (v1.3.1) — its value is a stop index,
+                        // and a broadcast sends that exact stop.
+                        let stop = temp_stop_index(temp_slider_to_kelvin(avg.round() as i64));
+                        self.group_slider(
+                            ui, &sec2, "t", "Colour temperature", 0.0, (TEMP_STOPS_K.len() - 1) as f32, stop as f32,
+                            |v| format!("{}K", temp_stop_kelvin(v.round() as i64)),
+                            GroupKind::Temp,
+                        );
+                    }
+                    if devs.iter().any(|d| d.has_brightness) {
                         // Brightness presets (v2.0.11 patch).
                         ui.allocate_ui_with_layout(
                             vec2(240.0, GROUP_PANEL_H),
@@ -12067,19 +12082,6 @@ impl App {
                                     }
                                 }
                             },
-                        );
-                    }
-                    if devs.iter().any(|d| d.has_temp) {
-                        let avg = group_average(&t_vals).unwrap_or(TEMP_NEUTRAL_SLIDER as f64);
-                        // The group temp slider sits at the stop
-                        // nearest the members' average Kelvin
-                        // (v1.3.1) — its value is a stop index,
-                        // and a broadcast sends that exact stop.
-                        let stop = temp_stop_index(temp_slider_to_kelvin(avg.round() as i64));
-                        self.group_slider(
-                            ui, &sec2, "t", "Colour temperature", 0.0, (TEMP_STOPS_K.len() - 1) as f32, stop as f32,
-                            |v| format!("{}K", temp_stop_kelvin(v.round() as i64)),
-                            GroupKind::Temp,
                         );
                     }
                     if has_color || devs.iter().any(|d| d.has_temp) {
