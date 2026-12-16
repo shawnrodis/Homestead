@@ -167,12 +167,16 @@ instructions below.)
   pin a city, ZIP code or coordinates instead (skipping the IP
   lookup). It refreshes about every 30 minutes and keeps the last
   reading for offline display.
-- **Snap-resizable tiles** — in Edit mode, drag any tile's
-  bottom-right corner to resize it; sizes **snap to steps**, never
+- **Snap-resizable tiles** — in Edit mode, drag any tile's corner
+  to resize both axes, its right edge for width only, or its bottom
+  edge to expand vertically; sizes **snap to steps**, never
   freeform. Device/scene/camera cards snap to 1, 2 or 3 columns or
   the full row; the Thermostat, Weather and Car tiles snap to width
-  steps (25/40/55/70/85/100%). Double-click a corner to reset that tile
-  to its default size. This replaces the old camera
+  steps (25/40/55/70/85/100%) and height steps (Compact / Tall /
+  Taller / Fill row — Fill matches the tallest tile in the row, so
+  the compact Weather tile can grow down into the blank space
+  beside the Thermostat and unlock its hourly/daily detail).
+  Double-click a handle to reset that tile to its default size. This replaces the old camera
   Normal/Large/Wide size choice — an existing camera size carries
   over as the equivalent step.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
@@ -215,6 +219,16 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-16** (same-version patch, all editions):
+  - **Vertical tile expansion.** Wide tiles (Thermostat / Weather /
+    Car) gain Edit-mode edge handles beside the corner: right edge
+    changes width only, bottom edge changes height only, snapping
+    to Compact / Tall / Taller / Fill row. Fill matches the row's
+    tallest tile, so Weather can fill the blank space below it
+    beside the Thermostat; Tall unlocks the hourly strip and
+    Taller/Fill the details + daily outlook even in the narrow
+    corner column, and Thermostat/Car content spreads vertically.
+    Heights persist per tile; double-click any handle resets size.
 - **Patched 2026-12-16** (same-version patch, Windows + web assets swapped; Mac held at Shawn's direction):
   - **Resideo sign-in fixed.** Resideo migrated their sign-in to
     Auth0's New Universal Login (identifier-first
@@ -284,7 +298,7 @@ instructions below.)
     the full row; the Thermostat, Weather and Car tiles snap to width
     steps of 25/40/55/70/85/100%. The snapped size previews live while
     dragging, the layout reflows around it, and the choice is
-    remembered per tile. Double-click a corner to reset that tile to
+    remembered per tile. Double-click a handle to reset that tile to
     its default size. The camera tile's old **Size**
     Normal/Large/Wide control is replaced by this mechanism: an
     existing camera size migrates to the equivalent step (Normal = 1

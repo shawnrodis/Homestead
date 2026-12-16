@@ -334,6 +334,11 @@ struct LayoutCfg {
     /// (Normal=1, Large=2, Wide=full).
     #[serde(default)]
     widget_sizes: HashMap<String, u8>,
+    /// Wide-tile height tiers (v2.0.12 patch), keyed like
+    /// widget_sizes: 0/absent = Compact (natural height),
+    /// 1 = Tall, 2 = Taller, 3 = Fill (match row height).
+    #[serde(default)]
+    widget_heights: HashMap<String, u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -996,6 +1001,32 @@ fn wide_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
 fn wide_tile_width(tier: u8, avail: f32) -> f32 {
     let avail = avail.max(0.0);
     (tier as f32 / 100.0 * avail).clamp(240.0_f32.min(avail), avail)
+}
+
+/// Height tiers for wide tiles (v2.0.12 patch): vertical
+/// expansion independent of width, so a compact Weather
+/// tile can grow down to fill the blank space beside a
+/// taller Thermostat instead of only scaling both axes.
+const HEIGHT_TALL: f32 = 300.0;
+const HEIGHT_TALLER: f32 = 430.0;
+fn height_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
+    layout.widget_heights.get(key).copied().unwrap_or(0).min(3)
+}
+fn height_tier_label(tier: u8) -> &'static str {
+    match tier { 1 => "Tall", 2 => "Taller", 3 => "Fill row", _ => "Compact" }
+}
+/// Snap a dragged tile height (pt) to a height tier.
+fn snap_height_tier(h: f32) -> u8 {
+    if h < 240.0 { 0 } else if h < 365.0 { 1 } else if h < 500.0 { 2 } else { 3 }
+}
+/// Target tile height for a tier; Fill matches the row.
+fn height_target(tier: u8, row_h: f32) -> f32 {
+    match tier {
+        1 => HEIGHT_TALL,
+        2 => HEIGHT_TALLER,
+        3 => row_h.max(HEIGHT_TALLER),
+        _ => 0.0,
+    }
 }
 
 /// Pack wide tiles into rows by hand (v2.0.11 patch): egui's
@@ -6276,7 +6307,11 @@ struct App {
     // Snap-resize drag (v2.0.11 patch): (widget key, tile left edge
     // at drag start, is-wide-tile). Grid metrics of the last
     // rendered section, for span snapping from the handle.
-    resize_drag: Option<(String, f32, bool)>,
+    resize_drag: Option<(String, f32, bool, u8, f32)>, // key, left, wide, mode (0 corner/1 right/2 bottom), top
+    /// Last rendered wide-tile heights, for Fill-row sizing.
+    wide_tile_heights: HashMap<String, f32>,
+    /// Current wide card's (height tier, target card height).
+    wide_card_target: (u8, f32),
     grid_metrics: (f32, usize, f32, f32), // avail, cols, card_w, gap
 }
 
@@ -6540,6 +6575,8 @@ impl App {
             weather_last_attempt: None,
             weather_loc_buf: cfg.weather.location_override.clone(),
             resize_drag: None,
+            wide_tile_heights: HashMap::new(),
+            wide_card_target: (0, 0.0),
             grid_metrics: (0.0, 1, 0.0, 14.0),
         };
         // The loopback bridge for the web edition's thermostat tile:
@@ -11179,7 +11216,7 @@ impl App {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                                 .size(13.0)
                                                 .color(pal.dim),
                                         )
@@ -11194,7 +11231,7 @@ impl App {
                     } else {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
                                     .size(13.0)
                                     .color(pal.dim),
                             )
@@ -11329,87 +11366,162 @@ impl App {
         }
         let pal = self.pal();
         let accent = self.accent();
-        let handle = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 22.0, rect.bottom() - 22.0),
-            vec2(22.0, 22.0),
-        );
-        let resp = ui
-            .interact(handle, egui::Id::new(("resize-handle", key)), Sense::drag())
-            .on_hover_text("Drag to resize (snaps to size steps) — double-click to reset");
-        // Painter grip: three diagonal lines in the corner.
+        // Handles (v2.0.12 patch): corner = both axes,
+        // right edge = width only, bottom edge = height
+        // only (wide tiles). Grid cards keep corner only.
+        let mut handles: Vec<(u8, egui::Rect, &'static str)> = vec![(
+            0,
+            egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 22.0, rect.bottom() - 22.0),
+                vec2(22.0, 22.0),
+            ),
+            "Drag to resize (snaps to size steps) — double-click to reset",
+        )];
+        if wide {
+            handles.push((
+                1,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - 10.0, rect.top() + 24.0),
+                    egui::pos2(rect.right(), rect.bottom() - 24.0),
+                ),
+                "Drag to change width only — double-click to reset size",
+            ));
+            handles.push((
+                2,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 24.0, rect.bottom() - 10.0),
+                    egui::pos2(rect.right() - 24.0, rect.bottom()),
+                ),
+                "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size",
+            ));
+        }
         let painter = ui.painter().clone();
-        let grip = if resp.hovered() || resp.dragged() { accent } else { pal.dim };
-        for i in 0..3 {
-            let off = 5.0 + i as f32 * 5.0;
-            painter.line_segment(
-                [
-                    egui::pos2(handle.right() - off, handle.bottom() - 3.0),
-                    egui::pos2(handle.right() - 3.0, handle.bottom() - off),
-                ],
-                Stroke::new(1.8, grip),
-            );
-        }
-        if resp.double_clicked() {
-            self.cfg.layout.widget_sizes.remove(key);
-            self.cfg.layout.cam_sizes.remove(key);
-            self.resize_drag = None;
-            self.save();
-            self.toast("Size reset to default", false);
-            return;
-        }
-        if resp.drag_started() {
-            self.resize_drag = Some((key.to_string(), rect.left(), wide));
-        }
-        let dragging_this = self
-            .resize_drag
-            .as_ref()
-            .map(|(k, _, _)| k == key)
-            .unwrap_or(false);
-        if dragging_this && resp.dragged() {
-            if let (Some((_, start_left, _)), Some(pos)) =
-                (self.resize_drag.clone(), resp.interact_pointer_pos())
-            {
-                if wide {
-                    let tier = snap_wide_tier((pos.x - start_left) / avail.max(1.0));
-                    self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
-                } else {
-                    let (_, _cols, card_w, gap) = self.grid_metrics;
-                    let unit = (card_w + gap).max(1.0);
-                    let tier = snap_grid_tier((pos.x - start_left + gap) / unit);
-                    self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
-                    // The snapped tier replaces any legacy
-                    // camera Size setting for this card.
-                    self.cfg.layout.cam_sizes.remove(key);
-                }
-                ui.ctx().request_repaint();
+        for (mode, handle, hover) in handles {
+            if handle.width() < 8.0 || handle.height() < 8.0 {
+                continue;
             }
-        }
-        if dragging_this {
-            // Snapped preview outline + tier label.
-            let label = if wide {
-                format!("{}%", wide_tier_of(&self.cfg.layout, key))
-            } else {
-                match grid_tier_of(&self.cfg.layout, key) {
-                    GRID_FULL => "Full row".to_string(),
-                    t => format!("{t} col"),
+            let resp = ui
+                .interact(
+                    handle,
+                    egui::Id::new(("resize-handle", key, mode)),
+                    Sense::drag(),
+                )
+                .on_hover_text(hover);
+            let grip = if resp.hovered() || resp.dragged() { accent } else { pal.dim };
+            match mode {
+                0 => {
+                    for i in 0..3 {
+                        let off = 5.0 + i as f32 * 5.0;
+                        painter.line_segment(
+                            [
+                                egui::pos2(handle.right() - off, handle.bottom() - 3.0),
+                                egui::pos2(handle.right() - 3.0, handle.bottom() - off),
+                            ],
+                            Stroke::new(1.8, grip),
+                        );
+                    }
                 }
-            };
-            painter.rect_stroke(
-                rect.shrink(1.0),
-                CornerRadius::same(R_CARD),
-                Stroke::new(2.0, accent),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                egui::pos2(rect.right() - 26.0, rect.bottom() - 12.0),
-                Align2::RIGHT_CENTER,
-                label,
-                FontId::proportional(12.5),
-                accent,
-            );
-            if resp.drag_stopped() {
+                1 => {
+                    let x = handle.center().x;
+                    painter.line_segment(
+                        [egui::pos2(x, handle.center().y - 16.0), egui::pos2(x, handle.center().y + 16.0)],
+                        Stroke::new(2.4, grip),
+                    );
+                }
+                _ => {
+                    let y = handle.center().y;
+                    painter.line_segment(
+                        [egui::pos2(handle.center().x - 16.0, y), egui::pos2(handle.center().x + 16.0, y)],
+                        Stroke::new(2.4, grip),
+                    );
+                }
+            }
+            if resp.double_clicked() {
+                self.cfg.layout.widget_sizes.remove(key);
+                self.cfg.layout.widget_heights.remove(key);
+                self.cfg.layout.cam_sizes.remove(key);
                 self.resize_drag = None;
                 self.save();
+                self.toast("Size reset to default", false);
+                return;
+            }
+            if resp.drag_started() {
+                self.resize_drag = Some((key.to_string(), rect.left(), wide, mode, rect.top()));
+            }
+            let dragging_this = self
+                .resize_drag
+                .as_ref()
+                .map(|(k, _, _, m, _)| k == key && *m == mode)
+                .unwrap_or(false);
+            if dragging_this && resp.dragged() {
+                if let (Some((_, start_left, _, _, start_top)), Some(pos)) =
+                    (self.resize_drag.clone(), resp.interact_pointer_pos())
+                {
+                    if mode != 2 {
+                        if wide {
+                            let tier = snap_wide_tier((pos.x - start_left) / avail.max(1.0));
+                            self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
+                        } else {
+                            let (_, _cols, card_w, gap) = self.grid_metrics;
+                            let unit = (card_w + gap).max(1.0);
+                            let tier = snap_grid_tier((pos.x - start_left + gap) / unit);
+                            self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
+                            self.cfg.layout.cam_sizes.remove(key);
+                        }
+                    }
+                    if wide && mode != 1 {
+                        let htier = snap_height_tier(pos.y - start_top);
+                        if htier == 0 {
+                            self.cfg.layout.widget_heights.remove(key);
+                        } else {
+                            self.cfg.layout.widget_heights.insert(key.to_string(), htier);
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+            if dragging_this {
+                let label = if wide {
+                    format!(
+                        "{}% · {}",
+                        wide_tier_of(&self.cfg.layout, key),
+                        height_tier_label(height_tier_of(&self.cfg.layout, key))
+                    )
+                } else {
+                    match grid_tier_of(&self.cfg.layout, key) {
+                        GRID_FULL => "Full row".to_string(),
+                        t => format!("{t} col"),
+                    }
+                };
+                painter.rect_stroke(
+                    rect.shrink(1.0),
+                    CornerRadius::same(R_CARD),
+                    Stroke::new(2.0, accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 26.0, rect.bottom() - 12.0),
+                    Align2::RIGHT_CENTER,
+                    label,
+                    FontId::proportional(12.5),
+                    accent,
+                );
+                if resp.drag_stopped() {
+                    self.resize_drag = None;
+                    self.save();
+                }
+            }
+        }
+    }
+
+    /// Fill the current wide card to its height-tier target
+    /// (called at the end of weather/thermostat/car cards).
+    fn fill_wide_card(&self, ui: &mut Ui, start_y: f32) {
+        let target = self.wide_card_target.1;
+        if target > 0.0 {
+            let used = ui.cursor().top() - start_y;
+            if used < target {
+                ui.add_space(target - used);
             }
         }
     }
@@ -11470,6 +11582,7 @@ impl App {
 
     fn weather_card(&mut self, ui: &mut Ui) {
         let pal = self.pal();
+        let htier = self.wide_card_target.0;
         let reading = self.cfg.weather.cached.clone();
         let error = self.weather_error.clone();
         Frame::new()
@@ -11478,6 +11591,7 @@ impl App {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                let card_start = ui.cursor().top();
                 // Frame margins paint OUTSIDE the content width
                 // egui reports here, so reserve them explicitly:
                 // content + 16*2 margin + stroke must equal the
@@ -11507,15 +11621,19 @@ impl App {
                 let inner_w = content_w;
                 // Manual block rows (see pack_block_rows):
                 // wrapped placers never wrap vertical scopes.
+                // Height tiers unlock detail vertically even
+                // in the narrow corner column (v2.0.12 patch):
+                // Tall adds hourly, Taller/Fill add details
+                // + daily, stacked by pack_block_rows.
                 let mut blocks: Vec<(usize, f32)> = vec![(0, 210.0)];
-                if inner_w >= 380.0 {
+                if inner_w >= 380.0 || htier >= 2 {
                     blocks.push((1, 150.0));
-                    if !r.hourly.is_empty() {
-                        blocks.push((2, 270.0));
-                    }
-                    if r.daily.len() > 1 {
-                        blocks.push((3, 300.0));
-                    }
+                }
+                if (inner_w >= 380.0 || htier >= 1) && !r.hourly.is_empty() {
+                    blocks.push((2, 270.0));
+                }
+                if (inner_w >= 380.0 || htier >= 2) && r.daily.len() > 1 {
+                    blocks.push((3, 300.0));
                 }
                 let base: Vec<f32> = blocks.iter().map(|(_, w)| *w).collect();
                 let widths = fluid_block_widths(&base, inner_w, 24.0);
@@ -11558,7 +11676,7 @@ impl App {
                             .size(12.5)
                             .color(pal.dim),
                         );
-                        if inner_w < 380.0 {
+                        if inner_w < 380.0 && htier == 0 {
                             // Compact corner tile: feels-like
                             // only; detail at larger tiers.
                             ui.label(
@@ -11571,7 +11689,7 @@ impl App {
                                 }
                                 1 => {
                     // Block B: details (larger tiers only).
-                    if inner_w >= 380.0 {
+                    if inner_w >= 380.0 || htier >= 2 {
                     ui.vertical(|ui| {
                         ui.set_max_width(widths[pos]);
                         ui.set_width(widths[pos]);
@@ -11605,7 +11723,7 @@ impl App {
                                 }
                                 2 => {
                     // Block C: hourly mini-forecast.
-                    if inner_w >= 380.0 && !r.hourly.is_empty() {
+                    if (inner_w >= 380.0 || htier >= 1) && !r.hourly.is_empty() {
                         ui.vertical(|ui| {
                             ui.set_max_width(widths[pos]);
                         ui.set_width(widths[pos]);
@@ -11615,7 +11733,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x =
                                     ((widths[pos] - 6.0 * 34.0) / 5.0).clamp(8.0, 40.0);
-                                for h in r.hourly.iter().take(6) {
+                                for h in r.hourly.iter().take(if widths[pos] < 260.0 { 4 } else { 6 }) {
                                     ui.vertical(|ui| {
                                         ui.label(
                                             RichText::new(crate::weather::hour_label(&h.time))
@@ -11641,7 +11759,7 @@ impl App {
                                 }
                                 _ => {
                     // Block D: daily mini-forecast.
-                    if inner_w >= 380.0 && r.daily.len() > 1 {
+                    if (inner_w >= 380.0 || htier >= 2) && r.daily.len() > 1 {
                         ui.vertical(|ui| {
                             ui.set_max_width(widths[pos]);
                         ui.set_width(widths[pos]);
@@ -11651,7 +11769,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x =
                                     ((widths[pos] - 5.0 * 44.0) / 4.0).clamp(8.0, 40.0);
-                                for (i, d) in r.daily.iter().take(5).enumerate() {
+                                for (i, d) in r.daily.iter().take(if widths[pos] < 260.0 { 4 } else { 5 }).enumerate() {
                                     ui.vertical(|ui| {
                                         ui.label(
                                             RichText::new(if i == 0 {
@@ -11686,6 +11804,7 @@ impl App {
                         }
                     });
                 }
+                self.fill_wide_card(ui, card_start);
             });
     }
 
@@ -11908,6 +12027,7 @@ impl App {
         let action_busy = self.tstat_busy;
         let state = self.tstat_state.clone();
         let error = self.tstat_error.clone();
+        let htier = self.wide_card_target.0;
         Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
@@ -11919,6 +12039,7 @@ impl App {
                 // content + 16*2 margin + stroke must equal the
                 // tile column, never exceed it (Mac clip
                 // 2026-12-16).
+                let card_start = ui.cursor().top();
                 let content_w = (ui.available_width() - 34.0).max(0.0);
                 ui.set_max_width(content_w);
                 ui.set_width(content_w);
@@ -11964,7 +12085,7 @@ impl App {
                     pack_block_rows(&block_widths, inner_w, 24.0).into_iter().enumerate()
                 {
                     if row_idx > 0 {
-                        ui.add_space(12.0);
+                        ui.add_space(12.0 + htier as f32 * 28.0);
                     }
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
@@ -12261,6 +12382,7 @@ impl App {
                         }
                     });
                 }
+                self.fill_wide_card(ui, card_start);
             });
     }
 
@@ -12734,6 +12856,7 @@ impl App {
 
     fn car_card(&mut self, ui: &mut Ui) {
         let pal = self.pal();
+        let htier = self.wide_card_target.0;
         let vehicle = self.selected_car_vehicle().cloned();
         let error = self.car_error.clone();
         let needs_sign_in = self.car_needs_sign_in;
@@ -12750,6 +12873,7 @@ impl App {
                 // content + 16*2 margin + stroke must equal the
                 // tile column, never exceed it (Mac clip
                 // 2026-12-16).
+                let card_start = ui.cursor().top();
                 let content_w = (ui.available_width() - 34.0).max(0.0);
                 ui.set_max_width(content_w);
                 ui.set_width(content_w);
@@ -12790,7 +12914,7 @@ impl App {
                     pack_block_rows(&widths, inner_w, 32.0).into_iter().enumerate()
                 {
                     if row_idx > 0 {
-                        ui.add_space(12.0);
+                        ui.add_space(12.0 + htier as f32 * 28.0);
                     }
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = vec2(32.0, 0.0);
@@ -13088,6 +13212,7 @@ impl App {
                         });
                     }
                 }
+                self.fill_wide_card(ui, card_start);
             });
         if open_settings {
             self.open_car_settings();
@@ -13229,10 +13354,31 @@ impl App {
                 // ever goes off screen and no section (Car)
                 // is pushed out of view.
                 for row in pack_wide_rows(&tiers, avail, 14.0) {
+                    // Row height = tallest tile (last frame's
+                    // heights + explicit tier targets); Fill
+                    // tiles match it (v2.0.12 patch).
+                    let row_h = row
+                        .iter()
+                        .map(|(idx, _)| {
+                            let key = &run[*idx].key;
+                            let ht = height_tier_of(&self.cfg.layout, key);
+                            if ht == 3 {
+                                0.0
+                            } else {
+                                height_target(ht, 0.0)
+                                    .max(self.wide_tile_heights.get(key).copied().unwrap_or(0.0))
+                            }
+                        })
+                        .fold(0.0f32, f32::max);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
                         for (idx, w) in row {
                             let sec = &run[idx];
+                            let htier = height_tier_of(&self.cfg.layout, &sec.key);
+                            // Card target = tile target minus
+                            // header + section spacing (~52pt).
+                            self.wide_card_target =
+                                (htier, (height_target(htier, row_h) - 52.0).max(0.0));
                             let mut tile_rect = egui::Rect::NOTHING;
                             ui.vertical(|ui| {
                                 ui.set_width(w);
@@ -13252,6 +13398,11 @@ impl App {
                                     egui::pos2(left + w, ui.cursor().top()),
                                 );
                             });
+                            self.wide_card_target = (0, 0.0);
+                            if height_tier_of(&self.cfg.layout, &sec.key) != 3 {
+                                self.wide_tile_heights
+                                    .insert(sec.key.clone(), tile_rect.height());
+                            }
                             self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail);
                         }
                     });
@@ -16254,7 +16405,7 @@ impl App {
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
-                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its bottom-right corner — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a corner to reset that tile to its default size.",
+                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its corner (both axes), right edge (width only) or bottom edge (height only, wide tiles) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
                                 "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
@@ -20522,6 +20673,87 @@ mod tests {
     }
 
     #[test]
+    fn height_tiers_and_tall_weather_render() {
+        // Vertical expansion (v2.0.12 patch): height tiers
+        // snap discretely, Fill matches the row height, and
+        // a narrow Weather tile unlocks hourly/daily detail
+        // by growing down instead of only scaling both axes.
+        assert_eq!(snap_height_tier(150.0), 0);
+        assert_eq!(snap_height_tier(300.0), 1);
+        assert_eq!(snap_height_tier(430.0), 2);
+        assert_eq!(snap_height_tier(600.0), 3);
+        assert_eq!(height_target(0, 500.0), 0.0);
+        assert_eq!(height_target(1, 500.0), HEIGHT_TALL);
+        assert_eq!(height_target(3, 520.0), 520.0);
+        assert_eq!(height_target(3, 200.0), HEIGHT_TALLER);
+        let mut layout = LayoutCfg::default();
+        layout.widget_heights.insert("weather".into(), 3);
+        let back: LayoutCfg =
+            serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(height_tier_of(&back, "weather"), 3);
+        assert_eq!(height_tier_of(&back, "car"), 0);
+
+        for (htier, want) in [(0u8, None), (1, Some("Hourly")), (2, Some("Daily")), (3, Some("Daily"))] {
+            let mut app = test_app(Vec::new());
+            app.cfg.thermostat = Some(crate::hap::ThermostatPairing::default());
+            app.tstat_state = Some(crate::hap::ThermostatState {
+                current_temp_c: 24.0,
+                target_temp_c: 21.0,
+                ..Default::default()
+            });
+            app.tstat_last_fetch = Some(std::time::Instant::now());
+            app.cfg.weather.enabled = true;
+            app.cfg.weather.cached = Some(crate::weather::WeatherReading {
+                place: "Richmond, VA".into(),
+                temp_f: 40.0,
+                feels_f: 31.0,
+                humidity: 84.0,
+                wind_mph: 13.0,
+                code: 0,
+                is_day: true,
+                high_f: 47.0,
+                low_f: 32.0,
+                hourly: (0..6)
+                    .map(|i| crate::weather::HourPoint {
+                        time: format!("2026-12-16T{:02}:00", i),
+                        temp_f: 40.0 - i as f64,
+                        code: 0,
+                    })
+                    .collect(),
+                daily: (0..5)
+                    .map(|i| crate::weather::DayPoint {
+                        date: format!("2026-12-{}", 16 + i),
+                        code: 0,
+                        high_f: 47.0,
+                        low_f: 32.0,
+                    })
+                    .collect(),
+                fetched_ms: now_ms(),
+                ..Default::default()
+            });
+            if htier > 0 {
+                app.cfg.layout.widget_heights.insert("weather".into(), htier);
+            }
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let out = render_dashboard_full(&mut app, &ctx, vec2(1212.0, 1600.0), 4);
+            let texts = drawn_texts(&out);
+            let joined: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+            match want {
+                None => assert!(!joined.contains(&"Hourly"), "compact leaked detail: {joined:?}"),
+                Some(w) => assert!(joined.contains(&w), "htier {htier} missing {w}: {joined:?}"),
+            }
+            for cs in &out.shapes {
+                let r = cs.shape.visual_bounding_rect();
+                assert!(
+                    !(r.is_finite() && r.right() > 1213.0 && r.top() < 1600.0),
+                    "htier {htier} shape off-screen {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn snap_resize_persistence_and_cam_migration() {
         // Legacy camera Size migrates to the equivalent tier
         // until the card is resized with the new handle.
@@ -21946,6 +22178,8 @@ mod tests {
             weather_last_attempt: None,
             weather_loc_buf: String::new(),
             resize_drag: None,
+            wide_tile_heights: HashMap::new(),
+            wide_card_target: (0, 0.0),
             grid_metrics: (0.0, 1, 0.0, 14.0),
         }
     }

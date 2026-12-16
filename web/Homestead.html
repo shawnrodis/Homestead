@@ -321,8 +321,13 @@
   /* Wide tiles (Thermostat / Weather) flow in one wrapping row
      at snapped width tiers (25/40/55/70/85/100%): side by side in
      landscape, stacked when narrow. */
-  .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:flex-start}
-  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-shrink:1; box-sizing:border-box}
+  .wide-row{display:flex; flex-wrap:wrap; gap:0 14px; align-items:stretch}
+  .wide-tile{position:relative; min-width:min(240px,100%); max-width:100%; flex-shrink:1; box-sizing:border-box; display:flex; flex-direction:column}
+  .wide-tile>.section{flex:1; display:flex; flex-direction:column}
+  .wide-tile>.section>.card{flex:1}
+  .wide-tile.htier-1{min-height:300px}
+  .wide-tile.htier-2{min-height:430px}
+  .wide-tile.htier-3{min-height:430px}
   .wide-tile .section-head{margin-top:24px}
   .wide-row:first-child .wide-tile .section-head{margin-top:2px}
   /* Corner resize handle (Edit mode): drag snaps to size
@@ -336,6 +341,9 @@
       linear-gradient(135deg, transparent 89%, var(--text-dim) 89%, var(--text-dim) 96%, transparent 96%);
   }
   .resize-handle:hover{background-color:var(--accent-soft)}
+  .resize-edge-r{position:absolute; right:0; top:28px; bottom:28px; width:10px; cursor:ew-resize; touch-action:none; z-index:5; border-radius:5px}
+  .resize-edge-b{position:absolute; left:28px; right:28px; bottom:0; height:10px; cursor:ns-resize; touch-action:none; z-index:5; border-radius:5px}
+  .resize-edge-r:hover,.resize-edge-b:hover{background-color:var(--accent-soft)}
   .resize-label{
     position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
     font-size:12.5px; font-weight:700; color:var(--accent);
@@ -501,7 +509,7 @@
     </header>
     <div id="snap-menu" class="hidden" role="menu"></div>
     <div id="editbar" class="hidden">
-      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
+      <span>✎ <b>Edit mode</b> — drag cards to reorder, drag a tile's corner to resize, its right edge for width only, or its bottom edge to expand vertically (Compact / Tall / Taller / Fill row; double-click a handle to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.</span>
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
@@ -709,11 +717,11 @@
         cards sit alongside your devices and can be pinned, grouped and reordered just like them;
         unassigned cameras live in the built-in <b>Cameras</b> section — the first section by
         default — until you assign them to a group of your own. In Edit mode any tile can be
-        resized by dragging its bottom-right corner — sizes snap to steps, never freeform:
+        resized by dragging its corner (both axes), right edge (width only) or bottom edge (height only, wide tiles) — sizes snap to steps, never freeform:
         device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the
         old camera Normal/Large/Wide choice; an existing camera size carries over as the
         equivalent step), and the Thermostat and Weather tiles snap to width steps
-        (25/40/55/70/85/100%). Double-click a corner to reset that tile. The video area follows
+        (25/40/55/70/85/100%). Double-click a handle to reset that tile. The video area follows
         the card's width. Their passwords are stored in this browser with the same light
         obfuscation as the saved login.</p>
         <p><b>Web edition.</b> You're using the web edition. Some features are only available in the
@@ -1650,7 +1658,7 @@ function defaultPrefs() {
   };
 }
 function defaultLayout() {
-  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {} };
+  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {} };
 }
 /* Normalise a stored layout (pure). Migrates the old Favorites list into
    Pins; the old global device order is retired — name order is the default
@@ -1675,6 +1683,10 @@ function migrateLayout(raw) {
   if (!L.widgetSizes || typeof L.widgetSizes !== "object" || Array.isArray(L.widgetSizes)) L.widgetSizes = {};
   Object.keys(L.widgetSizes).forEach(function (k) {
     if (typeof L.widgetSizes[k] !== "number") delete L.widgetSizes[k];
+  });
+  if (!L.widgetHeights || typeof L.widgetHeights !== "object" || Array.isArray(L.widgetHeights)) L.widgetHeights = {};
+  Object.keys(L.widgetHeights).forEach(function (k) {
+    if (typeof L.widgetHeights[k] !== "number") delete L.widgetHeights[k];
   });
   delete L.favs;
   delete L.order;
@@ -1740,6 +1752,16 @@ function wideTierOf(layout, key) {
   var t = layout && layout.widgetSizes ? layout.widgetSizes[key] : null;
   if (typeof t !== "number") return wideDefaultTier(key);
   return WIDE_TIERS.indexOf(t) >= 0 ? t : snapWideTier(t / 100);
+}
+function heightTierOf(layout, key) {
+  var t = layout && layout.widgetHeights ? layout.widgetHeights[key] : null;
+  return (typeof t === "number") ? Math.max(0, Math.min(3, t)) : 0;
+}
+function snapHeightTier(h) {
+  return h < 240 ? 0 : (h < 365 ? 1 : (h < 500 ? 2 : 3));
+}
+function heightTierLabel(t) {
+  return ["Compact", "Tall", "Taller", "Fill row"][t] || "Compact";
 }
 function snapGridTier(colsF) {
   if (colsF < 1.5) return 1;
@@ -3021,11 +3043,13 @@ function renderWeatherSection(idx, total) {
   main.appendChild(now);
   main.appendChild(el("div", "wx-place", r.place));
   main.appendChild(el("div", "wx-hl", "H " + Math.round(r.high) + "°  L " + Math.round(r.low) + "°"));
-  var wxCompact = wideTierOf(S.layout, "weather") < 40 && window.__wxBesideThermostat !== false;
+  var wxHt = heightTierOf(S.layout, "weather");
+  var wxCompact = wideTierOf(S.layout, "weather") < 40 && wxHt === 0 && window.__wxBesideThermostat !== false;
   if (wxCompact) main.appendChild(el("div", "wx-hl", "Feels like " + Math.round(r.feels) + "°F"));
   box.appendChild(main);
   if (wxCompact) { card.appendChild(box); wrap.appendChild(card); return wrap; }
   var details = el("div", "wx-details");
+  var wxShowDetails = wideTierOf(S.layout, "weather") >= 40 || wxHt >= 2;
   [["Feels like", Math.round(r.feels) + "°F"], ["Humidity", Math.round(r.humidity) + "%"],
    ["Wind", Math.round(r.wind) + " mph"]].forEach(function (pair) {
     var row = el("div", "wx-detail");
@@ -3038,7 +3062,7 @@ function renderWeatherSection(idx, total) {
     details.appendChild(el("div", "wx-stale",
       "Last updated " + ageMin + " min ago" + (WEATHER.error ? " — refresh failed" : "")));
   }
-  box.appendChild(details);
+  if (wxShowDetails) box.appendChild(details);
   if (r.hourly && r.hourly.length) {
     var hb = el("div");
     hb.appendChild(el("div", "wx-strip-label", "Hourly"));
@@ -3054,7 +3078,7 @@ function renderWeatherSection(idx, total) {
     hb.appendChild(strip);
     box.appendChild(hb);
   }
-  if (r.daily && r.daily.length > 1) {
+  if (r.daily && r.daily.length > 1 && (wideTierOf(S.layout, "weather") >= 40 || wxHt >= 2)) {
     var db = el("div");
     db.appendChild(el("div", "wx-strip-label", "Daily"));
     var dstrip = el("div", "wx-strip");
@@ -3088,19 +3112,29 @@ function refreshWeatherTile() {
    to discrete tiers with a live preview; double-click resets
    to the default. `tile` is the element being resized. */
 function attachResizeHandle(tile, key, wide) {
-  var handle = el("div", "resize-handle");
-  handle.title = "Drag to resize (snaps to size steps) — double-click to reset";
+  /* Corner = both axes; right edge = width only; bottom
+     edge = height only (wide tiles, v2.0.12 patch). */
+  var modes = wide ? [0, 1, 2] : [0];
+  modes.forEach(function (mode) {
+  var handle = el("div", mode === 0 ? "resize-handle" : (mode === 1 ? "resize-edge-r" : "resize-edge-b"));
+  handle.title = mode === 2
+    ? "Drag to expand vertically (Compact / Tall / Taller / Fill row) — double-click to reset size"
+    : (mode === 1 ? "Drag to change width only — double-click to reset size"
+                  : "Drag to resize (snaps to size steps) — double-click to reset");
   tile.appendChild(handle);
   handle.addEventListener("dblclick", function (ev) {
     ev.preventDefault(); ev.stopPropagation();
     delete S.layout.widgetSizes[key];
+    if (S.layout.widgetHeights) delete S.layout.widgetHeights[key];
     delete S.layout.camSizes[key];
     saveLayout(); renderAll();
     toast("Size reset to default");
   });
   handle.addEventListener("pointerdown", function (ev) {
     ev.preventDefault(); ev.stopPropagation();
-    var startLeft = tile.getBoundingClientRect().left;
+    var rect0 = tile.getBoundingClientRect();
+    var startLeft = rect0.left;
+    var startTop = rect0.top;
     var dash = $("dash");
     var avail = dash ? dash.clientWidth - 36 : tile.parentElement.clientWidth;
     var grid = tile.parentElement;
@@ -3111,10 +3145,22 @@ function attachResizeHandle(tile, key, wide) {
     tile.draggable = false;
     function onMove(mv) {
       if (wide) {
-        var tier = snapWideTier((mv.clientX - startLeft) / Math.max(1, avail));
-        S.layout.widgetSizes[key] = tier;
-        tile.style.flexBasis = "calc(" + tier + "% - 7px)";
-        label.textContent = tier + "%";
+        if (mode !== 2) {
+          var tier = snapWideTier((mv.clientX - startLeft) / Math.max(1, avail));
+          S.layout.widgetSizes[key] = tier;
+          tile.style.flexBasis = "calc(" + tier + "% - 7px)";
+          tile.style.flexGrow = String(tier);
+        }
+        if (mode !== 1) {
+          var ht = snapHeightTier(mv.clientY - startTop);
+          if (!S.layout.widgetHeights) S.layout.widgetHeights = {};
+          if (ht === 0) delete S.layout.widgetHeights[key];
+          else S.layout.widgetHeights[key] = ht;
+          tile.classList.remove("htier-1", "htier-2", "htier-3");
+          if (ht > 0) tile.classList.add("htier-" + ht);
+        }
+        label.textContent = wideTierOf(S.layout, key) + "% · " +
+          heightTierLabel(heightTierOf(S.layout, key));
       } else {
         var cols = getComputedStyle(grid).gridTemplateColumns.split(" ").length || 1;
         var gap = parseFloat(getComputedStyle(grid).columnGap) || 14;
@@ -3138,6 +3184,7 @@ function attachResizeHandle(tile, key, wide) {
     }
     document.addEventListener("pointermove", onMove);
     document.addEventListener("pointerup", onUp);
+  });
   });
 }
 
@@ -3166,6 +3213,8 @@ function renderAll() {
         var tier = run.length === 1 ? 100 : wideTierOf(S.layout, wsec.key);
         tile.style.flexBasis = "calc(" + tier + "% - 7px)";
         tile.style.flexGrow = String(tier);
+        var htier = heightTierOf(S.layout, wsec.key);
+        if (htier > 0) tile.classList.add("htier-" + htier);
         tile.appendChild(wsec.kind === "thermostat"
           ? renderThermostatSection(runStart + ri, sections.length)
           : renderWeatherSection(runStart + ri, sections.length));
