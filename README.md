@@ -219,8 +219,8 @@ instructions below.)
 
 ## What's new in 2.0.12
 
-- **Patched again 2026-12-16** (same-version patch, **Mac only** —
-  Windows/web still held; Mac field screenshot — UI overlaps in
+- **Patched again 2026-12-16** (same-version patch, all editions;
+  Mac field screenshot — UI overlaps in
   Edit mode with the camera shrunk far): **edit-mode compact
   layout contained.** The camera side-controls column compacts
   hard at short heights (small buttons, combined Edit/Delete/Pin
@@ -230,8 +230,8 @@ instructions below.)
   card frame (not the section header above or spacing below)
   and clip to card ∩ viewport, so grips never float over
   Car/Cameras/Lighting headers or their move arrows.
-- **Patched again 2026-12-16** (same-version patch, **Mac only** —
-  Windows/web still held; Mac field report — the camera widget
+- **Patched again 2026-12-16** (same-version patch, all editions;
+  Mac field report — the camera widget
   wouldn't shrink, only the video inside it): **camera widget
   height follows the drag to small sizes.** The side-controls
   layout floored the card at 560pt in Edit mode (380pt otherwise)
@@ -241,9 +241,10 @@ instructions below.)
   45%/65%/85%) with finer drag steps, the locked height can go
   to 80pt, and an explicitly-shrunk camera no longer inherits
   the row's cached height. The whole feed stays contain-fit.
-- **Patched again 2026-12-16** (same-version patch, **Mac first** —
-  Windows/web pending Shawn's go-ahead; Mac field report —
-  shrinking the camera widget cropped the feed): **camera video
+- **Patched again 2026-12-16** (same-version patch, all editions —
+  Mac first, then Windows/web on Shawn's go-ahead; Mac field
+  report — shrinking the camera widget cropped the feed):
+  **camera video
   is contain-fit, never cropped.** The whole 16:9 feed is always
   visible inside the widget at any size — the video shrinks
   maintaining aspect ratio with clean letterbox/pillarbox bars
@@ -254,7 +255,8 @@ instructions below.)
   reflow cleanly at narrow/short widget sizes, and a
   wide+short widget (dragged wider, top/bottom shrunk) moves
   them into a column on the right of the video instead of
-  below it.
+  below it. Web edition matches (object-fit: contain, side
+  controls when wide+short, shrink tiers to 16%).
 - **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — left/right pull bars grew the camera both
   ways): **resize axes decoupled.** A camera's video height was

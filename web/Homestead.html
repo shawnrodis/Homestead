@@ -364,11 +364,13 @@
   .resize-corner-bl{left:0;bottom:0;cursor:nesw-resize} .resize-corner-bl::after{left:5px;bottom:5px;border-left:5px solid var(--accent);border-bottom:5px solid var(--accent);border-bottom-left-radius:8px}
   .resize-corner-br{right:0;bottom:0;cursor:nwse-resize} .resize-corner-br::after{right:5px;bottom:5px;border-right:5px solid var(--accent);border-bottom:5px solid var(--accent);border-bottom-right-radius:8px}
   .resize-corner:hover,.resize-edge-r:hover,.resize-edge-l:hover,.resize-edge-b:hover,.resize-edge-t:hover{background-color:var(--accent-soft)}
-  /* Grid-card height tiers: camera video area scales
-     (object-fit:cover crop-fills), device cards get a
-     minimum height. Tier 3 = natural. */
-  .card.ghtier-0 .cam-video{aspect-ratio:16/4.05} .card.ghtier-1 .cam-video{aspect-ratio:16/5.85}
-  .card.ghtier-2 .cam-video{aspect-ratio:16/7.65} .card.ghtier-4 .cam-video{aspect-ratio:16/12.15}
+  /* Grid-card height tiers: camera video area scales and the
+     whole feed stays visible (object-fit:contain, letterbox
+     bars — never cropped, field 2026-12-16), device cards get
+     a minimum height. Tier 3 = natural; low tiers now reach
+     16%/30%/55% so the widget itself shrinks small. */
+  .card.ghtier-0 .cam-video{aspect-ratio:16/1.44} .card.ghtier-1 .cam-video{aspect-ratio:16/2.7}
+  .card.ghtier-2 .cam-video{aspect-ratio:16/4.95} .card.ghtier-4 .cam-video{aspect-ratio:16/12.15}
   .card.ghtier-5 .cam-video{aspect-ratio:16/16.2} .card.ghtier-6 .cam-video{aspect-ratio:16/21.6}
   .card.ghtier-4{min-height:378px} .card.ghtier-5{min-height:504px} .card.ghtier-6{min-height:672px}
   .resize-label{
@@ -394,9 +396,37 @@
   .wx-stale{font-size:11.5px; color:var(--text-dim); margin-top:6px}
   /* In-tile live feed (gateway embed — see gatewayTileEmbed) */
   .cam-video{position:relative; margin-bottom:12px; border-radius:10px; overflow:hidden; background:#000; aspect-ratio:16/9}
-  .cam-video img, .cam-video video{width:100%; height:100%; object-fit:cover; display:block; border:0}
+  .cam-video img, .cam-video video{width:100%; height:100%; object-fit:contain; display:block; border:0}
   .cam-live-dot{position:absolute; top:8px; left:9px; display:flex; align-items:center; gap:5px; color:#fff; font-size:11px; font-weight:600; letter-spacing:.4px; text-shadow:0 1px 3px rgba(0,0,0,.7)}
   .cam-live-dot i{width:8px; height:8px; border-radius:50%; background:#e53935; display:block}
+  /* Camera layout: controls below the video normally; a
+     wide+short widget (span 3/full, shrunk height tier) moves
+     them into a right-hand column, mirroring native. Content
+     is clipped to the card so shrunk edit tools can never
+     spill into the next section. */
+  .cam-layout{display:flex; flex-direction:column; min-width:0}
+  .cam-controls{min-width:0}
+  .card:has(>.cam-layout){overflow:hidden}
+  @media (min-width:820px){
+    .card.span-3.ghtier-0 .cam-layout,.card.span-3.ghtier-1 .cam-layout,.card.span-3.ghtier-2 .cam-layout,
+    .card.span-full.ghtier-0 .cam-layout,.card.span-full.ghtier-1 .cam-layout,.card.span-full.ghtier-2 .cam-layout{
+      flex-direction:row; align-items:stretch; gap:14px}
+    .card.span-3.ghtier-0 .cam-video,.card.span-3.ghtier-1 .cam-video,.card.span-3.ghtier-2 .cam-video,
+    .card.span-full.ghtier-0 .cam-video,.card.span-full.ghtier-1 .cam-video,.card.span-full.ghtier-2 .cam-video{
+      flex:1 1 auto; min-width:0; margin-bottom:0}
+    .card.span-3.ghtier-0 .cam-controls,.card.span-3.ghtier-1 .cam-controls,.card.span-3.ghtier-2 .cam-controls,
+    .card.span-full.ghtier-0 .cam-controls,.card.span-full.ghtier-1 .cam-controls,.card.span-full.ghtier-2 .cam-controls{
+      flex:0 0 284px; max-width:284px; overflow:hidden}
+  }
+  /* Shrunk camera: compact controls + edit tools, secondary
+     text hidden, rows wrap inside the card. */
+  .card.ghtier-0 .cam-actions,.card.ghtier-1 .cam-actions,.card.ghtier-2 .cam-actions{margin-top:7px; flex-wrap:wrap}
+  .card.ghtier-0 .seg,.card.ghtier-1 .seg,.card.ghtier-2 .seg{margin-top:7px}
+  .card.ghtier-0 .seg .btn,.card.ghtier-1 .seg .btn,.card.ghtier-2 .seg .btn{min-height:0}
+  .card.ghtier-0 .dev-status,.card.ghtier-1 .dev-status{display:none}
+  .card.ghtier-0 .edit-tools,.card.ghtier-1 .edit-tools,.card.ghtier-2 .edit-tools{margin-top:8px; padding-top:7px; gap:6px}
+  .card.ghtier-0 .edit-tools .row,.card.ghtier-1 .edit-tools .row,.card.ghtier-2 .edit-tools .row{flex-wrap:wrap}
+  .card.ghtier-0 .edit-tools .hint,.card.ghtier-1 .edit-tools .hint{display:none}
   .seg{display:flex; gap:6px; margin-top:12px}
   .seg .btn{flex:1; min-height:58px}
   .seg .btn.active{background:var(--accent); border-color:var(--accent); color:#fff}
@@ -413,7 +443,7 @@
   .modal .sub{color:var(--text-dim); font-size:13px; line-height:1.55; margin-bottom:14px}
   .modal video, .modal iframe.player{
     width:100%; aspect-ratio:16/9; background:#000; border:1px solid var(--card-border);
-    border-radius:12px; display:block;
+    border-radius:12px; display:block; object-fit:contain;
   }
   .modal .actions{display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; align-items:center}
   .modal .actions .spacer{flex:1}
@@ -3277,14 +3307,14 @@ function attachResizeHandle(tile, key, wide) {
         if (dySign !== 0) {
           if (!S.layout.widgetHeights) S.layout.widgetHeights = {};
           var ht2 = Math.max(0, Math.min(6,
-            startGridH + Math.round(dySign * (mv.clientY - startY) / 70)));
+            startGridH + Math.round(dySign * (mv.clientY - startY) / 45)));
           if (ht2 === 3) delete S.layout.widgetHeights[key];
           else S.layout.widgetHeights[key] = ht2;
           tile.className = tile.className.replace(/\bghtier-\d\b/g, "").trim();
           if (ht2 !== 3) tile.classList.add("ghtier-" + ht2);
         }
         if (!S.layout.widgetHeightFrac) S.layout.widgetHeightFrac = {};
-        var factors = [0.45, 0.65, 0.85, 1, 1.35, 1.8, 2.4];
+        var factors = [0.16, 0.30, 0.55, 1, 1.35, 1.8, 2.4];
         if (dySign === 0) {
           S.layout.widgetHeightFrac[key] = startFrac;
           applyHeightLock(tile, false, startFrac * avail);
@@ -3300,7 +3330,7 @@ function attachResizeHandle(tile, key, wide) {
         var curH = (S.layout.widgetHeights && typeof S.layout.widgetHeights[key] === "number")
           ? S.layout.widgetHeights[key] : 3;
         label.textContent = (curTier === GRID_FULL ? "Full row" : curTier + " col") +
-          " · Height " + [45,65,85,100,135,180,240][curH] + "%";
+          " · Height " + [16,30,55,100,135,180,240][curH] + "%";
       }
     }
     function onUp() {
@@ -3769,6 +3799,9 @@ function fillCameraCard(card, d, sec) {
      replaces the plain icon header (name/quality/actions stay
      below it) — mirroring the Windows edition's ffmpeg tiles. */
   var embed = (S.prefs.previews !== false) ? gatewayTileEmbed(cam, S.prefs) : null;
+  var layout = el("div", "cam-layout");
+  card.appendChild(layout);
+  var controls = el("div", "cam-controls");
   if (embed) {
     var vbox = el("div", "cam-video");
     if (embed.kind === "mjpeg") {
@@ -3786,8 +3819,9 @@ function fillCameraCard(card, d, sec) {
     badge.appendChild(el("i"));
     badge.appendChild(document.createTextNode("LIVE"));
     vbox.appendChild(badge);
-    card.appendChild(vbox);
+    layout.appendChild(vbox);
   }
+  layout.appendChild(controls);
   var top = el("div", "card-top");
   if (isEditing()) top.appendChild(el("span", "drag-handle", "⠿"));
   if (!embed) top.appendChild(el("div", "dev-icon", "📷"));
@@ -3808,7 +3842,7 @@ function fillCameraCard(card, d, sec) {
   pinBtn.addEventListener("click", function () { togglePin(d.id); });
   headCtl.appendChild(pinBtn);
   top.appendChild(headCtl);
-  card.appendChild(top);
+  controls.appendChild(top);
 
   if (cam.template !== "custom") {
     var seg = el("div", "seg");
@@ -3820,7 +3854,7 @@ function fillCameraCard(card, d, sec) {
       });
       seg.appendChild(b);
     });
-    card.appendChild(seg);
+    controls.appendChild(seg);
   }
   var actions = el("div", "cam-actions");
   var watch = el("button", "btn primary", "▶ Watch");
@@ -3828,14 +3862,14 @@ function fillCameraCard(card, d, sec) {
   var copy = el("button", "btn", "Copy URL");
   copy.addEventListener("click", function () { copyStreamUrl(cam); });
   actions.appendChild(watch); actions.appendChild(copy);
-  card.appendChild(actions);
+  controls.appendChild(actions);
   var extRow = el("div", "cam-actions");
   var ext = el("a", "btn small", "Open in external player");
   ext.href = buildRtspUrl(cam);
   ext.title = "Hand the stream to a player app installed on your device";
   extRow.appendChild(ext);
-  card.appendChild(extRow);
-  if (isEditing()) card.appendChild(cameraEditTools(d, sec));
+  controls.appendChild(extRow);
+  if (isEditing()) controls.appendChild(cameraEditTools(d, sec));
 }
 
 function cameraEditTools(d, sec) {
