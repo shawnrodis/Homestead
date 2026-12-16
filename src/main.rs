@@ -31,7 +31,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod hap;
 mod bridge;
 mod drone;
-mod tapo;
 mod weather;
 
 // ---------------------------------------------------------------------------
@@ -327,7 +326,7 @@ struct LayoutCfg {
     section_pairs: Vec<[String; 2]>,
     /// Snap-resizable widget tiers (v2.0.11 patch), keyed by widget:
     /// "thermostat" | "weather" | "car" store a width-percent
-    /// tier (40/55/70/85/100); grid cards (device id, scene id,
+    /// tier (25/40/55/70/85/100); grid cards (device id, scene id,
     /// "cam:{id}") store a column span (1/2/3, 255 = full row).
     /// Absent = the widget's default tier. Camera cards without
     /// an entry fall back to the legacy cam_sizes migration
@@ -476,10 +475,11 @@ struct Config {
     /// this field load fine. The account password is never stored.
     #[serde(default)]
     car: Option<crate::drone::CarConfig>,
-    /// Tapo account for local camera controls (v2.0.11 patch).
-    /// Password stored obfuscated like the account password.
-    #[serde(default)]
-    tapo: Option<TapoCfg>,
+    // NOTE: a `tapo` account field existed briefly in
+    // v2.0.11 patches; local camera controls were removed
+    // 2026-12-15 at Shawn's direction. Serde ignores the
+    // unknown key on load and the next save drops it, so
+    // stored Tapo credentials are cleared automatically.
     /// Weather widget (v2.0.11 patch): enabled by default, optional
     /// manual location, last reading cached for instant/offline
     /// display. Old configs without this field load fine.
@@ -503,13 +503,6 @@ impl Default for WeatherCfg {
     fn default() -> Self {
         Self { enabled: true, location_override: String::new(), cached: None }
     }
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct TapoCfg {
-    email: String,
-    /// Obfuscated (XOR + base64), like other stored passwords.
-    password: String,
 }
 
 /// Auto-update bookkeeping (mirrors the web edition's slc_update).
@@ -958,7 +951,9 @@ fn wide_default_tier(key: &str) -> u8 {
     // appears at larger snapped tiers. Car keeps its
     // full-width grouped blocks.
     match key {
-        "thermostat" => 55,
+        // 70 + weather's compact 25 share a portrait row
+        // with the corner filled (2026-12-15).
+        "thermostat" => 70,
         "weather" => 25,
         _ => 100,
     }
@@ -1020,6 +1015,37 @@ fn pack_wide_rows(tiers: &[u8], avail: f32, gap: f32) -> Vec<Vec<(usize, f32)>> 
             used = need;
         }
         row.push((idx, w));
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
+/// Pack fixed-width content blocks into rows by hand.
+/// egui's horizontal_wrapped placer only wraps widgets that
+/// allocate with a known size; nested ui.vertical block
+/// scopes never wrap — they render side by side and expand
+/// the card past its allotted column (field bug 2026-12-15
+/// 23:30 EST: thermostat blocks unwrapped to 1140pt inside
+/// a 667pt column, pushing Weather off-screen even though
+/// pack_wide_rows totals fit). Card blocks therefore pack
+/// here first, then render row by row. Every row's total
+/// width is <= avail by construction.
+fn pack_block_rows(widths: &[f32], avail: f32, gap: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut row: Vec<usize> = Vec::new();
+    let mut used = 0.0f32;
+    for (idx, &w) in widths.iter().enumerate() {
+        let w = w.min(avail.max(0.0));
+        let need = if row.is_empty() { w } else { used + gap + w };
+        if !row.is_empty() && need > avail + 0.5 {
+            rows.push(std::mem::take(&mut row));
+            used = w;
+        } else {
+            used = need;
+        }
+        row.push(idx);
     }
     if !row.is_empty() {
         rows.push(row);
@@ -6117,18 +6143,7 @@ struct App {
     screenshot_rx: Receiver<Result<String, String>>,
     car_tx: Sender<CarResult>,
     car_rx: Receiver<CarResult>,
-    tapo_email: String,
-    tapo_password: String,
-    tapo_states: HashMap<String, crate::tapo::TapoState>,
-    tapo_busy: HashSet<String>,
-    /// Per-camera sign-in attempt gating (v2.0.11 patch):
-    /// auth rejection hard-stops until the user reconnects;
-    /// network errors back off exponentially (capped). The
-    /// tile render must never respawn sign-in per frame.
-    tapo_attempts: HashMap<String, TapoAttempt>,
     tstat_slider_f: Option<f32>,
-    tapo_tx: Sender<TapoResult>,
-    tapo_rx: Receiver<TapoResult>,
     /// Web-edition bridge requests (see bridge.rs). Drained once per
     /// frame in poll_net and answered through the same thermostat
     /// spawns as the desktop tile — never a parallel session.
@@ -6149,33 +6164,6 @@ struct App {
     // rendered section, for span snapping from the handle.
     resize_drag: Option<(String, f32, bool)>,
     grid_metrics: (f32, usize, f32, f32), // avail, cols, card_w, gap
-}
-
-struct TapoResult {
-    cam_id: String,
-    state: Result<crate::tapo::TapoState, crate::tapo::TapoError>,
-    toast: Option<(String, bool)>,
-}
-
-/// Sign-in attempt state for one camera (see tapo_attempts).
-#[derive(Default)]
-struct TapoAttempt {
-    /// Consecutive network failures (drives backoff).
-    failures: u32,
-    /// Earliest next automatic attempt (network errors only).
-    next_try: Option<Instant>,
-    /// Hard stop: credentials refused / unsupported — no
-    /// automatic retry until the user reconnects in Settings.
-    blocked: bool,
-    /// Last error shown, so toast+log fire once per change.
-    last_error: Option<String>,
-}
-
-/// Capped exponential backoff for Tapo network errors:
-/// 30s, 60s, 120s … max 15 min. Auth errors never retry.
-fn tapo_backoff_secs(failures: u32) -> u64 {
-    let shift = failures.saturating_sub(1).min(5);
-    (30u64 << shift).min(900)
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -6287,7 +6275,6 @@ impl App {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
-        let (tapo_tx, tapo_rx) = channel::<TapoResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
@@ -6412,13 +6399,6 @@ impl App {
             car_tx,
             car_rx,
             tstat_slider_f: None,
-            tapo_email: String::new(),
-            tapo_password: String::new(),
-            tapo_states: HashMap::new(),
-            tapo_busy: HashSet::new(),
-            tapo_attempts: HashMap::new(),
-            tapo_tx,
-            tapo_rx,
             bridge_rx,
             bridge_pending: None,
             weather_tx,
@@ -9490,134 +9470,6 @@ impl App {
         });
     }
 
-    fn tapo_credentials(&self) -> Option<(String, String)> {
-        self.cfg.tapo.as_ref().map(|t| (t.email.clone(), deobfuscate(&t.password)))
-    }
-
-    fn spawn_tapo_fetch(&mut self, cam_id: &str) {
-        if self.tapo_busy.contains(cam_id) {
-            return;
-        }
-        if let Some(attempt) = self.tapo_attempts.get(cam_id) {
-            if attempt.blocked {
-                return;
-            }
-            if let Some(next) = attempt.next_try {
-                if Instant::now() < next {
-                    return;
-                }
-            }
-        }
-        let Some((email, password)) = self.tapo_credentials() else { return };
-        let Some(ci) = self.camera_index(cam_id) else { return };
-        let host = self.cfg.cameras[ci].host.clone();
-        self.tapo_busy.insert(cam_id.to_string());
-        let tx = self.tapo_tx.clone();
-        let cam_id = cam_id.to_string();
-        thread::spawn(move || {
-            let state = crate::tapo::TapoCamera::connect(&host, &email, &password)
-                .map(|mut cam| cam.state());
-            let _ = tx.send(TapoResult { cam_id, state, toast: None });
-        });
-    }
-
-    fn spawn_tapo_set(&mut self, cam_id: &str, kind: &'static str, value: bool) {
-        if self.tapo_busy.contains(cam_id) {
-            return;
-        }
-        let Some((email, password)) = self.tapo_credentials() else { return };
-        let Some(ci) = self.camera_index(cam_id) else { return };
-        let cam_name = self.cfg.cameras[ci].name.clone();
-        let host = self.cfg.cameras[ci].host.clone();
-        // Optimistic paint; verify by re-reading state after.
-        if let Some(state) = self.tapo_states.get_mut(cam_id) {
-            match kind {
-                "privacy" => state.privacy = Some(value),
-                "motion" => state.motion = Some(value),
-                _ => state.alarm = Some(value),
-            }
-        }
-        self.tapo_busy.insert(cam_id.to_string());
-        let tx = self.tapo_tx.clone();
-        let cam_id = cam_id.to_string();
-        thread::spawn(move || {
-            let result = crate::tapo::TapoCamera::connect(&host, &email, &password)
-                .and_then(|mut cam| {
-                    match kind {
-                        "privacy" => cam.set_privacy(value)?,
-                        "motion" => cam.set_motion(value)?,
-                        _ => cam.set_alarm(value)?,
-                    }
-                    Ok(cam.state())
-                });
-            let toast = match &result {
-                Ok(_) => None,
-                Err(e) => Some((format!("{cam_name} {kind}: {}", e.human()), true)),
-            };
-            let _ = tx.send(TapoResult { cam_id, state: result, toast });
-        });
-    }
-
-    fn poll_tapo(&mut self) {
-        while let Ok(result) = self.tapo_rx.try_recv() {
-            self.tapo_busy.remove(&result.cam_id);
-            match result.state {
-                Ok(state) => {
-                    let was_error = self
-                        .tapo_attempts
-                        .get(&result.cam_id)
-                        .map(|a| a.last_error.is_some())
-                        .unwrap_or(false);
-                    if was_error || !self.tapo_states.contains_key(&result.cam_id) {
-                        crate::hap::tstat_log(&format!(
-                            "Tapo {}: connected via {}, privacy {:?}, motion {:?}, alarm {:?}",
-                            result.cam_id, state.transport, state.privacy, state.motion,
-                            state.alarm
-                        ));
-                    }
-                    self.tapo_attempts.remove(&result.cam_id);
-                    self.tapo_states.insert(result.cam_id, state);
-                }
-                Err(e) => {
-                    let msg = e.human();
-                    // Toast + log once per state change, never
-                    // per retry (field bug 2026-12-15: ~150
-                    // identical toasts/log lines in minutes).
-                    let changed = self
-                        .tapo_attempts
-                        .get(&result.cam_id)
-                        .and_then(|a| a.last_error.as_deref())
-                        != Some(msg.as_str());
-                    if changed {
-                        crate::hap::tstat_log(&format!("Tapo {}: {msg}", result.cam_id));
-                        if let Some((toast_msg, is_error)) = result.toast {
-                            self.toast(toast_msg, is_error);
-                        } else {
-                            self.toast(msg.clone(), true);
-                        }
-                    }
-                    let attempt = self.tapo_attempts.entry(result.cam_id.clone()).or_default();
-                    attempt.last_error = Some(msg);
-                    if e.is_network() {
-                        attempt.failures += 1;
-                        let wait = tapo_backoff_secs(attempt.failures);
-                        attempt.next_try =
-                            Some(Instant::now() + Duration::from_secs(wait));
-                        attempt.blocked = false;
-                    } else {
-                        // Auth refused / unsupported / camera
-                        // error: hard stop. No automatic retry
-                        // (lockout risk) until the user
-                        // reconnects or edits credentials.
-                        attempt.blocked = true;
-                        attempt.next_try = None;
-                        self.tapo_states.remove(&result.cam_id);
-                    }
-                }
-            }
-        }
-    }
-
     fn start_recording(&mut self, item_id: &str) {
         if self.recordings.contains_key(item_id) {
             return;
@@ -10146,7 +9998,6 @@ impl App {
         self.poll_weather();
         self.poll_bridge();
         self.poll_car();
-        self.poll_tapo();
         while let Ok(msg) = self.tstat_rx.try_recv() {
             match msg {
                 TstatResult::Discovered(devs) => {
@@ -11294,8 +11145,31 @@ impl App {
                 };
                 let (cond, cond_label) = crate::weather::condition_for_code(r.code);
                 let inner_w = ui.available_width();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
+                // Manual block rows (see pack_block_rows):
+                // wrapped placers never wrap vertical scopes.
+                let mut blocks: Vec<(usize, f32)> = vec![(0, 210.0)];
+                if inner_w >= 380.0 {
+                    blocks.push((1, 150.0));
+                    if !r.hourly.is_empty() {
+                        blocks.push((2, 270.0));
+                    }
+                    if r.daily.len() > 1 {
+                        blocks.push((3, 300.0));
+                    }
+                }
+                let widths: Vec<f32> =
+                    blocks.iter().map(|(_, w)| (*w).min(inner_w)).collect();
+                for (row_idx, row) in
+                    pack_block_rows(&widths, inner_w, 24.0).into_iter().enumerate()
+                {
+                    if row_idx > 0 {
+                        ui.add_space(12.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
+                        for pos in row {
+                            match blocks[pos].0 {
+                                0 => {
                     // Block A: icon + current temperature.
                     ui.vertical(|ui| {
                         ui.set_width(210.0_f32.min(inner_w));
@@ -11332,6 +11206,8 @@ impl App {
                             );
                         }
                     });
+                                }
+                                1 => {
                     // Block B: details (larger tiers only).
                     if inner_w >= 380.0 {
                     ui.vertical(|ui| {
@@ -11362,6 +11238,8 @@ impl App {
                         }
                     });
                     }
+                                }
+                                2 => {
                     // Block C: hourly mini-forecast.
                     if inner_w >= 380.0 && !r.hourly.is_empty() {
                         ui.vertical(|ui| {
@@ -11392,6 +11270,8 @@ impl App {
                             });
                         });
                     }
+                                }
+                                _ => {
                     // Block D: daily mini-forecast.
                     if inner_w >= 380.0 && r.daily.len() > 1 {
                         ui.vertical(|ui| {
@@ -11429,7 +11309,11 @@ impl App {
                             });
                         });
                     }
-                });
+                                }
+                            }
+                        }
+                    });
+                }
             });
     }
 
@@ -11682,12 +11566,29 @@ impl App {
                 // narrow snapped tile wraps blocks instead of
                 // painting past the tile (off-screen rule).
                 let inner_w = ui.available_width();
-                // Flow layout (v2.0.11 patch): blocks wrap
-                // across the full width like words in a
-                // paragraph — status, gauge, mode, setpoint,
-                // fan fill the row and wrap when narrow.
-                ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
+                // Manual block rows (v2.0.11 patch): blocks
+                // pack into rows that fit the tile, then
+                // render row by row — egui's wrapped placer
+                // never wraps nested vertical scopes, so it
+                // expanded this card past its column and
+                // pushed Weather off-screen (2026-12-15).
+                let mut block_widths: Vec<f32> = vec![340.0, 400.0, 270.0];
+                if st.fan_on.is_some() {
+                    block_widths.push(150.0);
+                }
+                let block_widths: Vec<f32> =
+                    block_widths.iter().map(|w| (*w).min(inner_w)).collect();
+                for (row_idx, row) in
+                    pack_block_rows(&block_widths, inner_w, 24.0).into_iter().enumerate()
+                {
+                    if row_idx > 0 {
+                        ui.add_space(12.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(24.0, 0.0);
+                        for block in row {
+                            match block {
+                                0 => {
                 // Block A: status + indoor gauge.
                 ui.vertical(|ui| {
                 ui.set_width(340.0_f32.min(inner_w));
@@ -11727,6 +11628,8 @@ impl App {
                     });
                 }
                 });
+                                }
+                                1 => {
                 // Block B: mode buttons (Off / Heat / Cool / Auto).
                 // Bigger buttons filling the tile (v2.0.11 patch,
                 // Shawn: mode icons confirmed, make them fill
@@ -11785,6 +11688,8 @@ impl App {
                     }
                 });
                 });
+                                }
+                                2 => {
                 // Block C: setpoint.
                 ui.vertical(|ui| {
                 ui.set_width(270.0_f32.min(inner_w));
@@ -11908,6 +11813,8 @@ impl App {
                     });
                 }
                 });
+                                }
+                                _ => {
                 // Block D: fan Auto / On, only when exposed —
                 // no empty "Fan control" header otherwise
                 // (field screenshot 2026-12-15).
@@ -11943,7 +11850,11 @@ impl App {
                 }
                 });
                 }
-                });
+                                }
+                            }
+                        }
+                    });
+                }
             });
     }
 
@@ -12450,13 +12361,25 @@ impl App {
                 };
 
                 let inner_w = ui.available_width();
-                // Flow layout (v2.0.11 patch): blocks wrap
-                // across the full width like words — header,
-                // voltage, cabin, diagram/status fill the row
-                // and wrap when narrow. Controls stay below,
-                // clearly separated.
-                ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(32.0, 12.0);
+                // Manual block rows (see pack_block_rows):
+                // header, voltage, cabin, diagram/status fill
+                // the row and wrap when narrow. Controls stay
+                // below, clearly separated.
+                let widths: Vec<f32> = [350.0f32, 300.0, 330.0]
+                    .iter()
+                    .map(|w| (*w).min(inner_w))
+                    .collect();
+                for (row_idx, row) in
+                    pack_block_rows(&widths, inner_w, 32.0).into_iter().enumerate()
+                {
+                    if row_idx > 0 {
+                        ui.add_space(12.0);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(32.0, 0.0);
+                        for block in row {
+                            match block {
+                                0 => {
                 // Block A: vehicle + voltage + footnote
                 // (footnote wraps inside this block only).
                 ui.vertical(|ui| {
@@ -12516,6 +12439,8 @@ impl App {
                         .color(pal.dim),
                 );
                 });
+                                }
+                                1 => {
                 // Block B: cabin temperature + gauge. The
                 // gauge fills the block (v2.0.11 patch): big
                 // temperature over a full-width segmented bar,
@@ -12536,6 +12461,8 @@ impl App {
                     Self::temp_gauge(ui, &pal, lit, &[]);
                 }
                 });
+                                }
+                                _ => {
                 // Block C: diagram + lock/engine/panels status.
                 ui.vertical(|ui| {
                 ui.set_width(330.0_f32.min(inner_w));
@@ -12594,7 +12521,11 @@ impl App {
                     });
                 }
                 });
-                });
+                                }
+                            }
+                        }
+                    });
+                }
                 if waking {
                     ui.add_space(6.0);
                     ui.label(
@@ -12817,12 +12748,12 @@ impl App {
     }
 
     /// Render sections in sequence (v2.0.11 patch): consecutive
-    /// wide tiles (Thermostat / Weather / Car) flow in one
-    /// wrapping row at their snapped width tiers — thermostat
-    /// 55% + weather 40% share a landscape row, and wrap to
-    /// stacked full rows when the window is narrow/portrait
-    /// (each tile keeps a 340pt minimum, so the pair wraps
-    /// instead of squeezing). Grid sections render full-width
+    /// wide tiles (Thermostat / Weather / Car) flow in
+    /// manually packed rows at their snapped width tiers —
+    /// thermostat 70% + compact weather 25% share a row,
+    /// car wraps below; persisted tiers that cannot share
+    /// a row wrap instead of clipping. Grid sections
+    /// render full-width
     /// as before. The resize handle overlays each wide tile.
     fn render_sections(&mut self, ui: &mut Ui, sections: &[Section], avail: f32) {
         let wide = |k: &SectionKind| {
@@ -12856,6 +12787,13 @@ impl App {
                                 ui.set_max_width(w);
                                 let top = ui.cursor().top();
                                 let left = ui.cursor().left();
+                                // Belt-and-braces: nothing in a
+                                // wide tile paints past its
+                                // column (off-screen rule).
+                                ui.set_clip_rect(egui::Rect::from_min_max(
+                                    egui::pos2(left, top),
+                                    egui::pos2(left + w, top + 100_000.0),
+                                ));
                                 self.section_view(ui, sec, w);
                                 tile_rect = egui::Rect::from_min_max(
                                     egui::pos2(left, top),
@@ -14596,74 +14534,6 @@ impl App {
                         }
                     }
                 });
-                // Tapo local controls (v2.0.11 patch): only
-                // when a Tapo account is connected; toggles
-                // reflect actual camera state, unsupported
-                // controls stay hidden.
-                if self.cfg.tapo.is_some() && (cam.template == "tapo1" || cam.template == "tapo2") {
-                    if !self.tapo_states.contains_key(id) && !self.tapo_busy.contains(id) {
-                        self.spawn_tapo_fetch(id);
-                    }
-                    if !self.tapo_states.contains_key(id) {
-                        if let Some(err) = self
-                            .tapo_attempts
-                            .get(id)
-                            .and_then(|a| a.last_error.clone())
-                        {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(err).size(11.5).color(pal.dim));
-                        }
-                    }
-                    if let Some(state) = self.tapo_states.get(id).cloned() {
-                        ui.add_space(8.0);
-                        let busy = self.tapo_busy.contains(id);
-                        let mut chosen: Option<(&'static str, bool)> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (kind, label, value) in [
-                                ("privacy", "Privacy", state.privacy),
-                                ("motion", "Motion", state.motion),
-                                ("alarm", "Alarm", state.alarm),
-                            ] {
-                                if let Some(on) = value {
-                                    let text = if on {
-                                        RichText::new(format!("{label}: on")).strong().color(Color32::WHITE)
-                                    } else {
-                                        RichText::new(format!("{label}: off"))
-                                    };
-                                    let btn = Button::new(text).small();
-                                    let resp = if on {
-                                        ui.add_enabled(!busy, btn.fill(accent))
-                                    } else {
-                                        ui.add_enabled(!busy, btn)
-                                    };
-                                    if resp.clicked() {
-                                        chosen = Some((kind, !on));
-                                    }
-                                }
-                            }
-                            if busy {
-                                ui.label(RichText::new("…").color(pal.dim));
-                            }
-                        });
-                        if let Some((kind, value)) = chosen {
-                            self.spawn_tapo_set(id, kind, value);
-                        }
-                        if state.model.is_some() || state.firmware.is_some() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}{}",
-                                    state.model.as_deref().unwrap_or(""),
-                                    state.firmware.as_ref().map(|f| format!(" · fw {f}")).unwrap_or_default()
-                                ))
-                                .size(11.5)
-                                .color(pal.dim),
-                            );
-                        }
-                    } else if self.tapo_busy.contains(id) {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Tapo controls loading…").size(12.0).color(pal.dim));
-                    }
-                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -15677,46 +15547,6 @@ impl App {
                             );
                             ui.scroll_to_rect(rect, Some(Align::TOP));
                         }
-                        // ---- Tapo cameras (local API) ----
-                        Self::settings_panel(ui, &pal, "Tapo cameras (local controls)", |ui| {
-                            ui.label(
-                                RichText::new("Privacy mode, motion detection and alarm toggles on Tapo camera tiles, over each camera's local network API (KLAP or legacy, auto-detected) — no cloud. Use your Tapo account email and password. If connection fails, enable Third-Party Compatibility in the Tapo app (Me → Tapo Lab). Desktop only; the web edition has no Tapo controls.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
-                            ui.add_space(8.0);
-                            if let Some(tapo) = self.cfg.tapo.clone() {
-                                ui.label(RichText::new(format!("Connected as {}", tapo.email)).size(13.5));
-                                ui.add_space(6.0);
-                                if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                    self.cfg.tapo = None;
-                                    self.tapo_states.clear();
-                                    self.tapo_attempts.clear();
-                                    self.save();
-                                    self.toast("Tapo account disconnected", false);
-                                }
-                            } else {
-                                Self::field_label(ui, &pal, "Tapo account email");
-                                ui.add(TextEdit::singleline(&mut self.tapo_email).hint_text("you@example.com").desired_width(ui.available_width()));
-                                ui.add_space(6.0);
-                                Self::field_label(ui, &pal, "Tapo account password");
-                                ui.add(TextEdit::singleline(&mut self.tapo_password).password(true).desired_width(ui.available_width()));
-                                ui.add_space(8.0);
-                                if ui.add(Button::new("Connect")).clicked() {
-                                    let email = self.tapo_email.trim().to_string();
-                                    if email.is_empty() || self.tapo_password.is_empty() {
-                                        self.toast("Enter your Tapo email and password", true);
-                                    } else {
-                                        self.cfg.tapo = Some(TapoCfg { email, password: obfuscate(&self.tapo_password) });
-                                        self.tapo_password.clear();
-                                        self.tapo_states.clear();
-                                        self.tapo_attempts.clear();
-                                        self.save();
-                                        self.toast("Tapo account saved — camera tiles will load controls", false);
-                                    }
-                                }
-                            }
-                        });
                         // ---- Hidden devices ----
                         Self::settings_panel(ui, &pal, "Hidden devices", |ui| {
                             ui.label(
@@ -15815,7 +15645,7 @@ impl App {
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
-                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its bottom-right corner — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (40/55/70/85/100%). Double-click a corner to reset that tile to its default size.",
+                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its bottom-right corner — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a corner to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
                                 "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
@@ -17405,15 +17235,6 @@ mod tests {
                 "sent value reads back as the stop"
             );
         }
-    }
-
-    #[test]
-    fn tapo_backoff_is_capped_exponential() {
-        assert_eq!(tapo_backoff_secs(1), 30);
-        assert_eq!(tapo_backoff_secs(2), 60);
-        assert_eq!(tapo_backoff_secs(3), 120);
-        assert_eq!(tapo_backoff_secs(6), 900);
-        assert_eq!(tapo_backoff_secs(100), 900);
     }
 
     #[test]
@@ -20043,10 +19864,10 @@ mod tests {
         assert_eq!(snap_wide_tier(0.92), 85);
         assert_eq!(snap_wide_tier(0.93), 100);
         assert_eq!(snap_wide_tier(1.4), 100);
-        // Defaults: thermostat 55 + weather 40 share a row,
+        // Defaults: thermostat 70 + compact weather 25 share a row,
         // car full width.
         let layout = LayoutCfg::default();
-        assert_eq!(wide_tier_of(&layout, "thermostat"), 55);
+        assert_eq!(wide_tier_of(&layout, "thermostat"), 70);
         assert_eq!(wide_tier_of(&layout, "weather"), 25);
         assert_eq!(wide_tier_of(&layout, "car"), 100);
         // A hand-edited non-tier value snaps to a real tier.
@@ -20095,7 +19916,17 @@ mod tests {
         assert!(cfg.weather.enabled);
         assert!(cfg.weather.location_override.is_empty());
         assert!(cfg.weather.cached.is_none());
-        assert_eq!(wide_tier_of(&cfg.layout, "thermostat"), 55);
+        assert_eq!(wide_tier_of(&cfg.layout, "thermostat"), 70);
+        // A config from the brief Tapo local-controls era
+        // loads with the stored account ignored, and the
+        // next save drops the credentials entirely.
+        let cfg: Config = serde_json::from_str(
+            r#"{"tapo":{"email":"a@example.com","password":"obfuscated"}}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(!saved.contains("tapo"), "{saved}");
+        assert!(!saved.contains("a@example.com"), "{saved}");
     }
 
     #[test]
@@ -20203,15 +20034,90 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let rows = pack_wide_rows(&[55, 40, 100], 500.0, 14.0);
         assert_eq!(rows.len(), 3);
-        // Default composition: thermostat 55 + compact
+        // Default composition: thermostat 70 + compact
         // weather 25 share even a portrait row; car wraps.
-        let rows = pack_wide_rows(&[55, 25, 100], 1080.0, 14.0);
+        let rows = pack_wide_rows(&[70, 25, 100], 1212.0, 14.0);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
         // Minimum yields to viewport.
         assert_eq!(wide_tile_width(40, 300.0), 240.0);
         assert_eq!(wide_tile_width(40, 200.0), 200.0);
         assert_eq!(wide_tile_width(100, 300.0), 300.0);
+    }
+
+    #[test]
+    fn wide_tiles_render_inside_viewport_field_sizes() {
+        // Field regression 2026-12-15 23:30 EST: portrait
+        // viewport ~1212x2070pt, Thermostat + Weather + Car
+        // present, Weather still clipped at the right edge
+        // even though pack_wide_rows totals fit. The packer
+        // test alone cannot see egui content expanding past
+        // its allotted column, so render the real dashboard
+        // headlessly and assert every drawn shape stays
+        // inside the viewport — at default tiers and at
+        // persisted legacy tiers from earlier builds.
+        for (w, h) in [(1212.0f32, 2070.0f32), (1437.0, 810.0), (1080.0, 1600.0), (700.0, 1200.0)] {
+            for tiers in [
+                Vec::new(),
+                vec![("thermostat", 85u8), ("weather", 40), ("car", 100)],
+                vec![("thermostat", 100), ("weather", 25), ("car", 100)],
+                vec![("thermostat", 70), ("weather", 55), ("car", 85)],
+            ] {
+                let mut app = test_app(Vec::new());
+                app.cfg.thermostat = Some(crate::hap::ThermostatPairing::default());
+                app.tstat_state = Some(crate::hap::ThermostatState {
+                    current_mode: 0,
+                    target_mode: 0,
+                    current_temp_c: 24.0,
+                    target_temp_c: 21.0,
+                    humidity: Some(40.0),
+                    ..Default::default()
+                });
+                app.tstat_last_fetch = Some(std::time::Instant::now());
+                app.cfg.weather.enabled = true;
+                app.cfg.weather.cached = Some(crate::weather::WeatherReading {
+                    place: "Richmond, VA".into(),
+                    temp_f: 52.0,
+                    feels_f: 46.0,
+                    humidity: 90.0,
+                    wind_mph: 15.0,
+                    code: 3,
+                    is_day: false,
+                    high_f: 68.0,
+                    low_f: 47.0,
+                    fetched_ms: now_ms(),
+                    ..Default::default()
+                });
+                app.cfg.car = Some(crate::drone::CarConfig::default());
+                for (k, t) in &tiers {
+                    app.cfg.layout.widget_sizes.insert(k.to_string(), *t);
+                }
+                let ctx = egui::Context::default();
+                install_fonts(&ctx);
+                let out = render_dashboard_full(&mut app, &ctx, vec2(w, h), 4);
+                let texts = drawn_texts(&out);
+                let mut offenders = Vec::new();
+                for cs in &out.shapes {
+                    let r = cs.shape.visual_bounding_rect();
+                    if r.is_finite() && r.right() > w + 1.0 && r.top() < h {
+                        offenders.push(format!("{r:?}"));
+                    }
+                }
+                assert!(
+                    offenders.is_empty(),
+                    "viewport {w}x{h} tiers {tiers:?}: shapes past right edge: {offenders:?}"
+                );
+                let weather = texts
+                    .iter()
+                    .find(|(t, _)| t == "Weather")
+                    .expect("Weather header drawn");
+                assert!(
+                    weather.1.x + 80.0 <= w,
+                    "viewport {w}x{h} tiers {tiers:?}: Weather header at x={} clipped",
+                    weather.1.x
+                );
+            }
+        }
     }
 
     #[test]
@@ -21151,7 +21057,6 @@ mod tests {
         let (tx, rx) = channel::<NetResult>();
         let (tstat_tx, tstat_rx) = channel::<TstatResult>();
         let (car_tx, car_rx) = channel::<CarResult>();
-        let (tapo_tx, tapo_rx) = channel::<TapoResult>();
         let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         // No bridge thread in tests: poll_bridge would just find
@@ -21280,13 +21185,6 @@ mod tests {
             car_tx,
             car_rx,
             tstat_slider_f: None,
-            tapo_email: String::new(),
-            tapo_password: String::new(),
-            tapo_states: HashMap::new(),
-            tapo_busy: HashSet::new(),
-            tapo_attempts: HashMap::new(),
-            tapo_tx,
-            tapo_rx,
             bridge_rx,
             bridge_pending: None,
             weather_tx,

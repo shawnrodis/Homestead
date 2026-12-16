@@ -135,7 +135,7 @@ instructions below.)
   bottom-right corner to resize it; sizes **snap to steps**, never
   freeform. Device/scene/camera cards snap to 1, 2 or 3 columns or
   the full row; the Thermostat, Weather and Car tiles snap to width
-  steps (40/55/70/85/100%). Double-click a corner to reset that tile
+  steps (25/40/55/70/85/100%). Double-click a corner to reset that tile
   to its default size. This replaces the old camera
   Normal/Large/Wide size choice — an existing camera size carries
   over as the equivalent step.
@@ -193,7 +193,7 @@ instructions below.)
     into place** at discrete steps — it is deliberately not freeform.
     Device, scene and camera cards snap to 1, 2 or 3 grid columns or
     the full row; the Thermostat, Weather and Car tiles snap to width
-    steps of 40/55/70/85/100%. The snapped size previews live while
+    steps of 25/40/55/70/85/100%. The snapped size previews live while
     dragging, the layout reflows around it, and the choice is
     remembered per tile. Double-click a corner to reset that tile to
     its default size. The camera tile's old **Size**
@@ -371,13 +371,6 @@ field feedback):
   heights hug content. Car control buttons gained
   painter-drawn icons (padlocks, power, power+stop,
   raised-trunk car) beside their labels.
-- Tapo local camera controls (desktop only): connect
-  your Tapo account in Settings → Tapo cameras; camera
-  tiles gain Privacy / Motion / Alarm toggles reflecting
-  actual state, over the camera's local API (KLAP and
-  legacy auth auto-detected, no cloud). If connection
-  fails, enable Third-Party Compatibility in the Tapo
-  app (Me → Tapo Lab). Model/firmware shown on tile.
 - Thermostat setpoint slider (50–90°F, 1°F steps) beside
   the −/+ buttons (desktop; web keeps the −/+ stepper);
   writes once on release.
@@ -451,6 +444,26 @@ field feedback):
   compact corner tile (25% tier: current temp, condition,
   H/L, feels-like) beside the thermostat; details and
   hourly/daily strips appear at larger snapped tiers.
+
+- **Patched again 2026-12-15** (field screenshot — Weather
+  still clipped in portrait; Tapo controls removed): the
+  wide-row packer was correct, but egui's wrapped placer
+  never wraps nested vertical block scopes, so the
+  thermostat card's blocks rendered unwrapped and expanded
+  the card past its column, pushing Weather off the right
+  edge. Thermostat/Weather/Car card blocks now pack into
+  rows by hand (like the wide tiles) and render row by
+  row; a headless render test at field sizes (portrait
+  1212×2070, landscape, narrow) with default and persisted
+  legacy tiers asserts every drawn shape stays inside the
+  viewport. Thermostat default tier is now 70% beside the
+  compact 25% Weather corner. Tapo local camera controls
+  are removed entirely at the owner's direction: no
+  Settings panel, no tile toggles or error line, no
+  sign-in attempts; a stored Tapo account from earlier
+  patches is ignored on load and dropped on the next
+  save. RTSP cameras (Tapo Stream 1/2 templates, live
+  tiles, Watch, Record) are unchanged.
 
 ## What's new in 2.0.10
 
