@@ -1130,7 +1130,7 @@ fn resize_delta_tiers(
         Some(snap_height_tier(start_size.y + dy_sign * delta.y))
     } else {
         // Grid cards: one height tier per ~70pt of drag.
-        let steps = (dy_sign * delta.y / 70.0).round() as i32;
+        let steps = (dy_sign * delta.y / 45.0).round() as i32;
         Some((start_htier as i32 + steps).clamp(0, 6) as u8)
     };
     (width, height)
@@ -1150,9 +1150,9 @@ fn height_target(tier: u8, row_h: f32) -> f32 {
 /// cards too, not just wide tiles). Stored in
 /// widget_heights as 0..=6 with 3 = natural; absent =
 /// natural. The factor scales a camera's video area
-/// height (crop-fill, never distorted) or a device
+/// height (contain-fit, never cropped/distorted) or a device
 /// card's minimum height.
-const GRID_HEIGHT_FACTORS: [f32; 7] = [0.45, 0.65, 0.85, 1.0, 1.35, 1.8, 2.4];
+const GRID_HEIGHT_FACTORS: [f32; 7] = [0.16, 0.30, 0.55, 1.0, 1.35, 1.8, 2.4];
 fn grid_height_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
     layout.widget_heights.get(key).copied().unwrap_or(3).min(6)
 }
@@ -1170,11 +1170,12 @@ fn grid_height_label(tier: u8) -> String {
 fn locked_height(layout: &LayoutCfg, key: &str, avail: f32) -> Option<f32> {
     layout.widget_height_frac.get(key)
         .filter(|f| f.is_finite() && **f > 0.01)
-        .map(|f| (f * avail.max(1.0)).clamp(60.0, 4000.0))
+        .map(|f| (f * avail.max(1.0)).clamp(80.0, 4000.0))
 }
-/// Camera video height: locked height wins over the
+/// Camera video-area height: locked height wins over the
 /// aspect-coupled natural height, so width-only drags
-/// leave it untouched (crop-fill absorbs the aspect).
+/// leave it untouched. The frame itself is contain-fit
+/// inside this area (letterbox/pillarbox), never cropped.
 fn camera_video_height(layout: &LayoutCfg, key: &str, vw: f32, avail: f32) -> f32 {
     locked_height(layout, key, avail).unwrap_or_else(|| {
         vw * 9.0 / 16.0 * grid_height_factor(grid_height_tier_of(layout, key))
@@ -1205,22 +1206,41 @@ fn resize_lock_frac(
         }
     } else {
         let ratio = grid_height_factor(ht) / grid_height_factor(start_htier);
-        Some(Some((start_frac * ratio).clamp(0.02, 2.0)))
+        Some(Some((start_frac * ratio).clamp(80.0 / avail.max(1.0), 2.0)))
     }
 }
-/// Crop-fill UVs for a 16:9 frame in a rect of another
-/// aspect: centre-crop, never stretch.
-fn crop_fill_uv(rect_w: f32, rect_h: f32) -> egui::Rect {
-    let src = 16.0 / 9.0;
-    let dst = (rect_w / rect_h.max(1.0)).max(0.01);
-    if dst > src {
-        let h = src / dst;
-        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+/// Contain-fit rect for a 16:9 frame inside any area
+/// (Shawn 2026-12-16: the WHOLE feed always visible at
+/// any widget size — shrink the video, maintain aspect,
+/// letterbox/pillarbox; never crop, never stretch).
+/// The frame is painted with full 0..1 UVs into this
+/// centred rect; the rest of the area is clean black.
+fn contain_rect(area: egui::Rect) -> egui::Rect {
+    let w = area.width().max(1.0);
+    let h = area.height().max(1.0);
+    let (fw, fh) = if w / h > 16.0 / 9.0 {
+        (h * 16.0 / 9.0, h) // pillarbox
     } else {
-        let w = dst / src;
-        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
-    }
+        (w, w * 9.0 / 16.0) // letterbox
+    };
+    egui::Rect::from_center_size(area.center(), vec2(fw, fh))
 }
+/// Full-frame UVs: contain-fit never samples a sub-rect.
+const FULL_UV: egui::Rect = egui::Rect {
+    min: egui::pos2(0.0, 0.0),
+    max: egui::pos2(1.0, 1.0),
+};
+/// Responsive camera layout (Shawn 2026-12-16): a
+/// wide+short widget (dragged wider, top/bottom shrunk)
+/// puts the contain-fit video left and the controls
+/// (name/stream/frame rate/Watch/Record) in a column on
+/// the right; narrow or tall widgets keep controls
+/// below the video. One clean breakpoint, no overlap.
+fn camera_side_controls(content_w: f32, video_h: f32) -> bool {
+    content_w >= 760.0 && video_h <= content_w * 0.45
+}
+const CAM_SIDE_W: f32 = 284.0;
+const CAM_SIDE_GAP: f32 = 16.0;
 
 /// Pack wide tiles into rows by hand (v2.0.11 patch): egui's
 /// horizontal_wrapped placer under-reports these tiles'
@@ -6505,6 +6525,11 @@ struct App {
     wide_tile_heights: HashMap<String, f32>,
     /// Current wide card's (height tier, target card height).
     wide_card_target: (u8, f32),
+    /// Frame rect of the card most recently rendered, so
+    /// resize pull bars hug the CARD — not the section
+    /// header above it or the spacing below (field
+    /// 2026-12-16: grips floating over Car/Cameras headers).
+    last_card_rect: Option<egui::Rect>,
     grid_metrics: (f32, usize, f32, f32), // avail, cols, card_w, gap
 }
 
@@ -6787,6 +6812,7 @@ impl App {
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
             wide_card_target: (0, 0.0),
+            last_card_rect: None,
             grid_metrics: (0.0, 1, 0.0, 14.0),
         };
         // The loopback bridge for the web edition's thermostat tile:
@@ -11617,10 +11643,12 @@ impl App {
                 };
                 (mode, hit, grip, hover, cursor)
             }).collect();
-        // Clip pull bars to the dashboard viewport: a tile
-        // scrolled partly under the header/edit bar must
-        // not paint grips over them (field 2026-12-16).
-        let viewport = ui.clip_rect();
+        // Clip pull bars to the CARD and the dashboard
+        // viewport: a tile scrolled partly under the
+        // header/edit bar must not paint grips over them,
+        // and hover strokes/corner marks must never spill
+        // onto section headers (field 2026-12-16).
+        let viewport = ui.clip_rect().intersect(rect);
         let painter = ui.painter().clone().with_clip_rect(viewport);
         for (mode, handle, grip_rect, hover, cursor) in handles {
             if handle.width() < 8.0 || handle.height() < 8.0
@@ -11844,7 +11872,7 @@ impl App {
         let htier = self.wide_card_target.0;
         let reading = self.cfg.weather.cached.clone();
         let error = self.weather_error.clone();
-        Frame::new()
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(14))
@@ -12065,6 +12093,7 @@ impl App {
                 }
                 self.fill_wide_card(ui, card_start);
             });
+        self.last_card_rect = Some(frame_resp.response.rect);
     }
 
     /// Painter-drawn weather condition icon (no emoji, no
@@ -12287,7 +12316,7 @@ impl App {
         let state = self.tstat_state.clone();
         let error = self.tstat_error.clone();
         let htier = self.wide_card_target.0;
-        Frame::new()
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(14))
@@ -12643,6 +12672,7 @@ impl App {
                 }
                 self.fill_wide_card(ui, card_start);
             });
+        self.last_card_rect = Some(frame_resp.response.rect);
     }
 
     /// DroneMobile car section. Status is read-only; Refresh wakes
@@ -13121,7 +13151,7 @@ impl App {
         let needs_sign_in = self.car_needs_sign_in;
         let waking = self.car_waking;
         let mut open_settings = false;
-        Frame::new()
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(14))
@@ -13473,6 +13503,7 @@ impl App {
                 }
                 self.fill_wide_card(ui, card_start);
             });
+        self.last_card_rect = Some(frame_resp.response.rect);
         if open_settings {
             self.open_car_settings();
         }
@@ -13649,6 +13680,7 @@ impl App {
                             self.wide_card_target =
                                 (htier, (tile_target - 52.0).max(0.0));
                             let mut tile_rect = egui::Rect::NOTHING;
+                            self.last_card_rect = None;
                             ui.vertical(|ui| {
                                 ui.set_width(w);
                                 ui.set_max_width(w);
@@ -13673,7 +13705,16 @@ impl App {
                                 self.wide_tile_heights
                                     .insert(sec.key.clone(), tile_rect.height());
                             }
-                            self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail, None);
+                            // Grips hug the card frame itself,
+                            // never the section header above or
+                            // the spacing below it.
+                            if let Some(card_rect) = self.last_card_rect
+                                .filter(|r| r.is_finite() && r.height() > 40.0)
+                            {
+                                self.resize_handle(ui, &sec.key.clone(),
+                                    card_rect.intersect(tile_rect.expand(2.0)),
+                                    true, avail, None);
+                            }
                         }
                     });
                 }
@@ -14322,6 +14363,7 @@ impl App {
                 for (item, span) in row {
                     let item_owned = item.clone();
                     let cell_w = *span as f32 * card_w + (*span as f32 - 1.0) * gap;
+                    self.last_card_rect = None;
                     let alloc = ui.allocate_ui_with_layout(
                         vec2(cell_w, row_h),
                         Layout::top_down(Align::Min),
@@ -14366,7 +14408,11 @@ impl App {
                                     }
                                 }
                                 if self.camera_index(&id).is_some() {
-                                    self.camera_card(ui, &id, sec, cell_w, row_h);
+                                    let explicit_h = self.cfg.layout
+                                        .widget_height_frac.contains_key(&id)
+                                        || grid_height_tier_of(&self.cfg.layout, &id) != 3;
+                                    self.camera_card(ui, &id, sec, cell_w,
+                                        if explicit_h { 0.0 } else { row_h });
                                 } else {
                                     // Height tier = minimum card
                                     // height (natural 280pt base).
@@ -14397,7 +14443,11 @@ impl App {
                             let vw = (cell_w - if self.compact() { 24.0 } else { 30.0 }).max(80.0);
                             Some(camera_video_height(&self.cfg.layout, id, vw, avail))
                         } else { None };
-                        self.resize_handle(ui, &id.clone(), rect, false, avail, lock_h);
+                        let grip_rect = self.last_card_rect
+                            .filter(|r| r.is_finite() && r.height() > 40.0)
+                            .map(|r| r.intersect(rect.expand(2.0)))
+                            .unwrap_or(rect);
+                        self.resize_handle(ui, &id.clone(), grip_rect, false, avail, lock_h);
                     }
                     self.cell_rects
                         .push((sec.key.clone(), item_owned, alloc.response.rect));
@@ -14615,7 +14665,7 @@ impl App {
         };
         let border = if dev.state && dev.online { accent } else { pal.border };
         let pinned = self.cfg.layout.pins.contains(&dev.id);
-        Frame::new()
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(radius))
@@ -14969,6 +15019,7 @@ impl App {
                     });
                 }
             });
+        self.last_card_rect = Some(frame_resp.response.rect);
     }
 
     /// An RTSP camera card — a peer of the device card: same frame,
@@ -15012,14 +15063,36 @@ impl App {
             .recordings
             .get(id)
             .map(|r| (r.started.elapsed(), r.stopping));
-        Frame::new()
+        let content_w = (card_w - 2.0 * pad_x - 2.0).max(80.0);
+        let video_h = if show_video {
+            camera_video_height(&self.cfg.layout, id, content_w, self.grid_metrics.0)
+        } else { 0.0 };
+        let side_controls = show_video && camera_side_controls(content_w, video_h);
+        // Short side layout: compact gaps, secondary text
+        // hidden, so the card can actually shrink to the
+        // dragged height instead of flooring at the
+        // controls column's natural height (field
+        // 2026-12-16: huge dead space, drag only shrank
+        // the inner video).
+        let short_controls = side_controls && video_h < 380.0;
+        // Ultra-compact (field 2026-12-16): shrunk far in
+        // Edit mode, the side column's natural height
+        // overflowed the card into the next section
+        // (group dropdown + Move buttons over the Lighting
+        // header). Below ~300pt the column compacts hard —
+        // small buttons, combined edit rows, no secondary
+        // text — and is clipped to the card as a backstop.
+        let ultra_controls = side_controls && video_h < 300.0;
+        let cspace = if ultra_controls { 2.0 } else if short_controls { 4.0 } else { 10.0 };
+        let editing = self.editing;
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(radius))
             .inner_margin(Margin { left: pad_x as i8, right: pad_x as i8, top: pad_top as i8, bottom: pad_bot as i8 })
             .show(ui, |ui| {
-                ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
-                ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
                 if fill_h > 0.0 {
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
                     // outer margin (0.27 did not count the stroke), so enforce
@@ -15029,19 +15102,39 @@ impl App {
                     ui.set_min_height((fill_h - pad_top - pad_bot - 2.0).max(0.0));
                 }
                 // ---------- live video (replaces the icon header) ----------
+                let mut controls_rect: Option<egui::Rect> = None;
                 if show_video {
-                    let vw = (card_w - 2.0 * pad_x - 2.0).max(80.0);
-                    // Height tier scales the video area;
-                    // crop-fill UVs keep the frame undistorted.
-                    // Locked height (axis decoupling) wins
-                    // over aspect-coupled natural height.
-                    let vh = camera_video_height(
-                        &self.cfg.layout, id, vw, self.grid_metrics.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(vw, vh), Sense::click());
+                    // Height tier scales the video AREA;
+                    // the frame is contain-fit inside it
+                    // (whole feed visible, letterbox/
+                    // pillarbox, never cropped). Locked
+                    // height (axis decoupling) wins over
+                    // aspect-coupled natural height.
+                    // Wide+short: video left, controls column
+                    // right (responsive layout).
+                    let vh = video_h;
+                    let (rect, resp) = if side_controls {
+                        let total_h = vh.max(if editing { 185.0 } else { 140.0 });
+                        let (total, _) = ui.allocate_exact_size(
+                            vec2(content_w, total_h), Sense::hover());
+                        let vw = (content_w - CAM_SIDE_W - CAM_SIDE_GAP).max(240.0);
+                        let rect = egui::Rect::from_min_size(
+                            total.min, vec2(vw, total_h));
+                        controls_rect = Some(egui::Rect::from_min_size(
+                            pos2(total.right() - CAM_SIDE_W, total.top()),
+                            vec2(CAM_SIDE_W, total_h)));
+                        let resp = ui.interact(
+                            rect, egui::Id::new(("cam-video", id)), Sense::click());
+                        (rect, resp)
+                    } else {
+                        ui.allocate_exact_size(vec2(content_w, vh), Sense::click())
+                    };
                     // Cloned: the Retry buttons below need &mut ui.
                     let painter = ui.painter().clone();
                     painter.rect_filled(rect, CornerRadius::same(8), Color32::BLACK);
+                    // Whole frame, contain-fit; overlays anchor
+                    // to the frame, not the letterbox bars.
+                    let frame = contain_rect(rect);
                     // Backoff presentation (v1.2.2): a clickable
                     // Retry (force-restart the pump now) instead of
                     // a bare "retrying" label, plus — after repeated
@@ -15051,17 +15144,12 @@ impl App {
                     let show_reason = backoff && pump_streak >= 2 && pump_err.is_some();
                     let mut retry_clicked = false;
                     if let Some(tid) = pump_tex {
-                        painter.image(
-                            tid,
-                            rect,
-                            crop_fill_uv(rect.width(), rect.height()),
-                            Color32::WHITE,
-                        );
+                        painter.image(tid, frame, FULL_UV, Color32::WHITE);
                         if backoff {
                             // Frozen last frame + Retry, bottom-left.
                             if show_reason {
                                 painter.text(
-                                    pos2(rect.left() + 8.0, rect.bottom() - 40.0),
+                                    pos2(frame.left() + 8.0, frame.bottom() - 40.0),
                                     Align2::LEFT_CENTER,
                                     pump_err.clone().unwrap_or_default(),
                                     FontId::proportional(11.0),
@@ -15069,7 +15157,7 @@ impl App {
                                 );
                             }
                             let btn = egui::Rect::from_min_size(
-                                pos2(rect.left() + 8.0, rect.bottom() - 32.0),
+                                pos2(frame.left() + 8.0, frame.bottom() - 32.0),
                                 vec2(96.0, 24.0),
                             );
                             if ui
@@ -15081,7 +15169,7 @@ impl App {
                             }
                         } else if in_player && pump_state.is_none() {
                             painter.text(
-                                pos2(rect.left() + 8.0, rect.bottom() - 10.0),
+                                pos2(frame.left() + 8.0, frame.bottom() - 10.0),
                                 Align2::LEFT_CENTER,
                                 "In the big player — tile paused",
                                 FontId::proportional(11.5),
@@ -15091,7 +15179,7 @@ impl App {
                     } else if backoff {
                         let btn = egui::Rect::from_center_size(
                             rect.center() + vec2(0.0, -8.0),
-                            vec2(196.0, 30.0),
+                            vec2(196.0_f32.min(rect.width() - 16.0).max(80.0), 30.0),
                         );
                         if ui
                             .put(btn, Button::new("Feed unavailable — ↻ Retry"))
@@ -15128,7 +15216,7 @@ impl App {
                     }
                     if pump_state == Some(PumpState::Live) && !paused {
                         // LIVE badge: red dot + label, top-left.
-                        let c = pos2(rect.left() + 11.0, rect.top() + 11.0);
+                        let c = pos2(frame.left() + 11.0, frame.top() + 11.0);
                         painter.circle_filled(c, 4.0, Color32::from_rgb(0xe5, 0x39, 0x35));
                         painter.text(
                             pos2(c.x + 8.0, c.y),
@@ -15141,7 +15229,7 @@ impl App {
                     if let Some((elapsed, _)) = rec_elapsed {
                         // REC indicator + elapsed, top-left
                         // under the LIVE badge.
-                        let c = pos2(rect.left() + 11.0, rect.top() + 30.0);
+                        let c = pos2(frame.left() + 11.0, frame.top() + 30.0);
                         painter.circle_filled(
                             c,
                             4.0,
@@ -15166,7 +15254,7 @@ impl App {
                     // a PAINTED chip (v1.2.1), clear of the LIVE
                     // badge at the top-left.
                     let chip_rect = egui::Rect::from_min_size(
-                        pos2(rect.right() - 33.0, rect.top() + 5.0),
+                        pos2(frame.right() - 33.0, frame.top() + 5.0),
                         vec2(28.0, 28.0),
                     );
                     let pbtn = play_pause_chip(ui, id, chip_rect, paused).on_hover_text(
@@ -15183,15 +15271,34 @@ impl App {
                             self.paused_cams.insert(id.to_string());
                         }
                     }
-                    ui.add_space(10.0);
+                    if !side_controls {
+                        ui.add_space(cspace);
+                    }
                 }
+                // Wide+short: controls render into the right
+                // column; otherwise straight below the video.
+                let mut side_ui;
+                let ui = match controls_rect {
+                    Some(cr) => {
+                        side_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(cr)
+                                .layout(Layout::top_down(Align::Min)));
+                        side_ui.set_width(CAM_SIDE_W);
+                        // Backstop: column content can never
+                        // paint below/outside the card.
+                        side_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
+                        &mut side_ui
+                    }
+                    None => ui,
+                };
                 // ---------- top row ----------
                 let mut cam_two_row = false;
                 ui.horizontal(|ui| {
                     if self.editing {
                         ui.label(RichText::new("⠿").color(pal.dim).size(16.0));
                     }
-                    let icon_size = if compact { 32.0 } else { 36.0 };
+                    let icon_size = if short_controls { 20.0 } else if compact { 32.0 } else { 36.0 };
                     if !show_video {
                         Frame::new()
                             .fill(pal.track)
@@ -15230,12 +15337,14 @@ impl App {
                                 egui::Label::new(RichText::new(cam.name.clone()).size(15.0).strong())
                                     .truncate(),
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(camera_status_text(&cam)).size(12.5).color(pal.dim),
-                                )
-                                .truncate(),
-                            );
+                            if !short_controls {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(camera_status_text(&cam)).size(12.5).color(pal.dim),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
@@ -15298,8 +15407,8 @@ impl App {
                 }
                 // ---------- quality (Tapo templates) ----------
                 if cam.template == "tapo1" || cam.template == "tapo2" {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(cspace);
+                    ui.horizontal_wrapped(|ui| {
                         for (tpl, label) in [("tapo1", "Stream 1 · HD"), ("tapo2", "Stream 2 · SD")] {
                             let active = cam.template == tpl;
                             let btn = if active {
@@ -15307,6 +15416,7 @@ impl App {
                             } else {
                                 Button::new(label)
                             };
+                            let btn = if ultra_controls { btn.small() } else { btn };
                             if ui.add(btn).clicked() && !active {
                                 if let Some(ci2) = self.camera_index(id) {
                                     self.cfg.cameras[ci2].template = tpl.to_string();
@@ -15323,9 +15433,11 @@ impl App {
                 // more CPU). The choice is stored on the camera
                 // record, so it survives restarts; flipping it
                 // restarts the tile's pump via the source key.
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Frame rate").size(12.5).color(pal.dim));
+                ui.add_space(cspace);
+                ui.horizontal_wrapped(|ui| {
+                    if !ultra_controls {
+                        ui.label(RichText::new("Frame rate").size(12.5).color(pal.dim));
+                    }
                     for (mode, label, tip) in [
                         (
                             "low",
@@ -15355,16 +15467,19 @@ impl App {
                     }
                 });
                 // ---------- actions ----------
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.add_space(cspace);
+                ui.horizontal_wrapped(|ui| {
                     let watch = Button::new(
                         RichText::new("▶ Watch").size(14.0).color(Color32::WHITE),
                     )
                     .fill(accent);
+                    let watch = if ultra_controls { watch.small() } else { watch };
                     if ui.add(watch).clicked() {
                         self.watch_camera(id);
                     }
-                    if ui.add(Button::new("Copy URL")).clicked() {
+                    let copy_btn = Button::new("Copy URL");
+                    let copy_btn = if ultra_controls { copy_btn.small() } else { copy_btn };
+                    if ui.add(copy_btn).clicked() {
                         ui.ctx().copy_text(build_rtsp_url(&cam));
                         self.toast("Stream URL copied", false);
                     }
@@ -15441,8 +15556,9 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                if !short_controls {
+                ui.add_space(cspace * 0.6);
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(Button::new("Open in external player").small())
                         .on_hover_text("Hand the stream to the player app named in Settings")
@@ -15451,12 +15567,74 @@ impl App {
                         self.open_external_player(id);
                     }
                 });
+                }
                 // ---------- edit tools ----------
                 if self.editing {
-                    ui.add_space(10.0);
+                    ui.add_space(cspace);
                     ui.separator();
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(cspace * 0.8);
+                    if ultra_controls {
+                        // Two combined rows only: Edit/Delete/
+                        // Pin, then group + move arrows. Fits
+                        // the shrunk card; nothing spills into
+                        // the next section.
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(Button::new("✎ Edit").small()).clicked() {
+                                self.open_camera_form(Some(id));
+                            }
+                            if ui.add(Button::new(RichText::new("🗑 Delete").color(DANGER)).small()).clicked() {
+                                self.delete_camera(id);
+                            }
+                            if ui.add(Button::new(if pinned { "📌 Unpin" } else { "📌 Pin" }).small()).clicked() {
+                                self.toggle_pin(id);
+                            }
+                        });
+                        ui.add_space(cspace * 0.6);
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_assign = self.cfg.layout.assign.get(id).cloned();
+                            let cur_label = match &cur_assign {
+                                Some(gid) => self.cfg.layout.groups.iter()
+                                    .find(|g| &g.id == gid)
+                                    .map(|g| g.name.clone())
+                                    .unwrap_or_else(|| "Cameras (automatic)".to_string()),
+                                None => "Cameras (automatic)".to_string(),
+                            };
+                            let mut chosen: Option<Option<String>> = None;
+                            let combo_w = (ui.available_width() - 76.0).max(84.0);
+                            ComboBox::from_id_salt(("grpcam", id))
+                                .selected_text(cur_label)
+                                .width(combo_w)
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(cur_assign.is_none(), "Cameras (automatic)").clicked() {
+                                        chosen = Some(None);
+                                    }
+                                    for g in &self.cfg.layout.groups {
+                                        if ui.selectable_label(
+                                            cur_assign.as_deref() == Some(g.id.as_str()),
+                                            g.name.clone(),
+                                        ).clicked() {
+                                            chosen = Some(Some(g.id.clone()));
+                                        }
+                                    }
+                                });
+                            if let Some(c) = chosen {
+                                match c {
+                                    Some(gid) => { self.cfg.layout.assign.insert(id.to_string(), gid); }
+                                    None => { self.cfg.layout.assign.remove(id); }
+                                }
+                                self.save();
+                            }
+                            if ui.add(Button::new("↑").small())
+                                .on_hover_text("Move up").clicked() {
+                                self.move_in_section(sec, id, -1);
+                            }
+                            if ui.add(Button::new("↓").small())
+                                .on_hover_text("Move down").clicked() {
+                                self.move_in_section(sec, id, 1);
+                            }
+                        });
+                    } else {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.add(Button::new("✎ Edit").small()).clicked() {
                             self.open_camera_form(Some(id));
                         }
@@ -15467,8 +15645,8 @@ impl App {
                             self.delete_camera(id);
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(cspace * 0.6);
+                    ui.horizontal_wrapped(|ui| {
                         let cur_assign = self.cfg.layout.assign.get(id).cloned();
                         let cur_label = match &cur_assign {
                             Some(gid) => self
@@ -15520,8 +15698,8 @@ impl App {
                             self.toggle_pin(id);
                         }
                     });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.add_space(cspace * 0.6);
+                    ui.horizontal_wrapped(|ui| {
                         if ui.add(Button::new("↑ Move up").small()).clicked() {
                             self.move_in_section(sec, id, -1);
                         }
@@ -15535,14 +15713,18 @@ impl App {
                     // it snaps to 1 / 2 / 3 columns or the
                     // full row (a legacy Size setting reads as
                     // the equivalent tier until first resized).
-                    ui.add_space(6.0);
+                    if !short_controls {
+                    ui.add_space(cspace * 0.6);
                     ui.label(
                         RichText::new("Resize: drag the card's bottom-right corner (snaps to 1/2/3 columns or full row; double-click to reset).")
                             .size(12.0)
                             .color(pal.dim),
                     );
+                    }
+                    }
                 }
             });
+        self.last_card_rect = Some(frame_resp.response.rect);
     }
 
     /// One labelled slider row (Brightness / Colour temperature), with the
@@ -16756,17 +16938,17 @@ impl App {
             .default_size(vec2(880.0, 580.0))
             .show(ctx, |ui| {
                 let vw = ui.available_width().max(240.0);
-                let vh = (vw * 9.0 / 16.0).min(540.0);
+                // Area follows the window; the frame is
+                // contain-fit inside it (whole feed, never
+                // cropped or stretched — the old 540pt cap
+                // stretched wide windows). Reserve room
+                // for the controls below.
+                let vh = (ui.available_height() - 118.0).clamp(160.0, 1200.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(vw, vh), Sense::hover());
                 let painter = ui.painter();
                 painter.rect_filled(rect, CornerRadius::same(8), Color32::BLACK);
                 if let Some(tid) = pump_tex {
-                    painter.image(
-                        tid,
-                        rect,
-                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    painter.image(tid, contain_rect(rect), FULL_UV, Color32::WHITE);
                     if pump_state == Some(PumpState::Backoff) {
                         painter.text(
                             rect.center(),
@@ -16811,7 +16993,7 @@ impl App {
                     }
                 }
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(camera_status_text(&cam)).size(12.5).color(pal.dim),
                     );
@@ -16880,7 +17062,7 @@ impl App {
                 // on the new stream.
                 if cam.template == "tapo1" || cam.template == "tapo2" {
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Quality").size(12.5).color(pal.dim));
                         for (tpl, label) in
                             [("tapo1", "Stream 1 · HD"), ("tapo2", "Stream 2 · SD")]
@@ -21004,7 +21186,7 @@ mod tests {
         let g = |mode, dx| resize_delta_tiers(mode, vec2(200.0, 150.0), vec2(dx, 80.0), false, 1200.0, 214.0, 14.0, 3);
         assert_eq!(g(1, 110.0), (Some(2), None));
         assert_eq!(g(4, -110.0), (Some(2), None));
-        assert_eq!(g(0, 220.0), (Some(3), Some(4))); // corner: both axes
+        assert_eq!(g(0, 220.0), (Some(3), Some(5))); // corner: both axes
         // Full-row camera in a 5-col grid shrinks stepwise
         // with reachable drags (field 2026-12-16: width-
         // based snapping needed ~400pt to leave Full).
@@ -21017,19 +21199,40 @@ mod tests {
         // 2026-12-16): bottom down grows, top up grows,
         // bottom up shrinks below natural.
         let h = |mode, dy| resize_delta_tiers(mode, vec2(1456.0, 900.0), vec2(0.0, dy), false, 1456.0, 294.0, 14.0, 3);
-        assert_eq!(h(2, 80.0), (None, Some(4)));
-        assert_eq!(h(3, -160.0), (None, Some(5)));
-        assert_eq!(h(2, -160.0), (None, Some(1)));
+        assert_eq!(h(2, 45.0), (None, Some(4)));
+        assert_eq!(h(3, -90.0), (None, Some(5)));
+        assert_eq!(h(2, -90.0), (None, Some(1)));
+        assert_eq!(h(2, -135.0), (None, Some(0)));
         assert_eq!(h(2, -999.0), (None, Some(0)));
         assert_eq!(grid_height_factor(3), 1.0);
         assert!(grid_height_factor(6) > 2.0 && grid_height_factor(0) < 0.5);
-        // Crop-fill UVs centre-crop, never stretch.
-        let uv = crop_fill_uv(1600.0, 900.0);
-        assert_eq!(uv, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
-        let uv = crop_fill_uv(800.0, 900.0); // taller rect: crop sides
-        assert!(uv.left() > 0.2 && uv.top() == 0.0);
-        let uv = crop_fill_uv(1600.0, 450.0); // shorter: crop top/bottom
-        assert!(uv.top() > 0.2 && uv.left() == 0.0);
+        // Contain-fit: whole 16:9 frame inside any area,
+        // full UVs, letterbox/pillarbox — never cropped.
+        assert_eq!(FULL_UV, egui::Rect::from_min_max(
+            egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)));
+        for (w, h) in [(1600.0, 900.0), (800.0, 900.0), (1600.0, 450.0),
+                       (300.0, 800.0), (1456.0, 200.0), (220.0, 120.0),
+                       (600.0, 1200.0), (1920.0, 300.0)] {
+            let area = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), vec2(w, h));
+            let f = contain_rect(area);
+            assert!(area.contains_rect(f), "{w}x{h}: frame escapes {f:?}");
+            assert!((f.width() / f.height() - 16.0 / 9.0).abs() < 0.001,
+                "{w}x{h}: aspect broken {f:?}");
+            assert!((f.center() - area.center()).length() < 0.01);
+            // Maximal: touches area on at least one axis.
+            assert!((f.width() - w).abs() < 0.01 || (f.height() - h).abs() < 0.01);
+        }
+        // Tall area pillarboxes->letterboxes: full width,
+        // height shrinks (top/bottom bars, feed intact).
+        let f = contain_rect(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), vec2(800.0, 900.0)));
+        assert_eq!(f.width(), 800.0);
+        assert!((f.height() - 450.0).abs() < 0.01 && f.top() > 200.0);
+        // Short/wide area: full height, width shrinks.
+        let f = contain_rect(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0), vec2(1600.0, 450.0)));
+        assert_eq!(f.height(), 450.0);
+        assert!((f.width() - 800.0).abs() < 0.01 && f.left() > 300.0);
 
         for (htier, want) in [(0u8, None), (1, Some("Hourly")), (2, Some("Daily")), (3, Some("Daily"))] {
             let mut app = test_app(Vec::new());
@@ -21112,7 +21315,7 @@ mod tests {
         assert!((up - start_frac * 1.35).abs() < 0.001);
         let down = resize_lock_frac(3, false, start_frac, Some(2), 3, avail)
             .unwrap().unwrap();
-        assert!((down - start_frac * 0.85).abs() < 0.001);
+        assert!((down - start_frac * 0.55).abs() < 0.001);
         // Corner: height half applies (width handled apart).
         assert_eq!(resize_lock_frac(0, false, start_frac, Some(4), 3, avail),
                    resize_lock_frac(2, false, start_frac, Some(4), 3, avail));
@@ -21143,8 +21346,187 @@ mod tests {
             mode, vec2(1456.0, 900.0), vec2(dx, dy), false, avail, 308.0, 14.0, 3);
         assert_eq!(d(1, -190.0, 300.0), (Some(2), None));
         assert_eq!(d(4, 190.0, -300.0), (Some(2), None));
-        assert_eq!(d(2, 300.0, 80.0), (None, Some(4)));
-        assert_eq!(d(3, -300.0, -80.0), (None, Some(4)));
+        assert_eq!(d(2, 300.0, 45.0), (None, Some(4)));
+        assert_eq!(d(3, -300.0, -45.0), (None, Some(4)));
+    }
+
+    #[test]
+    fn camera_contain_fit_render_all_sizes() {
+        // Field 2026-12-16: shrinking cropped the feed.
+        // Whole frame contain-fit; controls wrap cleanly
+        // at narrow / wide / tall widget sizes.
+        for (size, htier) in [(vec2(420.0, 1500.0), 0u8),
+                              (vec2(1472.0, 1100.0), 3),
+                              (vec2(900.0, 1800.0), 6)] {
+            let mut app = test_app(Vec::new());
+            // CI runners may lack ffmpeg; previews must
+            // still render for layout assertions.
+            app.ffmpeg_cache = Some((String::new(),
+                Some(std::path::PathBuf::from("/bin/true"))));
+            app.editing = true;
+            app.cfg.cameras = vec![Camera {
+                id: "test".into(), name: "Parking Lot".into(),
+                user: String::new(), password: String::new(),
+                host: "192.0.2.1".into(), port: 554,
+                template: "tapo1".into(), path: String::new(),
+                fps_mode: "low".into(),
+            }];
+            app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+            app.cfg.layout.widget_heights.insert("cam:test".into(), htier);
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let out = render_dashboard_full(&mut app, &ctx, size, 4);
+            let texts: Vec<String> =
+                drawn_texts(&out).into_iter().map(|t| t.0).collect();
+            for want in ["Parking Lot", "▶ Watch", "Record"] {
+                assert!(texts.iter().any(|t| t.contains(want)),
+                    "{size:?} htier {htier} missing {want}: {texts:?}");
+            }
+            for cs in &out.shapes {
+                let r = cs.shape.visual_bounding_rect();
+                assert!(!(r.is_finite() && r.right() > size.x + 1.0
+                          && r.top() < size.y),
+                    "{size:?} htier {htier} shape off-screen {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_responsive_side_controls() {
+        // Wide+short -> controls right; narrow/tall -> below.
+        assert!(camera_side_controls(1400.0, 350.0));
+        assert!(camera_side_controls(800.0, 360.0));
+        assert!(!camera_side_controls(1400.0, 788.0)); // natural 16:9
+        assert!(!camera_side_controls(500.0, 150.0)); // narrow
+        assert!(!camera_side_controls(900.0, 900.0)); // tall
+        // Render wide+short (height tier 0 = 16%): Watch
+        // sits in the right column, name above it there.
+        let mut app = test_app(Vec::new());
+            // CI runners may lack ffmpeg; previews must
+            // still render for layout assertions.
+            app.ffmpeg_cache = Some((String::new(),
+                Some(std::path::PathBuf::from("/bin/true"))));
+        app.cfg.cameras = vec![Camera {
+            id: "test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        app.cfg.layout.widget_heights.insert("cam:test".into(), 0);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1100.0), 4);
+        let texts = drawn_texts(&out);
+        let watch = texts.iter().find(|t| t.0.contains("Watch"))
+            .expect("Watch missing");
+        assert!(watch.1.x > 1000.0,
+            "Watch should be in right column, at {:?}", watch.1);
+        let name = texts.iter().find(|t| t.0 == "Parking Lot")
+            .expect("name missing");
+        assert!(name.1.x > 1000.0 && name.1.y < watch.1.y,
+            "name should head the right column: {:?} vs {:?}", name.1, watch.1);
+        for cs in &out.shapes {
+            let r = cs.shape.visual_bounding_rect();
+            assert!(!(r.is_finite() && r.right() > 1473.0 && r.top() < 1100.0),
+                "shape off-screen {r:?}");
+        }
+    }
+
+    #[test]
+    fn camera_widget_shrinks_to_small_height() {
+        // Field 2026-12-16: shrinking top/bottom only
+        // shrank the inner video; the widget floored at
+        // 560pt (editing) of dead space. Card height must
+        // follow the drag to a small tier.
+        let mut layout = LayoutCfg::default();
+        layout.widget_heights.insert("cam:x".into(), 0);
+        assert!(camera_video_height(&layout, "cam:x", 1400.0, 1456.0) < 150.0);
+        let frac = resize_lock_frac(2, false, 0.55, Some(0), 3, 1456.0)
+            .unwrap().unwrap();
+        assert!(frac * 1456.0 < 150.0, "lock frac {frac}");
+        // Render editing, full-row, smallest tier: the
+        // measured cell is short, controls still present
+        // in the right column.
+        let mut app = test_app(Vec::new());
+        app.ffmpeg_cache = Some((String::new(),
+            Some(std::path::PathBuf::from("/bin/true"))));
+        app.editing = true;
+        app.cfg.cameras = vec![Camera {
+            id: "test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        app.cfg.layout.widget_heights.insert("cam:test".into(), 0);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1100.0), 6);
+        let cell = app.cell_rects.iter()
+            .find(|(_, id, _)| id.as_deref() == Some("cam:test"))
+            .map(|(_, _, r)| *r).expect("camera cell");
+        assert!(cell.height() < 280.0,
+            "camera cell floored at {}pt", cell.height());
+        let texts = drawn_texts(&out);
+        assert!(texts.iter().any(|t| t.0.contains("Watch") && t.1.x > 1000.0),
+            "Watch missing from side column: {texts:?}");
+    }
+
+    #[test]
+    fn shrunk_camera_edit_mode_no_ui_overlap() {
+        // Field 2026-12-16 (Mac screenshot): camera shrunk
+        // far in Edit mode — controls column overflowed
+        // below the card into the Lighting header, pull
+        // bars floated over section headers. Every camera
+        // control text and grip must stay inside the card.
+        let mut app = test_app(Vec::new());
+        app.ffmpeg_cache = Some((String::new(),
+            Some(std::path::PathBuf::from("/bin/true"))));
+        app.editing = true;
+        app.cfg.cameras = vec![Camera {
+            id: "test".into(), name: "Parking Lot".into(),
+            user: String::new(), password: String::new(),
+            host: "192.0.2.1".into(), port: 554,
+            template: "tapo1".into(), path: String::new(),
+            fps_mode: "low".into(),
+        }];
+        app.cfg.layout.widget_sizes.insert("cam:test".into(), GRID_FULL);
+        app.cfg.layout.widget_heights.insert("cam:test".into(), 0);
+        let accent = app.accent();
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let out = render_dashboard_full(&mut app, &ctx, vec2(1472.0, 1100.0), 6);
+        let cell = app.cell_rects.iter()
+            .find(|(_, id, _)| id.as_deref() == Some("cam:test"))
+            .map(|(_, _, r)| *r).expect("camera cell");
+        assert!(cell.height() < 280.0, "cell {}pt", cell.height());
+        let texts = drawn_texts(&out);
+        for want in ["Parking Lot", "Stream 1", "Watch", "Record",
+                     "Edit", "Delete", "Cameras (automatic)"] {
+            let hits: Vec<_> = texts.iter()
+                .filter(|t| t.0.contains(want)).collect();
+            assert!(!hits.is_empty(), "{want} missing: {texts:?}");
+            for t in hits {
+                assert!(cell.expand(2.0).contains(t.1),
+                    "{want} at {:?} outside camera card {cell:?}", t.1);
+            }
+        }
+        // Accent pull-bar pills stay inside the card too.
+        for cs in &out.shapes {
+            if let egui::Shape::Rect(r) = &cs.shape {
+                if r.fill == accent && r.rect.width() >= 10.0
+                    && r.rect.width() <= 14.0 && r.rect.height() >= 20.0 {
+                    assert!(cell.expand(2.0).contains_rect(r.rect),
+                        "pull bar {:?} outside card {cell:?}", r.rect);
+                    assert!(cell.expand(2.0).contains_rect(cs.clip_rect)
+                        || cs.clip_rect.intersect(cell).height() > 0.0,
+                        "grip clip {:?} escapes card {cell:?}", cs.clip_rect);
+                }
+            }
+        }
     }
 
     #[test]
@@ -22615,6 +22997,7 @@ mod tests {
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
             wide_card_target: (0, 0.0),
+            last_card_rect: None,
             grid_metrics: (0.0, 1, 0.0, 14.0),
         }
     }

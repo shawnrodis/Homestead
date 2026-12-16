@@ -219,6 +219,42 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-16** (same-version patch, **Mac only** —
+  Windows/web still held; Mac field screenshot — UI overlaps in
+  Edit mode with the camera shrunk far): **edit-mode compact
+  layout contained.** The camera side-controls column compacts
+  hard at short heights (small buttons, combined Edit/Delete/Pin
+  and group/move rows, secondary text hidden) and is clipped to
+  the card, so it can no longer overflow into the next section's
+  header. Resize pull bars and corner marks now hug the actual
+  card frame (not the section header above or spacing below)
+  and clip to card ∩ viewport, so grips never float over
+  Car/Cameras/Lighting headers or their move arrows.
+- **Patched again 2026-12-16** (same-version patch, **Mac only** —
+  Windows/web still held; Mac field report — the camera widget
+  wouldn't shrink, only the video inside it): **camera widget
+  height follows the drag to small sizes.** The side-controls
+  layout floored the card at 560pt in Edit mode (380pt otherwise)
+  of dead space; that floor is gone (185/140pt compact minimums,
+  controls compact with secondary text hidden at short heights).
+  Grid height tiers now reach 16%/30%/55% of natural (was
+  45%/65%/85%) with finer drag steps, the locked height can go
+  to 80pt, and an explicitly-shrunk camera no longer inherits
+  the row's cached height. The whole feed stays contain-fit.
+- **Patched again 2026-12-16** (same-version patch, **Mac first** —
+  Windows/web pending Shawn's go-ahead; Mac field report —
+  shrinking the camera widget cropped the feed): **camera video
+  is contain-fit, never cropped.** The whole 16:9 feed is always
+  visible inside the widget at any size — the video shrinks
+  maintaining aspect ratio with clean letterbox/pillarbox bars
+  instead of crop-filling (which cut off the top/sides). The
+  ▶ Watch player gets the same treatment (its old height cap
+  stretched wide windows). Camera controls (name, stream
+  quality, frame rate, Watch/Record, edit tools) wrap and
+  reflow cleanly at narrow/short widget sizes, and a
+  wide+short widget (dragged wider, top/bottom shrunk) moves
+  them into a column on the right of the video instead of
+  below it.
 - **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — left/right pull bars grew the camera both
   ways): **resize axes decoupled.** A camera's video height was
