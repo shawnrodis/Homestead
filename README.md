@@ -191,6 +191,11 @@ instructions below.)
   panel. The web edit bar keeps its "+ Add thermostat"
   shortcut visible the same way (no Car button on web — the
   Car tile is desktop-only).
+- **Warm/cool white presets.** The Warm white swatch now sets
+  true white mode at 4000K and Cool white at 6500K on
+  colour-temperature devices and groups (all editions);
+  colour-only devices get the closest blackbody RGB
+  approximation (#ffd1a3 / #fffefa). Brightness is preserved.
 - **Thermostat temperature gauge.** The Thermostat tile
   (Windows, Mac, and web) gains a segmented
   indoor-temperature gauge, 40-100 °F, with a setpoint marker

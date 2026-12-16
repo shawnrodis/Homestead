@@ -103,18 +103,23 @@ const ACCENTS: [(&str, &str); 7] = [
     ("Violet", "#8b5cf6"),
 ];
 
-/// Colour swatches shown on colour-capable cards (whites + basics) — same as web.
-const SWATCHES: [(&str, &str); 10] = [
-    ("Warm white", "#ffd9a0"),
-    ("Cool white", "#eaf2ff"),
-    ("Red", "#ff2d2d"),
-    ("Orange", "#ff7a00"),
-    ("Yellow", "#ffd400"),
-    ("Green", "#22c55e"),
-    ("Cyan", "#00c2ff"),
-    ("Blue", "#2456ff"),
-    ("Purple", "#8b3dff"),
-    ("Pink", "#ff4fa3"),
+/// Colour swatches shown on colour/temp-capable cards (whites +
+/// basics) — same as web. The two whites carry a Kelvin preset
+/// (v2.0.11): on colour-temperature devices they set true white
+/// mode at 4000K / 6500K; the hex is the closest blackbody RGB
+/// approximation, used as the chip colour and as the fallback
+/// colour on colour-only devices.
+const SWATCHES: [(&str, &str, Option<i64>); 10] = [
+    ("Warm white", "#ffd1a3", Some(4000)),
+    ("Cool white", "#fffefa", Some(6500)),
+    ("Red", "#ff2d2d", None),
+    ("Orange", "#ff7a00", None),
+    ("Yellow", "#ffd400", None),
+    ("Green", "#22c55e", None),
+    ("Cyan", "#00c2ff", None),
+    ("Blue", "#2456ff", None),
+    ("Purple", "#8b3dff", None),
+    ("Pink", "#ff4fa3", None),
 ];
 
 fn type_icon(kind: &str) -> &'static str {
@@ -4197,6 +4202,9 @@ enum GroupKind {
     Brightness,
     Temp,
     Color,
+    /// Warm/cool white preset (v2.0.11): `num` is Kelvin,
+    /// `hex` the RGB fallback for colour-only members.
+    WhitePreset,
 }
 
 /// Master-toggle display state: ON if ANY (non-scene) member is on.
@@ -4305,6 +4313,38 @@ fn group_plan(
                         "brightness": d.brightness_pct.unwrap_or(100)
                     }),
                 ));
+            }
+        }
+        GroupKind::WhitePreset => {
+            // True white mode at the preset Kelvin where the
+            // member supports colour temperature; closest RGB
+            // approximation on colour-only members. Brightness
+            // is preserved either way (temp path never touches
+            // it; colour path carries the current value).
+            let (mut hue, mut sat, _) = hex_to_hsv(hex.unwrap_or("#ffffff"));
+            if sat < 0.02 {
+                hue = 0.0;
+                sat = 0.0;
+            }
+            let sat = (sat * 100.0).round() / 100.0;
+            for d in devs {
+                if d.has_temp {
+                    plan.push((
+                        d.id.clone(),
+                        "colorTemperatureSet",
+                        json!(temp_kelvin_to_slider(num)),
+                    ));
+                } else if d.has_color {
+                    plan.push((
+                        d.id.clone(),
+                        "colorSet",
+                        json!({
+                            "hue": hue as i64,
+                            "saturation": sat,
+                            "brightness": d.brightness_pct.unwrap_or(100)
+                        }),
+                    ));
+                }
             }
         }
     }
@@ -10782,7 +10822,7 @@ impl App {
                             GroupKind::Temp,
                         );
                     }
-                    if has_color {
+                    if has_color || devs.iter().any(|d| d.has_temp) {
                         // Swatches: one unbreakable panel, one row,
                         // vertically centred like its neighbours.
                         // (The custom-colour picker renders BELOW
@@ -10794,15 +10834,36 @@ impl App {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                for (name, hex) in SWATCHES {
+                                for (name, hex, kelvin) in SWATCHES {
+                                    // Temp-only groups get just the
+                                    // white presets.
+                                    if !has_color && kelvin.is_none() {
+                                        continue;
+                                    }
                                     if swatch(ui, hex, name, false, pal.text) {
-                                        self.group_broadcast(&sec2, GroupKind::Color, 0, Some(hex.to_string()));
+                                        match kelvin {
+                                            Some(k) => self.group_broadcast(
+                                                &sec2,
+                                                GroupKind::WhitePreset,
+                                                k,
+                                                Some(hex.to_string()),
+                                            ),
+                                            None => self.group_broadcast(
+                                                &sec2,
+                                                GroupKind::Color,
+                                                0,
+                                                Some(hex.to_string()),
+                                            ),
+                                        }
                                     }
                                 }
-                                let more = ui
-                                    .add(Button::new("🎨").frame(false))
-                                    .on_hover_text("More colours…");
-                                if more.clicked() {
+                                let more = if has_color {
+                                    ui.add(Button::new("🎨").frame(false))
+                                        .on_hover_text("More colours…")
+                                } else {
+                                    ui.add_enabled(false, Button::new("🎨").frame(false))
+                                };
+                                if has_color && more.clicked() {
                                     if self.open_color_for.as_deref() == Some(gkey.as_str()) {
                                         self.open_color_for = None;
                                     } else {
@@ -11524,22 +11585,42 @@ impl App {
                             format!("{}K", temp_stop_kelvin(v.round() as i64))
                         });
                     }
-                    if dev.has_color {
+                    if dev.has_color || dev.has_temp {
                         ui.add_space(4.0);
                         let current_hex = dev
                             .hue
                             .map(|h| hsv_to_hex(h, dev.saturation.unwrap_or(0.0), 1.0));
                         ui.horizontal_wrapped(|ui| {
-                            for (name, hex) in SWATCHES {
-                                let active = current_hex.as_deref() == Some(hex);
+                            for (name, hex, kelvin) in SWATCHES {
+                                // Temp-only devices get just the
+                                // white presets.
+                                if !dev.has_color && kelvin.is_none() {
+                                    continue;
+                                }
+                                let active = match kelvin {
+                                    Some(k) if dev.has_temp => {
+                                        dev.color_mode.as_deref() == Some("white")
+                                            && dev.temp_slider.map(temp_display_kelvin)
+                                                == Some(k)
+                                    }
+                                    _ => current_hex.as_deref() == Some(hex),
+                                };
                                 if swatch(ui, hex, name, active, pal.text) {
-                                    self.do_color(&dev.id, hex);
+                                    match kelvin {
+                                        Some(k) if dev.has_temp => {
+                                            self.do_temp(&dev.id, temp_kelvin_to_slider(k))
+                                        }
+                                        _ => self.do_color(&dev.id, hex),
+                                    }
                                 }
                             }
-                            let more = ui
-                                .add(Button::new("🎨").frame(false))
-                                .on_hover_text("More colours…");
-                            if more.clicked() {
+                            let more = if dev.has_color {
+                                ui.add(Button::new("🎨").frame(false))
+                                    .on_hover_text("More colours…")
+                            } else {
+                                ui.add_enabled(false, Button::new("🎨").frame(false))
+                            };
+                            if dev.has_color && more.clicked() {
                                 if self.open_color_for.as_deref() == Some(dev.id.as_str()) {
                                     self.open_color_for = None;
                                 } else {
@@ -13965,6 +14046,22 @@ mod tests {
         let plan = group_plan(&[off, on_bulb], GroupKind::Brightness, 70, None);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].0, "lb");
+
+        // v2.0.11 white presets: temp member gets true white
+        // mode at the preset Kelvin, colour-only strip gets the
+        // RGB fallback, others excluded.
+        assert_eq!(SWATCHES[0], ("Warm white", "#ffd1a3", Some(4000)));
+        assert_eq!(SWATCHES[1], ("Cool white", "#fffefa", Some(6500)));
+        let plan = group_plan(&members, GroupKind::WhitePreset, 4000, Some("#ffd1a3"));
+        assert_eq!(plan.len(), 2, "{plan:?}");
+        let lt = plan.iter().find(|(id, _, _)| id == "lt").unwrap();
+        assert_eq!(lt.1, "colorTemperatureSet");
+        assert_eq!(lt.2, json!(temp_kelvin_to_slider(4000)));
+        let ls = plan.iter().find(|(id, _, _)| id == "ls").unwrap();
+        assert_eq!(ls.1, "colorSet");
+        let plan = group_plan(&members, GroupKind::WhitePreset, 6500, Some("#fffefa"));
+        let lt = plan.iter().find(|(id, _, _)| id == "lt").unwrap();
+        assert_eq!(lt.2, json!(temp_kelvin_to_slider(6500)));
 
         assert_eq!(group_average(&[80, 40]), Some(60.0));
         assert_eq!(group_average(&[]), None);
