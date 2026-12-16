@@ -1002,24 +1002,66 @@ fn wide_tile_width(tier: u8, avail: f32) -> f32 {
 /// otherwise it wraps to the next row. Every row's total
 /// width is <= avail by construction.
 fn pack_wide_rows(tiers: &[u8], avail: f32, gap: f32) -> Vec<Vec<(usize, f32)>> {
+    // Fluid scaling (2026-12-16, Mac field): a tile that
+    // doesn't fit at its tier SHRINKS to the remaining row
+    // width when that remainder is still a usable tile
+    // (>= 40% of the dashboard, capped at 520pt) instead of
+    // wrapping and stranding its row-mate small with empty
+    // space beside it (Weather 25% alone, Car 100% below,
+    // clipped status). Rows then stretch proportionally to
+    // fill `avail` exactly, so widgets scale with window
+    // size and never exceed it.
     let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
     let mut row: Vec<(usize, f32)> = Vec::new();
     let mut used = 0.0f32;
     for (idx, &tier) in tiers.iter().enumerate() {
-        let w = wide_tile_width(tier, avail);
-        let need = if row.is_empty() { w } else { used + gap + w };
-        if !row.is_empty() && need > avail + 0.5 {
-            rows.push(std::mem::take(&mut row));
-            used = w;
-        } else {
-            used = need;
+        let mut w = wide_tile_width(tier, avail);
+        if !row.is_empty() && used + gap + w > avail + 0.5 {
+            let remaining = avail - used - gap;
+            if remaining >= (avail * 0.40).min(520.0) && remaining >= 240.0_f32.min(avail) {
+                w = remaining;
+            } else {
+                rows.push(std::mem::take(&mut row));
+                used = 0.0;
+            }
         }
+        used = if row.is_empty() { w } else { used + gap + w };
         row.push((idx, w));
     }
     if !row.is_empty() {
         rows.push(row);
     }
+    // Stretch multi-tile rows to fill the dashboard width.
+    for row in &mut rows {
+        if row.len() < 2 { continue; }
+        let total: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
+            + gap * (row.len() - 1) as f32;
+        let leftover = avail - total;
+        if leftover > 0.5 {
+            let sum_w: f32 = row.iter().map(|(_, w)| *w).sum();
+            for (_, w) in row.iter_mut() {
+                *w += leftover * (*w / sum_w);
+            }
+        }
+    }
     rows
+}
+
+/// Fluid block widths inside a wide tile: when every block
+/// fits on one row, scale them proportionally so the row
+/// fills the tile's inner width at any window size; when
+/// they don't fit, keep base widths (capped) and let
+/// pack_block_rows wrap them.
+fn fluid_block_widths(base: &[f32], inner_w: f32, gap: f32) -> Vec<f32> {
+    let capped: Vec<f32> = base.iter().map(|w| (*w).min(inner_w)).collect();
+    let total: f32 = capped.iter().sum::<f32>() + gap * (capped.len().saturating_sub(1)) as f32;
+    if total <= inner_w + 0.5 && total > 0.0 {
+        let scale = (inner_w - gap * (capped.len().saturating_sub(1)) as f32)
+            / capped.iter().sum::<f32>();
+        capped.iter().map(|w| w * scale).collect()
+    } else {
+        capped
+    }
 }
 
 /// Pack fixed-width content blocks into rows by hand.
@@ -11126,6 +11168,14 @@ impl App {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                // Frame margins paint OUTSIDE the content width
+                // egui reports here, so reserve them explicitly:
+                // content + 16*2 margin + stroke must equal the
+                // tile column, never exceed it (Mac clip
+                // 2026-12-16).
+                let content_w = (ui.available_width() - 34.0).max(0.0);
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
                 let Some(r) = reading else {
                     if let Some(e) = error {
                         ui.label(RichText::new(e).size(13.0).color(DANGER));
@@ -11144,7 +11194,7 @@ impl App {
                     return;
                 };
                 let (cond, cond_label) = crate::weather::condition_for_code(r.code);
-                let inner_w = ui.available_width();
+                let inner_w = content_w;
                 // Manual block rows (see pack_block_rows):
                 // wrapped placers never wrap vertical scopes.
                 let mut blocks: Vec<(usize, f32)> = vec![(0, 210.0)];
@@ -11157,8 +11207,8 @@ impl App {
                         blocks.push((3, 300.0));
                     }
                 }
-                let widths: Vec<f32> =
-                    blocks.iter().map(|(_, w)| (*w).min(inner_w)).collect();
+                let base: Vec<f32> = blocks.iter().map(|(_, w)| *w).collect();
+                let widths = fluid_block_widths(&base, inner_w, 24.0);
                 for (row_idx, row) in
                     pack_block_rows(&widths, inner_w, 24.0).into_iter().enumerate()
                 {
@@ -11172,7 +11222,9 @@ impl App {
                                 0 => {
                     // Block A: icon + current temperature.
                     ui.vertical(|ui| {
-                        ui.set_width(210.0_f32.min(inner_w));
+                        ui.set_max_width(widths[0]);
+                        ui.set_width(widths[0]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                         ui.horizontal(|ui| {
                             Self::weather_icon(ui, cond, r.is_day, 52.0);
                             ui.vertical(|ui| {
@@ -11187,7 +11239,7 @@ impl App {
                             });
                         });
                         ui.add_space(4.0);
-                        ui.label(RichText::new(r.place.clone()).size(13.5).strong());
+                        ui.add(egui::Label::new(RichText::new(r.place.clone()).size(13.5).strong()).truncate());
                         ui.label(
                             RichText::new(format!(
                                 "H {:.0}°  L {:.0}°",
@@ -11211,7 +11263,9 @@ impl App {
                     // Block B: details (larger tiers only).
                     if inner_w >= 380.0 {
                     ui.vertical(|ui| {
-                        ui.set_width(150.0_f32.min(inner_w));
+                        ui.set_max_width(widths[pos]);
+                        ui.set_width(widths[pos]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                         for (k, v) in [
                             ("Feels like", format!("{:.0}°F", r.feels_f)),
                             ("Humidity", format!("{:.0}%", r.humidity)),
@@ -11243,10 +11297,14 @@ impl App {
                     // Block C: hourly mini-forecast.
                     if inner_w >= 380.0 && !r.hourly.is_empty() {
                         ui.vertical(|ui| {
+                            ui.set_max_width(widths[pos]);
+                        ui.set_width(widths[pos]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(RichText::new("Hourly").size(12.5).color(pal.dim));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.spacing_mut().item_spacing.x =
+                                    ((widths[pos] - 6.0 * 34.0) / 5.0).clamp(8.0, 40.0);
                                 for h in r.hourly.iter().take(6) {
                                     ui.vertical(|ui| {
                                         ui.label(
@@ -11275,10 +11333,14 @@ impl App {
                     // Block D: daily mini-forecast.
                     if inner_w >= 380.0 && r.daily.len() > 1 {
                         ui.vertical(|ui| {
+                            ui.set_max_width(widths[pos]);
+                        ui.set_width(widths[pos]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(RichText::new("Daily").size(12.5).color(pal.dim));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.spacing_mut().item_spacing.x =
+                                    ((widths[pos] - 5.0 * 44.0) / 4.0).clamp(8.0, 40.0);
                                 for (i, d) in r.daily.iter().take(5).enumerate() {
                                     ui.vertical(|ui| {
                                         ui.label(
@@ -11534,6 +11596,14 @@ impl App {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                // Frame margins paint OUTSIDE the content width
+                // egui reports here, so reserve them explicitly:
+                // content + 16*2 margin + stroke must equal the
+                // tile column, never exceed it (Mac clip
+                // 2026-12-16).
+                let content_w = (ui.available_width() - 34.0).max(0.0);
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
                 if !paired {
                     ui.label(
                         RichText::new("Not paired — pair in Settings → Thermostat (HomeKit).")
@@ -11565,7 +11635,7 @@ impl App {
                 // Blocks clamp to the tile's inner width so a
                 // narrow snapped tile wraps blocks instead of
                 // painting past the tile (off-screen rule).
-                let inner_w = ui.available_width();
+                let inner_w = content_w;
                 // Manual block rows (v2.0.11 patch): blocks
                 // pack into rows that fit the tile, then
                 // render row by row — egui's wrapped placer
@@ -11576,8 +11646,7 @@ impl App {
                 if st.fan_on.is_some() {
                     block_widths.push(150.0);
                 }
-                let block_widths: Vec<f32> =
-                    block_widths.iter().map(|w| (*w).min(inner_w)).collect();
+                let block_widths = fluid_block_widths(&block_widths, inner_w, 24.0);
                 for (row_idx, row) in
                     pack_block_rows(&block_widths, inner_w, 24.0).into_iter().enumerate()
                 {
@@ -11591,7 +11660,9 @@ impl App {
                                 0 => {
                 // Block A: status + indoor gauge.
                 ui.vertical(|ui| {
-                ui.set_width(340.0_f32.min(inner_w));
+                ui.set_max_width(block_widths[0]);
+                ui.set_width(block_widths[0]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(15.0).strong());
                 ui.add_space(6.0);
                 // Indoor-temperature gauge with setpoint marker
@@ -11621,7 +11692,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Indoor").size(14.0).color(pal.dim));
-                        Self::temp_gauge(ui, &pal, lit, &markers);
+                        Self::temp_gauge(ui, &pal, lit, &markers, (block_widths[0] - 118.0).clamp(90.0, 260.0));
                         ui.label(
                             RichText::new("| setpoint").size(14.0).color(pal.dim),
                         );
@@ -11636,7 +11707,9 @@ impl App {
                 // the tile better): equal quarters of a 400pt
                 // block, 42pt tall, 22pt icons, 15pt text.
                 ui.vertical(|ui| {
-                ui.set_width(400.0_f32.min(inner_w));
+                ui.set_max_width(block_widths[1]);
+                ui.set_width(block_widths[1]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Mode").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -11646,7 +11719,7 @@ impl App {
                         let selected = st.target_mode == mode;
                         // Icon + text button, painter-drawn
                         // (same composition as car controls).
-                        let btn_w = ((400.0_f32.min(inner_w) - 24.0) / 4.0).max(56.0);
+                        let btn_w = ((block_widths[1] - 24.0) / 4.0).max(48.0);
                         let (rect, resp) = ui.allocate_exact_size(
                             vec2(btn_w, 58.0),
                             Sense::click(),
@@ -11692,7 +11765,9 @@ impl App {
                                 2 => {
                 // Block C: setpoint.
                 ui.vertical(|ui| {
-                ui.set_width(270.0_f32.min(inner_w));
+                ui.set_max_width(block_widths[2]);
+                ui.set_width(block_widths[2]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Setpoint").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Setpoint −/+ in 1°F steps. Auto mode adjusts its
@@ -11820,7 +11895,9 @@ impl App {
                 // (field screenshot 2026-12-15).
                 if let Some(fan_on) = st.fan_on {
                 ui.vertical(|ui| {
-                ui.set_width(150.0_f32.min(inner_w));
+                ui.set_max_width(block_widths[3]);
+                ui.set_width(block_widths[3]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Fan control").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 {
@@ -11932,11 +12009,12 @@ impl App {
         lit: usize,
         lit_color: Color32,
         markers: &[f32],
+        width: f32,
     ) {
-        let seg_w = 11.0; // v2.0.11 patch: gauges fill their block
         let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
-        let width = n as f32 * seg_w + (n - 1) as f32 * gap;
+        let width = width.max(60.0);
+        let seg_w = (width - (n - 1) as f32 * gap) / n as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
@@ -11960,11 +12038,11 @@ impl App {
     /// Temperature gauge with the shared blue-to-red
     /// gradient: each lit segment takes the gradient colour
     /// at its position on the scale.
-    fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32]) {
-        let seg_w = 11.0; // v2.0.11 patch: gauges fill their block
+    fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32], width: f32) {
         let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
-        let width = n as f32 * seg_w + (n - 1) as f32 * gap;
+        let width = width.max(60.0);
+        let seg_w = (width - (n - 1) as f32 * gap) / n as f32;
         let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
@@ -11993,14 +12071,14 @@ impl App {
 
     /// Segmented battery gauge beside the voltage number, in the
     /// spirit of the DroneMobile app's readout.
-    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64) {
+    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64, width: f32) {
         let (lit, zone) = crate::drone::voltage_gauge(voltage);
         let lit_color = match zone {
             crate::drone::VoltageGaugeZone::Red => DANGER,
             crate::drone::VoltageGaugeZone::Orange => GAUGE_ORANGE,
             crate::drone::VoltageGaugeZone::Green => OK_GREEN,
         };
-        Self::segmented_gauge(ui, pal, lit, lit_color, &[]);
+        Self::segmented_gauge(ui, pal, lit, lit_color, &[], width);
     }
 
     /// Padlock icon drawn with painter shapes (no font glyphs,
@@ -12222,12 +12300,17 @@ impl App {
         door_open: Option<bool>,
         trunk_open: Option<bool>,
         hood_open: Option<bool>,
+        width: f32,
     ) {
-        let (rect, _) = ui.allocate_exact_size(vec2(118.0, 64.0), Sense::hover());
+        let k = (width / 118.0).clamp(0.55, 1.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(118.0 * k, 64.0 * k), Sense::hover());
         let painter = ui.painter();
         let o = rect.min;
         let r = |x: f32, y: f32, w: f32, h: f32| {
-            egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), vec2(w, h))
+            egui::Rect::from_min_size(
+                egui::pos2(o.x + x * k, o.y + y * k),
+                vec2(w * k, h * k),
+            )
         };
         let panel = |open: Option<bool>| {
             if open == Some(true) {
@@ -12254,10 +12337,10 @@ impl App {
         // Rear glass, roof, windshield.
         painter.add(egui::Shape::convex_polygon(
             vec![
-                egui::pos2(o.x + 30.0, o.y + 21.0),
-                egui::pos2(o.x + 42.0, o.y + 17.0),
-                egui::pos2(o.x + 42.0, o.y + 47.0),
-                egui::pos2(o.x + 30.0, o.y + 43.0),
+                egui::pos2(o.x + 30.0 * k, o.y + 21.0 * k),
+                egui::pos2(o.x + 42.0 * k, o.y + 17.0 * k),
+                egui::pos2(o.x + 42.0 * k, o.y + 47.0 * k),
+                egui::pos2(o.x + 30.0 * k, o.y + 43.0 * k),
             ],
             pal.border,
             Stroke::NONE,
@@ -12271,10 +12354,10 @@ impl App {
         );
         painter.add(egui::Shape::convex_polygon(
             vec![
-                egui::pos2(o.x + 76.0, o.y + 17.0),
-                egui::pos2(o.x + 88.0, o.y + 21.0),
-                egui::pos2(o.x + 88.0, o.y + 43.0),
-                egui::pos2(o.x + 76.0, o.y + 47.0),
+                egui::pos2(o.x + 76.0 * k, o.y + 17.0 * k),
+                egui::pos2(o.x + 88.0 * k, o.y + 21.0 * k),
+                egui::pos2(o.x + 88.0 * k, o.y + 43.0 * k),
+                egui::pos2(o.x + 76.0 * k, o.y + 47.0 * k),
             ],
             pal.border,
             Stroke::NONE,
@@ -12285,11 +12368,11 @@ impl App {
         if door_open == Some(true) {
             // Angled swing lines off the front hinges.
             painter.line_segment(
-                [egui::pos2(o.x + 74.0, o.y + 11.0), egui::pos2(o.x + 85.0, o.y + 2.0)],
+                [egui::pos2(o.x + 74.0 * k, o.y + 11.0 * k), egui::pos2(o.x + 85.0 * k, o.y + 2.0 * k)],
                 Stroke::new(2.5, GAUGE_ORANGE),
             );
             painter.line_segment(
-                [egui::pos2(o.x + 74.0, o.y + 53.0), egui::pos2(o.x + 85.0, o.y + 62.0)],
+                [egui::pos2(o.x + 74.0 * k, o.y + 53.0 * k), egui::pos2(o.x + 85.0 * k, o.y + 62.0 * k)],
                 Stroke::new(2.5, GAUGE_ORANGE),
             );
         }
@@ -12333,6 +12416,14 @@ impl App {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
+                // Frame margins paint OUTSIDE the content width
+                // egui reports here, so reserve them explicitly:
+                // content + 16*2 margin + stroke must equal the
+                // tile column, never exceed it (Mac clip
+                // 2026-12-16).
+                let content_w = (ui.available_width() - 34.0).max(0.0);
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
                 let Some(v) = vehicle else {
                     if needs_sign_in {
                         ui.label(
@@ -12360,15 +12451,12 @@ impl App {
                     return;
                 };
 
-                let inner_w = ui.available_width();
+                let inner_w = content_w;
                 // Manual block rows (see pack_block_rows):
                 // header, voltage, cabin, diagram/status fill
                 // the row and wrap when narrow. Controls stay
                 // below, clearly separated.
-                let widths: Vec<f32> = [350.0f32, 300.0, 330.0]
-                    .iter()
-                    .map(|w| (*w).min(inner_w))
-                    .collect();
+                let widths = fluid_block_widths(&[350.0, 300.0, 330.0], inner_w, 32.0);
                 for (row_idx, row) in
                     pack_block_rows(&widths, inner_w, 32.0).into_iter().enumerate()
                 {
@@ -12383,9 +12471,17 @@ impl App {
                 // Block A: vehicle + voltage + footnote
                 // (footnote wraps inside this block only).
                 ui.vertical(|ui| {
-                ui.set_width(350.0_f32.min(inner_w));
+                ui.set_max_width(widths[0]);
+                        ui.set_width(widths[0]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(v.display_name()).size(15.0).strong());
+                    ui.allocate_ui_with_layout(
+                        vec2((widths[0] - 112.0).max(80.0), 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(v.display_name()).size(15.0).strong()).truncate());
+                        },
+                    );
                     if let Some(updated) = v.updated_at_ms {
                         ui.label(
                             RichText::new(format!(
@@ -12412,8 +12508,9 @@ impl App {
                                     .strong()
                                     .color(color),
                             );
-                            Self::voltage_gauge(ui, &pal, voltage);
-                            if v.low_battery() == Some(true) {
+                            let low_inline = v.low_battery() == Some(true) && widths[0] >= 380.0;
+                            Self::voltage_gauge(ui, &pal, voltage, (widths[0] - 118.0 - if low_inline { 124.0 } else { 0.0 }).clamp(50.0, 260.0));
+                            if low_inline {
                                 ui.label(
                                     RichText::new("⚠ Low battery")
                                         .size(14.0)
@@ -12431,7 +12528,14 @@ impl App {
                         }
                     }
                 });
-
+                if v.low_battery() == Some(true) && widths[0] < 380.0 {
+                    ui.label(
+                        RichText::new("⚠ Low battery")
+                            .size(14.0)
+                            .strong()
+                            .color(DANGER),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("* DroneMobile measures voltage at the module's connection point, which reads lower than true battery voltage — actual voltage is somewhat higher.")
@@ -12446,7 +12550,9 @@ impl App {
                 // temperature over a full-width segmented bar,
                 // balanced with the voltage readout beside it.
                 ui.vertical(|ui| {
-                ui.set_width(300.0_f32.min(inner_w));
+                ui.set_max_width(widths[1]);
+                        ui.set_width(widths[1]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Cabin").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 if let Some(temp_c) = v.cabin_temp_c {
@@ -12458,14 +12564,16 @@ impl App {
                     );
                     ui.add_space(6.0);
                     let (lit, _zone) = crate::drone::cabin_temp_gauge(temp_f);
-                    Self::temp_gauge(ui, &pal, lit, &[]);
+                    Self::temp_gauge(ui, &pal, lit, &[], widths[1]);
                 }
                 });
                                 }
                                 _ => {
                 // Block C: diagram + lock/engine/panels status.
                 ui.vertical(|ui| {
-                ui.set_width(330.0_f32.min(inner_w));
+                ui.set_max_width(widths[2]);
+                        ui.set_width(widths[2]);
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(RichText::new("Status").size(12.5).color(pal.dim));
                 ui.add_space(4.0);
                 // Status block: car diagram beside the lock line
@@ -12491,16 +12599,23 @@ impl App {
                     v.door_open.is_some() || v.trunk_open.is_some() || v.hood_open.is_some();
                 if show_diagram || v.armed.is_some() || !facts.is_empty() {
                     ui.add_space(8.0);
+                    let diagram_w = if show_diagram {
+                        (widths[2] * 0.34).clamp(76.0, 118.0)
+                    } else { 0.0 };
+                    let text_w = (widths[2] - diagram_w
+                        - if show_diagram { 14.0 } else { 0.0 }).max(90.0);
                     ui.horizontal_top(|ui| {
                         if show_diagram {
-                            Self::car_diagram(ui, &pal, v.door_open, v.trunk_open, v.hood_open);
+                            Self::car_diagram(ui, &pal, v.door_open, v.trunk_open, v.hood_open, diagram_w);
                             ui.add_space(6.0);
                         }
                         ui.vertical(|ui| {
+                            ui.set_width(text_w);
+                            ui.set_max_width(text_w);
                             if let Some(armed) = v.armed {
                                 ui.horizontal(|ui| {
                                     Self::lock_icon(ui, &pal, armed);
-                                    ui.label(
+                                    ui.add(egui::Label::new(
                                         RichText::new(if armed {
                                             "Locked · alarm armed"
                                         } else {
@@ -12508,14 +12623,16 @@ impl App {
                                         })
                                         .size(13.5)
                                         .strong(),
-                                    );
+                                    ).wrap());
                                 });
                             }
                             if !facts.is_empty() {
                                 if v.armed.is_some() {
                                     ui.add_space(4.0);
                                 }
-                                ui.label(RichText::new(facts.join(" · ")).size(13.5));
+                                ui.add(egui::Label::new(
+                                    RichText::new(facts.join(" · ")).size(13.5),
+                                ).wrap());
                             }
                         });
                     });
@@ -12768,10 +12885,16 @@ impl App {
                     i += 1;
                 }
                 let run: Vec<Section> = sections[start..i].to_vec();
-                let tiers: Vec<u8> = run
+                let mut tiers: Vec<u8> = run
                     .iter()
                     .map(|sec| wide_tier_of(&self.cfg.layout, &sec.key))
                     .collect();
+                // A lone wide tile (e.g. Weather with no
+                // thermostat paired on Mac) fills the row
+                // instead of stranding small at the left.
+                if tiers.len() == 1 {
+                    tiers[0] = 100;
+                }
                 // Manual row packing (see pack_wide_rows): no
                 // row can exceed the viewport, so no widget
                 // ever goes off screen and no section (Car)
@@ -13420,13 +13543,24 @@ impl App {
             .drag
             .as_ref()
             .map(|d| grid_span_of(&self.cfg.layout, &d.id, cols));
-        let spans: Vec<usize> = display
+        let mut spans: Vec<usize> = display
             .iter()
             .map(|item| match item {
                 Some(id) => grid_span_of(&self.cfg.layout, id, cols),
                 None => drag_span.unwrap_or(1),
             })
             .collect();
+        // A lone camera scales up with the window instead of
+        // stranding at a fixed span with empty space beside
+        // it (Mac field 2026-12-16), unless the user explicitly
+        // resized it to a smaller tier.
+        if sec.kind == SectionKind::Cameras && display.len() == 1 {
+            if let Some(Some(id)) = display.first() {
+                if !self.cfg.layout.widget_sizes.contains_key(id) {
+                    spans[0] = spans[0].max(3.min(cols));
+                }
+            }
+        }
         let packed = pack_rows(&display, &spans, cols);
         let rows = packed.len();
         for (row_idx, row) in packed.iter().enumerate() {
@@ -13721,7 +13855,8 @@ impl App {
             .corner_radius(CornerRadius::same(radius))
             .inner_margin(Margin { left: pad_x as i8, right: pad_x as i8, top: pad_top as i8, bottom: pad_bot as i8 })
             .show(ui, |ui| {
-                ui.set_width((card_w - 2.0 * pad_x).max(80.0));
+                ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
+                ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 if fill_h > 0.0 {
                     // Stretch the frame to the row's full cell height.
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
@@ -14117,7 +14252,8 @@ impl App {
             .corner_radius(CornerRadius::same(radius))
             .inner_margin(Margin { left: pad_x as i8, right: pad_x as i8, top: pad_top as i8, bottom: pad_bot as i8 })
             .show(ui, |ui| {
-                ui.set_width((card_w - 2.0 * pad_x).max(80.0));
+                ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
+                ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 if fill_h > 0.0 {
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
                     // outer margin (0.27 did not count the stroke), so enforce
@@ -14128,7 +14264,7 @@ impl App {
                 }
                 // ---------- live video (replaces the icon header) ----------
                 if show_video {
-                    let vw = (card_w - 2.0 * pad_x).max(80.0);
+                    let vw = (card_w - 2.0 * pad_x - 2.0).max(80.0);
                     let vh = vw * 9.0 / 16.0;
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(vw, vh), Sense::click());
@@ -20029,11 +20165,20 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].len(), 2);
         // Narrow 700: 385+14+280 = 679 fits; car wraps.
-        // At 500 the pair no longer fits and stacks.
         let rows = pack_wide_rows(&[55, 40, 100], 700.0, 14.0);
         assert_eq!(rows.len(), 2);
-        let rows = pack_wide_rows(&[55, 40, 100], 500.0, 14.0);
-        assert_eq!(rows.len(), 3);
+        // Fluid shrink-to-fit (Mac field 2026-12-16):
+        // Weather 25 + Car 100 share a landscape row, Car
+        // shrinking to the remainder; row fills avail.
+        let rows = pack_wide_rows(&[25, 100], 1460.0, 14.0);
+        assert_eq!(rows.len(), 1);
+        let total: f32 = rows[0].iter().map(|(_, w)| *w).sum::<f32>() + 14.0;
+        assert!((total - 1460.0).abs() < 1.0, "{rows:?}");
+        assert!(rows[0][1].1 > 900.0, "{rows:?}");
+        // Multi-tile rows stretch to fill the dashboard.
+        let rows = pack_wide_rows(&[70, 25], 1212.0, 14.0);
+        let total: f32 = rows[0].iter().map(|(_, w)| *w).sum::<f32>() + 14.0;
+        assert!((total - 1212.0).abs() < 1.0, "{rows:?}");
         // Default composition: thermostat 70 + compact
         // weather 25 share even a portrait row; car wraps.
         let rows = pack_wide_rows(&[70, 25, 100], 1212.0, 14.0);
@@ -20089,6 +20234,23 @@ mod tests {
                     ..Default::default()
                 });
                 app.cfg.car = Some(crate::drone::CarConfig::default());
+                app.car_vehicles = vec![crate::drone::VehicleStatus {
+                    id: "42".into(),
+                    name: "Daily".into(),
+                    year: Some(2021),
+                    make: Some("Example".into()),
+                    model: Some("Sedan".into()),
+                    battery_voltage: Some(11.4),
+                    low_battery_flag: Some(true),
+                    engine_on: Some(false),
+                    armed: Some(true),
+                    door_open: Some(false),
+                    trunk_open: Some(false),
+                    hood_open: Some(false),
+                    cabin_temp_c: Some(18.0),
+                    updated_at_ms: Some(now_ms() - 4 * 60 * 1000),
+                    ..Default::default()
+                }];
                 for (k, t) in &tiers {
                     app.cfg.layout.widget_sizes.insert(k.to_string(), *t);
                 }
@@ -20117,6 +20279,81 @@ mod tests {
                     weather.1.x
                 );
             }
+        }
+    }
+
+    #[test]
+    fn widgets_scale_and_never_clip_without_thermostat() {
+        // Mac field 2026-12-16: no thermostat paired,
+        // Weather stranded small, Car status clipped at the
+        // right edge, camera small with empty space. Render
+        // the real dashboard (weather + car with vehicle
+        // data + one camera) at Mac-like and narrow sizes;
+        // every drawn shape stays inside the viewport and
+        // the full status text is drawn.
+        for (w, h) in [(1460.0f32, 900.0f32), (1100.0, 800.0), (900.0, 1000.0), (700.0, 1200.0), (2560.0, 1200.0)] {
+            let mut app = test_app(Vec::new());
+            app.cfg.weather.enabled = true;
+            app.cfg.weather.cached = Some(crate::weather::WeatherReading {
+                place: "Richmond, VA".into(),
+                temp_f: 47.0,
+                feels_f: 39.0,
+                humidity: 80.0,
+                wind_mph: 10.0,
+                code: 3,
+                is_day: false,
+                high_f: 47.0,
+                low_f: 32.0,
+                fetched_ms: now_ms(),
+                ..Default::default()
+            });
+            app.cfg.car = Some(crate::drone::CarConfig::default());
+            app.car_vehicles = vec![crate::drone::VehicleStatus {
+                id: "42".into(),
+                name: "Daily".into(),
+                year: Some(2021),
+                make: Some("Example".into()),
+                model: Some("Sedan".into()),
+                battery_voltage: Some(11.4),
+                low_battery_flag: Some(true),
+                engine_on: Some(false),
+                armed: Some(true),
+                door_open: Some(false),
+                trunk_open: Some(false),
+                hood_open: Some(false),
+                cabin_temp_c: Some(18.0),
+                updated_at_ms: Some(now_ms() - 4 * 60 * 1000),
+                ..Default::default()
+            }];
+            app.cfg.cameras = vec![Camera {
+                id: "cam:test".into(),
+                name: "Parking Lot".into(),
+                user: String::new(),
+                password: String::new(),
+                host: "192.0.2.1".into(),
+                port: 554,
+                template: "tapo1".into(),
+                path: String::new(),
+                fps_mode: "low".into(),
+            }];
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let out = render_dashboard_full(&mut app, &ctx, vec2(w, h), 4);
+            let mut offenders = Vec::new();
+            for cs in &out.shapes {
+                let r = cs.shape.visual_bounding_rect();
+                if r.is_finite() && r.right() > w + 1.0 && r.top() < h {
+                    offenders.push(format!("{r:?}"));
+                }
+            }
+            assert!(offenders.is_empty(),
+                "viewport {w}x{h}: shapes past right edge: {offenders:?}");
+            let texts = drawn_texts(&out);
+            let joined: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+            assert!(joined.iter().any(|t| t.contains("Locked")),
+                "viewport {w}x{h}: status missing {joined:?}");
+            assert!(joined.iter().any(|t| t.contains("Weather")),
+                "viewport {w}x{h}: weather missing");
         }
     }
 
@@ -21390,11 +21627,11 @@ mod tests {
             let mut app = gate_app();
             let ctx = egui::Context::default();
             install_fonts(&ctx);
-            // Rendered at 1200pt tall (was 1080): the dashboard now
-            // carries the Thermostat section at the top by default,
-            // so the last section no longer fits in a 1080 fold.
-            // Height does not affect the name budgets under test.
-            let texts = render_dashboard(&mut app, &ctx, egui::vec2(w, 1200.0), 3);
+            // Tall fold: the lone camera now scales up with
+            // window width (2026-12-16), pushing later
+            // sections down. Height does not affect the
+            // name budgets under test.
+            let texts = render_dashboard(&mut app, &ctx, egui::vec2(w, 1800.0), 3);
             assert_names_whole(&texts, &GATE_NAMES, &format!("comfortable w={w}"));
         }
         // Compact density: cards shrink to ~198–208pt. Device and
@@ -21406,7 +21643,7 @@ mod tests {
             app.cfg.prefs.density = "compact".to_string();
             let ctx = egui::Context::default();
             install_fonts(&ctx);
-            let texts = render_dashboard(&mut app, &ctx, egui::vec2(w, 1080.0), 3);
+            let texts = render_dashboard(&mut app, &ctx, egui::vec2(w, 1600.0), 3);
             assert_names_whole(&texts, &GATE_NAMES[..7], &format!("compact w={w}"));
         }
         // Edit mode adds the drag grip (~24pt) — names must hold.
@@ -21416,7 +21653,7 @@ mod tests {
         app.editing = true;
         let ctx = egui::Context::default();
         install_fonts(&ctx);
-        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1700.0), 3);
+        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 2400.0), 3);
         assert_names_whole(&texts, &GATE_NAMES, "editing w=1330");
         // The thermostat is a section in the sequence, not a fixed
         // block: it renders first by default and moves with the
@@ -21456,7 +21693,7 @@ mod tests {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let _ = render_dashboard(&mut app, &ctx, egui::vec2(400.0, 300.0), 3);
-        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1920.0, 1080.0), 3);
+        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1920.0, 1800.0), 3);
         assert_names_whole(&texts, &GATE_NAMES, "after resize 400x300 -> 1920x1080");
     }
 

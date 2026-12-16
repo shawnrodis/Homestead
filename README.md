@@ -491,6 +491,21 @@ field feedback):
   save. RTSP cameras (Tapo Stream 1/2 templates, live
   tiles, Watch, Record) are unchanged.
 
+- **Patched again 2026-12-16** (Mac field screenshot —
+  widgets scale with window size, never cut off): wide
+  tiles now scale fluidly — a tile that doesn't fit at its
+  snapped tier shrinks to the remaining row width instead
+  of wrapping and stranding its row-mate (Weather beside
+  Car when no thermostat is paired), rows stretch to fill
+  the dashboard, and a lone wide tile fills its row.
+  Card blocks, gauges, mode buttons and the car diagram
+  scale proportionally with tile width; status text wraps
+  inside its block; card frame margins are reserved so
+  content can never paint past its tile. A lone camera
+  scales up with the window. Headless render tests cover
+  Mac-like landscape, portrait and narrow widths, with and
+  without a thermostat. Web edition matches.
+
 ## What's new in 2.0.10
 
 - **Car tile forced refresh.** Refresh now truly wakes the car
