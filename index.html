@@ -510,7 +510,7 @@
       <div class="panel">
         <h3>App updates</h3>
         <p class="hint">You're running version <b id="upd-current">2.0.11</b>. This page checks
-        GitHub for updates at most once a day; you can also check now.</p>
+        GitHub for updates each time it opens; you can also check now.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
@@ -2330,12 +2330,31 @@ function tstatForget() {
 
 function tstatStepperRow(label, valueF, which) {
   var row = el("div", "tstat-row");
-  row.appendChild(el("span", "tstat-line", label + " " + tstatRound(valueF) + "°F"));
+  var text = el("span", "tstat-line", label + " " + tstatRound(valueF) + "°F");
+  row.appendChild(text);
   var minus = el("button", "btn small", "−");
   minus.addEventListener("click", function () { tstatSetpoint(-1, which); });
   var plus = el("button", "btn small", "+");
   plus.addEventListener("click", function () { tstatSetpoint(1, which); });
   row.appendChild(minus); row.appendChild(plus);
+  /* Setpoint slider (v2.0.11 patch): 50-90F, 1F steps;
+     writes once on release (change), label live on input. */
+  var slider = el("input");
+  slider.type = "range"; slider.min = "50"; slider.max = "90"; slider.step = "1";
+  slider.value = String(tstatRound(valueF));
+  slider.style.flex = "1"; slider.style.minWidth = "140px";
+  slider.addEventListener("input", function () {
+    text.textContent = label + " " + slider.value + "°F";
+  });
+  slider.addEventListener("change", function () {
+    var patch = {};
+    var v = parseInt(slider.value, 10);
+    if (which === "heat") patch.heat_to_f = v;
+    else if (which === "cool") patch.cool_to_f = v;
+    else patch.target_f = v;
+    tstatSet(patch);
+  });
+  row.appendChild(slider);
   return row;
 }
 
@@ -2719,6 +2738,14 @@ function renderGroupControls(sec) {
     bs.wrap.classList.add("gc-slider");
     bindSlider(bs, function (v) { return Math.round(v) + "%"; }, function (v) { runGroupAction(sec, "brightness", v); });
     box.appendChild(bs.wrap);
+    /* Brightness presets (v2.0.11 patch). */
+    var presets = el("div", "gc-presets");
+    [1, 25, 50, 75, 100].forEach(function (preset) {
+      var b = el("button", "btn small", preset + "%");
+      b.addEventListener("click", function () { runGroupAction(sec, "brightness", preset); });
+      presets.appendChild(b);
+    });
+    box.appendChild(presets);
   }
   // colour temperature — same pattern (neutral 5500 ≈ 4600K)
   var tMembers = devs.filter(function (d) { return d.hasTemp; });
@@ -3628,7 +3655,7 @@ function init() {
   });
   renderUpdateUi();
   var updSt = loadUpdateStore();
-  if (Date.now() - (updSt.lastCheck || 0) >= UPDATE_PERIOD_MS) checkForUpdate(false);
+  checkForUpdate(false); /* every page load (v2.0.11 patch) */
   $("set-density").addEventListener("change", function (ev) { S.prefs.density = ev.target.value; savePrefs(); applyPrefs(); });
   $("btn-forget").addEventListener("click", function () {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
