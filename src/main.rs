@@ -339,6 +339,16 @@ struct LayoutCfg {
     /// 1 = Tall, 2 = Taller, 3 = Fill (match row height).
     #[serde(default)]
     widget_heights: HashMap<String, u8>,
+    /// Locked widget height as a fraction of dashboard
+    /// width (axis-decoupling patch 2026-12-16): captured
+    /// when a resize drag starts so a left/right (width
+    /// only) drag cannot drag the height along — camera
+    /// video height was vw*9/16*factor, so widening the
+    /// card grew it vertically too (field bug). Fraction
+    /// of avail keeps fluid window scaling. Absent =
+    /// natural height. Double-click reset clears it.
+    #[serde(default)]
+    widget_height_frac: HashMap<String, f32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1154,6 +1164,48 @@ fn grid_height_label(tier: u8) -> String {
         3 => "Natural height".to_string(),
         t if t < 3 => format!("Height {}%", (grid_height_factor(t) * 100.0) as i32),
         t => format!("Height {}%", (grid_height_factor(t) * 100.0) as i32),
+    }
+}
+/// Locked height (pt) for a widget, if captured.
+fn locked_height(layout: &LayoutCfg, key: &str, avail: f32) -> Option<f32> {
+    layout.widget_height_frac.get(key)
+        .filter(|f| f.is_finite() && **f > 0.01)
+        .map(|f| (f * avail.max(1.0)).clamp(60.0, 4000.0))
+}
+/// Camera video height: locked height wins over the
+/// aspect-coupled natural height, so width-only drags
+/// leave it untouched (crop-fill absorbs the aspect).
+fn camera_video_height(layout: &LayoutCfg, key: &str, vw: f32, avail: f32) -> f32 {
+    locked_height(layout, key, avail).unwrap_or_else(|| {
+        vw * 9.0 / 16.0 * grid_height_factor(grid_height_tier_of(layout, key))
+    })
+}
+/// What a resize drag does to the locked height:
+/// None = leave config alone; Some(None) = clear lock;
+/// Some(Some(frac)) = store frac. Left/right (width
+/// only) re-stores the start frac unchanged — height
+/// frozen. Top/bottom scales it by the height-tier
+/// factor ratio (grid) or to the tier target (wide;
+/// Compact/Fill clear back to natural/row). Corners
+/// apply the height half of that, width handled apart.
+fn resize_lock_frac(
+    mode: u8, wide: bool, start_frac: f32,
+    htier: Option<u8>, start_htier: u8, avail: f32,
+) -> Option<Option<f32>> {
+    let width_only = matches!(mode, 1 | 4);
+    if width_only {
+        return Some(Some(start_frac));
+    }
+    let ht = htier?;
+    if wide {
+        match ht {
+            1 => Some(Some(HEIGHT_TALL / avail.max(1.0))),
+            2 => Some(Some(HEIGHT_TALLER / avail.max(1.0))),
+            _ => Some(None), // Compact natural / Fill row
+        }
+    } else {
+        let ratio = grid_height_factor(ht) / grid_height_factor(start_htier);
+        Some(Some((start_frac * ratio).clamp(0.02, 2.0)))
     }
 }
 /// Crop-fill UVs for a 16:9 frame in a rect of another
@@ -6468,6 +6520,9 @@ struct ResizeDrag {
     start_size: egui::Vec2,
     start_pointer: egui::Pos2,
     start_htier: u8,
+    /// Height fraction at drag start (existing lock, or
+    /// current height / avail captured on drag start).
+    start_frac: f32,
 }
 
 /// State of the Add/Edit camera dialog (Rust edition of the web modal).
@@ -11522,7 +11577,7 @@ impl App {
     /// dragging Weather down appeared to do nothing.
     /// Handles are now 16pt, straddling the edge, and the
     /// drag is delta-anchored with a reachable threshold.
-    fn resize_handle(&mut self, ui: &mut Ui, key: &str, rect: egui::Rect, wide: bool, avail: f32) {
+    fn resize_handle(&mut self, ui: &mut Ui, key: &str, rect: egui::Rect, wide: bool, avail: f32, lock_h: Option<f32>) {
         if !self.editing {
             return;
         }
@@ -11608,6 +11663,7 @@ impl App {
             if resp.double_clicked() {
                 self.cfg.layout.widget_sizes.remove(key);
                 self.cfg.layout.widget_heights.remove(key);
+                self.cfg.layout.widget_height_frac.remove(key);
                 self.cfg.layout.cam_sizes.remove(key);
                 self.resize_drag = None;
                 self.save();
@@ -11616,6 +11672,15 @@ impl App {
             }
             if resp.drag_started() {
                 if let Some(p) = resp.interact_pointer_pos() {
+                    // Capture the height to freeze: existing
+                    // lock, else the caller-supplied current
+                    // height (camera video height), else the
+                    // tile rect height. Stored as a fraction
+                    // of dashboard width (fluid scaling).
+                    let start_frac = self.cfg.layout.widget_height_frac.get(key).copied()
+                        .filter(|f| f.is_finite() && *f > 0.01)
+                        .unwrap_or_else(|| (lock_h.unwrap_or_else(|| rect.height())
+                            / avail.max(1.0)).clamp(0.02, 2.0));
                     self.resize_drag = Some(ResizeDrag {
                         key: key.to_string(), wide, mode,
                         start_size: rect.size(), start_pointer: p,
@@ -11624,6 +11689,7 @@ impl App {
                         } else {
                             grid_height_tier_of(&self.cfg.layout, key)
                         },
+                        start_frac,
                     });
                 }
             }
@@ -11638,6 +11704,20 @@ impl App {
                     if let Some(tier) = wtier {
                         self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
                         if !wide { self.cfg.layout.cam_sizes.remove(key); }
+                    }
+                    // Axis decoupling: width-only drags freeze
+                    // the captured height; height drags scale
+                    // it; corners do the height half here.
+                    match resize_lock_frac(mode, wide, drag.start_frac,
+                                           htier, drag.start_htier, avail) {
+                        Some(Some(frac)) => {
+                            self.cfg.layout.widget_height_frac
+                                .insert(key.to_string(), frac);
+                        }
+                        Some(None) => {
+                            self.cfg.layout.widget_height_frac.remove(key);
+                        }
+                        None => {}
                     }
                     if let Some(ht) = htier {
                         // Wide: 0 = Compact (absent). Grid: 3 =
@@ -13525,6 +13605,7 @@ impl App {
                                 0.0
                             } else {
                                 height_target(ht, 0.0)
+                                    .max(locked_height(&self.cfg.layout, key, avail).unwrap_or(0.0))
                                     .max(self.wide_tile_heights.get(key).copied().unwrap_or(0.0))
                             }
                         })
@@ -13536,8 +13617,17 @@ impl App {
                             let htier = height_tier_of(&self.cfg.layout, &sec.key);
                             // Card target = tile target minus
                             // header + section spacing (~52pt).
+                            // Locked height (width-only drag
+                            // froze it) beats the tier target,
+                            // except Fill which follows the row.
+                            let tile_target = if htier == 3 {
+                                height_target(htier, row_h)
+                            } else {
+                                locked_height(&self.cfg.layout, &sec.key, avail)
+                                    .unwrap_or_else(|| height_target(htier, row_h))
+                            };
                             self.wide_card_target =
-                                (htier, (height_target(htier, row_h) - 52.0).max(0.0));
+                                (htier, (tile_target - 52.0).max(0.0));
                             let mut tile_rect = egui::Rect::NOTHING;
                             ui.vertical(|ui| {
                                 ui.set_width(w);
@@ -13562,7 +13652,7 @@ impl App {
                                 self.wide_tile_heights
                                     .insert(sec.key.clone(), tile_rect.height());
                             }
-                            self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail);
+                            self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail, None);
                         }
                     });
                 }
@@ -14259,8 +14349,9 @@ impl App {
                                 } else {
                                     // Height tier = minimum card
                                     // height (natural 280pt base).
-                                    let want_h = 280.0 * grid_height_factor(
-                                        grid_height_tier_of(&self.cfg.layout, &id));
+                                    let want_h = locked_height(&self.cfg.layout, &id, avail)
+                                        .unwrap_or_else(|| 280.0 * grid_height_factor(
+                                            grid_height_tier_of(&self.cfg.layout, &id)));
                                     self.device_card(ui, &id, sec, cell_w,
                                         row_h.max(want_h));
                                 }
@@ -14278,7 +14369,14 @@ impl App {
                     actual_h = actual_h.max(alloc.response.rect.height());
                     if let Some(id) = &item_owned {
                         let rect = alloc.response.rect;
-                        self.resize_handle(ui, &id.clone(), rect, false, avail);
+                        // Camera lock height = video height, not
+                        // whole-card height (controls below it
+                        // are fixed-height anyway).
+                        let lock_h = if self.camera_index(id).is_some() {
+                            let vw = (cell_w - if self.compact() { 24.0 } else { 30.0 }).max(80.0);
+                            Some(camera_video_height(&self.cfg.layout, id, vw, avail))
+                        } else { None };
+                        self.resize_handle(ui, &id.clone(), rect, false, avail, lock_h);
                     }
                     self.cell_rects
                         .push((sec.key.clone(), item_owned, alloc.response.rect));
@@ -14316,7 +14414,8 @@ impl App {
                 self.paused_cams.contains(id),
                 grid_tier_of(&self.cfg.layout, id),
                 grid_height_tier_of(&self.cfg.layout, id)
-            )
+            ) + &format!(":{}", self.cfg.layout.widget_height_frac.get(id)
+                .map(|f| (f * 1000.0) as i32).unwrap_or(0))
         } else if let Some(di) = self.device_index(id) {
             let d = &self.devices[di];
             format!(
@@ -14913,8 +15012,10 @@ impl App {
                     let vw = (card_w - 2.0 * pad_x - 2.0).max(80.0);
                     // Height tier scales the video area;
                     // crop-fill UVs keep the frame undistorted.
-                    let vh = vw * 9.0 / 16.0
-                        * grid_height_factor(grid_height_tier_of(&self.cfg.layout, id));
+                    // Locked height (axis decoupling) wins
+                    // over aspect-coupled natural height.
+                    let vh = camera_video_height(
+                        &self.cfg.layout, id, vw, self.grid_metrics.0);
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(vw, vh), Sense::click());
                     // Cloned: the Retry buttons below need &mut ui.
@@ -20967,6 +21068,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resize_axes_decoupled() {
+        // Field 2026-12-16: pulling left/right grew the
+        // camera BOTH ways — video height was vw*9/16.
+        // Width-only drags now freeze the captured height
+        // fraction; height drags scale it; corners both.
+        let avail = 1456.0;
+        let start_frac = 0.55; // ~800pt video at full row
+        // Left/right: lock re-stored unchanged, any tier.
+        for mode in [1u8, 4] {
+            assert_eq!(resize_lock_frac(mode, false, start_frac, None, 3, avail),
+                       Some(Some(start_frac)));
+            assert_eq!(resize_lock_frac(mode, true, start_frac, None, 0, avail),
+                       Some(Some(start_frac)));
+        }
+        // Grid top/bottom: frac scales by factor ratio.
+        let up = resize_lock_frac(2, false, start_frac, Some(4), 3, avail)
+            .unwrap().unwrap();
+        assert!((up - start_frac * 1.35).abs() < 0.001);
+        let down = resize_lock_frac(3, false, start_frac, Some(2), 3, avail)
+            .unwrap().unwrap();
+        assert!((down - start_frac * 0.85).abs() < 0.001);
+        // Corner: height half applies (width handled apart).
+        assert_eq!(resize_lock_frac(0, false, start_frac, Some(4), 3, avail),
+                   resize_lock_frac(2, false, start_frac, Some(4), 3, avail));
+        // Wide top/bottom: tier target frac; Compact/Fill clear.
+        assert_eq!(resize_lock_frac(2, true, start_frac, Some(1), 0, avail),
+                   Some(Some(HEIGHT_TALL / avail)));
+        assert_eq!(resize_lock_frac(2, true, start_frac, Some(0), 1, avail),
+                   Some(None));
+        assert_eq!(resize_lock_frac(2, true, start_frac, Some(3), 2, avail),
+                   Some(None));
+        // Camera render height: locked = same at any width;
+        // unlocked = aspect-coupled (the old bug).
+        let mut layout = LayoutCfg::default();
+        let natural_wide = camera_video_height(&layout, "cam:x", 1400.0, avail);
+        let natural_narrow = camera_video_height(&layout, "cam:x", 600.0, avail);
+        assert!(natural_wide > natural_narrow + 400.0);
+        layout.widget_height_frac.insert("cam:x".into(), start_frac);
+        assert_eq!(camera_video_height(&layout, "cam:x", 1400.0, avail),
+                   camera_video_height(&layout, "cam:x", 600.0, avail));
+        assert!((camera_video_height(&layout, "cam:x", 600.0, avail)
+                 - start_frac * avail).abs() < 0.01);
+        // Drag sim: left/right change span, height tier None;
+        // top/bottom change height tier, span None.
+        let d = |mode, dx, dy| resize_delta_tiers(
+            mode, vec2(1456.0, 900.0), vec2(dx, dy), false, avail, 308.0, 14.0, 3);
+        assert_eq!(d(1, -190.0, 300.0), (Some(2), None));
+        assert_eq!(d(4, 190.0, -300.0), (Some(2), None));
+        assert_eq!(d(2, 300.0, 80.0), (None, Some(4)));
+        assert_eq!(d(3, -300.0, -80.0), (None, Some(4)));
     }
 
     #[test]

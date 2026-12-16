@@ -220,6 +220,16 @@ instructions below.)
 ## What's new in 2.0.12
 
 - **Patched again 2026-12-16** (same-version patch, all editions;
+  Mac field report — left/right pull bars grew the camera both
+  ways): **resize axes decoupled.** A camera's video height was
+  derived from its width (16:9), so a width-only drag dragged the
+  height along. Starting any resize drag now captures the
+  widget's current height (as a fraction of dashboard width, so
+  window scaling stays fluid); left/right drags freeze it,
+  top/bottom drags scale it, corners change both — on wide
+  tiles, camera and grid cards alike. Crop-fill absorbs the
+  camera aspect change; double-click a pull bar resets.
+- **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field report — camera resized full-width, no pull bars
   visible, couldn't shrink it back):
   - **Visible accent pull bars on every resize handle.** The grips
