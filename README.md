@@ -92,9 +92,9 @@ instructions below.)
 - **RTSP cameras with live in-tile video** — add Tapo (or any RTSP)
   cameras in Edit mode; cards sit alongside devices with pinning,
   grouping and ordering, and the picture plays right inside the tile.
-  ▶ Watch opens a big player. Camera cards are resizable in Edit mode —
-  **Normal** (one cell), **Large** (two columns) or **Wide** (the full
-  row) — and the Windows tile's stream resolution follows the size.
+  ▶ Watch opens a big player. Tiles are snap-resizable in Edit mode
+  (see below), and the Windows camera tile's stream resolution
+  follows its size.
   See [Camera video](#camera-video).
 - **HomeKit thermostat** — pair a HomeKit thermostat (e.g. Resideo
   T6 Pro) and control mode, temperature, setpoint, and fan from its
@@ -122,6 +122,23 @@ instructions below.)
   the DroneMobile sign-in/session itself, and a web tile would
   need a local bridge through the desktop app, which is not
   currently planned.
+- **Weather tile** — current conditions, feels-like, humidity, wind,
+  today's high/low, an hourly strip and a daily outlook, in all
+  editions. Location comes from your IP address (ipwho.is, falling
+  back to ipapi.co) and conditions from Open-Meteo — both free, no
+  account or API key. Settings → Weather can turn the tile off or
+  pin a city, ZIP code or coordinates instead (skipping the IP
+  lookup). It refreshes about every 30 minutes and keeps the last
+  reading for offline display. By default it sits beside the
+  Thermostat tile in landscape and stacks below it in portrait.
+- **Snap-resizable tiles** — in Edit mode, drag any tile's
+  bottom-right corner to resize it; sizes **snap to steps**, never
+  freeform. Device/scene/camera cards snap to 1, 2 or 3 columns or
+  the full row; the Thermostat, Weather and Car tiles snap to width
+  steps (40/55/70/85/100%). Double-click a corner to reset that tile
+  to its default size. This replaces the old camera
+  Normal/Large/Wide size choice — an existing camera size carries
+  over as the equivalent step.
 - **No rate-limit nagging** — when Tuya rate-limits, the apps never show
   a warning: they quietly keep the last known states, retry commands a
   moment later, and stretch the refresh interval until things settle.
@@ -154,6 +171,55 @@ instructions below.)
   user profile) so the app can silently re-login when the session expires.
 
 ## What's new in 2.0.11
+
+- **Patched 2026-12-15** (same-version patch, Windows + web assets swapped; Mac held):
+  - **Weather tile.** A new Weather section on the dashboard (all
+    editions) showing current temperature and condition with a drawn
+    condition icon, feels-like, humidity, wind, today's high/low, an
+    hourly strip and a daily outlook. By default it occupies the
+    space beside the Thermostat tile in landscape (Thermostat 55% +
+    Weather 40% of the row) and stacks below it in portrait/narrow
+    windows. Location is found from your IP address via ipwho.is
+    (falling back to ipapi.co) and conditions come from Open-Meteo —
+    both free, no account, no API key, and nothing else is sent.
+    Settings → Weather can turn the tile off or pin a manual location
+    (city, ZIP code, or coordinates), which skips the IP lookup
+    entirely. It refreshes about every 30 minutes (↻ Refresh fetches
+    now), fetches in the background without blocking the dashboard,
+    and keeps the last reading on screen — marked stale — when a
+    refresh fails or you're offline.
+  - **Snap-resizable tiles.** In Edit mode every tile gains a
+    bottom-right corner handle: drag to resize, and the size **snaps
+    into place** at discrete steps — it is deliberately not freeform.
+    Device, scene and camera cards snap to 1, 2 or 3 grid columns or
+    the full row; the Thermostat, Weather and Car tiles snap to width
+    steps of 40/55/70/85/100%. The snapped size previews live while
+    dragging, the layout reflows around it, and the choice is
+    remembered per tile. Double-click a corner to reset that tile to
+    its default size. The camera tile's old **Size**
+    Normal/Large/Wide control is replaced by this mechanism: an
+    existing camera size migrates to the equivalent step (Normal = 1
+    column, Large = 2, Wide = full row) and the tile's stream
+    resolution follows the snapped size as before.
+  - **Edit-bar layout fix.** The Edit-mode bar's instruction text no
+    longer runs underneath the + New group / + Add camera /
+    + Add thermostat / + Add car buttons, and the Done button is no
+    longer cut off at the right edge: the text wraps inside its own
+    space and the buttons wrap to a second row when the window is too
+    narrow for both, at any width or orientation (all editions).
+  - **Tapo secure-login hash variants.** Newer Tapo camera firmware
+    (e.g. C200/C110/C210 fw 1.4.4+) changed the secure login's
+    `device_confirm` to a SHA1 chain and reports the secure-login
+    challenge as error -40211 instead of -40413 on some builds; both
+    are now recognised. All known confirm variants (SHA256, MD5 and
+    SHA1 chains, upper- and lowercase hex) are tested in memory
+    against the single challenge the camera issues — no extra sign-in
+    attempts — and the matching variant drives the digest login; the
+    diagnostics log names which variant matched. A KLAP handshake
+    answered with error -40210 is now reported plainly as "KLAP not
+    supported by this camera firmware" instead of looking like a
+    credentials failure.
+
 
 - **Car tile mileage removed.** The tile no longer shows a
   mileage figure: DroneMobile's mileage value is

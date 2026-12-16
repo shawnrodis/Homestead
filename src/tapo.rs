@@ -112,6 +112,10 @@ fn hex_upper(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+fn hex_lower(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn aes_encrypt(key: &[u8; 16], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
     Aes128CbcEnc::new(key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain)
 }
@@ -252,7 +256,14 @@ fn klap_connect(
                     KlapVersion::V1 => 1,
                     KlapVersion::V2 => 2,
                 };
+                let unsupported = e.detail().contains("KLAP not supported");
                 notes.push(format!("KLAP v{v}: {}", e.detail()));
+                if unsupported {
+                    // -40210: the endpoint itself doesn't exist
+                    // on this firmware — v2 would only repeat
+                    // the same answer.
+                    break;
+                }
             }
         }
     }
@@ -308,13 +319,21 @@ fn klap_handshake(
         // with a small JSON error body instead of seed+hash.
         // Log only its safe shape (status/content-type and
         // the numeric error_code) — never the raw body.
-        let code = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v["error_code"]
-                    .as_i64()
-                    .or_else(|| v["result"]["data"]["code"].as_i64())
-            })
+        let code = serde_json::from_slice::<Value>(&body).ok().and_then(|v| {
+            v["error_code"]
+                .as_i64()
+                .or_else(|| v["result"]["data"]["code"].as_i64())
+        });
+        if code == Some(-40210) {
+            // METHOD_DO_NOT_EXIST: this camera firmware has no
+            // KLAP endpoint at all (field 2026-12-15). Expected
+            // on cameras — not a credentials problem.
+            return Err(TapoError::Unsupported(
+                "KLAP not supported by this camera firmware (handshake1 error_code -40210)"
+                    .to_string(),
+            ));
+        }
+        let code = code
             .map(|c| format!(", error_code {c}"))
             .unwrap_or_default();
         return Err(TapoError::Unsupported(format!(
@@ -430,6 +449,137 @@ fn nonce_hex() -> String {
     hex_upper(&bytes)
 }
 
+
+/// Secure-login challenge codes: -40413 on most firmware,
+/// -40211 on some newer builds (field research 2026-12-15).
+/// Both mean "use the encrypt_type 3 nonce/digest flow".
+fn is_secure_challenge(resp: &Value) -> bool {
+    let code = resp["error_code"].as_i64();
+    if code != Some(-40413) && code != Some(-40211) {
+        return false;
+    }
+    let data = &resp["result"]["data"];
+    encrypt_type_has_3(&data["encrypt_type"]) || data["nonce"].is_string()
+}
+
+/// device_confirm hash variants across firmware generations.
+/// Newer firmware (C200/C110/C210 fw 1.4.4+ per
+/// homebridge-tapo-camera PR #208) switched the confirm to a
+/// SHA1 chain; older uses SHA256 (with an MD5-hashed password
+/// candidate); hex case varies. All candidates are tested
+/// in-memory against the ONE challenge the camera issued —
+/// no extra network attempts, no lockout risk. Whichever
+/// matches also decides the digest_passwd derivation (SHA1
+/// analogously for the SHA1 family). The lsk/ivb session-key
+/// derivation keeps the SHA256 chain in all cases (no
+/// evidence it changed; if a SHA1-variant camera then fails
+/// to decrypt, that chain is the next suspect).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfirmVariant {
+    Sha256Upper,
+    Md5Upper,
+    Sha1Upper,
+    Sha1UpperNoSuffix,
+    Sha256Lower,
+    Md5Lower,
+    Sha1Lower,
+    Sha1LowerNoSuffix,
+}
+
+impl ConfirmVariant {
+    fn label(&self) -> &'static str {
+        match self {
+            ConfirmVariant::Sha256Upper => "sha256-upper",
+            ConfirmVariant::Md5Upper => "md5-upper",
+            ConfirmVariant::Sha1Upper => "sha1-upper",
+            ConfirmVariant::Sha1UpperNoSuffix => "sha1-upper-nosuffix",
+            ConfirmVariant::Sha256Lower => "sha256-lower",
+            ConfirmVariant::Md5Lower => "md5-lower",
+            ConfirmVariant::Sha1Lower => "sha1-lower",
+            ConfirmVariant::Sha1LowerNoSuffix => "sha1-lower-nosuffix",
+        }
+    }
+
+    fn hashed_pass(&self, pass: &str) -> String {
+        match self {
+            ConfirmVariant::Sha256Upper => hex_upper(&sha256(pass.as_bytes())),
+            ConfirmVariant::Md5Upper => hex_upper(&md5(pass.as_bytes())),
+            ConfirmVariant::Sha1Upper | ConfirmVariant::Sha1UpperNoSuffix => {
+                hex_upper(&sha1(pass.as_bytes()))
+            }
+            ConfirmVariant::Sha256Lower => hex_lower(&sha256(pass.as_bytes())),
+            ConfirmVariant::Md5Lower => hex_lower(&md5(pass.as_bytes())),
+            ConfirmVariant::Sha1Lower | ConfirmVariant::Sha1LowerNoSuffix => {
+                hex_lower(&sha1(pass.as_bytes()))
+            }
+        }
+    }
+
+    /// The full device_confirm value this variant expects.
+    fn expected_confirm(&self, cnonce: &str, hashed_pass: &str, nonce: &str) -> String {
+        let input = format!("{cnonce}{hashed_pass}{nonce}");
+        match self {
+            ConfirmVariant::Sha256Upper | ConfirmVariant::Md5Upper => {
+                format!("{}{nonce}{cnonce}", hex_upper(&sha256(input.as_bytes())))
+            }
+            ConfirmVariant::Sha1Upper => {
+                format!("{}{nonce}{cnonce}", hex_upper(&sha1(input.as_bytes())))
+            }
+            ConfirmVariant::Sha1UpperNoSuffix => hex_upper(&sha1(input.as_bytes())),
+            ConfirmVariant::Sha256Lower | ConfirmVariant::Md5Lower => {
+                format!("{}{nonce}{cnonce}", hex_lower(&sha256(input.as_bytes())))
+            }
+            ConfirmVariant::Sha1Lower => {
+                format!("{}{nonce}{cnonce}", hex_lower(&sha1(input.as_bytes())))
+            }
+            ConfirmVariant::Sha1LowerNoSuffix => hex_lower(&sha1(input.as_bytes())),
+        }
+    }
+
+    /// digest_passwd hash for the login that follows a match.
+    fn digest(&self, hashed_pass: &str, cnonce: &str, nonce: &str) -> String {
+        let input = format!("{hashed_pass}{cnonce}{nonce}");
+        match self {
+            ConfirmVariant::Sha1Upper | ConfirmVariant::Sha1UpperNoSuffix => {
+                hex_upper(&sha1(input.as_bytes()))
+            }
+            ConfirmVariant::Sha1Lower | ConfirmVariant::Sha1LowerNoSuffix => {
+                hex_lower(&sha1(input.as_bytes()))
+            }
+            ConfirmVariant::Sha256Lower | ConfirmVariant::Md5Lower => {
+                hex_lower(&sha256(input.as_bytes()))
+            }
+            _ => hex_upper(&sha256(input.as_bytes())),
+        }
+    }
+}
+
+const CONFIRM_VARIANTS: [ConfirmVariant; 8] = [
+    ConfirmVariant::Sha256Upper,
+    ConfirmVariant::Md5Upper,
+    ConfirmVariant::Sha1Upper,
+    ConfirmVariant::Sha1UpperNoSuffix,
+    ConfirmVariant::Sha256Lower,
+    ConfirmVariant::Md5Lower,
+    ConfirmVariant::Sha1Lower,
+    ConfirmVariant::Sha1LowerNoSuffix,
+];
+
+/// Test every variant against the camera's device_confirm.
+/// Returns the matching variant + its hashed password.
+fn match_device_confirm(
+    pass: &str,
+    cnonce: &str,
+    nonce: &str,
+    device_confirm: &str,
+) -> Option<(ConfirmVariant, String)> {
+    CONFIRM_VARIANTS.iter().find_map(|variant| {
+        let hashed = variant.hashed_pass(pass);
+        (variant.expected_confirm(cnonce, &hashed, nonce) == device_confirm)
+            .then(|| (*variant, hashed))
+    })
+}
+
 fn legacy_connect(
     client: &reqwest::blocking::Client,
     host: &str,
@@ -437,7 +587,6 @@ fn legacy_connect(
     pass: &str,
 ) -> Result<LegacySession, TapoError> {
     let hashed_md5 = hex_upper(&md5(pass.as_bytes()));
-    let hashed_sha = hex_upper(&sha256(pass.as_bytes()));
     // Probe for the encrypt_type "3" secure flow.
     let probe_cnonce = nonce_hex();
     let (_, probe) = legacy_post(
@@ -447,8 +596,7 @@ fn legacy_connect(
         &json!({"method": "login", "params": {"encrypt_type": "3", "username": user, "cnonce": probe_cnonce}}),
         &[],
     )?;
-    let secure = probe["error_code"].as_i64() == Some(-40413)
-        && encrypt_type_has_3(&probe["result"]["data"]["encrypt_type"]);
+    let secure = is_secure_challenge(&probe);
     if !secure {
         // Plain hashed-password login. Older camera firmware
         // expects the literal username "admin" here (pytapo
@@ -489,7 +637,7 @@ fn legacy_connect(
             // secure login flow (handled above when the
             // challenge parses); reaching here means the
             // challenge shape was unexpected.
-            let hint = if last_code == Some(-40413) {
+            let hint = if last_code == Some(-40413) || last_code == Some(-40211) {
                 " (camera requires secure login; challenge not recognised)"
             } else {
                 ""
@@ -523,27 +671,23 @@ fn legacy_connect(
             return Err(TapoError::Unsupported("secure login challenge missing".to_string()));
         };
         let (nonce, device_confirm) = (nonce.to_string(), device_confirm.to_string());
-        let hashed_pass = [hashed_sha.clone(), hashed_md5.clone()]
-            .into_iter()
-            .find(|candidate| {
-                let confirm = hex_upper(&sha256(
-                    format!("{cnonce}{candidate}{nonce}").as_bytes(),
-                ));
-                device_confirm == format!("{confirm}{nonce}{cnonce}")
-            })
-            .ok_or_else(|| {
-                TapoError::AuthRejected(format!(
+        let matched = match_device_confirm(pass, &cnonce, &nonce, &device_confirm);
+        let (variant, hashed_pass) = match matched {
+            Some(m) => m,
+            None => {
+                last_err = Some(TapoError::AuthRejected(format!(
                     "legacy secure device_confirm mismatch (username {username_kind})"
-                ))
-            });
-        let hashed_pass = match hashed_pass {
-            Ok(h) => h,
-            Err(e) => {
-                last_err = Some(e);
+                )));
                 continue;
             }
         };
-        let digest = hex_upper(&sha256(format!("{hashed_pass}{cnonce}{nonce}").as_bytes()));
+        // Which firmware hash chain matched — variant name
+        // only, never any hash material.
+        crate::hap::tstat_log(&format!(
+            "tapo secure login: device_confirm variant {} matched (username {username_kind})",
+            variant.label()
+        ));
+        let digest = variant.digest(&hashed_pass, &cnonce, &nonce);
         let (_, resp) = legacy_post(
             client,
             host,
@@ -896,6 +1040,61 @@ mod tests {
         assert!(encrypt_type_has_3(&json!("3")));
         assert!(!encrypt_type_has_3(&json!(["1"])));
         assert!(!encrypt_type_has_3(&json!(null)));
+    }
+
+    #[test]
+    fn device_confirm_variants_match() {
+        // Every variant's own confirm matches itself (and
+        // reports its hashed password); a wrong password
+        // matches nothing. All in-memory — no network.
+        let (pass, cnonce, nonce) = ("secret", "A1B2C3D4", "E5F60718");
+        for variant in CONFIRM_VARIANTS {
+            let hashed = variant.hashed_pass(pass);
+            let confirm = variant.expected_confirm(cnonce, &hashed, nonce);
+            let (matched, matched_hashed) =
+                match_device_confirm(pass, cnonce, nonce, &confirm).unwrap();
+            assert_eq!(matched, variant, "variant {}", variant.label());
+            assert_eq!(matched_hashed, hashed);
+            assert!(match_device_confirm("wrong", cnonce, nonce, &confirm).is_none());
+        }
+        // The SHA1 firmware chain, spelled out:
+        // SHA1(cnonce + SHA1_hex_upper(password) + nonce) upper.
+        let sha1_hashed = hex_upper(&sha1(pass.as_bytes()));
+        let sha1_confirm = format!(
+            "{}{nonce}{cnonce}",
+            hex_upper(&sha1(format!("{cnonce}{sha1_hashed}{nonce}").as_bytes()))
+        );
+        assert_eq!(
+            match_device_confirm(pass, cnonce, nonce, &sha1_confirm).map(|m| m.0),
+            Some(ConfirmVariant::Sha1Upper)
+        );
+        // Digest derivation follows the matched family.
+        assert_eq!(
+            ConfirmVariant::Sha1Upper.digest(&sha1_hashed, cnonce, nonce),
+            hex_upper(&sha1(format!("{sha1_hashed}{cnonce}{nonce}").as_bytes()))
+        );
+    }
+
+    #[test]
+    fn secure_challenge_codes() {
+        // -40413 and -40211 both open the secure flow when the
+        // challenge carries encrypt_type 3 (array or string)
+        // or a nonce; other codes never do.
+        for code in [-40413, -40211] {
+            assert!(is_secure_challenge(
+                &json!({"error_code": code, "result": {"data": {"encrypt_type": ["3"]}}})
+            ));
+            assert!(is_secure_challenge(
+                &json!({"error_code": code, "result": {"data": {"nonce": "AB"}}})
+            ));
+            assert!(!is_secure_challenge(
+                &json!({"error_code": code, "result": {"data": {}}})
+            ));
+        }
+        assert!(!is_secure_challenge(
+            &json!({"error_code": -40401, "result": {"data": {"encrypt_type": ["3"]}}})
+        ));
+        assert!(!is_secure_challenge(&json!({"error_code": 0})));
     }
 
     #[test]

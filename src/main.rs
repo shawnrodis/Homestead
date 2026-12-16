@@ -32,6 +32,7 @@ mod hap;
 mod bridge;
 mod drone;
 mod tapo;
+mod weather;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -324,6 +325,15 @@ struct LayoutCfg {
     /// written during that window still load; ignored.
     #[serde(default)]
     section_pairs: Vec<[String; 2]>,
+    /// Snap-resizable widget tiers (v2.0.11 patch), keyed by widget:
+    /// "thermostat" | "weather" | "car" store a width-percent
+    /// tier (40/55/70/85/100); grid cards (device id, scene id,
+    /// "cam:{id}") store a column span (1/2/3, 255 = full row).
+    /// Absent = the widget's default tier. Camera cards without
+    /// an entry fall back to the legacy cam_sizes migration
+    /// (Normal=1, Large=2, Wide=full).
+    #[serde(default)]
+    widget_sizes: HashMap<String, u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -470,6 +480,29 @@ struct Config {
     /// Password stored obfuscated like the account password.
     #[serde(default)]
     tapo: Option<TapoCfg>,
+    /// Weather widget (v2.0.11 patch): enabled by default, optional
+    /// manual location, last reading cached for instant/offline
+    /// display. Old configs without this field load fine.
+    #[serde(default)]
+    weather: WeatherCfg,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WeatherCfg {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    /// Manual location override: city, ZIP, or "lat, lon".
+    /// Empty = locate by IP address.
+    #[serde(default)]
+    location_override: String,
+    #[serde(default)]
+    cached: Option<crate::weather::WeatherReading>,
+}
+
+impl Default for WeatherCfg {
+    fn default() -> Self {
+        Self { enabled: true, location_override: String::new(), cached: None }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -910,6 +943,103 @@ impl CamSize {
 
 fn cam_size_of(layout: &LayoutCfg, item_id: &str) -> CamSize {
     CamSize::parse(layout.cam_sizes.get(item_id))
+}
+
+// ---- Snap-resizable widgets (v2.0.11 patch) ----
+// Discrete tiers ONLY — a drag never lands between steps.
+// Wide tiles (Thermostat / Weather / Car) snap to width
+// percents of the dashboard; grid cards snap to column spans.
+const WIDE_TIERS: [u8; 5] = [40, 55, 70, 85, 100];
+const GRID_FULL: u8 = 255; // stored tier meaning "full row"
+
+fn wide_default_tier(key: &str) -> u8 {
+    // Thermostat 55 + Weather 40 fill one landscape row
+    // (Shawn: weather occupies the blank space beside the
+    // thermostat); Car keeps its full-width grouped blocks.
+    match key {
+        "thermostat" => 55,
+        "weather" => 40,
+        _ => 100,
+    }
+}
+
+/// Snap a width fraction (0..=1+) to the nearest wide tier.
+fn snap_wide_tier(frac: f32) -> u8 {
+    let pct = frac * 100.0;
+    *WIDE_TIERS
+        .iter()
+        .min_by(|a, b| {
+            (**a as f32 - pct)
+                .abs()
+                .partial_cmp(&(**b as f32 - pct).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(&100)
+}
+
+/// The stored wide tier for a widget, clamped to a real tier
+/// (a hand-edited config can't invent a size).
+fn wide_tier_of(layout: &LayoutCfg, key: &str) -> u8 {
+    match layout.widget_sizes.get(key) {
+        Some(&t) if WIDE_TIERS.contains(&t) => t,
+        Some(&t) => snap_wide_tier(t as f32 / 100.0),
+        None => wide_default_tier(key),
+    }
+}
+
+/// Snap a dragged grid width (in column units) to a span tier:
+/// 1 / 2 / 3 / full. `cols` caps the numeric tiers.
+fn snap_grid_tier(cols_f: f32) -> u8 {
+    if cols_f < 1.5 {
+        1
+    } else if cols_f < 2.5 {
+        2
+    } else if cols_f < 3.5 {
+        3
+    } else {
+        GRID_FULL
+    }
+}
+
+/// A grid card's stored span tier, with the legacy camera
+/// Size migration: no widget_sizes entry + cam_sizes
+/// large/wide reads as span 2 / full (Normal = 1).
+fn grid_tier_of(layout: &LayoutCfg, item_id: &str) -> u8 {
+    if let Some(&t) = layout.widget_sizes.get(item_id) {
+        return match t {
+            1 | 2 | 3 => t,
+            GRID_FULL => GRID_FULL,
+            _ => 1,
+        };
+    }
+    if item_id.starts_with("cam:") {
+        return match cam_size_of(layout, item_id) {
+            CamSize::Normal => 1,
+            CamSize::Large => 2,
+            CamSize::Wide => GRID_FULL,
+        };
+    }
+    1
+}
+
+fn grid_span_of(layout: &LayoutCfg, item_id: &str, cols: usize) -> usize {
+    let cols = cols.max(1);
+    match grid_tier_of(layout, item_id) {
+        GRID_FULL => cols,
+        t => (t as usize).max(1).min(cols),
+    }
+}
+
+/// Camera tile feed quality follows the snapped tier
+/// (replacing the old Size control): full-row tiles use the
+/// card's selected quality, 2-3 column tiles decode Stream 2
+/// bigger, 1-column tiles stay light.
+fn cam_feed_size(layout: &LayoutCfg, item_id: &str) -> CamSize {
+    match grid_tier_of(layout, item_id) {
+        GRID_FULL => CamSize::Wide,
+        2 | 3 => CamSize::Large,
+        _ => CamSize::Normal,
+    }
 }
 
 /// A tile feed spec: (RTSP URL, pump frame width, pump frame
@@ -4180,6 +4310,7 @@ fn devices_with_missing_state(fresh: &[Value], previous: &[Value]) -> Vec<String
 #[derive(Clone, PartialEq)]
 enum SectionKind {
     Thermostat,
+    Weather,
     Car,
     Pinned,
     Lighting,
@@ -4475,13 +4606,14 @@ fn default_section_seq(sections: &[Section]) -> Vec<String> {
     fn slot(s: &Section) -> usize {
         match s.kind {
             SectionKind::Thermostat => 0,
-            SectionKind::Car => 1,
-            SectionKind::Cameras => 2,
-            SectionKind::Pinned => 3,
-            SectionKind::Lighting => 4,
-            SectionKind::Group => 5,
-            SectionKind::Ungrouped => 6,
-            SectionKind::Scenes => 7,
+            SectionKind::Weather => 1,
+            SectionKind::Car => 2,
+            SectionKind::Cameras => 3,
+            SectionKind::Pinned => 4,
+            SectionKind::Lighting => 5,
+            SectionKind::Group => 6,
+            SectionKind::Ungrouped => 7,
+            SectionKind::Scenes => 8,
         }
     }
     let mut idx: Vec<usize> = (0..sections.len()).collect();
@@ -4586,6 +4718,7 @@ fn build_sections(
     query: &str,
     thermostat_paired: bool,
     car_connected: bool,
+    weather_enabled: bool,
 ) -> Vec<Section> {
     let visible: Vec<&CardEntry> = filter_entries(entries, layout, query)
         .into_iter()
@@ -4621,6 +4754,20 @@ fn build_sections(
             order_key: "thermostat".into(),
             title: "Thermostat".into(),
             kind: SectionKind::Thermostat,
+            group_id: None,
+            ids: Vec::new(),
+        });
+    }
+    // The Weather tile (v2.0.11 patch) slots right after the
+    // Thermostat by default so the two share one flowing row
+    // in landscape (55% + 40% tiers) and stack in portrait.
+    // Enabled by default; Settings -> Weather turns it off.
+    if weather_enabled {
+        sections.push(Section {
+            key: "weather".into(),
+            order_key: "weather".into(),
+            title: "Weather".into(),
+            kind: SectionKind::Weather,
             group_id: None,
             ids: Vec::new(),
         });
@@ -4723,6 +4870,7 @@ fn build_sections(
             // kept exactly when it was pushed (paired) above. The
             // connected Car section is the same shape.
             || s.kind == SectionKind::Thermostat
+            || s.kind == SectionKind::Weather
             || s.kind == SectionKind::Car
             || (editing
                 && (s.kind == SectionKind::Group
@@ -5946,6 +6094,21 @@ struct App {
     /// spawns as the desktop tile — never a parallel session.
     bridge_rx: Receiver<bridge::BridgeJob>,
     bridge_pending: Option<BridgePending>,
+    // Weather widget (v2.0.11 patch): background fetch channel,
+    // in-flight flag, last error (tile keeps the cached
+    // reading and shows it as stale), last attempt time for
+    // the ~30 min cadence, and the Settings location buffer.
+    weather_tx: Sender<Result<crate::weather::WeatherReading, String>>,
+    weather_rx: Receiver<Result<crate::weather::WeatherReading, String>>,
+    weather_busy: bool,
+    weather_error: Option<String>,
+    weather_last_attempt: Option<Instant>,
+    weather_loc_buf: String,
+    // Snap-resize drag (v2.0.11 patch): (widget key, tile left edge
+    // at drag start, is-wide-tile). Grid metrics of the last
+    // rendered section, for span snapping from the handle.
+    resize_drag: Option<(String, f32, bool)>,
+    grid_metrics: (f32, usize, f32, f32), // avail, cols, card_w, gap
 }
 
 struct TapoResult {
@@ -6088,6 +6251,8 @@ impl App {
         let (screenshot_tx, screenshot_rx) = channel::<Result<String, String>>();
         let (screenshot_img_tx, screenshot_img_rx) = channel::<Arc<egui::ColorImage>>();
         let (bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
+        let (weather_tx, weather_rx) =
+            channel::<Result<crate::weather::WeatherReading, String>>();
         let mut app = App {
             session: cfg.session.clone(),
             devices: Vec::new(),
@@ -6216,6 +6381,14 @@ impl App {
             tapo_rx,
             bridge_rx,
             bridge_pending: None,
+            weather_tx,
+            weather_rx,
+            weather_busy: false,
+            weather_error: None,
+            weather_last_attempt: None,
+            weather_loc_buf: cfg.weather.location_override.clone(),
+            resize_drag: None,
+            grid_metrics: (0.0, 1, 0.0, 14.0),
         };
         // The loopback bridge for the web edition's thermostat tile:
         // always running (discovery/pairing need it while unpaired),
@@ -6969,7 +7142,7 @@ impl App {
                     // source key includes url+w+h+fps+gen, so a resize,
                     // a frame-rate toggle, or an edit restarts the
                     // pump on its own.
-                    let (url, w, h) = tile_feed(cam, cam_size_of(&self.cfg.layout, &item));
+                    let (url, w, h) = tile_feed(cam, cam_feed_size(&self.cfg.layout, &item));
                     let native = cam_native_fps(cam);
                     desired.insert(
                         item.clone(),
@@ -8174,7 +8347,7 @@ impl App {
                 SectionKind::Ungrouped | SectionKind::Lighting | SectionKind::Cameras => {
                     self.cfg.layout.assign.remove(&drag.id);
                 }
-                SectionKind::Scenes | SectionKind::Thermostat | SectionKind::Car => {}
+                SectionKind::Scenes | SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car => {}
             }
         }
         let mut list: Vec<String> = tsec
@@ -8354,7 +8527,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some());
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -9930,6 +10103,7 @@ impl App {
     }
 
     fn poll_net(&mut self) {
+        self.poll_weather();
         self.poll_bridge();
         self.poll_car();
         self.poll_tapo();
@@ -10719,34 +10893,83 @@ impl App {
                         .inner_margin(Margin::symmetric(18, 9)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("✎ Edit mode — drag cards to reorder within a section, rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
-                                .size(13.0)
-                                .color(pal.dim),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(Button::new("Done").fill(self.accent()).stroke(Stroke::new(1.0, self.accent()))).clicked() {
-                                self.set_editing(false);
+                    // Responsive edit bar (v2.0.11 patch field fix):
+                    // the instruction text gets its own bounded
+                    // width and wraps; the buttons keep their
+                    // natural size and wrap to a second row
+                    // when the window is too narrow for both.
+                    // Nothing runs underneath the buttons and
+                    // Done is never clipped off the edge.
+                    let accent = self.accent();
+                    let mut act: Option<&str> = None;
+                    let buttons = |ui: &mut Ui, act: &mut Option<&str>, right_to_left: bool| {
+                        let items: [(&str, &str); 5] = [
+                            ("group", "+ New group"),
+                            ("camera", "+ Add camera"),
+                            ("thermostat", "+ Add thermostat"),
+                            ("car", "+ Add car"),
+                            ("done", "Done"),
+                        ];
+                        let order: Vec<usize> = if right_to_left {
+                            (0..5).rev().collect()
+                        } else {
+                            (0..5).collect()
+                        };
+                        for i in order {
+                            let (key, label) = items[i];
+                            let btn = if key == "done" {
+                                Button::new(label).fill(accent).stroke(Stroke::new(1.0, accent))
+                            } else {
+                                Button::new(label)
+                            };
+                            if ui.add(btn).clicked() {
+                                *act = Some(key);
                             }
-                            // v2.0.11: thermostat/car shortcuts are
-                            // always visible in edit mode (even
-                            // once paired/connected) — they jump
-                            // to the Settings panel for each.
-                            if ui.add(Button::new("+ Add car")).clicked() {
-                                self.open_car_settings();
-                            }
-                            if ui.add(Button::new("+ Add thermostat")).clicked() {
-                                self.open_thermostat_settings();
-                            }
-                            if ui.add(Button::new("+ Add camera")).clicked() {
-                                self.open_camera_form(None);
-                            }
-                            if ui.add(Button::new("+ New group")).clicked() {
-                                self.new_group = Some(String::new());
-                            }
+                        }
+                    };
+                    let avail = ui.available_width();
+                    if avail >= 1180.0 {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(avail - 600.0, 0.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                                .size(13.0)
+                                                .color(pal.dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                buttons(ui, &mut act, true);
+                            });
                         });
-                    });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("✎ Edit mode — drag cards to reorder, drag a tile's bottom-right corner to resize (snaps to size steps; double-click the corner to reset), rename devices, assign groups, hide devices. Use 📌 on any card to pin a shortcut to the top.")
+                                    .size(13.0)
+                                    .color(pal.dim),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            buttons(ui, &mut act, false);
+                        });
+                    }
+                    match act {
+                        Some("done") => self.set_editing(false),
+                        Some("car") => self.open_car_settings(),
+                        Some("thermostat") => self.open_thermostat_settings(),
+                        Some("camera") => self.open_camera_form(None),
+                        Some("group") => self.new_group = Some(String::new()),
+                        _ => {}
+                    }
                 });
         }
     }
@@ -10787,6 +11010,499 @@ impl App {
     /// existing thermostat controls unchanged. Collapsed, only the
     /// header renders. It has no count badge, Delete, or "Reset to
     /// name order".
+
+    /// Weather fetch (v2.0.11 patch): background thread only; the
+    /// tile keeps showing the cached reading meanwhile.
+    fn spawn_weather(&mut self) {
+        if self.weather_busy || !self.cfg.weather.enabled {
+            return;
+        }
+        self.weather_busy = true;
+        self.weather_last_attempt = Some(Instant::now());
+        let tx = self.weather_tx.clone();
+        let loc = self.cfg.weather.location_override.clone();
+        thread::spawn(move || {
+            let client = http_client();
+            let _ = tx.send(crate::weather::fetch_weather(&client, &loc, now_ms()));
+        });
+    }
+
+    fn poll_weather(&mut self) {
+        while let Ok(result) = self.weather_rx.try_recv() {
+            self.weather_busy = false;
+            match result {
+                Ok(reading) => {
+                    self.weather_error = None;
+                    self.cfg.weather.cached = Some(reading);
+                    self.save();
+                }
+                Err(e) => {
+                    // Keep the last reading; the tile marks it
+                    // stale. No toast — weather failing quietly
+                    // must not nag.
+                    self.weather_error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// ~30 min cadence while the dashboard is up; a failed
+    /// attempt retries after 10 min instead of every frame.
+    fn maybe_weather(&mut self, ctx: &egui::Context) {
+        if !self.cfg.weather.enabled || self.view != View::Dashboard {
+            return;
+        }
+        let cached_age_ms = self
+            .cfg
+            .weather
+            .cached
+            .as_ref()
+            .map(|r| now_ms() - r.fetched_ms);
+        let attempt_age = self.weather_last_attempt.map(|t| t.elapsed());
+        let due = match (cached_age_ms, attempt_age) {
+            (None, None) => true,
+            (None, Some(a)) => a >= Duration::from_secs(600),
+            (Some(age), _) if age >= 30 * 60 * 1000 => {
+                attempt_age.map(|a| a >= Duration::from_secs(600)).unwrap_or(true)
+            }
+            _ => false,
+        };
+        if due && !self.weather_busy {
+            self.spawn_weather();
+        }
+        ctx.request_repaint_after(Duration::from_secs(30));
+    }
+
+    /// Snap-resize corner handle (v2.0.11 patch, Edit mode only):
+    /// drag to resize in discrete tiers — wide tiles snap to
+    /// width percents, grid cards to column spans — with the
+    /// snapped size previewed live as the layout reflows.
+    /// Double-click resets to the default tier. `rect` is the
+    /// tile's frame rect from this frame; `avail` the full
+    /// dashboard width (wide tiles).
+    fn resize_handle(&mut self, ui: &mut Ui, key: &str, rect: egui::Rect, wide: bool, avail: f32) {
+        if !self.editing {
+            return;
+        }
+        let pal = self.pal();
+        let accent = self.accent();
+        let handle = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 22.0, rect.bottom() - 22.0),
+            vec2(22.0, 22.0),
+        );
+        let resp = ui
+            .interact(handle, egui::Id::new(("resize-handle", key)), Sense::drag())
+            .on_hover_text("Drag to resize (snaps to size steps) — double-click to reset");
+        // Painter grip: three diagonal lines in the corner.
+        let painter = ui.painter().clone();
+        let grip = if resp.hovered() || resp.dragged() { accent } else { pal.dim };
+        for i in 0..3 {
+            let off = 5.0 + i as f32 * 5.0;
+            painter.line_segment(
+                [
+                    egui::pos2(handle.right() - off, handle.bottom() - 3.0),
+                    egui::pos2(handle.right() - 3.0, handle.bottom() - off),
+                ],
+                Stroke::new(1.8, grip),
+            );
+        }
+        if resp.double_clicked() {
+            self.cfg.layout.widget_sizes.remove(key);
+            self.cfg.layout.cam_sizes.remove(key);
+            self.resize_drag = None;
+            self.save();
+            self.toast("Size reset to default", false);
+            return;
+        }
+        if resp.drag_started() {
+            self.resize_drag = Some((key.to_string(), rect.left(), wide));
+        }
+        let dragging_this = self
+            .resize_drag
+            .as_ref()
+            .map(|(k, _, _)| k == key)
+            .unwrap_or(false);
+        if dragging_this && resp.dragged() {
+            if let (Some((_, start_left, _)), Some(pos)) =
+                (self.resize_drag.clone(), resp.interact_pointer_pos())
+            {
+                if wide {
+                    let tier = snap_wide_tier((pos.x - start_left) / avail.max(1.0));
+                    self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
+                } else {
+                    let (_, _cols, card_w, gap) = self.grid_metrics;
+                    let unit = (card_w + gap).max(1.0);
+                    let tier = snap_grid_tier((pos.x - start_left + gap) / unit);
+                    self.cfg.layout.widget_sizes.insert(key.to_string(), tier);
+                    // The snapped tier replaces any legacy
+                    // camera Size setting for this card.
+                    self.cfg.layout.cam_sizes.remove(key);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if dragging_this {
+            // Snapped preview outline + tier label.
+            let label = if wide {
+                format!("{}%", wide_tier_of(&self.cfg.layout, key))
+            } else {
+                match grid_tier_of(&self.cfg.layout, key) {
+                    GRID_FULL => "Full row".to_string(),
+                    t => format!("{t} col"),
+                }
+            };
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                CornerRadius::same(R_CARD),
+                Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                egui::pos2(rect.right() - 26.0, rect.bottom() - 12.0),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                accent,
+            );
+            if resp.drag_stopped() {
+                self.resize_drag = None;
+                self.save();
+            }
+        }
+    }
+
+    /// Weather section (v2.0.11 patch): header like Thermostat/Car,
+    /// card with current conditions + hourly/daily mini
+    /// forecast. Refresh is manual here; the ~30 min timer
+    /// runs from maybe_weather.
+    fn weather_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
+        let collapsed = self
+            .cfg
+            .layout
+            .collapsed
+            .get("weather")
+            .copied()
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            let chev = if collapsed { "▸" } else { "▾" };
+            if ui.add(Button::new(chev).frame(false)).clicked() {
+                self.cfg
+                    .layout
+                    .collapsed
+                    .insert("weather".to_string(), !collapsed);
+                self.save();
+            }
+            ui.label(RichText::new("Weather").size(16.5).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.editing {
+                    if ui
+                        .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
+                        .on_hover_text("Move section down")
+                        .clicked()
+                    {
+                        self.move_section("weather", 1);
+                    }
+                    if ui
+                        .add_enabled(sec_idx > 0, Button::new("↑").small())
+                        .on_hover_text("Move section up")
+                        .clicked()
+                    {
+                        self.move_section("weather", -1);
+                    }
+                }
+                let label = if self.weather_busy { "Updating…" } else { "↻ Refresh" };
+                if ui.add_enabled(!self.weather_busy, Button::new(label)).clicked() {
+                    self.spawn_weather();
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if collapsed {
+            ui.add_space(10.0);
+            return;
+        }
+        self.weather_card(ui);
+        ui.add_space(14.0);
+    }
+
+    fn weather_card(&mut self, ui: &mut Ui) {
+        let pal = self.pal();
+        let reading = self.cfg.weather.cached.clone();
+        let error = self.weather_error.clone();
+        Frame::new()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let Some(r) = reading else {
+                    if let Some(e) = error {
+                        ui.label(RichText::new(e).size(13.0).color(DANGER));
+                        ui.label(
+                            RichText::new("Press ↻ Refresh to try again, or set a location in Settings → Weather.")
+                                .size(12.5)
+                                .color(pal.dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Loading weather…")
+                                .size(13.0)
+                                .color(pal.dim),
+                        );
+                    }
+                    return;
+                };
+                let (cond, cond_label) = crate::weather::condition_for_code(r.code);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(24.0, 12.0);
+                    // Block A: icon + current temperature.
+                    ui.vertical(|ui| {
+                        ui.set_width(210.0);
+                        ui.horizontal(|ui| {
+                            Self::weather_icon(ui, cond, r.is_day, 52.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}°F", r.temp_f))
+                                        .size(30.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(cond_label).size(13.5).color(pal.dim),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(r.place.clone()).size(13.5).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "H {:.0}°  L {:.0}°",
+                                r.high_f, r.low_f
+                            ))
+                            .size(12.5)
+                            .color(pal.dim),
+                        );
+                    });
+                    // Block B: details.
+                    ui.vertical(|ui| {
+                        ui.set_width(150.0);
+                        for (k, v) in [
+                            ("Feels like", format!("{:.0}°F", r.feels_f)),
+                            ("Humidity", format!("{:.0}%", r.humidity)),
+                            ("Wind", format!("{:.0} mph", r.wind_mph)),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(k).size(12.5).color(pal.dim));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(v).size(13.5).strong());
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+                        let age_min = ((now_ms() - r.fetched_ms) / 60_000).max(0);
+                        if error.is_some() || age_min >= 35 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last updated {age_min} min ago{}",
+                                    if error.is_some() { " — refresh failed" } else { "" }
+                                ))
+                                .size(11.5)
+                                .color(pal.dim),
+                            );
+                        }
+                    });
+                    // Block C: hourly mini-forecast.
+                    if !r.hourly.is_empty() {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Hourly").size(12.5).color(pal.dim));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for h in r.hourly.iter().take(6) {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(crate::weather::hour_label(&h.time))
+                                                .size(11.0)
+                                                .color(pal.dim),
+                                        );
+                                        Self::weather_icon(
+                                            ui,
+                                            crate::weather::condition_for_code(h.code).0,
+                                            true,
+                                            22.0,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{:.0}°", h.temp_f))
+                                                .size(12.5)
+                                                .strong(),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    // Block D: daily mini-forecast.
+                    if r.daily.len() > 1 {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Daily").size(12.5).color(pal.dim));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 12.0;
+                                for (i, d) in r.daily.iter().take(5).enumerate() {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(if i == 0 {
+                                                "Today".to_string()
+                                            } else {
+                                                crate::weather::weekday_label(&d.date)
+                                            })
+                                            .size(11.0)
+                                            .color(pal.dim),
+                                        );
+                                        Self::weather_icon(
+                                            ui,
+                                            crate::weather::condition_for_code(d.code).0,
+                                            true,
+                                            22.0,
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.0}°/{:.0}°",
+                                                d.high_f, d.low_f
+                                            ))
+                                            .size(12.5)
+                                            .strong(),
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+    }
+
+    /// Painter-drawn weather condition icon (no emoji, no
+    /// font glyphs): sun/moon, cloud, rain, snow, storm, fog.
+    fn weather_icon(ui: &mut Ui, cond: crate::weather::Condition, is_day: bool, size: f32) {
+        use crate::weather::Condition as C;
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        let p = ui.painter().clone();
+        let c = rect.center();
+        let sun = Color32::from_rgb(0xf5, 0xb8, 0x21);
+        let cloud = Color32::from_rgb(0x9a, 0xa7, 0xbd);
+        let cloud_dark = Color32::from_rgb(0x6b, 0x78, 0x8f);
+        let rain = Color32::from_rgb(0x38, 0xbd, 0xf8);
+        let u = size / 52.0;
+        let draw_sun = |p: &egui::Painter, center: egui::Pos2, r: f32| {
+            if is_day {
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let dir = vec2(a.cos(), a.sin());
+                    p.line_segment(
+                        [center + dir * (r + 2.5 * u), center + dir * (r + 6.5 * u)],
+                        Stroke::new(2.2 * u, sun),
+                    );
+                }
+                p.circle_filled(center, r, sun);
+            } else {
+                // Crescent moon: disc minus offset disc in the
+                // card colour is theme-dependent, so draw the
+                // crescent as two arcs instead.
+                let pts: Vec<egui::Pos2> = (0..=24)
+                    .map(|i| {
+                        let a = -2.2 + (i as f32 / 24.0) * 4.4;
+                        center + vec2(a.cos() * r, a.sin() * r)
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, Stroke::new(2.6 * u, sun)));
+                let pts2: Vec<egui::Pos2> = (0..=24)
+                    .map(|i| {
+                        let a = 2.2 - (i as f32 / 24.0) * 4.4;
+                        center + vec2(r * 0.55 + a.cos() * r * 0.82, a.sin() * r * 0.82)
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts2, Stroke::new(2.6 * u, sun)));
+            }
+        };
+        let draw_cloud = |p: &egui::Painter, center: egui::Pos2, w: f32, col: Color32| {
+            let h = w * 0.52;
+            p.circle_filled(egui::pos2(center.x - w * 0.24, center.y + h * 0.12), h * 0.52, col);
+            p.circle_filled(egui::pos2(center.x + w * 0.05, center.y - h * 0.22), h * 0.68, col);
+            p.circle_filled(egui::pos2(center.x + w * 0.30, center.y + h * 0.14), h * 0.46, col);
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(center.x - w * 0.48, center.y + h * 0.05),
+                    egui::pos2(center.x + w * 0.48, center.y + h * 0.48),
+                ),
+                CornerRadius::same((h * 0.3) as u8),
+                col,
+            );
+        };
+        match cond {
+            C::Clear => draw_sun(&p, c, 11.0 * u),
+            C::PartlyCloudy => {
+                draw_sun(&p, egui::pos2(c.x - 9.0 * u, c.y - 9.0 * u), 8.0 * u);
+                draw_cloud(&p, egui::pos2(c.x + 4.0 * u, c.y + 8.0 * u), 34.0 * u, cloud);
+            }
+            C::Cloudy => draw_cloud(&p, c, 40.0 * u, cloud),
+            C::Fog => {
+                draw_cloud(&p, egui::pos2(c.x, c.y - 8.0 * u), 36.0 * u, cloud);
+                for i in 0..3 {
+                    let y = c.y + (8.0 + i as f32 * 7.0) * u;
+                    p.line_segment(
+                        [egui::pos2(c.x - 15.0 * u, y), egui::pos2(c.x + 15.0 * u, y)],
+                        Stroke::new(2.4 * u, cloud_dark),
+                    );
+                }
+            }
+            C::Drizzle | C::Rain => {
+                draw_cloud(&p, egui::pos2(c.x, c.y - 9.0 * u), 38.0 * u, cloud_dark);
+                let drops = if cond == C::Drizzle { 3 } else { 4 };
+                for i in 0..drops {
+                    let x = c.x + (-13.5 + i as f32 * 9.0) * u;
+                    p.line_segment(
+                        [
+                            egui::pos2(x, c.y + 9.0 * u),
+                            egui::pos2(x - 3.0 * u, c.y + 19.0 * u),
+                        ],
+                        Stroke::new(2.4 * u, rain),
+                    );
+                }
+            }
+            C::Snow => {
+                draw_cloud(&p, egui::pos2(c.x, c.y - 9.0 * u), 38.0 * u, cloud);
+                for i in 0..3 {
+                    let x = c.x + (-12.0 + i as f32 * 12.0) * u;
+                    let y = c.y + 14.0 * u;
+                    for k in 0..3 {
+                        let a = k as f32 * std::f32::consts::FRAC_PI_3;
+                        let dir = vec2(a.cos(), a.sin()) * 4.5 * u;
+                        p.line_segment(
+                            [egui::pos2(x, y) - dir, egui::pos2(x, y) + dir],
+                            Stroke::new(1.8 * u, rain),
+                        );
+                    }
+                }
+            }
+            C::Storm => {
+                draw_cloud(&p, egui::pos2(c.x, c.y - 10.0 * u), 40.0 * u, cloud_dark);
+                let bolt = vec![
+                    egui::pos2(c.x + 3.0 * u, c.y + 4.0 * u),
+                    egui::pos2(c.x - 5.0 * u, c.y + 15.0 * u),
+                    egui::pos2(c.x + 0.5 * u, c.y + 15.0 * u),
+                    egui::pos2(c.x - 3.0 * u, c.y + 24.0 * u),
+                    egui::pos2(c.x + 7.0 * u, c.y + 11.0 * u),
+                    egui::pos2(c.x + 1.5 * u, c.y + 11.0 * u),
+                ];
+                p.add(egui::Shape::convex_polygon(
+                    bolt,
+                    sun,
+                    Stroke::new(1.0, sun),
+                ));
+            }
+        }
+    }
+
     fn thermostat_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
         let paired = self.cfg.thermostat.is_some();
         let collapsed = self
@@ -12046,10 +12762,56 @@ impl App {
         }
     }
 
+    /// Render sections in sequence (v2.0.11 patch): consecutive
+    /// wide tiles (Thermostat / Weather / Car) flow in one
+    /// wrapping row at their snapped width tiers — thermostat
+    /// 55% + weather 40% share a landscape row, and wrap to
+    /// stacked full rows when the window is narrow/portrait
+    /// (each tile keeps a 340pt minimum, so the pair wraps
+    /// instead of squeezing). Grid sections render full-width
+    /// as before. The resize handle overlays each wide tile.
+    fn render_sections(&mut self, ui: &mut Ui, sections: &[Section], avail: f32) {
+        let wide = |k: &SectionKind| {
+            matches!(k, SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car)
+        };
+        let mut i = 0;
+        while i < sections.len() {
+            if wide(&sections[i].kind) {
+                let start = i;
+                while i < sections.len() && wide(&sections[i].kind) {
+                    i += 1;
+                }
+                let run: Vec<Section> = sections[start..i].to_vec();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(14.0, 0.0);
+                    for sec in &run {
+                        let tier = wide_tier_of(&self.cfg.layout, &sec.key) as f32 / 100.0;
+                        let w = (tier * avail).clamp(340.0_f32.min(avail), avail);
+                        let mut tile_rect = egui::Rect::NOTHING;
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            let top = ui.cursor().top();
+                            let left = ui.cursor().left();
+                            self.section_view(ui, sec, avail);
+                            tile_rect = egui::Rect::from_min_max(
+                                egui::pos2(left, top),
+                                egui::pos2(left + w, ui.cursor().top()),
+                            );
+                        });
+                        self.resize_handle(ui, &sec.key.clone(), tile_rect, true, avail);
+                    }
+                });
+            } else {
+                self.section_view(ui, &sections[i], avail);
+                i += 1;
+            }
+        }
+    }
+
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.cfg.thermostat.is_some(), self.cfg.car.is_some());
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -12149,11 +12911,19 @@ impl App {
                     // No Tuya devices at all: the thermostat section
                     // renders here too when paired, then the empty
                     // note; when unpaired only the note shows.
-                    for sec in &sections {
-                        if sec.kind == SectionKind::Thermostat || sec.kind == SectionKind::Car {
-                            self.section_view(ui, sec, avail);
-                        }
-                    }
+                    let wide_secs: Vec<Section> = sections
+                        .iter()
+                        .filter(|s| {
+                            matches!(
+                                s.kind,
+                                SectionKind::Thermostat
+                                    | SectionKind::Weather
+                                    | SectionKind::Car
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    self.render_sections(ui, &wide_secs, avail);
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
@@ -12166,25 +12936,24 @@ impl App {
                 }
                 if sections.is_empty()
                     || sections.iter().all(|s| {
-                        s.kind == SectionKind::Thermostat || s.kind == SectionKind::Car
+                        matches!(
+                            s.kind,
+                            SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car
+                        )
                     })
                 {
                     // Nothing survived: either the search matched no
                     // device (the paired thermostat still shows, the
                     // unpaired dashboard shows only the note), or
                     // every device section was filtered out.
-                    for sec in &sections {
-                        self.section_view(ui, sec, avail);
-                    }
+                    self.render_sections(ui, &sections.clone(), avail);
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("Nothing matches your search.").size(14.0).color(pal.dim));
                     });
                     return;
                 }
-                for sec in &sections {
-                    self.section_view(ui, sec, avail);
-                }
+                self.render_sections(ui, &sections.clone(), avail);
                 ui.add_space(50.0);
             });
         self.dash_scroll_metrics = Some((
@@ -12204,7 +12973,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some());
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.cfg.thermostat.is_some(), self.cfg.car.is_some(), self.cfg.weather.enabled);
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -12517,6 +13286,10 @@ impl App {
             self.thermostat_section_view(ui, sec_idx, sec_total);
             return;
         }
+        if sec.kind == SectionKind::Weather {
+            self.weather_section_view(ui, sec_idx, sec_total);
+            return;
+        }
         if sec.kind == SectionKind::Car {
             self.car_section_view(ui, sec_idx, sec_total);
             return;
@@ -12617,6 +13390,7 @@ impl App {
         let (min_w, gap) = if compact { (198.0, 10.0) } else { (238.0, 14.0) };
         let cols = (((avail + gap) / (min_w + gap)).floor() as usize).max(1);
         let card_w = (avail - (cols as f32 - 1.0) * gap) / cols as f32;
+        self.grid_metrics = (avail, cols, card_w, gap);
         let display = self.display_ids(sec);
         if display.is_empty() {
             if self.editing {
@@ -12634,20 +13408,18 @@ impl App {
         // columns) or Wide (the full row); everything else — and the
         // drag gap, which inherits the dragged card's span so the
         // row doesn't jump around mid-drag — packs by pack_rows.
-        let drag_span = self.drag.as_ref().and_then(|d| {
-            if self.camera_index(&d.id).is_some() {
-                Some(cam_size_of(&self.cfg.layout, &d.id).span(cols))
-            } else {
-                None
-            }
-        });
+        // Snap-resizable spans (v2.0.11 patch): every grid card —
+        // device, scene, camera — carries a span tier
+        // (1/2/3/full); cameras without one read their legacy
+        // Size setting as the equivalent tier.
+        let drag_span = self
+            .drag
+            .as_ref()
+            .map(|d| grid_span_of(&self.cfg.layout, &d.id, cols));
         let spans: Vec<usize> = display
             .iter()
             .map(|item| match item {
-                Some(id) if self.camera_index(id).is_some() => {
-                    cam_size_of(&self.cfg.layout, id).span(cols)
-                }
-                Some(_) => 1,
+                Some(id) => grid_span_of(&self.cfg.layout, id, cols),
                 None => drag_span.unwrap_or(1),
             })
             .collect();
@@ -12722,6 +13494,10 @@ impl App {
                         },
                     );
                     actual_h = actual_h.max(alloc.response.rect.height());
+                    if let Some(id) = &item_owned {
+                        let rect = alloc.response.rect;
+                        self.resize_handle(ui, &id.clone(), rect, false, avail);
+                    }
                     self.cell_rects
                         .push((sec.key.clone(), item_owned, alloc.response.rect));
                 }
@@ -12756,7 +13532,7 @@ impl App {
                 self.cfg.cameras[ci].template,
                 video,
                 self.paused_cams.contains(id),
-                cam_size_of(&self.cfg.layout, id).as_str()
+                grid_tier_of(&self.cfg.layout, id)
             )
         } else if let Some(di) = self.device_index(id) {
             let d = &self.devices[di];
@@ -13910,37 +14686,18 @@ impl App {
                             self.move_in_section(sec, id, 1);
                         }
                     });
-                    // Card size (v1.2.1): Normal / Large / Wide —
-                    // segmented like the quality switch above.
+                    // Card size (v2.0.11 patch): the old Normal /
+                    // Large / Wide buttons are gone — drag the
+                    // card's bottom-right corner in Edit mode;
+                    // it snaps to 1 / 2 / 3 columns or the
+                    // full row (a legacy Size setting reads as
+                    // the equivalent tier until first resized).
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Size").size(12.5).color(pal.dim));
-                        let cur_size = cam_size_of(&self.cfg.layout, id);
-                        for (sz, label) in [
-                            (CamSize::Normal, "Normal"),
-                            (CamSize::Large, "Large"),
-                            (CamSize::Wide, "Wide"),
-                        ] {
-                            let active = cur_size == sz;
-                            let btn = if active {
-                                Button::new(RichText::new(label).color(Color32::WHITE))
-                                    .fill(accent)
-                                    .small()
-                            } else {
-                                Button::new(label).small()
-                            };
-                            if ui.add(btn).clicked() && !active {
-                                if sz == CamSize::Normal {
-                                    self.cfg.layout.cam_sizes.remove(id);
-                                } else {
-                                    self.cfg.layout
-                                        .cam_sizes
-                                        .insert(id.to_string(), sz.as_str().to_string());
-                                }
-                                self.save();
-                            }
-                        }
-                    });
+                    ui.label(
+                        RichText::new("Resize: drag the card's bottom-right corner (snaps to 1/2/3 columns or full row; double-click to reset).")
+                            .size(12.0)
+                            .color(pal.dim),
+                    );
                 }
             });
     }
@@ -14927,6 +15684,63 @@ impl App {
                                 ui.separator();
                             }
                         });
+                        // ---- Weather ----
+                        Self::settings_panel(ui, &pal, "Weather", |ui| {
+                            let mut enabled = self.cfg.weather.enabled;
+                            if ui
+                                .checkbox(&mut enabled, "Show the Weather tile on the dashboard")
+                                .changed()
+                            {
+                                self.cfg.weather.enabled = enabled;
+                                self.save();
+                                if enabled {
+                                    self.spawn_weather();
+                                }
+                            }
+                            ui.add_space(8.0);
+                            Self::field_label(ui, &pal, "Location (optional)");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.weather_loc_buf)
+                                        .desired_width(260.0)
+                                        .hint_text("City, ZIP code, or lat, lon — blank = locate by IP"),
+                                );
+                                if ui.add(Button::new("Apply")).clicked() {
+                                    self.cfg.weather.location_override =
+                                        self.weather_loc_buf.trim().to_string();
+                                    self.save();
+                                    self.spawn_weather();
+                                }
+                                if ui.add(Button::new("Clear")).clicked() {
+                                    self.weather_loc_buf.clear();
+                                    self.cfg.weather.location_override.clear();
+                                    self.save();
+                                    self.spawn_weather();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            if let Some(r) = &self.cfg.weather.cached {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Showing weather for {} ({:.0}°F, {}).",
+                                        r.place,
+                                        r.temp_f,
+                                        crate::weather::condition_for_code(r.code).1
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.dim),
+                                );
+                            }
+                            if let Some(e) = &self.weather_error {
+                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last reading is kept for offline display.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                        });
                         // ---- Help ----
                         Self::settings_panel(ui, &pal, "Help", |ui| {
                             let paras = [
@@ -14935,8 +15749,9 @@ impl App {
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
-                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode a camera card can also be resized — Normal (one grid cell), Large (two columns) or Wide (the full row).",
+                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging its bottom-right corner — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (40/55/70/85/100%). Double-click a corner to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
+                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
                             ];
                             for p in paras {
@@ -15924,6 +16739,7 @@ impl eframe::App for App {
         // DroneMobile cached-status poll — gentle (~5 min, backoff
         // on errors), independent of Tuya, and read-only.
         self.maybe_poll_car(ui.ctx());
+        self.maybe_weather(ui.ctx());
         if self.new_group.is_some() {
             self.new_group_window(ui.ctx());
         }
@@ -16164,7 +16980,7 @@ mod tests {
         let plug = dev("p1", "Plug", json!({ "state": false }));
         let c = cam("tapo1", "");
         let entries = vec![device_entry(&b), device_entry(&plug), camera_entry(&c)];
-        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true, false);
+        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true, false, false);
         // Default section order: the Thermostat section first, then
         // Cameras, Lighting, Ungrouped.
         assert_eq!(keys(&secs), vec!["thermostat", "cameras", "lighting", "ungrouped"]);
@@ -16187,7 +17003,7 @@ mod tests {
         layout.assign.insert("lb".into(), "g1".into());
         layout.assign.insert("cam:1".into(), "g1".into());
         let entries = vec![device_entry(&b), camera_entry(&c)];
-        let secs = build_sections(&entries, &layout, false, "", true, false);
+        let secs = build_sections(&entries, &layout, false, "", true, false, false);
         assert_eq!(keys(&secs), vec!["thermostat", "g1"]);
         assert_eq!(secs[1].ids.len(), 2);
     }
@@ -17487,7 +18303,7 @@ mod tests {
     #[test]
     fn section_order_default_thermostat_first() {
         let layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -17508,7 +18324,7 @@ mod tests {
             "lighting".into(),
             "cameras".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         // The thermostat is missing from the stored order, so it
         // slots first (no default-order predecessor); the rest
         // keeps the stored order.
@@ -17522,7 +18338,7 @@ mod tests {
         // slots in by the default order around them.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         // thermostat (front, no predecessor) → cameras (after
         // thermostat) → pinned (after cameras) → scenes → lighting
         // (stored relative order) → group (after lighting) →
@@ -17538,7 +18354,7 @@ mod tests {
         // Moving within the RENDERED list, ends are no-ops, and the
         // result survives a serde round-trip of the whole layout.
         let mut layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -17567,7 +18383,7 @@ mod tests {
         let mut layout2 = LayoutCfg::default();
         layout2.assign.insert("p1".into(), "g1".into());
         layout2.groups.push(Group { id: "g1".into(), name: "Kitchen".into() });
-        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true, false);
+        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true, false, false);
         let with_extra = vec!["pinned".to_string()];
         let seq4 = moved_section_seq(&with_extra, &secs_no_pins, "cameras", 1);
         assert_eq!(seq4.last().map(|s| s.as_str()), Some("pinned"));
@@ -17581,7 +18397,7 @@ mod tests {
         // And a rebuild with the round-tripped layout honours it:
         // the thermostat stays on top, pinned has moved with the
         // bulb, ungrouped sits above g1.
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false);
         assert_eq!(
             keys(&secs2),
             vec!["thermostat", "cameras", "pinned", "lighting", "ungrouped", "g1", "scenes"]
@@ -17768,7 +18584,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         assert_eq!(secs[0].key, "thermostat");
         // First position: ↑ disabled, ↓ enabled (the header's
         // add_enabled conditions: sec_idx > 0 / sec_idx + 1 < total).
@@ -17781,7 +18597,7 @@ mod tests {
         // moving back up restores it to first.
         let mut layout2 = grouped_layout();
         layout2.section_seq = down.clone();
-        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true, false);
+        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true, false, false);
         assert_eq!(secs2[1].key, "thermostat");
         let back = moved_section_seq(&down, &secs2, "thermostat", -1);
         assert_eq!(back[0], "thermostat");
@@ -17826,9 +18642,9 @@ mod tests {
         // exist on the dashboard until a thermostat is paired —
         // no section, no card, no "Not paired" text, on the
         // dashboard, with no devices, or under a search.
-        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false, false);
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false, false, false);
         assert!(!secs.iter().any(|s| s.kind == SectionKind::Thermostat));
-        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false);
+        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false);
         assert!(paired[0].kind == SectionKind::Thermostat);
         // Dashboard render level: unpaired shows no Thermostat
         // header at all; paired shows it.
@@ -18768,15 +19584,15 @@ mod tests {
         // default-order predecessor.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         assert_eq!(secs[0].key, "thermostat");
         assert_eq!(secs[0].order_key, "thermostat");
         assert_eq!(secs[0].title, "Thermostat");
         // No devices at all: the thermostat section still renders
         // when paired — and is absent until a thermostat is paired.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true, false);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true, false, false);
         assert_eq!(keys(&empty), vec!["thermostat"]);
-        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false, false);
+        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false, false, false);
         assert!(empty_unpaired.is_empty());
         // A search matching no device drops every device section
         // but never the paired thermostat (it is not a device).
@@ -18787,6 +19603,7 @@ mod tests {
             "zzz-no-such-device",
             true,
             false,
+            false,
         );
         assert_eq!(keys(&nomatch), vec!["thermostat"]);
         let nomatch_unpaired = build_sections(
@@ -18794,6 +19611,7 @@ mod tests {
             &LayoutCfg::default(),
             false,
             "zzz-no-such-device",
+            false,
             false,
             false,
         );
@@ -18815,7 +19633,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
         assert_eq!(secs[1].key, "thermostat");
         let down = moved_section_seq(&layout.section_seq, &secs, "thermostat", 1);
         assert_eq!(down[2], "thermostat");
@@ -18824,7 +19642,7 @@ mod tests {
         let text = serde_json::to_string(&layout).unwrap();
         let back: LayoutCfg = serde_json::from_str(&text).unwrap();
         assert_eq!(back.section_seq, layout.section_seq);
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false);
         assert_eq!(secs2[1].key, "thermostat");
     }
 
@@ -18835,11 +19653,11 @@ mod tests {
         // order (no "car" key) slots it the same way with no
         // migration and no duplicates.
         let disconnected =
-            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false);
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false);
         assert!(!disconnected.iter().any(|s| s.key == "car"));
 
         let connected =
-            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true);
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false);
         assert_eq!(
             keys(&connected)[..3],
             ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
@@ -18855,7 +19673,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true);
+        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, false);
         assert_eq!(
             keys(&slotted)[..3],
             ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
@@ -18864,7 +19682,7 @@ mod tests {
 
         // No devices and a no-match search still keep the connected
         // Car section, exactly like the paired thermostat.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, true);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, true, false);
         assert_eq!(keys(&empty), vec!["car"]);
         let nomatch = build_sections(
             &full_entry_set(),
@@ -18873,6 +19691,7 @@ mod tests {
             "zzz-no-such-device",
             false,
             true,
+            false,
         );
         assert_eq!(keys(&nomatch), vec!["car"]);
     }
@@ -18890,7 +19709,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, true);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, true, false);
         assert_eq!(secs[1].key, "car");
         let down = moved_section_seq(&layout.section_seq, &secs, "car", 1);
         assert_eq!(down[2], "car");
@@ -19143,6 +19962,136 @@ mod tests {
         let (u, w, h) = tile_feed(&cam("custom", "live/ch1"), CamSize::Normal);
         assert!(u.ends_with("/live/ch1"));
         assert_eq!((w, h), (480, 270));
+    }
+
+
+    #[test]
+    fn snap_resize_tiers() {
+        // Wide tiles snap to the nearest percent tier, clamped
+        // at both ends — never a freeform width.
+        assert_eq!(snap_wide_tier(0.0), 40);
+        assert_eq!(snap_wide_tier(0.47), 40);
+        assert_eq!(snap_wide_tier(0.48), 55);
+        assert_eq!(snap_wide_tier(0.55), 55);
+        assert_eq!(snap_wide_tier(0.63), 70);
+        assert_eq!(snap_wide_tier(0.92), 85);
+        assert_eq!(snap_wide_tier(0.93), 100);
+        assert_eq!(snap_wide_tier(1.4), 100);
+        // Defaults: thermostat 55 + weather 40 share a row,
+        // car full width.
+        let layout = LayoutCfg::default();
+        assert_eq!(wide_tier_of(&layout, "thermostat"), 55);
+        assert_eq!(wide_tier_of(&layout, "weather"), 40);
+        assert_eq!(wide_tier_of(&layout, "car"), 100);
+        // A hand-edited non-tier value snaps to a real tier.
+        let mut layout = LayoutCfg::default();
+        layout.widget_sizes.insert("car".into(), 62);
+        assert_eq!(wide_tier_of(&layout, "car"), 55);
+        // Grid cards snap to 1/2/3/full column tiers.
+        assert_eq!(snap_grid_tier(0.4), 1);
+        assert_eq!(snap_grid_tier(1.49), 1);
+        assert_eq!(snap_grid_tier(1.5), 2);
+        assert_eq!(snap_grid_tier(2.6), 3);
+        assert_eq!(snap_grid_tier(3.49), 3);
+        assert_eq!(snap_grid_tier(3.5), GRID_FULL);
+        assert_eq!(snap_grid_tier(9.0), GRID_FULL);
+    }
+
+    #[test]
+    fn snap_resize_persistence_and_cam_migration() {
+        // Legacy camera Size migrates to the equivalent tier
+        // until the card is resized with the new handle.
+        let mut layout = LayoutCfg::default();
+        layout.cam_sizes.insert("cam:a".into(), "large".into());
+        layout.cam_sizes.insert("cam:b".into(), "wide".into());
+        assert_eq!(grid_tier_of(&layout, "cam:a"), 2);
+        assert_eq!(grid_tier_of(&layout, "cam:b"), GRID_FULL);
+        assert_eq!(grid_tier_of(&layout, "cam:c"), 1); // Normal
+        assert_eq!(grid_span_of(&layout, "cam:b", 5), 5);
+        assert_eq!(grid_span_of(&layout, "cam:a", 1), 1); // clamped
+        assert!(cam_feed_size(&layout, "cam:b") == CamSize::Wide);
+        assert!(cam_feed_size(&layout, "cam:a") == CamSize::Large);
+        // A stored tier wins over the legacy size.
+        layout.widget_sizes.insert("cam:b".into(), 3);
+        layout.widget_sizes.insert("dev1".into(), GRID_FULL);
+        layout.widget_sizes.insert("weather".into(), 55);
+        assert_eq!(grid_tier_of(&layout, "cam:b"), 3);
+        assert!(cam_feed_size(&layout, "cam:b") == CamSize::Large);
+        // Roundtrip through serde (the persisted shape).
+        let back: LayoutCfg =
+            serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        assert_eq!(back.widget_sizes.get("dev1"), Some(&GRID_FULL));
+        assert_eq!(wide_tier_of(&back, "weather"), 55);
+        assert_eq!(grid_tier_of(&back, "cam:a"), 2);
+        // Old configs (no widget_sizes / weather fields) load
+        // with defaults: weather on, tiers at defaults.
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.weather.enabled);
+        assert!(cfg.weather.location_override.is_empty());
+        assert!(cfg.weather.cached.is_none());
+        assert_eq!(wide_tier_of(&cfg.layout, "thermostat"), 55);
+    }
+
+    #[test]
+    fn weather_section_default_slot() {
+        // Weather slots after Thermostat, before Car/Cameras;
+        // a stored pre-weather order slots it there with no
+        // migration; disabled = no section at all.
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, true);
+        let keys: Vec<&str> = secs.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(&keys[..3], &["thermostat", "weather", "car"]);
+        let mut legacy = LayoutCfg::default();
+        legacy.section_seq = vec!["cameras".into(), "thermostat".into(), "car".into()];
+        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, true);
+        let keys: Vec<&str> = slotted.iter().map(|s| s.key.as_str()).collect();
+        let t = keys.iter().position(|k| *k == "thermostat").unwrap();
+        assert_eq!(keys[t + 1], "weather");
+        let off = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false);
+        assert!(!off.iter().any(|s| s.kind == SectionKind::Weather));
+        // No devices + weather on: the tile still shows.
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, false, true);
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].kind == SectionKind::Weather);
+    }
+
+
+    #[test]
+    fn weather_tile_and_edit_bar_render() {
+        // Weather tile renders from the cached reading beside
+        // the (absent) thermostat; edit bar at narrow width
+        // still draws Done inside the viewport (field fix).
+        let mut app = test_app(Vec::new());
+        app.cfg.weather.enabled = true;
+        app.cfg.weather.cached = Some(crate::weather::WeatherReading {
+            place: "Richmond, VA".into(),
+            temp_f: 48.2,
+            feels_f: 44.9,
+            humidity: 61.0,
+            wind_mph: 9.4,
+            code: 2,
+            is_day: true,
+            high_f: 52.0,
+            low_f: 38.0,
+            fetched_ms: now_ms(),
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let texts = render_dashboard(&mut app, &ctx, vec2(1600.0, 900.0), 3);
+        let joined: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+        assert!(joined.contains(&"Weather"), "{joined:?}");
+        assert!(joined.contains(&"48°F"), "{joined:?}");
+        assert!(joined.contains(&"Richmond, VA"), "{joined:?}");
+        assert!(joined.contains(&"Partly cloudy"), "{joined:?}");
+        // Narrow portrait: tile stacks, still renders.
+        let texts = render_dashboard(&mut app, &ctx, vec2(700.0, 1200.0), 3);
+        assert!(texts.iter().any(|t| t.0 == "Weather"));
+        // Edit bar narrow: Done drawn within the viewport.
+        app.editing = true;
+        let texts = render_header(&mut app, &ctx, vec2(700.0, 300.0), 3);
+        let done = texts.iter().find(|t| t.0 == "Done").expect("Done button drawn");
+        assert!(done.1.x < 700.0, "Done clipped at x={}", done.1.x);
+        assert!(texts.iter().any(|t| t.0.contains("Edit mode")));
     }
 
     #[test]
@@ -20088,8 +21037,16 @@ mod tests {
         // No bridge thread in tests: poll_bridge would just find
         // the channel disconnected. The sender is dropped here.
         let (_bridge_tx, bridge_rx) = channel::<bridge::BridgeJob>();
+        let (weather_tx, weather_rx) =
+            channel::<Result<crate::weather::WeatherReading, String>>();
         App {
-            cfg: Config::default(),
+            // Weather off in the harness unless a test enables
+            // it: existing dashboard assertions predate the tile.
+            cfg: {
+                let mut c = Config::default();
+                c.weather.enabled = false;
+                c
+            },
             view: View::Dashboard,
             session: None,
             devices,
@@ -20212,6 +21169,14 @@ mod tests {
             tapo_rx,
             bridge_rx,
             bridge_pending: None,
+            weather_tx,
+            weather_rx,
+            weather_busy: false,
+            weather_error: None,
+            weather_last_attempt: None,
+            weather_loc_buf: String::new(),
+            resize_drag: None,
+            grid_metrics: (0.0, 1, 0.0, 14.0),
         }
     }
 
