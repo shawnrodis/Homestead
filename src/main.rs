@@ -12047,6 +12047,27 @@ impl App {
                             |v| format!("{}%", v.round() as i64),
                             GroupKind::Brightness,
                         );
+                        // Brightness presets (v2.0.11 patch).
+                        ui.allocate_ui_with_layout(
+                            vec2(240.0, GROUP_PANEL_H),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for preset in [1i64, 25, 50, 75, 100] {
+                                    if ui
+                                        .add(Button::new(format!("{preset}%")).small())
+                                        .clicked()
+                                    {
+                                        self.group_broadcast(
+                                            &sec2,
+                                            GroupKind::Brightness,
+                                            preset,
+                                            None,
+                                        );
+                                    }
+                                }
+                            },
+                        );
                     }
                     if devs.iter().any(|d| d.has_temp) {
                         let avg = group_average(&t_vals).unwrap_or(TEMP_NEUTRAL_SLIDER as f64);

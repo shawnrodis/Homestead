@@ -2738,6 +2738,14 @@ function renderGroupControls(sec) {
     bs.wrap.classList.add("gc-slider");
     bindSlider(bs, function (v) { return Math.round(v) + "%"; }, function (v) { runGroupAction(sec, "brightness", v); });
     box.appendChild(bs.wrap);
+    /* Brightness presets (v2.0.11 patch). */
+    var presets = el("div", "gc-presets");
+    [1, 25, 50, 75, 100].forEach(function (preset) {
+      var b = el("button", "btn small", preset + "%");
+      b.addEventListener("click", function () { runGroupAction(sec, "brightness", preset); });
+      presets.appendChild(b);
+    });
+    box.appendChild(presets);
   }
   // colour temperature — same pattern (neutral 5500 ≈ 4600K)
   var tMembers = devs.filter(function (d) { return d.hasTemp; });

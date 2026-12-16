@@ -306,6 +306,8 @@ field feedback):
 - Thermostat setpoint slider (50–90°F, 1°F steps) beside
   the −/+ buttons, native + web; writes once on release.
 - Record button redrawn: centered red dot + label.
+- Group brightness presets 1/25/50/75/100% beside the
+  overall brightness slider (native + web).
 - "Reinstall latest" button beside "Check for updates"
   (all editions), so same-version patches like this one
   are picked up without a manual download.
