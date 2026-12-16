@@ -98,16 +98,18 @@ instructions below.)
   See [Camera video](#camera-video).
 - **HomeKit thermostat** — pair a HomeKit thermostat (e.g. Resideo
   T6 Pro) and control mode, temperature, setpoint, and fan from its
-  dashboard tile. Before pairing, run HomeKit Reset on the unit
+  dashboard tile, with a segmented indoor-temperature gauge and
+  a setpoint marker on the same scale (all editions). Before pairing, run HomeKit Reset on the unit
   (Menu → Reset → HomeKit Reset → Yes): the unit only advertises
   itself for pairing after a reset, even if HomeKit is already in
   use elsewhere. Local-network only; your Resideo app and Alexa
   control keep working untouched.
 - **Car (DroneMobile)** — a dashboard tile in the Windows and Mac
   editions showing battery voltage (segmented gauge plus number,
-  with a low-battery warning),
-  engine and lock/alarm state, doors/trunk/hood, cabin
-  temperature, and how fresh the reading is. Status is
+  with a low-battery warning), a padlock icon with lock/alarm
+  state, a top-down car diagram highlighting any open door,
+  hood, or trunk, cabin temperature with its own gauge, and
+  how fresh the reading is. Status is
   read-only — no lock, start, or trunk commands exist — but
   Refresh truly wakes the car for a fresh report, as does opening
   Homestead, and it auto-wakes every 2 hours while running when
@@ -174,6 +176,20 @@ instructions below.)
   11.6 V and below, orange above that, green at 12.0 V and
   beyond. The numeric voltage and low-battery warning are
   unchanged.
+- **Car tile cabin gauge, lock icon, and car diagram.** The
+  cabin temperature gets a matching segmented gauge (0 °F
+  empty to 120 °F full; blue below 50 °F, green 50-85 °F,
+  orange above 85 °F, red above 105 °F). A padlock icon —
+  closed and green when locked, open and orange when
+  unlocked — sits beside the lock status, and a compact
+  top-down car diagram highlights any open door, hood, or
+  trunk in orange. All text readouts remain.
+- **Thermostat temperature gauge.** The Thermostat tile
+  (Windows, Mac, and web) gains a segmented
+  indoor-temperature gauge, 40-100 °F, with a setpoint marker
+  on the same scale so indoor vs target reads at a glance
+  (Auto mode marks its heat-to / cool-to pair). Mode,
+  setpoint, and fan controls are unchanged.
 
 ## What's new in 2.0.10
 

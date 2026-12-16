@@ -78,6 +78,8 @@ const BLACK: Palette = Palette {
 };
 const DANGER: Color32 = Color32::from_rgb(0xf4, 0x3f, 0x5e);
 const OK_GREEN: Color32 = Color32::from_rgb(0x22, 0xc5, 0x5e);
+const GAUGE_ORANGE: Color32 = Color32::from_rgb(0xf9, 0x73, 0x16);
+const GAUGE_BLUE: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
 const TOAST_BG_DARK: Color32 = Color32::from_rgb(0x1e, 0x25, 0x34);
 const TOAST_BG_BLACK: Color32 = Color32::from_rgb(0x14, 0x16, 0x1c);
 const TOAST_BORDER_BLACK: Color32 = Color32::from_rgb(0x26, 0x2a, 0x35);
@@ -9916,6 +9918,45 @@ impl App {
                 };
                 let set_f = crate::hap::c_to_f(st.target_temp_c);
                 ui.label(RichText::new(Self::thermostat_status_line(&st)).size(14.0));
+                // Indoor-temperature gauge with setpoint marker
+                // (v2.0.11), same segmented style as the Car tile.
+                // Auto mode marks its heat-to / cool-to pair when
+                // the accessory reports them.
+                {
+                    let indoor_f = crate::hap::c_to_f(st.current_temp_c);
+                    let (lit, zone, marker) = Self::thermostat_gauge(indoor_f, set_f);
+                    let mut markers = vec![marker];
+                    if st.target_mode == 3 {
+                        markers.clear();
+                        if let Some(heat) = st.heat_to_c {
+                            markers.push(
+                                Self::thermostat_gauge(indoor_f, crate::hap::c_to_f(heat)).2,
+                            );
+                        }
+                        if let Some(cool) = st.cool_to_c {
+                            markers.push(
+                                Self::thermostat_gauge(indoor_f, crate::hap::c_to_f(cool)).2,
+                            );
+                        }
+                        if markers.is_empty() {
+                            markers.push(marker);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Indoor").size(12.5).color(pal.dim));
+                        Self::segmented_gauge(
+                            ui,
+                            &pal,
+                            lit,
+                            Self::temp_zone_color(zone),
+                            &markers,
+                        );
+                        ui.label(
+                            RichText::new("| setpoint").size(12.5).color(pal.dim),
+                        );
+                    });
+                }
                 // Mode buttons (Off / Heat / Cool / Auto).
                 ui.horizontal(|ui| {
                     for (label, mode) in
@@ -10109,31 +10150,214 @@ impl App {
         ui.add_space(14.0);
     }
 
-    /// Segmented battery gauge beside the voltage number, in the
-    /// spirit of the DroneMobile app's readout: lit segments in
-    /// the zone colour, the rest dimmed to the track colour.
-    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64) {
-        let (lit, zone) = crate::drone::voltage_gauge(voltage);
-        let lit_color = match zone {
-            crate::drone::VoltageGaugeZone::Red => DANGER,
-            crate::drone::VoltageGaugeZone::Orange => Color32::from_rgb(0xf9, 0x73, 0x16),
-            crate::drone::VoltageGaugeZone::Green => OK_GREEN,
-        };
+    /// Shared segmented-gauge renderer (Car voltage/cabin,
+    /// Thermostat indoor): 14 rounded segments, lit ones in the
+    /// zone colour, the rest dimmed to the track colour, plus
+    /// optional marker ticks (fractions 0..=1) drawn across the
+    /// gauge in the text colour — the thermostat setpoint.
+    fn segmented_gauge(
+        ui: &mut Ui,
+        pal: &Palette,
+        lit: usize,
+        lit_color: Color32,
+        markers: &[f32],
+    ) {
         let seg_w = 7.0;
         let gap = 2.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = n as f32 * seg_w + (n - 1) as f32 * gap;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
         let painter = ui.painter();
         for i in 0..n {
             let x = rect.left() + i as f32 * (seg_w + gap);
             let seg = egui::Rect::from_min_size(
-                egui::pos2(x, rect.top()),
-                vec2(seg_w, rect.height()),
+                egui::pos2(x, rect.top() + 2.0),
+                vec2(seg_w, 16.0),
             );
             let fill = if i < lit { lit_color } else { pal.track };
             painter.rect_filled(seg, CornerRadius::same(2), fill);
         }
+        for &frac in markers {
+            let x = rect.left() + frac.clamp(0.0, 1.0) * width;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                Stroke::new(2.0, pal.text),
+            );
+        }
+    }
+
+    fn temp_zone_color(zone: crate::drone::TempGaugeZone) -> Color32 {
+        use crate::drone::TempGaugeZone::*;
+        match zone {
+            Blue => GAUGE_BLUE,
+            Green => OK_GREEN,
+            Orange => GAUGE_ORANGE,
+            Red => DANGER,
+        }
+    }
+
+    /// Segmented battery gauge beside the voltage number, in the
+    /// spirit of the DroneMobile app's readout.
+    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64) {
+        let (lit, zone) = crate::drone::voltage_gauge(voltage);
+        let lit_color = match zone {
+            crate::drone::VoltageGaugeZone::Red => DANGER,
+            crate::drone::VoltageGaugeZone::Orange => GAUGE_ORANGE,
+            crate::drone::VoltageGaugeZone::Green => OK_GREEN,
+        };
+        Self::segmented_gauge(ui, pal, lit, lit_color, &[]);
+    }
+
+    /// Padlock icon drawn with painter shapes (no font glyphs,
+    /// so it renders identically on Windows and Mac): closed
+    /// shackle + green when locked, open shackle + orange when
+    /// unlocked. Roughly text-height.
+    fn lock_icon(ui: &mut Ui, pal: &Palette, locked: bool) {
+        let color = if locked { OK_GREEN } else { GAUGE_ORANGE };
+        let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+        let painter = ui.painter();
+        let cx = rect.center().x;
+        // Shackle arc above the body. Locked: full half-circle
+        // landing on both sides of the body. Unlocked: arc swung
+        // open — right leg lifted clear of the body.
+        let (center, start, end) = if locked {
+            (egui::pos2(cx, rect.top() + 8.0), std::f32::consts::PI, 0.0)
+        } else {
+            (
+                egui::pos2(cx + 1.5, rect.top() + 7.0),
+                std::f32::consts::PI * 0.95,
+                -std::f32::consts::PI * 0.30,
+            )
+        };
+        let points: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                let a = start + (end - start) * (i as f32 / 16.0);
+                egui::pos2(center.x + 5.0 * a.cos(), center.y - 5.0 * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(2.2, color)));
+        // Body + keyhole.
+        let body = egui::Rect::from_min_size(
+            egui::pos2(cx - 6.5, rect.top() + 8.0),
+            vec2(13.0, 9.5),
+        );
+        painter.rect_filled(body, CornerRadius::same(2), color);
+        painter.circle_filled(
+            egui::pos2(cx, rect.top() + 12.2),
+            1.7,
+            pal.card,
+        );
+    }
+
+    /// Compact top-down car diagram (painter shapes, no assets):
+    /// hood panel at the front (right), trunk at the rear
+    /// (left), door panels along both sides, roof and glass in
+    /// the middle. An open panel highlights orange (doors also
+    /// get angled swing lines); closed/unknown panels stay
+    /// neutral. `door_open` is a single boolean, so both side
+    /// door panels highlight together.
+    fn car_diagram(
+        ui: &mut Ui,
+        pal: &Palette,
+        door_open: Option<bool>,
+        trunk_open: Option<bool>,
+        hood_open: Option<bool>,
+    ) {
+        let (rect, _) = ui.allocate_exact_size(vec2(118.0, 64.0), Sense::hover());
+        let painter = ui.painter();
+        let o = rect.min;
+        let r = |x: f32, y: f32, w: f32, h: f32| {
+            egui::Rect::from_min_size(egui::pos2(o.x + x, o.y + y), vec2(w, h))
+        };
+        let panel = |open: Option<bool>| {
+            if open == Some(true) {
+                GAUGE_ORANGE
+            } else {
+                pal.border
+            }
+        };
+        // Wheels peeking out at the corners.
+        for (x, y) in [(18.0, 3.0), (84.0, 3.0), (18.0, 55.0), (84.0, 55.0)] {
+            painter.rect_filled(r(x, y, 16.0, 6.0), CornerRadius::same(3), pal.faint);
+        }
+        // Body silhouette.
+        painter.rect_filled(r(2.0, 8.0, 114.0, 48.0), CornerRadius::same(14), pal.track);
+        painter.rect_stroke(
+            r(2.0, 8.0, 114.0, 48.0),
+            CornerRadius::same(14),
+            Stroke::new(1.0, pal.faint),
+            egui::StrokeKind::Middle,
+        );
+        // Trunk (rear, left) and hood (front, right) panels.
+        painter.rect_filled(r(7.0, 14.0, 19.0, 36.0), CornerRadius::same(6), panel(trunk_open));
+        painter.rect_filled(r(92.0, 14.0, 19.0, 36.0), CornerRadius::same(6), panel(hood_open));
+        // Rear glass, roof, windshield.
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(o.x + 30.0, o.y + 21.0),
+                egui::pos2(o.x + 42.0, o.y + 17.0),
+                egui::pos2(o.x + 42.0, o.y + 47.0),
+                egui::pos2(o.x + 30.0, o.y + 43.0),
+            ],
+            pal.border,
+            Stroke::NONE,
+        ));
+        painter.rect_filled(r(44.0, 16.0, 30.0, 32.0), CornerRadius::same(8), pal.card);
+        painter.rect_stroke(
+            r(44.0, 16.0, 30.0, 32.0),
+            CornerRadius::same(8),
+            Stroke::new(1.0, pal.faint),
+            egui::StrokeKind::Middle,
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(o.x + 76.0, o.y + 17.0),
+                egui::pos2(o.x + 88.0, o.y + 21.0),
+                egui::pos2(o.x + 88.0, o.y + 43.0),
+                egui::pos2(o.x + 76.0, o.y + 47.0),
+            ],
+            pal.border,
+            Stroke::NONE,
+        ));
+        // Door panels along both sides.
+        painter.rect_filled(r(44.0, 9.0, 30.0, 6.0), CornerRadius::same(3), panel(door_open));
+        painter.rect_filled(r(44.0, 49.0, 30.0, 6.0), CornerRadius::same(3), panel(door_open));
+        if door_open == Some(true) {
+            // Angled swing lines off the front hinges.
+            painter.line_segment(
+                [egui::pos2(o.x + 74.0, o.y + 11.0), egui::pos2(o.x + 85.0, o.y + 2.0)],
+                Stroke::new(2.5, GAUGE_ORANGE),
+            );
+            painter.line_segment(
+                [egui::pos2(o.x + 74.0, o.y + 53.0), egui::pos2(o.x + 85.0, o.y + 62.0)],
+                Stroke::new(2.5, GAUGE_ORANGE),
+            );
+        }
+    }
+
+    /// Thermostat indoor-temperature gauge mapping (v2.0.11):
+    /// 40-100 °F clamped onto the 14 segments, setpoint as a
+    /// marker fraction on the same scale. Zones adapted to
+    /// indoor temperatures: blue below 60 °F, green 60-78 °F,
+    /// orange above 78 °F up to 90 °F, red above 90 °F.
+    fn thermostat_gauge(
+        indoor_f: f64,
+        setpoint_f: f64,
+    ) -> (usize, crate::drone::TempGaugeZone, f32) {
+        use crate::drone::TempGaugeZone::*;
+        let zone = if indoor_f < 60.0 {
+            Blue
+        } else if indoor_f <= 78.0 {
+            Green
+        } else if indoor_f <= 90.0 {
+            Orange
+        } else {
+            Red
+        };
+        let frac = ((indoor_f - 40.0) / 60.0).clamp(0.0, 1.0);
+        let lit = (frac * crate::drone::VOLTAGE_GAUGE_SEGMENTS as f64).round() as usize;
+        let marker = ((setpoint_f - 40.0) / 60.0).clamp(0.0, 1.0) as f32;
+        (lit.min(crate::drone::VOLTAGE_GAUGE_SEGMENTS), zone, marker)
     }
 
     fn car_card(&mut self, ui: &mut Ui) {
@@ -10224,19 +10448,29 @@ impl App {
                     }
                 });
 
+                // Cabin temperature: numeric readout + segmented
+                // gauge on the same grid as the voltage gauge.
+                if let Some(temp_c) = v.cabin_temp_c {
+                    let temp_f = crate::drone::cabin_temp_f(temp_c);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Cabin {temp_f:.0}°F"))
+                                .size(14.0)
+                                .strong(),
+                        );
+                        let (lit, zone) = crate::drone::cabin_temp_gauge(temp_f);
+                        Self::segmented_gauge(ui, &pal, lit, Self::temp_zone_color(zone), &[]);
+                    });
+                }
+                // Status block: car diagram beside the lock line
+                // and the remaining status facts.
                 let mut facts: Vec<String> = Vec::new();
                 if let Some(engine_on) = v.engine_on {
                     facts.push(if engine_on {
                         "Engine on".to_string()
                     } else {
                         "Engine off".to_string()
-                    });
-                }
-                if let Some(armed) = v.armed {
-                    facts.push(if armed {
-                        "Locked · alarm armed".to_string()
-                    } else {
-                        "Unlocked · alarm disarmed".to_string()
                     });
                 }
                 if let Some(open) = v.door_open {
@@ -10248,15 +10482,38 @@ impl App {
                 if let Some(open) = v.hood_open {
                     facts.push(format!("Hood {}", if open { "open" } else { "closed" }));
                 }
-                if let Some(temp_c) = v.cabin_temp_c {
-                    facts.push(format!(
-                        "Cabin {:.0}°F",
-                        crate::drone::cabin_temp_f(temp_c)
-                    ));
-                }
-                if !facts.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(facts.join(" · ")).size(13.5));
+                let show_diagram =
+                    v.door_open.is_some() || v.trunk_open.is_some() || v.hood_open.is_some();
+                if show_diagram || v.armed.is_some() || !facts.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_top(|ui| {
+                        if show_diagram {
+                            Self::car_diagram(ui, &pal, v.door_open, v.trunk_open, v.hood_open);
+                            ui.add_space(6.0);
+                        }
+                        ui.vertical(|ui| {
+                            if let Some(armed) = v.armed {
+                                ui.horizontal(|ui| {
+                                    Self::lock_icon(ui, &pal, armed);
+                                    ui.label(
+                                        RichText::new(if armed {
+                                            "Locked · alarm armed"
+                                        } else {
+                                            "Unlocked · alarm disarmed"
+                                        })
+                                        .size(13.5)
+                                        .strong(),
+                                    );
+                                });
+                            }
+                            if !facts.is_empty() {
+                                if v.armed.is_some() {
+                                    ui.add_space(4.0);
+                                }
+                                ui.label(RichText::new(facts.join(" · ")).size(13.5));
+                            }
+                        });
+                    });
                 }
                 if waking {
                     ui.add_space(6.0);
@@ -15057,6 +15314,28 @@ mod tests {
             App::thermostat_status_line(&st),
             "Cool — indoor 77°F, setpoint 77°F"
         );
+    }
+
+
+    #[test]
+    fn thermostat_gauge_mapping() {
+        use crate::drone::TempGaugeZone::*;
+        // Scale ends clamp: 40 °F empty, 100 °F full.
+        assert_eq!(App::thermostat_gauge(40.0, 40.0), (0, Blue, 0.0));
+        assert_eq!(App::thermostat_gauge(100.0, 100.0), (14, Red, 1.0));
+        assert_eq!(App::thermostat_gauge(30.0, 110.0), (0, Blue, 1.0));
+        // Midpoint: 70 °F indoor = 7 segments, marker centred.
+        assert_eq!(App::thermostat_gauge(70.0, 70.0), (7, Green, 0.5));
+        // His tile: indoor 78 °F (green), setpoint 70 °F marker.
+        let (lit, zone, marker) = App::thermostat_gauge(78.0, 70.0);
+        assert_eq!((lit, zone), (9, Green));
+        assert!((marker - 0.5).abs() < 0.001);
+        // Zone boundaries.
+        assert_eq!(App::thermostat_gauge(59.9, 70.0).1, Blue);
+        assert_eq!(App::thermostat_gauge(60.0, 70.0).1, Green);
+        assert_eq!(App::thermostat_gauge(78.1, 70.0).1, Orange);
+        assert_eq!(App::thermostat_gauge(90.0, 70.0).1, Orange);
+        assert_eq!(App::thermostat_gauge(90.1, 70.0).1, Red);
     }
 
     #[test]

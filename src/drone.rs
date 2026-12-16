@@ -1443,6 +1443,36 @@ pub fn voltage_gauge(voltage: f64) -> (usize, VoltageGaugeZone) {
     (lit.min(VOLTAGE_GAUGE_SEGMENTS), zone)
 }
 
+
+/// Colour zone for a temperature gauge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempGaugeZone {
+    Blue,
+    Green,
+    Orange,
+    Red,
+}
+
+/// Map a cabin temperature (°F) to (lit segments, colour zone)
+/// for the tile's segmented gauge: linear fill 0 °F (empty) to
+/// 120 °F (full), clamped — a parked summer cabin past 120 °F
+/// simply pegs full. Zones: blue below 50 °F, green 50-85 °F,
+/// orange above 85 °F up to 105 °F, red above 105 °F.
+pub fn cabin_temp_gauge(temp_f: f64) -> (usize, TempGaugeZone) {
+    let zone = if temp_f < 50.0 {
+        TempGaugeZone::Blue
+    } else if temp_f <= 85.0 {
+        TempGaugeZone::Green
+    } else if temp_f <= 105.0 {
+        TempGaugeZone::Orange
+    } else {
+        TempGaugeZone::Red
+    };
+    let frac = (temp_f / 120.0).clamp(0.0, 1.0);
+    let lit = (frac * VOLTAGE_GAUGE_SEGMENTS as f64).round() as usize;
+    (lit.min(VOLTAGE_GAUGE_SEGMENTS), zone)
+}
+
 pub fn cabin_temp_f(temp_c: f64) -> f64 {
     temp_c * 9.0 / 5.0 + 32.0
 }
@@ -1612,6 +1642,23 @@ mod tests {
         // Full at 12.7 V and pegged full at charging voltage.
         assert_eq!(voltage_gauge(12.7), (14, Green));
         assert_eq!(voltage_gauge(14.4), (14, Green));
+    }
+
+
+    #[test]
+    fn cabin_temp_gauge_mapping() {
+        use TempGaugeZone::*;
+        assert_eq!(cabin_temp_gauge(0.0), (0, Blue));
+        assert_eq!(cabin_temp_gauge(32.0), (4, Blue));
+        assert_eq!(cabin_temp_gauge(49.9).1, Blue);
+        assert_eq!(cabin_temp_gauge(50.0).1, Green);
+        assert_eq!(cabin_temp_gauge(72.0), (8, Green));
+        assert_eq!(cabin_temp_gauge(85.0).1, Green);
+        assert_eq!(cabin_temp_gauge(90.0), (11, Orange));
+        assert_eq!(cabin_temp_gauge(105.0).1, Orange);
+        assert_eq!(cabin_temp_gauge(110.0), (13, Red));
+        // Parked summer cabin: clamped full.
+        assert_eq!(cabin_temp_gauge(130.0), (14, Red));
     }
 
     #[test]

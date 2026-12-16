@@ -147,6 +147,13 @@
   .tstat-row:first-child{margin-top:0}
   .tstat-row .spacer{flex:1}
   .tstat-line{font-size:14px}
+  /* Indoor-temperature segmented gauge + setpoint marker
+     (v2.0.11), same style/scale as the native tiles. */
+  .tstat-gauge-row{display:flex; align-items:center; gap:8px; margin-top:10px; flex-wrap:wrap}
+  .tstat-gauge-label{font-size:12.5px; color:var(--text-dim)}
+  .tstat-gauge{position:relative; display:flex; gap:2px; width:196px; max-width:100%; padding:2px 0}
+  .tstat-gauge .seg{flex:1; height:14px; border-radius:2px; background:var(--track)}
+  .tstat-gauge .marker{position:absolute; top:0; bottom:0; width:2px; margin-left:-1px; background:var(--text); border-radius:1px}
   .tstat-note{font-size:12.5px; color:var(--text-dim); line-height:1.55; margin-top:10px}
   .tstat-log-pre{white-space:pre-wrap; word-break:break-all; font-size:12px; max-height:180px; overflow:auto; background:var(--card); border:1px solid var(--card-border); border-radius:8px; padding:8px; margin-top:8px}
   .tstat-error{font-size:12.5px; color:var(--danger); margin-top:10px}
@@ -2296,6 +2303,35 @@ function tstatStepperRow(label, valueF, which) {
   return row;
 }
 
+
+/* Indoor-temperature gauge (v2.0.11): 14 segments, 40-100 °F
+   clamped, setpoint marker(s) on the same scale. Zones match
+   the native tile: blue <60, green 60-78, orange >78-90,
+   red >90. */
+function tstatGauge(indoorF, markersF) {
+  var frac = Math.min(1, Math.max(0, (indoorF - 40) / 60));
+  var lit = Math.round(frac * 14);
+  var color = indoorF < 60 ? "#38bdf8" : indoorF <= 78 ? "#22c55e"
+    : indoorF <= 90 ? "#f97316" : "#f43f5e";
+  var row = el("div", "tstat-gauge-row");
+  row.appendChild(el("span", "tstat-gauge-label", "Indoor"));
+  var gauge = el("div", "tstat-gauge");
+  for (var i = 0; i < 14; i++) {
+    var seg = el("div", "seg");
+    if (i < lit) seg.style.background = color;
+    gauge.appendChild(seg);
+  }
+  markersF.forEach(function (mf) {
+    if (mf === null || mf === undefined) return;
+    var m = el("div", "marker");
+    m.style.left = (Math.min(1, Math.max(0, (mf - 40) / 60)) * 100) + "%";
+    gauge.appendChild(m);
+  });
+  row.appendChild(gauge);
+  row.appendChild(el("span", "tstat-gauge-label", "| setpoint"));
+  return row;
+}
+
 function renderThermostatSection(idx, total) {
   var wrap = el("div", "section");
   wrap.id = "tstat-section";
@@ -2408,6 +2444,13 @@ function renderThermostatSection(idx, total) {
     rb.addEventListener("click", tstatFetchStatus);
     top.appendChild(rb);
     card.appendChild(top);
+    if (st) {
+      var markers = (st.mode === "Auto" &&
+          (st.heat_to_f !== null && st.heat_to_f !== undefined ||
+           st.cool_to_f !== null && st.cool_to_f !== undefined))
+        ? [st.heat_to_f, st.cool_to_f] : [st.target_f];
+      card.appendChild(tstatGauge(st.temp_f, markers));
+    }
     if (TSTAT.actionBusy) card.appendChild(el("div", "tstat-note", "Working…"));
     if (st) {
       var modes = el("div", "tstat-row");
