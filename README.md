@@ -232,7 +232,16 @@ instructions below.)
   fingerprint (name/size/updated time/digest) with the latest
   release, and prompts "Patched build available" with a
   Reinstall action when the same version was rebuilt —
-  dismissible per asset, no repeat nagging. Same-version
+  dismissible per asset, no repeat nagging. Device/scene
+  grid cards are now compact by default (content-sized, no
+  forced tall base; small height tiers clip/compact controls
+  inside the card). Every widget is addable/removable:
+  edit-mode ✕ removes Weather/Thermostat/Car (connection
+  kept), edit bar +Add weather/thermostat/car/camera/group
+  restores; device/scene/camera hide + Settings unhide and
+  group delete already existed. The Lighting/group controls
+  strip also resizes via pull bars and can be removed/re-added
+  (+ Add lighting). Same-version
   patch — install via **Reinstall latest**.
 
 - **Patched again 2026-12-16** (same-version patch, all editions;

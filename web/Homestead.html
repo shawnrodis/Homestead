@@ -180,7 +180,7 @@
   .tstat-dev .spacer{flex:1}
   /* Group controls strip (Lighting + user groups with lights): sits in
      the header block under the title row, wraps on narrow screens. */
-  .group-controls{
+  .group-controls{position:relative; overflow:hidden;
     display:flex; align-items:flex-start; gap:22px; flex-wrap:wrap;
     margin:-4px 2px 14px; padding:12px 16px;
     background:var(--card); border:1px solid var(--card-border); border-radius:var(--radius);
@@ -372,7 +372,10 @@
   .card.ghtier-0 .cam-video{aspect-ratio:16/1.44} .card.ghtier-1 .cam-video{aspect-ratio:16/2.7}
   .card.ghtier-2 .cam-video{aspect-ratio:16/4.95} .card.ghtier-4 .cam-video{aspect-ratio:16/12.15}
   .card.ghtier-5 .cam-video{aspect-ratio:16/16.2} .card.ghtier-6 .cam-video{aspect-ratio:16/21.6}
-  .card.ghtier-4{min-height:378px} .card.ghtier-5{min-height:504px} .card.ghtier-6{min-height:672px}
+  .card.ghtier-4{min-height:243px} .card.ghtier-5{min-height:324px} .card.ghtier-6{min-height:432px}
+  .card.ghtier-0{max-height:96px;overflow:hidden} .card.ghtier-1{max-height:110px;overflow:hidden}
+  .card.ghtier-2{max-height:150px;overflow:hidden}
+  .card.ghtier-0 .swatches,.card.ghtier-1 .swatches,.card.ghtier-0 .dev-status{display:none}
   .resize-label{
     position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
     font-size:12.5px; font-weight:700; color:var(--accent);
@@ -568,6 +571,9 @@
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
+      <button class="btn small" id="btn-addweather">＋ Add weather</button>
+      <button class="btn small" id="btn-addcar">＋ Add car</button>
+      <button class="btn small" id="btn-addlighting">＋ Add lighting</button>
       <button class="btn small primary" id="btn-doneedit">Done</button>
     </div>
     </header>
@@ -1365,10 +1371,10 @@ function buildSections(devices, layout, editing, showThermostat, showWeather) {
      a thermostat is paired — or while it is being added from the
      edit bar (showThermostat covers both). Unpaired, no section
      at all: no card, no "Not paired" text on the dashboard. */
-  if (showThermostat) sections.push({ key: "thermostat", orderKey: "thermostat", title: "Thermostat", kind: "thermostat", groupId: null, devices: [] });
+  if (showThermostat && !(layout.hiddenWidgets||[]).includes("thermostat")) sections.push({ key: "thermostat", orderKey: "thermostat", title: "Thermostat", kind: "thermostat", groupId: null, devices: [] });
   /* v2.0.11 patch: Weather slots right after Thermostat so the two
      share one flowing row in landscape and stack in portrait. */
-  if (showWeather) sections.push({ key: "weather", orderKey: "weather", title: "Weather", kind: "weather", groupId: null, devices: [] });
+  if (showWeather && !(layout.hiddenWidgets||[]).includes("weather")) sections.push({ key: "weather", orderKey: "weather", title: "Weather", kind: "weather", groupId: null, devices: [] });
   var cameras = normal.filter(function (d) { return !assignedToRealGroup(d) && d.isCamera; });
   sections.push({ key: "cameras", orderKey: "cameras", title: "Cameras", kind: "cameras", groupId: null, devices: orderSectionItems(cameras, so["cameras"], layout) });
   var pinned = normal.filter(function (d) { return pinSet[d.id]; });
@@ -1722,7 +1728,7 @@ function defaultPrefs() {
   };
 }
 function defaultLayout() {
-  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {}, widgetHeightFrac: {} };
+  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {}, widgetHeightFrac: {}, hiddenWidgets: [] };
 }
 /* Normalise a stored layout (pure). Migrates the old Favorites list into
    Pins; the old global device order is retired — name order is the default
@@ -1757,6 +1763,7 @@ function migrateLayout(raw) {
   Object.keys(L.widgetHeightFrac).forEach(function (k) {
     if (typeof L.widgetHeightFrac[k] !== "number" || !(L.widgetHeightFrac[k] > 0.01)) delete L.widgetHeightFrac[k];
   });
+  if (!Array.isArray(L.hiddenWidgets)) L.hiddenWidgets = [];
   delete L.favs;
   delete L.order;
   return L;
@@ -2713,6 +2720,12 @@ function renderThermostatSection(idx, total) {
     mvDn.disabled = (idx === total - 1);
     mvDn.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("thermostat", 1); });
     head.appendChild(mvUp); head.appendChild(mvDn);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove Thermostat widget (re-add from the edit bar)";
+    rm.addEventListener("click", function (ev) { ev.stopPropagation();
+      if (!S.layout.hiddenWidgets.includes("thermostat")) S.layout.hiddenWidgets.push("thermostat");
+      saveLayout(); renderAll(); });
+    head.appendChild(rm);
   }
   head.addEventListener("click", function () {
     S.layout.collapsed["thermostat"] = !S.layout.collapsed["thermostat"];
@@ -3103,6 +3116,12 @@ function renderWeatherSection(idx, total) {
     mvDn.title = "Move section down"; mvDn.disabled = (idx === total - 1);
     mvDn.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("weather", 1); });
     head.appendChild(mvUp); head.appendChild(mvDn);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove Weather widget (re-add from the edit bar)";
+    rm.addEventListener("click", function (ev) { ev.stopPropagation();
+      if (!S.layout.hiddenWidgets.includes("weather")) S.layout.hiddenWidgets.push("weather");
+      WEATHER.enabled = false; saveWeather(); saveLayout(); renderAll(); });
+    head.appendChild(rm);
   }
   var refresh = el("button", "btn small", WEATHER.busy ? "Updating…" : "↻ Refresh");
   refresh.disabled = WEATHER.busy;
@@ -3497,12 +3516,28 @@ function renderSection(sec, idx, total) {
    Cameras and Scenes never get these. */
 function renderGroupControls(sec) {
   if (sec.kind !== "lighting" && sec.kind !== "group") return null;
+  if ((S.layout.hiddenWidgets || []).includes("grp:" + sec.key)) return null;
   var full = fullSectionByKey(sec.key);
   var members = full ? full.devices : sec.devices;
   var devs = groupDeviceMembers(members);
   var lights = devs.filter(function (d) { return isLightCapable(d); });
   if (!lights.length) return null;
   var box = el("div", "group-controls");
+  var gkey = "grp:" + sec.key;
+  box.style.width = wideTierOf(S.layout, gkey) + "%";
+  var ght = heightTierOf(S.layout, gkey);
+  if (ght === 1) box.style.minHeight = "300px";
+  if (ght >= 2) box.style.minHeight = "430px";
+  if (isEditing()) {
+    attachResizeHandle(box, gkey, true);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove group controls (re-add from the edit bar)";
+    rm.addEventListener("click", function () {
+      if (!S.layout.hiddenWidgets.includes(gkey)) S.layout.hiddenWidgets.push(gkey);
+      saveLayout(); renderAll();
+    });
+    box.appendChild(rm);
+  }
   // master toggle — ON if any member is on; clicking turns all off then
   var master = el("div", "gc-master");
   master.appendChild(el("span", "gc-label", "All"));
@@ -4417,7 +4452,20 @@ function init() {
      section with the existing pairing UI (Discover devices →
      Start pairing → code → Finish), or scrolls to it when
      already paired. Pairing runs through the desktop bridge. */
+  $("btn-addweather").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return w !== "weather"; });
+    WEATHER.enabled = true; saveWeather(); saveLayout(); renderAll(); weatherRefresh();
+  });
+  $("btn-addlighting").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return !w.startsWith("grp:"); });
+    saveLayout(); renderAll();
+  });
+  $("btn-addcar").addEventListener("click", function () {
+    toast("The Car tile is in the Windows/Mac apps — the web edition can't hold the DroneMobile session", true);
+  });
   $("btn-addthermostat").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return w !== "thermostat"; });
+    saveLayout();
     TSTAT.pairingOpen = true;
     if (S.layout.collapsed["thermostat"]) {
       S.layout.collapsed["thermostat"] = false;

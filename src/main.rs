@@ -349,6 +349,9 @@ struct LayoutCfg {
     /// natural height. Double-click reset clears it.
     #[serde(default)]
     widget_height_frac: HashMap<String, f32>,
+    /// Removed wide widgets ("thermostat"|"weather"|"car").
+    #[serde(default)]
+    hidden_widgets: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -9005,7 +9008,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -11495,17 +11498,19 @@ impl App {
                     let accent = self.accent();
                     let mut act: Option<&str> = None;
                     let buttons = |ui: &mut Ui, act: &mut Option<&str>, right_to_left: bool| {
-                        let items: [(&str, &str); 5] = [
+                        let items: [(&str, &str); 7] = [
                             ("group", "+ New group"),
                             ("camera", "+ Add camera"),
                             ("thermostat", "+ Add thermostat"),
+                            ("weather", "+ Add weather"),
                             ("car", "+ Add car"),
+                            ("lighting", "+ Add lighting"),
                             ("done", "Done"),
                         ];
                         let order: Vec<usize> = if right_to_left {
-                            (0..5).rev().collect()
+                            (0..7).rev().collect()
                         } else {
-                            (0..5).collect()
+                            (0..7).collect()
                         };
                         for i in order {
                             let (key, label) = items[i];
@@ -11523,7 +11528,7 @@ impl App {
                     if avail >= 1180.0 {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                vec2(avail - 600.0, 0.0),
+                                vec2(avail - 860.0, 0.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add(
@@ -11556,8 +11561,26 @@ impl App {
                     }
                     match act {
                         Some("done") => self.set_editing(false),
-                        Some("car") => self.open_car_settings(),
-                        Some("thermostat") => self.open_thermostat_settings(),
+                        Some("car") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "car");
+                            self.save();
+                            if self.cfg.car.is_none() { self.open_car_settings(); }
+                        }
+                        Some("lighting") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| !w.starts_with("grp:"));
+                            self.save();
+                        }
+                        Some("weather") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "weather");
+                            self.cfg.weather.enabled = true;
+                            self.save();
+                            self.spawn_weather();
+                        }
+                        Some("thermostat") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "thermostat");
+                            self.save();
+                            if !self.thermostat_available() { self.open_thermostat_settings(); }
+                        }
                         Some("camera") => self.open_camera_form(None),
                         Some("group") => self.new_group = Some(String::new()),
                         _ => {}
@@ -11899,6 +11922,16 @@ impl App {
             ui.label(RichText::new("Weather").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Weather widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "weather") {
+                            self.cfg.layout.hidden_widgets.push("weather".to_string());
+                        }
+                        self.cfg.weather.enabled = false;
+                        self.save();
+                    }
                     if ui
                         .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
                         .on_hover_text("Move section down")
@@ -12318,6 +12351,15 @@ impl App {
             ui.label(RichText::new("Thermostat").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Thermostat widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "thermostat") {
+                            self.cfg.layout.hidden_widgets.push("thermostat".to_string());
+                        }
+                        self.save();
+                    }
                     // Same move buttons as every other section
                     // (disabled at the ends); the order persists in
                     // layout.section_seq via move_section.
@@ -12777,6 +12819,16 @@ impl App {
             ui.label(RichText::new("Car").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Car widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "car") {
+                            self.cfg.layout.hidden_widgets.push("car".to_string());
+                        }
+                        
+                        self.save();
+                    }
                     if ui
                         .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
                         .on_hover_text("Move section down")
@@ -13807,7 +13859,7 @@ impl App {
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -13976,7 +14028,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -14001,13 +14053,39 @@ impl App {
         let t_vals: Vec<i64> = devs.iter().filter_map(|d| d.temp_slider).collect();
         let has_color = devs.iter().any(|d| d.has_color);
         let sec2 = sec.clone();
-        Frame::new()
+        let gkey0 = format!("grp:{}", sec.key);
+        if self.cfg.layout.hidden_widgets.iter().any(|w| w == &gkey0) { return; }
+        let avail_w = ui.available_width();
+        let tile_w = wide_tile_width(wide_tier_of(&self.cfg.layout, &gkey0), avail_w);
+        let htier = height_tier_of(&self.cfg.layout, &gkey0);
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(R_CARD))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 32.0).clamp(0.0, ui.available_width()));
+                ui.set_width((tile_w - 32.0).clamp(0.0, tile_w));
+                if htier > 0 {
+                    let target = height_target(htier, 0.0);
+                    ui.set_min_height((target - 24.0).max(0.0));
+                    let top = ui.cursor().top() - 12.0;
+                    let clip = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left() - 16.0, top), vec2(tile_w, target));
+                    ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                }
+                if self.editing {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Group controls").size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new("✕").small())
+                                .on_hover_text("Remove group controls (re-add from the edit bar)")
+                                .clicked()
+                            {
+                                self.cfg.layout.hidden_widgets.push(gkey0.clone());
+                                self.save();
+                            }
+                        });
+                    });
+                }
                 let group_inner_w = ui.available_width();
                 // v1.2.3 (Bug A): each control group is ONE
                 // unbreakable vertical mini-panel of uniform
@@ -14195,6 +14273,7 @@ impl App {
                     });
                 }
             });
+        self.resize_handle(ui, &gkey0.clone(), frame_resp.response.rect, true, avail_w, None);
         ui.add_space(12.0);
     }
 
@@ -14500,13 +14579,18 @@ impl App {
                                     self.camera_card(ui, &id, sec, cell_w,
                                         if explicit_h { 0.0 } else { row_h });
                                 } else {
-                                    // Height tier = minimum card
-                                    // height (natural 280pt base).
-                                    let want_h = locked_height(&self.cfg.layout, &id, avail)
-                                        .unwrap_or_else(|| 280.0 * grid_height_factor(
-                                            grid_height_tier_of(&self.cfg.layout, &id)));
-                                    self.device_card(ui, &id, sec, cell_w,
-                                        row_h.max(want_h));
+                                    // Compact default: content-sized.
+                                    // Explicit tiers scale a 180pt
+                                    // base; small tiers shrink below
+                                    // row height.
+                                    let htier = grid_height_tier_of(&self.cfg.layout, &id);
+                                    let locked = locked_height(&self.cfg.layout, &id, avail);
+                                    let explicit = locked.is_some() || htier != 3;
+                                    let want_h = locked.unwrap_or_else(|| if explicit {
+                                        (180.0 * grid_height_factor(htier)).max(96.0)
+                                    } else { 0.0 });
+                                    let fill = if explicit && want_h < row_h { want_h } else { row_h.max(want_h) };
+                                    self.device_card(ui, &id, sec, cell_w, fill);
                                 }
                             }
                             None => {
@@ -14760,6 +14844,12 @@ impl App {
                 ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 if fill_h > 0.0 {
+                    let top = ui.cursor().top() - pad_top;
+                    let clip = egui::Rect::from_min_size(
+                        egui::pos2(ui.min_rect().left() - pad_x, top),
+                        vec2(card_w, fill_h),
+                    );
+                    ui.set_clip_rect(clip.intersect(ui.clip_rect()));
                     // Stretch the frame to the row's full cell height.
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
                     // outer margin (0.27 did not count the stroke), so enforce
@@ -14844,7 +14934,7 @@ impl App {
                                         });
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            if fill_h == 0.0 || fill_h >= 130.0 { ui.horizontal(|ui| {
                                 let dot_color = if dev.state && dev.online { OK_GREEN } else { pal.dim };
                                 ui.label(RichText::new("●").size(9.0).color(dot_color));
                                 ui.add(
@@ -14853,7 +14943,7 @@ impl App {
                                     )
                                     .truncate(),
                                 );
-                            });
+                            }); }
                         },
                     );
                     // trailing controls: hide lives here unless
@@ -14923,7 +15013,7 @@ impl App {
                             format!("{}K", temp_stop_kelvin(v.round() as i64))
                         });
                     }
-                    if dev.has_color || dev.has_temp {
+                    if (dev.has_color || dev.has_temp) && (fill_h == 0.0 || fill_h >= 150.0) {
                         ui.add_space(4.0);
                         let current_hex = dev
                             .hue
@@ -21180,6 +21270,9 @@ mod tests {
         assert_eq!(back.weather.refresh_interval_min, 5);
         assert_eq!(back.car_poll_interval_min, 5);
         assert_eq!(back.car_auto_wake_hours, 0);
+        cfg.layout.hidden_widgets = vec!["weather".into(), "car".into()];
+        let back2: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back2.layout.hidden_widgets, vec!["weather".to_string(), "car".to_string()]);
         assert_eq!(weather_interval_min(7), 30);
         assert_eq!(car_poll_interval_min(7), 60);
         assert_eq!(car_auto_wake_hours(3), 2);
