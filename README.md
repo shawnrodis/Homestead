@@ -227,8 +227,13 @@ instructions below.)
   cached-status reads are free and never wake the car; manual,
   launch, and automatic wakes (now also configurable:
   Off/1/2/4 hours, default 2) count against DroneMobile's
-  monthly command allowance. Same-version patch — install via
-  **Reinstall latest**.
+  monthly command allowance. Also **patch detection**: the
+  update check compares the installed release asset's
+  fingerprint (name/size/updated time/digest) with the latest
+  release, and prompts "Patched build available" with a
+  Reinstall action when the same version was rebuilt —
+  dismissible per asset, no repeat nagging. Same-version
+  patch — install via **Reinstall latest**.
 
 - **Patched again 2026-12-16** (same-version patch, all editions;
   field screenshot — Clear evening icon looked like a weird double

@@ -1200,6 +1200,7 @@ function pickReleaseAssets(json) {
     pageUrl: json.html_url || "",
     htmlName: html.name,
     htmlUrl: html.browser_download_url || "",
+    fingerprint: [html.name, html.size || 0, html.updated_at || "", html.digest || ""].join("|"),
     exeName: exe ? exe.name : null
   };
 }
@@ -2157,19 +2158,27 @@ async function snapToScreen(screen) {
 }
 
 /* ---------------- Auto-update runtime ---------------- */
-function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "" }); }
+function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "", installedFingerprint: "", dismissedPatch: "" }); }
+function patchAvailable(info, st) {
+  return !!(info && !isNewerVersion(info.version, APP_VERSION) && !isNewerVersion(APP_VERSION, info.version)
+    && st.installedFingerprint && info.fingerprint !== st.installedFingerprint
+    && info.fingerprint !== st.dismissedPatch);
+}
 function saveUpdateStore(u) { slcSet("update", u); }
 
 function renderUpdateUi() {
   var st = loadUpdateStore();
   var info = S.updateInfo || null;
   var newer = !!(info && isNewerVersion(info.version, APP_VERSION));
+  var patched = patchAvailable(info, st);
   var banner = $("update-banner");
   if (banner) {
-    if (newer && st.dismissed !== info.version) {
+    if ((newer && st.dismissed !== info.version) || patched) {
       banner.classList.remove("hidden");
-      $("update-banner-text").textContent =
-        "Version " + info.version + " is available — you're on " + APP_VERSION + ".";
+      $("update-banner-text").textContent = patched
+        ? "Patched build available — version " + info.version + " was rebuilt since you installed it."
+        : "Version " + info.version + " is available — you're on " + APP_VERSION + ".";
+      $("update-banner-dl").textContent = patched ? "Download the patched build" : "Download the new version";
       $("update-banner-dl").href = info.htmlUrl;
     } else {
       banner.classList.add("hidden");
@@ -2180,12 +2189,13 @@ function renderUpdateUi() {
     if (S.updateChecking) status.textContent = "Checking for updates…";
     else if (S.updateError) status.textContent = S.updateError;
     else if (newer) status.textContent = "Version " + info.version + " is available.";
+    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Use Reinstall latest.";
     else if (info) status.textContent = "You're up to date — " + info.version + " is the latest version.";
     else status.textContent = "";
   }
   var dl = $("btn-download-update");
   if (dl) {
-    if (newer) { dl.classList.remove("hidden"); dl.href = info.htmlUrl; }
+    if (newer || patched) { dl.classList.remove("hidden"); dl.href = info.htmlUrl; dl.textContent = patched ? "Download the patched build" : "Download the new version"; }
     else dl.classList.add("hidden");
   }
 }
@@ -2203,11 +2213,15 @@ async function checkForUpdate(manual, reinstall) {
     if (!info) throw new Error("unexpected response");
     S.updateInfo = info;
     S.updateError = null;
+    if (!isNewerVersion(info.version, APP_VERSION) && !isNewerVersion(APP_VERSION, info.version) && !st.installedFingerprint) {
+      st.installedFingerprint = info.fingerprint; saveUpdateStore(st);
+    }
     if (reinstall) {
       if (isNewerVersion(APP_VERSION, info.version)) {
         toast("Latest release " + info.version + " is older than your " +
           APP_VERSION + " — not reinstalling", true);
       } else {
+        st.installedFingerprint = info.fingerprint; st.dismissedPatch = ""; saveUpdateStore(st);
         toast("Downloading version " + info.version +
           " — save it over your old copy and reload");
         var a = document.createElement("a");
@@ -2217,6 +2231,8 @@ async function checkForUpdate(manual, reinstall) {
         a.click();
         a.remove();
       }
+    } else if (manual && patchAvailable(info, loadUpdateStore())) {
+      toast("Patched build available — same version, newer build");
     } else if (manual && !isNewerVersion(info.version, APP_VERSION)) {
       toast("You're on the latest version");
     }
@@ -4460,7 +4476,8 @@ function init() {
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();
-      st.dismissed = S.updateInfo.version;
+      if (patchAvailable(S.updateInfo, st)) st.dismissedPatch = S.updateInfo.fingerprint;
+      else st.dismissed = S.updateInfo.version;
       saveUpdateStore(st);
     }
     renderUpdateUi();

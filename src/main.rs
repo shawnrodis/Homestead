@@ -552,6 +552,13 @@ struct UpdateCfg {
     last_check_ms: i64,
     #[serde(default)]
     dismissed: String,
+    /// Fingerprint (name|size|updated_at|digest) of the release
+    /// asset this install came from / last downloaded. Same
+    /// version + different fingerprint = patched build available.
+    #[serde(default)]
+    installed_fingerprint: String,
+    #[serde(default)]
+    dismissed_patch: String,
 }
 
 fn config_path() -> PathBuf {
@@ -5573,6 +5580,20 @@ struct ReleaseInfo {
     asset_name: String,
     asset_url: String,
     asset_size: u64,
+    asset_updated_at: String,
+    asset_digest: String,
+}
+impl ReleaseInfo {
+    fn fingerprint(&self) -> String {
+        format!("{}|{}|{}|{}", self.asset_name, self.asset_size, self.asset_updated_at, self.asset_digest)
+    }
+}
+fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -> bool {
+    !version_newer(&info.version, APP_VERSION)
+        && !version_newer(APP_VERSION, &info.version)
+        && !installed.is_empty()
+        && info.fingerprint() != installed
+        && info.fingerprint() != dismissed_patch
 }
 
 /// Pull THIS platform's update asset out of a GitHub "latest
@@ -5590,6 +5611,8 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
         asset_name: asset.get("name")?.as_str()?.to_string(),
         asset_url: asset.get("browser_download_url")?.as_str()?.to_string(),
         asset_size: asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+        asset_updated_at: asset.get("updated_at").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+        asset_digest: asset.get("digest").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
     })
 }
 
@@ -10996,6 +11019,13 @@ impl App {
                         Ok(info) => {
                             let newer = version_newer(&info.version, APP_VERSION);
                             let older = version_newer(APP_VERSION, &info.version);
+                            if !newer && !older && self.cfg.update.installed_fingerprint.is_empty() {
+                                // First check with patch detection:
+                                // this build is the baseline.
+                                self.cfg.update.installed_fingerprint = info.fingerprint();
+                                self.save();
+                            }
+                            let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
                             self.update_info = Some(info.clone());
                             if reinstall {
                                 if older {
@@ -11022,6 +11052,8 @@ impl App {
                                     );
                                     self.spawn_update_download();
                                 }
+                            } else if manual && patched {
+                                self.toast("Patched build available — same version, newer build", false);
                             } else if manual && !newer {
                                 self.toast("You're on the latest version", false);
                             }
@@ -11087,6 +11119,11 @@ impl App {
                                 .unwrap_or("")
                                 .to_string();
                             if !expected.is_empty() && actual == expected {
+                                if let Some(info) = &self.update_info {
+                                    self.cfg.update.installed_fingerprint = info.fingerprint();
+                                    self.cfg.update.dismissed_patch.clear();
+                                    self.save();
+                                }
                                 self.update_launch = Some(path);
                             } else {
                                 self.update_error = Some(
@@ -13789,8 +13826,10 @@ impl App {
                 ui.add_space(6.0);
                 // ---- update banner (dismissible per version) ----
                 if let Some(info) = self.update_info.clone() {
-                    if version_newer(&info.version, APP_VERSION)
-                        && self.cfg.update.dismissed != info.version
+                    let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
+                    if (version_newer(&info.version, APP_VERSION)
+                        && self.cfg.update.dismissed != info.version)
+                        || patched
                     {
                         let mut act: Option<&str> = None;
                         Frame::new()
@@ -13812,10 +13851,11 @@ impl App {
                                         );
                                     } else {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Version {} is available — you're on {}.",
-                                                info.version, APP_VERSION
-                                            ))
+                                            RichText::new(if patched {
+                                                format!("Patched build available — version {} was rebuilt since you installed it.", info.version)
+                                            } else {
+                                                format!("Version {} is available — you're on {}.", info.version, APP_VERSION)
+                                            })
                                             .size(13.5)
                                             .strong(),
                                         );
@@ -13828,7 +13868,7 @@ impl App {
                                             && ui
                                                 .add(
                                                     Button::new(
-                                                        RichText::new("Download & install")
+                                                        RichText::new(if patched { "Reinstall patched build" } else { "Download & install" })
                                                             .color(Color32::WHITE),
                                                     )
                                                     .fill(self.accent()),
@@ -13849,7 +13889,11 @@ impl App {
                             });
                         match act {
                             Some("dismiss") => {
-                                self.cfg.update.dismissed = info.version.clone();
+                                if patched {
+                                    self.cfg.update.dismissed_patch = info.fingerprint();
+                                } else {
+                                    self.cfg.update.dismissed = info.version.clone();
+                                }
                                 self.save();
                             }
                             Some("download") => self.spawn_update_download(),
@@ -15982,6 +16026,15 @@ impl App {
                                         })
                                             .size(12.5)
                                             .color(pal.dim),
+                                    );
+                                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Patched build available — version {} was rebuilt since you installed it. Use Reinstall latest below.",
+                                            info.version
+                                        ))
+                                        .size(13.5)
+                                        .strong(),
                                     );
                                 } else {
                                     ui.label(
@@ -21103,6 +21156,16 @@ mod tests {
         assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
     }
 
+    #[test]
+    fn patch_detection_fingerprint() {
+        let info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
+            asset_name: "Homestead-vX.dmg".into(), asset_url: String::new(), asset_size: 100,
+            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into() };
+        assert!(!patch_available(&info, "", ""));
+        assert!(!patch_available(&info, &info.fingerprint(), ""));
+        assert!(patch_available(&info, "old|1|t|d", ""));
+        assert!(!patch_available(&info, "old|1|t|d", &info.fingerprint()));
+    }
     #[test]
     fn refresh_interval_defaults_and_persistence() {
         let cfg: Config = serde_json::from_str("{}").unwrap();
