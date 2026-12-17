@@ -205,8 +205,11 @@ instructions below.)
   and **Reinstall latest** fetches the newest published build even
   when the version number is unchanged, so same-version patches are
   picked up); the Windows app downloads and launches the new
-  installer itself, the macOS app downloads the new `.dmg` and opens
-  it (drag into Applications to replace), and the web edition offers
+  installer itself, the macOS app downloads the new `.dmg` in-app
+  (verified by name/size/SHA-256, so no browser quarantine prompt),
+  swaps its own bundle in place after quit, and relaunches — with
+  rollback to the old bundle and a manual-`.dmg` fallback on any
+  failure — and the web edition offers
   the new file (and the hosted copy is always current).
 - **Full screenshot (desktop)** — Settings → Diagnostics log can save
   the entire dashboard and all of Settings as two tall PNGs in your
@@ -218,6 +221,55 @@ instructions below.)
   user profile) so the app can silently re-login when the session expires.
 
 ## What's new in 2.0.12
+
+- **Patched again 2026-12-17** (same-version patch, all editions):
+  **Windows self-update** joins Mac: version updates and
+  same-version patches offer **Update now**; the installer
+  downloads in-app (verified name/size/SHA-256), the app quits,
+  a helper runs the installer silently (`/S`, no wizard),
+  relaunches, and restores the previous executable if anything
+  fails, with the downloaded installer offered for manual
+  install. The refresh-intervals / Settings-search / compact
+  cards / widget add-remove patch below (first shipped Mac-only,
+  including a Mac self-update test patch) now ships to Windows
+  and web too.
+- **Patched again 2026-12-17** (same-version patch, all editions;
+  first shipped Mac first): **configurable refresh
+  intervals.** The Weather and Car tiles each carry a compact
+  dropdown beside ↻ Refresh (not in Settings): Every
+  5/15/30/60/120 minutes (defaults: Weather 30 minutes,
+  Car cached status 1 hour), applied live and persisted.
+  **Settings search:** a search box at the top of Settings
+  filters/highlights sections by keyword (controls and synonyms
+  included), jumps to the first match, hides non-matching
+  sections, and Clear restores everything.
+  **Mac self-update:** version updates and same-version patches
+  (fingerprint detection) offer **Update now** in the banner and
+  Settings → App updates; the `.dmg` downloads in-app (no browser,
+  no quarantine), is verified (name/size/SHA-256/bundle id),
+  mounted and staged, then a helper swaps the bundle in place
+  after quit, strips any quarantine xattr, and relaunches —
+  rolling back to the old bundle on failure, with the downloaded
+  disk image offered for manual install. Car
+  cached-status reads are free and never wake the car; manual,
+  launch, and automatic wakes (now also configurable:
+  Off/1/2/4 hours, default 2) count against DroneMobile's
+  monthly command allowance. Also **patch detection**: the
+  update check compares the installed release asset's
+  fingerprint (name/size/updated time/digest) with the latest
+  release, and prompts "Patched build available" with an
+  Update now action when the same version was rebuilt —
+  dismissible per asset, no repeat nagging. Device/scene
+  grid cards are now compact by default (content-sized, no
+  forced tall base; small height tiers clip/compact controls
+  inside the card). Every widget is addable/removable:
+  edit-mode ✕ removes Weather/Thermostat/Car (connection
+  kept), edit bar +Add weather/thermostat/car/camera/group
+  restores; device/scene/camera hide + Settings unhide and
+  group delete already existed. The Lighting/group controls
+  strip also resizes via pull bars and can be removed/re-added
+  (+ Add lighting). Same-version
+  patch — install via **Reinstall latest**.
 
 - **Patched again 2026-12-16** (same-version patch, all editions;
   field screenshot — Clear evening icon looked like a weird double

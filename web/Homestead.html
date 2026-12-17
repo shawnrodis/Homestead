@@ -149,6 +149,9 @@
   .section-head .count{font-size:12px; color:var(--text-dim); background:var(--card); border:1px solid var(--card-border); padding:1px 8px; border-radius:20px}
   .section-head .spacer{flex:1}
   .section-head.static{cursor:default}
+  .section-head{flex-wrap:wrap}
+  .tile-interval{background:var(--card); color:var(--text); border:1px solid var(--card-border);
+    border-radius:8px; padding:5px 6px; font-size:12.5px; max-width:132px}
   /* Thermostat (web edition, via the desktop app's loopback bridge):
      a section in the sequence like Cameras and Lighting, rendered
      in its stored position. No port numbers or internals in
@@ -180,7 +183,7 @@
   .tstat-dev .spacer{flex:1}
   /* Group controls strip (Lighting + user groups with lights): sits in
      the header block under the title row, wraps on narrow screens. */
-  .group-controls{
+  .group-controls{position:relative; overflow:hidden;
     display:flex; align-items:flex-start; gap:22px; flex-wrap:wrap;
     margin:-4px 2px 14px; padding:12px 16px;
     background:var(--card); border:1px solid var(--card-border); border-radius:var(--radius);
@@ -372,7 +375,10 @@
   .card.ghtier-0 .cam-video{aspect-ratio:16/1.44} .card.ghtier-1 .cam-video{aspect-ratio:16/2.7}
   .card.ghtier-2 .cam-video{aspect-ratio:16/4.95} .card.ghtier-4 .cam-video{aspect-ratio:16/12.15}
   .card.ghtier-5 .cam-video{aspect-ratio:16/16.2} .card.ghtier-6 .cam-video{aspect-ratio:16/21.6}
-  .card.ghtier-4{min-height:378px} .card.ghtier-5{min-height:504px} .card.ghtier-6{min-height:672px}
+  .card.ghtier-4{min-height:243px} .card.ghtier-5{min-height:324px} .card.ghtier-6{min-height:432px}
+  .card.ghtier-0{max-height:96px;overflow:hidden} .card.ghtier-1{max-height:110px;overflow:hidden}
+  .card.ghtier-2{max-height:150px;overflow:hidden}
+  .card.ghtier-0 .swatches,.card.ghtier-1 .swatches,.card.ghtier-0 .dev-status{display:none}
   .resize-label{
     position:absolute; right:30px; bottom:6px; z-index:5; pointer-events:none;
     font-size:12.5px; font-weight:700; color:var(--accent);
@@ -469,6 +475,13 @@
   .panel.web-note a.btn{text-decoration:none}
   .panel h3{margin:0 0 4px; font-size:15.5px}
   .panel .hint{font-size:12.5px; color:var(--text-dim); line-height:1.55; margin:4px 0 12px}
+  .settings-search{position:sticky; top:0; z-index:5; display:flex; gap:8px; align-items:center;
+    background:var(--bg); padding:10px 0 12px; margin-bottom:4px; flex-wrap:wrap}
+  .settings-search input[type=search]{flex:1; min-width:180px; background:var(--card); color:var(--text);
+    border:1px solid var(--card-border); border-radius:10px; padding:10px 12px; font-size:14px}
+  .settings-search input[type=search]:focus{border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); outline:none}
+  .panel.search-match{border:2px solid var(--accent)}
+  .panel.search-match h3{color:var(--accent)}
   .accent-row{display:flex; gap:9px; flex-wrap:wrap; margin-top:6px}
   .accent-dot{width:30px; height:30px; border-radius:50%; border:3px solid transparent; padding:0}
   .accent-dot.active{border-color:var(--text)}
@@ -568,6 +581,9 @@
       <button class="btn small" id="btn-addgroup">＋ New group</button>
       <button class="btn small" id="btn-addcamera">＋ Add camera</button>
       <button class="btn small" id="btn-addthermostat">＋ Add thermostat</button>
+      <button class="btn small" id="btn-addweather">＋ Add weather</button>
+      <button class="btn small" id="btn-addcar">＋ Add car</button>
+      <button class="btn small" id="btn-addlighting">＋ Add lighting</button>
       <button class="btn small primary" id="btn-doneedit">Done</button>
     </div>
     </header>
@@ -590,7 +606,13 @@
       </div>
     </header>
     <main>
-      <div class="panel">
+      <div class="settings-search">
+        <input type="search" id="settings-search" placeholder="🔍 Search settings… (e.g. camera, wake, theme)" aria-label="Search settings">
+        <button class="btn hidden" id="settings-search-clear">Clear</button>
+        <span class="hint" id="settings-search-count"></span>
+      </div>
+      <p class="hint hidden" id="settings-search-none">No settings match that search.</p>
+      <div class="panel" data-search="theme dark light black accent colour color density compact comfortable">
         <h3>Appearance</h3>
         <div class="field" style="margin-top:12px">
           <label for="set-theme">Theme</label>
@@ -613,7 +635,7 @@
         </div>
       </div>
 
-      <div class="panel web-note">
+      <div class="panel web-note" data-search="web edition desktop windows mac car dronemobile resideo thermostat limitations">
         <h3>ℹ️ Web edition</h3>
         <p class="hint">You're using the web edition. Some features are only available in the
         Windows app — including live camera video built into the tiles (no gateway needed),
@@ -632,7 +654,7 @@
         </div>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="version check reinstall download patch patched github release update">
         <h3>App updates</h3>
         <p class="hint">You're running version <b id="upd-current">2.0.12</b>. This page checks
         GitHub for updates each time it opens; you can also check now.</p>
@@ -648,7 +670,7 @@
         is always the latest version.</p>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="tuya proxy cors autorefresh refresh interval region endpoint china direct">
         <h3>Connection</h3>
         <p class="hint">Tuya's cloud API is called straight from your browser. The US and EU
         endpoints accept direct browser calls; the China endpoint (and some networks) need a CORS proxy in between.</p>
@@ -668,7 +690,7 @@
         </div>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream">
         <h3>Stream gateway &amp; cameras</h3>
         <p class="hint">Cameras you add (✎ Edit → ＋ Add camera) stream over RTSP, which browsers
         can't play directly. Point this page at a small stream gateway on your network —
@@ -695,13 +717,13 @@
         </div>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="forget password credentials keep logged in sign in">
         <h3>Saved login</h3>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="location city zip coordinates ip tile show forecast">
         <h3>Weather</h3>
         <div class="field">
           <label class="checkline"><input type="checkbox" id="set-weather-enabled"> Show the Weather tile on the dashboard</label>
@@ -719,17 +741,17 @@
         <p class="hint" style="margin-bottom:0">Privacy: with no location set, this page asks
         ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions
         from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above
-        to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last
+        to skip the IP lookup entirely. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last
         reading is kept in this browser for instant/offline display.</p>
       </div>
 
-      <div class="panel">
+      <div class="panel" data-search="unhide hidden camera device restore">
         <h3>Hidden devices</h3>
         <p class="hint">Devices and cameras you hid with the ✕ on their card. They stay hidden until you bring them back here.</p>
         <div id="hidden-list"></div>
       </div>
 
-      <div class="panel help">
+      <div class="panel help" data-search="how login credentials proxy customising customizing cameras weather limits guide">
         <h3>Help</h3>
         <p><b>How login works.</b> This page signs in to Tuya's cloud with the same account you use in the
         Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands —
@@ -1194,6 +1216,7 @@ function pickReleaseAssets(json) {
     pageUrl: json.html_url || "",
     htmlName: html.name,
     htmlUrl: html.browser_download_url || "",
+    fingerprint: [html.name, html.size || 0, html.updated_at || "", html.digest || ""].join("|"),
     exeName: exe ? exe.name : null
   };
 }
@@ -1358,10 +1381,10 @@ function buildSections(devices, layout, editing, showThermostat, showWeather) {
      a thermostat is paired — or while it is being added from the
      edit bar (showThermostat covers both). Unpaired, no section
      at all: no card, no "Not paired" text on the dashboard. */
-  if (showThermostat) sections.push({ key: "thermostat", orderKey: "thermostat", title: "Thermostat", kind: "thermostat", groupId: null, devices: [] });
+  if (showThermostat && !(layout.hiddenWidgets||[]).includes("thermostat")) sections.push({ key: "thermostat", orderKey: "thermostat", title: "Thermostat", kind: "thermostat", groupId: null, devices: [] });
   /* v2.0.11 patch: Weather slots right after Thermostat so the two
      share one flowing row in landscape and stack in portrait. */
-  if (showWeather) sections.push({ key: "weather", orderKey: "weather", title: "Weather", kind: "weather", groupId: null, devices: [] });
+  if (showWeather && !(layout.hiddenWidgets||[]).includes("weather")) sections.push({ key: "weather", orderKey: "weather", title: "Weather", kind: "weather", groupId: null, devices: [] });
   var cameras = normal.filter(function (d) { return !assignedToRealGroup(d) && d.isCamera; });
   sections.push({ key: "cameras", orderKey: "cameras", title: "Cameras", kind: "cameras", groupId: null, devices: orderSectionItems(cameras, so["cameras"], layout) });
   var pinned = normal.filter(function (d) { return pinSet[d.id]; });
@@ -1715,7 +1738,7 @@ function defaultPrefs() {
   };
 }
 function defaultLayout() {
-  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {}, widgetHeightFrac: {} };
+  return { groups: [], assign: {}, alias: {}, hidden: [], pins: [], sectionOrder: {}, collapsed: {}, sectionSeq: [], camSizes: {}, widgetSizes: {}, widgetHeights: {}, widgetHeightFrac: {}, hiddenWidgets: [] };
 }
 /* Normalise a stored layout (pure). Migrates the old Favorites list into
    Pins; the old global device order is retired — name order is the default
@@ -1750,6 +1773,7 @@ function migrateLayout(raw) {
   Object.keys(L.widgetHeightFrac).forEach(function (k) {
     if (typeof L.widgetHeightFrac[k] !== "number" || !(L.widgetHeightFrac[k] > 0.01)) delete L.widgetHeightFrac[k];
   });
+  if (!Array.isArray(L.hiddenWidgets)) L.hiddenWidgets = [];
   delete L.favs;
   delete L.order;
   return L;
@@ -2151,19 +2175,27 @@ async function snapToScreen(screen) {
 }
 
 /* ---------------- Auto-update runtime ---------------- */
-function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "" }); }
+function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "", installedFingerprint: "", dismissedPatch: "" }); }
+function patchAvailable(info, st) {
+  return !!(info && !isNewerVersion(info.version, APP_VERSION) && !isNewerVersion(APP_VERSION, info.version)
+    && st.installedFingerprint && info.fingerprint !== st.installedFingerprint
+    && info.fingerprint !== st.dismissedPatch);
+}
 function saveUpdateStore(u) { slcSet("update", u); }
 
 function renderUpdateUi() {
   var st = loadUpdateStore();
   var info = S.updateInfo || null;
   var newer = !!(info && isNewerVersion(info.version, APP_VERSION));
+  var patched = patchAvailable(info, st);
   var banner = $("update-banner");
   if (banner) {
-    if (newer && st.dismissed !== info.version) {
+    if ((newer && st.dismissed !== info.version) || patched) {
       banner.classList.remove("hidden");
-      $("update-banner-text").textContent =
-        "Version " + info.version + " is available — you're on " + APP_VERSION + ".";
+      $("update-banner-text").textContent = patched
+        ? "Patched build available — version " + info.version + " was rebuilt since you installed it."
+        : "Version " + info.version + " is available — you're on " + APP_VERSION + ".";
+      $("update-banner-dl").textContent = patched ? "Download the patched build" : "Download the new version";
       $("update-banner-dl").href = info.htmlUrl;
     } else {
       banner.classList.add("hidden");
@@ -2174,12 +2206,13 @@ function renderUpdateUi() {
     if (S.updateChecking) status.textContent = "Checking for updates…";
     else if (S.updateError) status.textContent = S.updateError;
     else if (newer) status.textContent = "Version " + info.version + " is available.";
+    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Use Reinstall latest.";
     else if (info) status.textContent = "You're up to date — " + info.version + " is the latest version.";
     else status.textContent = "";
   }
   var dl = $("btn-download-update");
   if (dl) {
-    if (newer) { dl.classList.remove("hidden"); dl.href = info.htmlUrl; }
+    if (newer || patched) { dl.classList.remove("hidden"); dl.href = info.htmlUrl; dl.textContent = patched ? "Download the patched build" : "Download the new version"; }
     else dl.classList.add("hidden");
   }
 }
@@ -2197,11 +2230,15 @@ async function checkForUpdate(manual, reinstall) {
     if (!info) throw new Error("unexpected response");
     S.updateInfo = info;
     S.updateError = null;
+    if (!isNewerVersion(info.version, APP_VERSION) && !isNewerVersion(APP_VERSION, info.version) && !st.installedFingerprint) {
+      st.installedFingerprint = info.fingerprint; saveUpdateStore(st);
+    }
     if (reinstall) {
       if (isNewerVersion(APP_VERSION, info.version)) {
         toast("Latest release " + info.version + " is older than your " +
           APP_VERSION + " — not reinstalling", true);
       } else {
+        st.installedFingerprint = info.fingerprint; st.dismissedPatch = ""; saveUpdateStore(st);
         toast("Downloading version " + info.version +
           " — save it over your old copy and reload");
         var a = document.createElement("a");
@@ -2211,6 +2248,8 @@ async function checkForUpdate(manual, reinstall) {
         a.click();
         a.remove();
       }
+    } else if (manual && patchAvailable(info, loadUpdateStore())) {
+      toast("Patched build available — same version, newer build");
     } else if (manual && !isNewerVersion(info.version, APP_VERSION)) {
       toast("You're on the latest version");
     }
@@ -2691,6 +2730,12 @@ function renderThermostatSection(idx, total) {
     mvDn.disabled = (idx === total - 1);
     mvDn.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("thermostat", 1); });
     head.appendChild(mvUp); head.appendChild(mvDn);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove Thermostat widget (re-add from the edit bar)";
+    rm.addEventListener("click", function (ev) { ev.stopPropagation();
+      if (!S.layout.hiddenWidgets.includes("thermostat")) S.layout.hiddenWidgets.push("thermostat");
+      saveLayout(); renderAll(); });
+    head.appendChild(rm);
   }
   head.addEventListener("click", function () {
     S.layout.collapsed["thermostat"] = !S.layout.collapsed["thermostat"];
@@ -2891,15 +2936,16 @@ function tstatRender() {
    conditions from Open-Meteo. No key, no account. The last
    reading is cached in localStorage ("weather") so the tile
    renders instantly and survives offline. Refresh ~30 min. */
-var WEATHER = { enabled: true, loc: "", cached: null, busy: false, error: null, lastAttempt: 0 };
+var WEATHER = { enabled: true, loc: "", cached: null, busy: false, error: null, lastAttempt: 0, intervalMin: 30 };
 function loadWeather() {
   var w = slcGet("weather", null) || {};
   WEATHER.enabled = w.enabled !== false;
   WEATHER.loc = typeof w.loc === "string" ? w.loc : "";
   WEATHER.cached = w.cached || null;
+  WEATHER.intervalMin = [5,15,30,60,120].indexOf(w.intervalMin) >= 0 ? w.intervalMin : 30;
 }
 function saveWeather() {
-  slcSet("weather", { enabled: WEATHER.enabled, loc: WEATHER.loc, cached: WEATHER.cached });
+  slcSet("weather", { enabled: WEATHER.enabled, loc: WEATHER.loc, cached: WEATHER.cached, intervalMin: WEATHER.intervalMin });
 }
 function wxFetchJson(url) {
   return fetch(url).then(function (r) {
@@ -2995,9 +3041,11 @@ function maybeWeather() {
   var now = Date.now();
   var age = WEATHER.cached ? now - WEATHER.cached.fetchedMs : null;
   var attemptAge = WEATHER.lastAttempt ? now - WEATHER.lastAttempt : null;
+  var intervalMs = WEATHER.intervalMin * 60000;
+  var retryMs = Math.min(600000, intervalMs);
   var due = (age === null && attemptAge === null) ||
-    (age === null && attemptAge >= 600000) ||
-    (age !== null && age >= 1800000 && (attemptAge === null || attemptAge >= 600000));
+    (age === null && attemptAge >= retryMs) ||
+    (age !== null && age >= intervalMs && (attemptAge === null || attemptAge >= retryMs));
   if (due) weatherRefresh();
 }
 /* Inline SVG condition icon (drawn shapes, no emoji). */
@@ -3078,7 +3126,29 @@ function renderWeatherSection(idx, total) {
     mvDn.title = "Move section down"; mvDn.disabled = (idx === total - 1);
     mvDn.addEventListener("click", function (ev) { ev.stopPropagation(); moveSection("weather", 1); });
     head.appendChild(mvUp); head.appendChild(mvDn);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove Weather widget (re-add from the edit bar)";
+    rm.addEventListener("click", function (ev) { ev.stopPropagation();
+      if (!S.layout.hiddenWidgets.includes("weather")) S.layout.hiddenWidgets.push("weather");
+      WEATHER.enabled = false; saveWeather(); saveLayout(); renderAll(); });
+    head.appendChild(rm);
   }
+  var intervalSel = el("select", "tile-interval");
+  intervalSel.title = "How often the Weather tile refreshes itself";
+  intervalSel.setAttribute("aria-label", "Weather refresh interval");
+  [[5,"Every 5 min"],[15,"Every 15 min"],[30,"Every 30 min"],[60,"Every 1 hr"],[120,"Every 2 hrs"]]
+    .forEach(function (opt) {
+      var o = el("option", null, opt[1]); o.value = String(opt[0]);
+      if (opt[0] === WEATHER.intervalMin) o.selected = true;
+      intervalSel.appendChild(o);
+    });
+  intervalSel.addEventListener("click", function (ev) { ev.stopPropagation(); });
+  intervalSel.addEventListener("change", function (ev) {
+    ev.stopPropagation();
+    WEATHER.intervalMin = parseInt(ev.target.value, 10) || 30;
+    saveWeather(); maybeWeather();
+  });
+  head.appendChild(intervalSel);
   var refresh = el("button", "btn small", WEATHER.busy ? "Updating…" : "↻ Refresh");
   refresh.disabled = WEATHER.busy;
   refresh.addEventListener("click", function (ev) { ev.stopPropagation(); weatherRefresh(); refreshWeatherTile(); });
@@ -3472,12 +3542,28 @@ function renderSection(sec, idx, total) {
    Cameras and Scenes never get these. */
 function renderGroupControls(sec) {
   if (sec.kind !== "lighting" && sec.kind !== "group") return null;
+  if ((S.layout.hiddenWidgets || []).includes("grp:" + sec.key)) return null;
   var full = fullSectionByKey(sec.key);
   var members = full ? full.devices : sec.devices;
   var devs = groupDeviceMembers(members);
   var lights = devs.filter(function (d) { return isLightCapable(d); });
   if (!lights.length) return null;
   var box = el("div", "group-controls");
+  var gkey = "grp:" + sec.key;
+  box.style.width = wideTierOf(S.layout, gkey) + "%";
+  var ght = heightTierOf(S.layout, gkey);
+  if (ght === 1) box.style.minHeight = "300px";
+  if (ght >= 2) box.style.minHeight = "430px";
+  if (isEditing()) {
+    attachResizeHandle(box, gkey, true);
+    var rm = el("button", "btn small", "✕");
+    rm.title = "Remove group controls (re-add from the edit bar)";
+    rm.addEventListener("click", function () {
+      if (!S.layout.hiddenWidgets.includes(gkey)) S.layout.hiddenWidgets.push(gkey);
+      saveLayout(); renderAll();
+    });
+    box.appendChild(rm);
+  }
   // master toggle — ON if any member is on; clicking turns all off then
   var master = el("div", "gc-master");
   master.appendChild(el("span", "gc-label", "All"));
@@ -4326,6 +4412,25 @@ function applyPrefs() {
 }
 
 /* ---------------- Settings ---------------- */
+function applySettingsSearch(scroll) {
+  var q = ($("settings-search").value || "").trim().toLowerCase();
+  var tokens = q ? q.split(/\s+/) : [];
+  var panels = document.querySelectorAll("#view-settings .panel");
+  var matches = 0, first = null;
+  panels.forEach(function (panel) {
+    var hay = ((panel.dataset.search || "") + " " + panel.textContent).toLowerCase();
+    var ok = tokens.every(function (t) { return hay.indexOf(t) >= 0; });
+    panel.classList.toggle("hidden", !ok);
+    panel.classList.toggle("search-match", ok && tokens.length > 0);
+    if (ok) { matches++; if (!first) first = panel; }
+  });
+  $("settings-search-clear").classList.toggle("hidden", !q);
+  $("settings-search-none").classList.toggle("hidden", !(q && matches === 0));
+  $("settings-search-count").textContent = !q ? "" :
+    (matches === 0 ? "" : matches + (matches === 1 ? " matching section" : " matching sections"));
+  if (scroll && q && first) first.scrollIntoView({ behavior: "smooth", block: "start" });
+  return matches;
+}
 function renderSettings() {
   applyPrefs();
   syncProxyUI();
@@ -4391,7 +4496,20 @@ function init() {
      section with the existing pairing UI (Discover devices →
      Start pairing → code → Finish), or scrolls to it when
      already paired. Pairing runs through the desktop bridge. */
+  $("btn-addweather").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return w !== "weather"; });
+    WEATHER.enabled = true; saveWeather(); saveLayout(); renderAll(); weatherRefresh();
+  });
+  $("btn-addlighting").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return !w.startsWith("grp:"); });
+    saveLayout(); renderAll();
+  });
+  $("btn-addcar").addEventListener("click", function () {
+    toast("The Car tile is in the Windows/Mac apps — the web edition can't hold the DroneMobile session", true);
+  });
   $("btn-addthermostat").addEventListener("click", function () {
+    S.layout.hiddenWidgets = S.layout.hiddenWidgets.filter(function (w) { return w !== "thermostat"; });
+    saveLayout();
     TSTAT.pairingOpen = true;
     if (S.layout.collapsed["thermostat"]) {
       S.layout.collapsed["thermostat"] = false;
@@ -4437,6 +4555,10 @@ function init() {
     document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") closeSnapMenu(); });
   }
   $("btn-settings").addEventListener("click", showSettings);
+  $("settings-search").addEventListener("input", function () { applySettingsSearch(true); });
+  $("settings-search-clear").addEventListener("click", function () {
+    $("settings-search").value = ""; applySettingsSearch(false); $("settings-search").focus();
+  });
   $("btn-back").addEventListener("click", function () { showApp(); renderAll(); });
   $("set-theme").addEventListener("change", function (ev) { S.prefs.theme = ev.target.value; savePrefs(); applyPrefs(); });
   /* App updates: version stamp, manual check, banner dismissal, and
@@ -4447,7 +4569,8 @@ function init() {
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();
-      st.dismissed = S.updateInfo.version;
+      if (patchAvailable(S.updateInfo, st)) st.dismissedPatch = S.updateInfo.fingerprint;
+      else st.dismissed = S.updateInfo.version;
       saveUpdateStore(st);
     }
     renderUpdateUi();

@@ -349,6 +349,9 @@ struct LayoutCfg {
     /// natural height. Double-click reset clears it.
     #[serde(default)]
     widget_height_frac: HashMap<String, f32>,
+    /// Removed wide widgets ("thermostat"|"weather"|"car").
+    #[serde(default)]
+    hidden_widgets: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -506,7 +509,55 @@ struct Config {
     /// display. Old configs without this field load fine.
     #[serde(default)]
     weather: WeatherCfg,
+    /// Car cached-status poll interval, minutes (default 60).
+    #[serde(default = "default_car_poll_min")]
+    car_poll_interval_min: u64,
+    /// Car automatic wake interval, hours; 0 = off (default 2).
+    #[serde(default = "default_car_auto_wake_hours")]
+    car_auto_wake_hours: u64,
 }
+fn default_car_poll_min() -> u64 { 60 }
+fn default_car_auto_wake_hours() -> u64 { 2 }
+const WEATHER_INTERVALS_MIN: [u64; 5] = [5, 15, 30, 60, 120];
+const CAR_POLL_INTERVALS_MIN: [u64; 5] = [5, 15, 30, 60, 120];
+const CAR_AUTO_WAKE_HOURS: [u64; 4] = [0, 1, 2, 4];
+fn weather_interval_min(v: u64) -> u64 { if WEATHER_INTERVALS_MIN.contains(&v) { v } else { 30 } }
+fn car_poll_interval_min(v: u64) -> u64 { if CAR_POLL_INTERVALS_MIN.contains(&v) { v } else { 60 } }
+fn car_auto_wake_hours(v: u64) -> u64 { if CAR_AUTO_WAKE_HOURS.contains(&v) { v } else { 2 } }
+fn interval_label_min(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hour{}", if h==1 {""} else {"s"}) } else { format!("{v} minutes") } }
+fn interval_short_label(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hr{}", if h==1 {""} else {"s"}) } else { format!("{v} min") } }
+
+/// Settings search catalog: (panel title, extra keywords for
+/// controls/synonyms inside it). Single source for filtering,
+/// match counts, and first-match jump.
+const SETTINGS_CATALOG: &[(&str, &str)] = &[
+    ("Appearance", "theme dark light black accent colour color density compact comfortable"),
+    ("App updates", "version check reinstall download patch patched github release update"),
+    ("Startup & background", "start login tray close minimize launch mode autostart background windows mac"),
+    ("Connection", "tuya proxy cors autorefresh refresh interval region endpoint china direct"),
+    ("Stream gateway & cameras", "rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream"),
+    ("Saved login", "forget password credentials keep logged in sign in"),
+    ("Thermostat", "homekit resideo connect cloud pairing pair setup code diagnostics log fan heat cool temperature"),
+    ("Car (DroneMobile)", "dronemobile vehicle wake automatic stale allowance battery lock unlock remote start trunk sign in mfa"),
+    ("Hidden devices", "unhide hidden camera device restore"),
+    ("Weather", "location city zip coordinates ip tile show forecast"),
+    ("Help", "how login credentials proxy customising customizing cameras weather limits guide"),
+];
+fn settings_matches(query: &str, title: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() { return true; }
+    let keywords = SETTINGS_CATALOG.iter().find(|(t, _)| *t == title).map(|(_, k)| *k).unwrap_or("");
+    let hay = format!("{} {}", title.to_lowercase(), keywords);
+    q.split_whitespace().all(|tok| hay.contains(tok))
+}
+fn settings_match_count(query: &str) -> usize {
+    SETTINGS_CATALOG.iter().filter(|(t, _)| settings_matches(query, t)).count()
+}
+fn settings_first_match(query: &str) -> Option<&'static str> {
+    if query.trim().is_empty() { return None; }
+    SETTINGS_CATALOG.iter().map(|(t, _)| *t).find(|t| settings_matches(query, t))
+}
+
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WeatherCfg {
@@ -518,11 +569,14 @@ struct WeatherCfg {
     location_override: String,
     #[serde(default)]
     cached: Option<crate::weather::WeatherReading>,
+    #[serde(default = "default_weather_interval_min")]
+    refresh_interval_min: u64,
 }
+fn default_weather_interval_min() -> u64 { 30 }
 
 impl Default for WeatherCfg {
     fn default() -> Self {
-        Self { enabled: true, location_override: String::new(), cached: None }
+        Self { enabled: true, location_override: String::new(), cached: None, refresh_interval_min: 30 }
     }
 }
 
@@ -533,6 +587,13 @@ struct UpdateCfg {
     last_check_ms: i64,
     #[serde(default)]
     dismissed: String,
+    /// Fingerprint (name|size|updated_at|digest) of the release
+    /// asset this install came from / last downloaded. Same
+    /// version + different fingerprint = patched build available.
+    #[serde(default)]
+    installed_fingerprint: String,
+    #[serde(default)]
+    dismissed_patch: String,
 }
 
 fn config_path() -> PathBuf {
@@ -5265,6 +5326,7 @@ enum NetResult {
     UpdateChecked { manual: bool, reinstall: bool, result: Result<ReleaseInfo, String> },
     UpdateProgress { got: u64, total: u64 },
     UpdateDownloaded { result: Result<std::path::PathBuf, String> },
+    UpdatePrepared { result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
     GroupDone { title: String, total: usize, failed: Vec<String> },
 }
 
@@ -5462,9 +5524,11 @@ struct BridgePending {
 // page, each with its own asset (v1.4.0 made the choice a platform
 // function): Windows downloads the Setup .exe, verifies its name,
 // runs it, and exits so the per-user installer can replace the
-// running app; macOS downloads the .dmg, verifies its name, and
-// OPENS it (drag-to-Applications is the user's step — the app
-// never touches its own bundle and does not exit).
+// running app; macOS downloads the .dmg in-app (no browser, so
+// no quarantine flag), mounts it, stages the new .app, and a
+// helper swaps the bundle in place after quit, strips any
+// quarantine xattr, and relaunches — rolling back to the old
+// bundle on any failure, with the manual .dmg as fallback.
 // ---------------------------------------------------------------------------
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -5507,19 +5571,19 @@ fn select_update_asset<'a>(assets: &'a [Value], version: &str, os: &str) -> Opti
 /// What "install" means once the asset is downloaded & verified.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum UpdateInstall {
-    /// Windows: run the Setup .exe, then exit so it can replace
-    /// the running app.
-    RunInstallerAndExit,
-    /// macOS: open the .dmg and let the user drag the app into
-    /// Applications; the app keeps running.
-    OpenDiskImage,
+    /// Windows: helper waits for quit, runs Setup silently
+    /// (/S), relaunches; rollback + manual fallback.
+    WindowsSelfUpdate,
+    /// macOS: stage the new bundle from the .dmg, helper-swap
+    /// it in place after quit, relaunch (manual .dmg fallback).
+    MacSelfUpdate,
 }
 
 fn update_install_for(os: &str) -> UpdateInstall {
     if os == "macos" {
-        UpdateInstall::OpenDiskImage
+        UpdateInstall::MacSelfUpdate
     } else {
-        UpdateInstall::RunInstallerAndExit
+        UpdateInstall::WindowsSelfUpdate
     }
 }
 
@@ -5554,6 +5618,273 @@ struct ReleaseInfo {
     asset_name: String,
     asset_url: String,
     asset_size: u64,
+    asset_updated_at: String,
+    asset_digest: String,
+}
+impl ReleaseInfo {
+    fn fingerprint(&self) -> String {
+        format!("{}|{}|{}|{}", self.asset_name, self.asset_size, self.asset_updated_at, self.asset_digest)
+    }
+}
+fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -> bool {
+    !version_newer(&info.version, APP_VERSION)
+        && !version_newer(APP_VERSION, &info.version)
+        && !installed.is_empty()
+        && info.fingerprint() != installed
+        && info.fingerprint() != dismissed_patch
+}
+
+/// A staged macOS self-update, ready for the helper swap.
+#[derive(Clone, Debug)]
+struct MacUpdatePlan {
+    target_app: std::path::PathBuf,
+    staged_app: std::path::PathBuf,
+    backup_app: std::path::PathBuf,
+    helper_script: std::path::PathBuf,
+    log_file: std::path::PathBuf,
+    dmg_path: std::path::PathBuf,
+}
+
+
+/// A staged Windows self-update, ready for the helper.
+#[derive(Clone, Debug)]
+struct WindowsUpdatePlan {
+    installer: std::path::PathBuf,
+    exe_path: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+    helper_script: std::path::PathBuf,
+    log_file: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug)]
+enum UpdatePlan {
+    Mac(MacUpdatePlan),
+    Windows(WindowsUpdatePlan),
+}
+
+/// PowerShell helper: wait for pid, back up current exe, run
+/// NSIS silently, verify + relaunch; on failure restore the
+/// backup exe and relaunch it. Paths via argv.
+const WINDOWS_UPDATE_HELPER: &str = r#"
+param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile)
+$ErrorActionPreference = 'Continue'
+function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
+Log "helper: waiting for pid $PidToWait"
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app did not quit in 60s, aborting'; exit 1 }
+$backup = "$ExePath.update-backup"
+$hadBackup = $false
+if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
+function Rollback {
+  Log 'helper: rolling back'
+  if ($hadBackup) { Copy-Item $backup $ExePath -Force }
+  if (Test-Path $ExePath) { Start-Process $ExePath }
+}
+$args = @('/S')
+# NSIS /D must be last and unquoted; only pass it when the path
+# has no spaces, otherwise the installer default
+# (%LOCALAPPDATA%\Homestead) is used.
+if ($InstallDir -notmatch ' ') { $args += "/D=$InstallDir" }
+Log "helper: running installer silently args=$($args -join ' ')"
+try {
+  $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru
+  Log "helper: installer exit $($proc.ExitCode)"
+  if ($proc.ExitCode -ne 0) { Rollback; exit 1 }
+} catch { Log "helper: installer failed $_"; Rollback; exit 1 }
+$target = $ExePath
+if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
+if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; exit 1 }
+Start-Process $target
+Log 'helper: update installed and relaunched'
+if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
+Remove-Item $Installer -Force -ErrorAction SilentlyContinue
+exit 0
+"#;
+
+/// Verify a downloaded Windows installer (size + SHA-256 when
+/// provided) and write the helper script.
+fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
+    use sha2::Digest;
+    let meta = std::fs::metadata(installer).map_err(|e| e.to_string())?;
+    if info.asset_size > 0 && meta.len() != info.asset_size {
+        return Err(format!("downloaded size {} does not match release size {}", meta.len(), info.asset_size));
+    }
+    if let Some(want) = info.asset_digest.strip_prefix("sha256:") {
+        let bytes = std::fs::read(installer).map_err(|e| e.to_string())?;
+        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Err("downloaded file failed SHA-256 verification".to_string());
+        }
+    }
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let install_dir = exe_path.parent().map(|p| p.to_path_buf())
+        .ok_or_else(|| "executable has no parent directory".to_string())?;
+    let staging = std::env::temp_dir().join(format!("homestead-update-{}", std::process::id()));
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let helper_script = staging.join("homestead-update-helper.ps1");
+    std::fs::write(&helper_script, WINDOWS_UPDATE_HELPER).map_err(|e| e.to_string())?;
+    Ok(WindowsUpdatePlan {
+        installer: installer.to_path_buf(),
+        exe_path,
+        install_dir,
+        helper_script,
+        log_file: staging.join("update.log"),
+    })
+}
+
+/// Derive the .app bundle from an executable path inside it
+/// (…/Homestead.app/Contents/MacOS/Homestead). None for a bare
+/// dev binary — self-update then falls back to the manual .dmg.
+fn mac_bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()?.to_str()? != "MacOS" { return None; }
+    let contents = macos.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" { return None; }
+    let app = contents.parent()?;
+    if app.extension()?.to_str()? != "app" { return None; }
+    Some(app.to_path_buf())
+}
+
+/// Helper script run after the app quits: wait for the pid,
+/// move the old bundle aside, move the staged bundle in,
+/// strip quarantine, verify the executable, relaunch. Any
+/// failure rolls the old bundle back and relaunches it.
+/// Paths arrive as argv — never interpolated into the script.
+const MAC_UPDATE_HELPER: &str = r#"#!/bin/sh
+# Homestead macOS self-update helper.
+# argv: pid target_app staged_app backup_app log_file dmg_path
+PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"
+exec >>"$LOG" 2>&1
+echo "helper: waiting for pid $PID"
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  i=$((i+1))
+  if [ "$i" -gt 600 ]; then echo "helper: app did not quit in 60s, aborting"; exit 1; fi
+  sleep 0.1
+done
+rollback() {
+  echo "helper: rolling back"
+  rm -rf "$TARGET"
+  if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi
+  xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+  open "$TARGET"
+}
+rm -rf "$BACKUP"
+if ! mv "$TARGET" "$BACKUP"; then
+  echo "helper: could not move old bundle aside"
+  open "$TARGET"
+  exit 1
+fi
+if ! mv "$STAGED" "$TARGET"; then
+  echo "helper: could not move new bundle in"
+  rollback
+  exit 1
+fi
+xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
+if [ ! -x "$TARGET/Contents/MacOS/Homestead" ]; then
+  echo "helper: new bundle missing executable"
+  rollback
+  exit 1
+fi
+if ! open "$TARGET"; then
+  echo "helper: relaunch failed"
+  rollback
+  exit 1
+fi
+echo "helper: update installed and relaunched"
+rm -rf "$BACKUP"
+rm -f "$DMG"
+exit 0
+"#;
+
+fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+    let out = Command::new(program).args(args).output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Verify + stage a downloaded .dmg (macOS): size and SHA-256
+/// digest (when GitHub provides one), mount read-only, copy
+/// Homestead.app out with ditto, validate bundle id, strip
+/// quarantine, write the helper script. Runs on a worker
+/// thread; the swap itself happens after quit via the helper.
+fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUpdatePlan, String> {
+    use sha2::Digest;
+    let meta = std::fs::metadata(dmg).map_err(|e| e.to_string())?;
+    if info.asset_size > 0 && meta.len() != info.asset_size {
+        return Err(format!("downloaded size {} does not match release size {}",
+            meta.len(), info.asset_size));
+    }
+    if let Some(want) = info.asset_digest.strip_prefix("sha256:") {
+        let bytes = std::fs::read(dmg).map_err(|e| e.to_string())?;
+        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Err("downloaded file failed SHA-256 verification".to_string());
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let target_app = mac_bundle_from_exe(&exe)
+        .ok_or_else(|| "not running from an .app bundle".to_string())?;
+    let staging = std::env::temp_dir()
+        .join(format!("homestead-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let mount = staging.join("mnt");
+    std::fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
+    let staged_app = staging.join("Homestead.app");
+    let result = (|| -> Result<(), String> {
+        run_cmd("hdiutil", &[
+            "attach".as_ref(), "-nobrowse".as_ref(), "-readonly".as_ref(),
+            "-mountpoint".as_ref(), mount.as_os_str(), dmg.as_os_str(),
+        ])?;
+        let copy = (|| -> Result<(), String> {
+            let src = mount.join("Homestead.app");
+            if !src.join("Contents/MacOS/Homestead").exists() {
+                return Err("disk image does not contain Homestead.app".to_string());
+            }
+            run_cmd("ditto", &[src.as_os_str(), staged_app.as_os_str()])?;
+            let plist = staged_app.join("Contents/Info.plist");
+            let out = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", "Print :CFBundleIdentifier"])
+                .arg(&plist).output().map_err(|e| e.to_string())?;
+            let bundle_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if bundle_id != "com.shawnrodis.homestead" {
+                return Err(format!("unexpected bundle identifier {bundle_id:?}"));
+            }
+            // Downloaded in-app, so normally no quarantine flag;
+            // strip defensively (helper strips again post-swap).
+            let _ = run_cmd("xattr", &["-dr".as_ref(), "com.apple.quarantine".as_ref(), staged_app.as_os_str()]);
+            Ok(())
+        })();
+        let _ = run_cmd("hdiutil", &["detach".as_ref(), mount.as_os_str()]);
+        copy
+    })();
+    result?;
+    let parent = target_app.parent()
+        .ok_or_else(|| "bundle has no parent directory".to_string())?;
+    let backup_app = parent.join(".Homestead.app.update-backup");
+    let helper_script = staging.join("homestead-update-helper.sh");
+    std::fs::write(&helper_script, MAC_UPDATE_HELPER).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&helper_script,
+            std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(MacUpdatePlan {
+        target_app,
+        staged_app,
+        backup_app,
+        helper_script,
+        log_file: staging.join("update.log"),
+        dmg_path: dmg.to_path_buf(),
+    })
 }
 
 /// Pull THIS platform's update asset out of a GitHub "latest
@@ -5571,6 +5902,8 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
         asset_name: asset.get("name")?.as_str()?.to_string(),
         asset_url: asset.get("browser_download_url")?.as_str()?.to_string(),
         asset_size: asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+        asset_updated_at: asset.get("updated_at").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+        asset_digest: asset.get("digest").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
     })
 }
 
@@ -6285,6 +6618,15 @@ struct App {
     update_error: Option<String>,
     update_dl: Option<(u64, u64)>,
     update_launch: Option<std::path::PathBuf>,
+    /// macOS self-update stage text ("Preparing update…",
+    /// "Installing — Homestead will relaunch…") for banner +
+    /// Settings progress; None when idle.
+    update_stage: Option<String>,
+    /// Downloaded .dmg kept for the manual fallback when
+    /// self-update preparation fails.
+    update_manual_dmg: Option<std::path::PathBuf>,
+    /// Staged macOS update awaiting helper spawn + quit.
+    update_launch_plan: Option<UpdatePlan>,
     // dashboard grid (workstream B): measured row heights per signature
     row_heights: HashMap<String, f32>,
     // drag & drop (workstream D): cell geometry + sections from the last
@@ -6476,6 +6818,9 @@ struct App {
     /// that never reports back is not woken in a loop.
     car_last_wake_attempt: Option<Instant>,
     settings_jump_car: bool,
+    /// Settings search box text + one-shot scroll-to-first-match.
+    settings_search: String,
+    settings_search_scroll: bool,
     /// Dashboard screenshot (v2.0.11): when set, the app has
     /// returned to the dashboard and will request an egui
     /// screenshot once this instant passes (layout/camera
@@ -6699,6 +7044,9 @@ impl App {
             update_error: None,
             update_dl: None,
             update_launch: None,
+            update_stage: None,
+            update_manual_dmg: None,
+            update_launch_plan: None,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),
@@ -6778,7 +7126,7 @@ impl App {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
-            car_poll_interval_secs: 300,
+            car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,
             car_controls_open: false,
@@ -6787,6 +7135,8 @@ impl App {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
+            settings_search: String::new(),
+            settings_search_scroll: false,
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,
@@ -6829,6 +7179,7 @@ impl App {
             app.li_keep = true;
         }
         let saved_session = cfg.session.clone();
+        app.car_poll_interval_secs = car_poll_interval_min(cfg.car_poll_interval_min) * 60;
         app.cfg = cfg;
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -7288,6 +7639,7 @@ impl App {
             return;
         }
         self.update_error = None;
+        self.update_stage = Some(format!("Downloading version {}…", info.version));
         self.update_dl = Some((0, info.asset_size));
         let tx = self.tx.clone();
         let url = info.asset_url.clone();
@@ -8962,7 +9314,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -9647,7 +9999,7 @@ impl App {
                     self.car_needs_sign_in = false;
                     self.car_error = fetch_error.clone();
                     self.car_last_attempt = Some(Instant::now());
-                    self.car_poll_interval_secs = if fetch_error.is_some() { 600 } else { 300 };
+                    self.car_poll_interval_secs = if fetch_error.is_some() { self.car_base_poll_secs().saturating_mul(2) } else { self.car_base_poll_secs() };
                     self.save();
                     self.apply_car_vehicles(vehicles);
                     crate::hap::tstat_log("DroneMobile sign-in ok");
@@ -9695,7 +10047,7 @@ impl App {
                     self.car_session = Some(session);
                     self.car_error = None;
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.save();
                     self.apply_car_vehicles(vehicles);
                     self.maybe_car_launch_refresh();
@@ -9722,7 +10074,7 @@ impl App {
                     self.cfg.car = Some(config);
                     self.car_session = Some(session);
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.car_last_attempt = Some(Instant::now());
                     self.save();
                     self.apply_car_vehicles(vehicles);
@@ -9780,7 +10132,7 @@ impl App {
                     self.cfg.car = Some(config);
                     self.car_session = Some(session);
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.car_last_attempt = Some(Instant::now());
                     self.save();
                     self.apply_car_vehicles(vehicles);
@@ -9829,8 +10181,9 @@ impl App {
                     }
                     self.car_error = Some(error.clone());
                     self.car_needs_sign_in = needs_sign_in;
+                    let base = self.car_base_poll_secs();
                     self.car_poll_interval_secs =
-                        (self.car_poll_interval_secs.saturating_mul(2)).clamp(600, 1800);
+                        (self.car_poll_interval_secs.saturating_mul(2)).clamp(base, base.saturating_mul(8).max(1800));
                     crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
                 }
             }
@@ -9848,7 +10201,7 @@ impl App {
         self.car_needs_sign_in = false;
         self.car_low_battery_state = None;
         self.car_last_attempt = None;
-        self.car_poll_interval_secs = 300;
+        self.car_poll_interval_secs = self.car_base_poll_secs();
         self.car_waking = false;
         self.car_launch_refresh_done = false;
         self.car_last_wake_attempt = None;
@@ -10251,6 +10604,7 @@ impl App {
         }
     }
 
+    fn car_base_poll_secs(&self) -> u64 { car_poll_interval_min(self.cfg.car_poll_interval_min) * 60 }
     fn maybe_poll_car(&mut self, ctx: &egui::Context) {
         if self.cfg.car.is_none()
             || self.car_busy
@@ -10268,11 +10622,13 @@ impl App {
             let updated = self
                 .selected_car_vehicle()
                 .and_then(|v| v.updated_at_ms);
-            let wake_attempt_old = self
+            let wake_hours = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+            let wake_attempt_old = wake_hours > 0 && self
                 .car_last_wake_attempt
-                .map(|t| t.elapsed() >= Duration::from_secs(2 * 60 * 60))
+                .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
                 .unwrap_or(true);
-            if wake_attempt_old && crate::drone::should_auto_wake(updated, now_ms()) {
+            let stale = updated.map(|u| now_ms() - u >= (wake_hours * 3600 * 1000) as i64).unwrap_or(true);
+            if wake_attempt_old && stale {
                 self.spawn_car_forced_refresh("auto");
                 return;
             }
@@ -10972,6 +11328,13 @@ impl App {
                         Ok(info) => {
                             let newer = version_newer(&info.version, APP_VERSION);
                             let older = version_newer(APP_VERSION, &info.version);
+                            if !newer && !older && self.cfg.update.installed_fingerprint.is_empty() {
+                                // First check with patch detection:
+                                // this build is the baseline.
+                                self.cfg.update.installed_fingerprint = info.fingerprint();
+                                self.save();
+                            }
+                            let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
                             self.update_info = Some(info.clone());
                             if reinstall {
                                 if older {
@@ -10998,6 +11361,8 @@ impl App {
                                     );
                                     self.spawn_update_download();
                                 }
+                            } else if manual && patched {
+                                self.toast("Patched build available — same version, newer build", false);
                             } else if manual && !newer {
                                 self.toast("You're on the latest version", false);
                             }
@@ -11047,6 +11412,7 @@ impl App {
                 }
                 NetResult::UpdateDownloaded { result } => {
                     self.update_dl = None;
+                    self.update_stage = None;
                     match result {
                         Ok(path) => {
                             // Final verification before anything runs /
@@ -11063,7 +11429,35 @@ impl App {
                                 .unwrap_or("")
                                 .to_string();
                             if !expected.is_empty() && actual == expected {
-                                self.update_launch = Some(path);
+                                if let Some(info) = &self.update_info {
+                                    self.cfg.update.installed_fingerprint = info.fingerprint();
+                                    self.cfg.update.dismissed_patch.clear();
+                                    self.save();
+                                }
+                                {
+                                    // Stage off-thread; helper installs
+                                    // + relaunches after quit (Mac bundle
+                                    // swap / Windows silent NSIS).
+                                    self.update_stage =
+                                        Some("Preparing update…".to_string());
+                                    self.update_manual_dmg = Some(path.clone());
+                                    if let Some(info) = self.update_info.clone() {
+                                        let tx = self.tx.clone();
+                                        let dmg = path.clone();
+                                        std::thread::spawn(move || {
+                                            let result = match update_install_for(std::env::consts::OS) {
+                                                UpdateInstall::MacSelfUpdate =>
+                                                    prepare_mac_update(&dmg, &info).map(UpdatePlan::Mac),
+                                                UpdateInstall::WindowsSelfUpdate =>
+                                                    prepare_windows_update(&dmg, &info).map(UpdatePlan::Windows),
+                                            };
+                                            let _ = tx.send(NetResult::UpdatePrepared {
+                                                result,
+                                                dmg,
+                                            });
+                                        });
+                                    }
+                                }
                             } else {
                                 self.update_error = Some(
                                     "The downloaded file's name doesn't match the expected update file, so it was not used. Use the releases page instead."
@@ -11073,6 +11467,27 @@ impl App {
                         }
                         Err(e) => {
                             self.update_error = Some(format!("Download failed: {}", e));
+                        }
+                    }
+                }
+                NetResult::UpdatePrepared { result, dmg } => {
+                    match result {
+                        Ok(plan) => {
+                            self.update_stage = Some(
+                                "Installing — Homestead will quit, update, and relaunch…"
+                                    .to_string(),
+                            );
+                            self.update_launch_plan = Some(plan);
+                        }
+                        Err(e) => {
+                            self.update_stage = None;
+                            self.update_manual_dmg = Some(dmg);
+                            crate::hap::tstat_log(&format!(
+                                "self-update preparation failed: {e}"
+                            ));
+                            self.update_error = Some(format!(
+                                "Automatic update failed ({e}). Use the manual install button below."
+                            ));
                         }
                     }
                 }
@@ -11434,17 +11849,19 @@ impl App {
                     let accent = self.accent();
                     let mut act: Option<&str> = None;
                     let buttons = |ui: &mut Ui, act: &mut Option<&str>, right_to_left: bool| {
-                        let items: [(&str, &str); 5] = [
+                        let items: [(&str, &str); 7] = [
                             ("group", "+ New group"),
                             ("camera", "+ Add camera"),
                             ("thermostat", "+ Add thermostat"),
+                            ("weather", "+ Add weather"),
                             ("car", "+ Add car"),
+                            ("lighting", "+ Add lighting"),
                             ("done", "Done"),
                         ];
                         let order: Vec<usize> = if right_to_left {
-                            (0..5).rev().collect()
+                            (0..7).rev().collect()
                         } else {
-                            (0..5).collect()
+                            (0..7).collect()
                         };
                         for i in order {
                             let (key, label) = items[i];
@@ -11462,7 +11879,7 @@ impl App {
                     if avail >= 1180.0 {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                vec2(avail - 600.0, 0.0),
+                                vec2(avail - 860.0, 0.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add(
@@ -11495,8 +11912,26 @@ impl App {
                     }
                     match act {
                         Some("done") => self.set_editing(false),
-                        Some("car") => self.open_car_settings(),
-                        Some("thermostat") => self.open_thermostat_settings(),
+                        Some("car") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "car");
+                            self.save();
+                            if self.cfg.car.is_none() { self.open_car_settings(); }
+                        }
+                        Some("lighting") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| !w.starts_with("grp:"));
+                            self.save();
+                        }
+                        Some("weather") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "weather");
+                            self.cfg.weather.enabled = true;
+                            self.save();
+                            self.spawn_weather();
+                        }
+                        Some("thermostat") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "thermostat");
+                            self.save();
+                            if !self.thermostat_available() { self.open_thermostat_settings(); }
+                        }
                         Some("camera") => self.open_camera_form(None),
                         Some("group") => self.new_group = Some(String::new()),
                         _ => {}
@@ -11577,8 +12012,7 @@ impl App {
         }
     }
 
-    /// ~30 min cadence while the dashboard is up; a failed
-    /// attempt retries after 10 min instead of every frame.
+    /// Configured cadence (default 30 min) while dashboard is up.
     fn maybe_weather(&mut self, ctx: &egui::Context) {
         if !self.cfg.weather.enabled || self.view != View::Dashboard {
             return;
@@ -11590,11 +12024,13 @@ impl App {
             .as_ref()
             .map(|r| now_ms() - r.fetched_ms);
         let attempt_age = self.weather_last_attempt.map(|t| t.elapsed());
+        let interval_ms = (weather_interval_min(self.cfg.weather.refresh_interval_min) * 60 * 1000) as i64;
+        let retry = Duration::from_secs((interval_ms as u64 / 1000).min(600));
         let due = match (cached_age_ms, attempt_age) {
             (None, None) => true,
-            (None, Some(a)) => a >= Duration::from_secs(600),
-            (Some(age), _) if age >= 30 * 60 * 1000 => {
-                attempt_age.map(|a| a >= Duration::from_secs(600)).unwrap_or(true)
+            (None, Some(a)) => a >= retry,
+            (Some(age), _) if age >= interval_ms => {
+                attempt_age.map(|a| a >= retry).unwrap_or(true)
             }
             _ => false,
         };
@@ -11813,6 +12249,44 @@ impl App {
         }
     }
 
+    /// Compact refresh-interval dropdown shown ON the Weather/Car
+    /// tile beside Refresh (moved out of Settings 2026-12-17 at
+    /// Shawn's direction). Returns the new value on change.
+    fn tile_interval_combo(ui: &mut Ui, id: &str, current: u64, options: &[u64], hover: &str) -> Option<u64> {
+        let width = if ui.available_width() < 360.0 { 96.0 } else { 112.0 };
+        let mut v = current;
+        ComboBox::from_id_salt(id)
+            .selected_text(format!("Every {}", interval_short_label(v)))
+            .width(width)
+            .show_ui(ui, |ui| {
+                for &opt in options {
+                    ui.selectable_value(&mut v, opt, format!("Every {}", interval_label_min(opt)));
+                }
+            })
+            .response
+            .on_hover_text(hover);
+        if v != current { Some(v) } else { None }
+    }
+
+    fn weather_interval_combo(&mut self, ui: &mut Ui) {
+        let cur = weather_interval_min(self.cfg.weather.refresh_interval_min);
+        if let Some(v) = Self::tile_interval_combo(ui, "weather_tile_interval", cur, &WEATHER_INTERVALS_MIN,
+            "How often the Weather tile refreshes itself") {
+            self.cfg.weather.refresh_interval_min = v;
+            self.save();
+        }
+    }
+
+    fn car_interval_combo(&mut self, ui: &mut Ui) {
+        let cur = car_poll_interval_min(self.cfg.car_poll_interval_min);
+        if let Some(v) = Self::tile_interval_combo(ui, "car_tile_interval", cur, &CAR_POLL_INTERVALS_MIN,
+            "How often the Car tile re-reads cached status (free — never wakes the car)") {
+            self.cfg.car_poll_interval_min = v;
+            self.car_poll_interval_secs = v * 60;
+            self.save();
+        }
+    }
+
     /// Weather section (v2.0.11 patch): header like Thermostat/Car,
     /// card with current conditions + hourly/daily mini
     /// forecast. Refresh is manual here; the ~30 min timer
@@ -11825,6 +12299,10 @@ impl App {
             .get("weather")
             .copied()
             .unwrap_or(false);
+        // Interval dropdown sits beside Refresh when the tile is
+        // wide enough; on a narrow tile it drops to its own
+        // right-aligned row instead of overlapping the title.
+        let header_wide = ui.available_width() >= 300.0;
         ui.horizontal(|ui| {
             let chev = if collapsed { "▸" } else { "▾" };
             if ui.add(Button::new(chev).frame(false)).clicked() {
@@ -11836,7 +12314,24 @@ impl App {
             }
             ui.label(RichText::new("Weather").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if self.weather_busy { "Updating…" } else { "↻ Refresh" };
+                if ui.add_enabled(!self.weather_busy, Button::new(label)).clicked() {
+                    self.spawn_weather();
+                }
+                if header_wide {
+                    self.weather_interval_combo(ui);
+                }
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Weather widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "weather") {
+                            self.cfg.layout.hidden_widgets.push("weather".to_string());
+                        }
+                        self.cfg.weather.enabled = false;
+                        self.save();
+                    }
                     if ui
                         .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
                         .on_hover_text("Move section down")
@@ -11852,12 +12347,14 @@ impl App {
                         self.move_section("weather", -1);
                     }
                 }
-                let label = if self.weather_busy { "Updating…" } else { "↻ Refresh" };
-                if ui.add_enabled(!self.weather_busy, Button::new(label)).clicked() {
-                    self.spawn_weather();
-                }
             });
         });
+        if !header_wide {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.weather_interval_combo(ui);
+                ui.label(RichText::new("Refresh").size(12.5).color(self.pal().dim));
+            });
+        }
         ui.add_space(8.0);
         if collapsed {
             ui.add_space(10.0);
@@ -12256,6 +12753,15 @@ impl App {
             ui.label(RichText::new("Thermostat").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Thermostat widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "thermostat") {
+                            self.cfg.layout.hidden_widgets.push("thermostat".to_string());
+                        }
+                        self.save();
+                    }
                     // Same move buttons as every other section
                     // (disabled at the ends); the order persists in
                     // layout.section_seq via move_section.
@@ -12703,6 +13209,7 @@ impl App {
             .get("car")
             .copied()
             .unwrap_or(false);
+        let header_wide = ui.available_width() >= 300.0;
         ui.horizontal(|ui| {
             let chev = if collapsed { "▸" } else { "▾" };
             if ui.add(Button::new(chev).frame(false)).clicked() {
@@ -12714,7 +13221,33 @@ impl App {
             }
             ui.label(RichText::new("Car").size(16.5).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let refresh_label = if self.car_waking {
+                    "Waking car…"
+                } else {
+                    "↻ Refresh"
+                };
+                if ui
+                    .add_enabled(!self.car_waking, Button::new(refresh_label))
+                    .on_hover_text(
+                        "Wake the car for a fresh reading (counts against DroneMobile's monthly command allowance)",
+                    )
+                    .clicked()
+                {
+                    self.spawn_car_forced_refresh("manual");
+                }
+                if header_wide {
+                    self.car_interval_combo(ui);
+                }
                 if self.editing {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Car widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "car") {
+                            self.cfg.layout.hidden_widgets.push("car".to_string());
+                        }
+                        self.save();
+                    }
                     if ui
                         .add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
                         .on_hover_text("Move section down")
@@ -12730,22 +13263,14 @@ impl App {
                         self.move_section("car", -1);
                     }
                 }
-                let refresh_label = if self.car_waking {
-                    "Waking car…"
-                } else {
-                    "↻ Refresh"
-                };
-                if ui
-                    .add_enabled(!self.car_waking, Button::new(refresh_label))
-                    .on_hover_text(
-                        "Wake the car for a fresh reading (counts against DroneMobile's monthly command allowance)",
-                    )
-                    .clicked()
-                {
-                    self.spawn_car_forced_refresh("manual");
-                }
             });
         });
+        if !header_wide {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.car_interval_combo(ui);
+                ui.label(RichText::new("Refresh").size(12.5).color(self.pal().dim));
+            });
+        }
         ui.add_space(8.0);
         if collapsed {
             ui.add_space(10.0);
@@ -13745,7 +14270,7 @@ impl App {
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -13764,8 +14289,12 @@ impl App {
                 ui.add_space(6.0);
                 // ---- update banner (dismissible per version) ----
                 if let Some(info) = self.update_info.clone() {
-                    if version_newer(&info.version, APP_VERSION)
-                        && self.cfg.update.dismissed != info.version
+                    let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
+                    if (version_newer(&info.version, APP_VERSION)
+                        && self.cfg.update.dismissed != info.version)
+                        || patched
+                        || self.update_dl.is_some()
+                        || self.update_stage.is_some()
                     {
                         let mut act: Option<&str> = None;
                         Frame::new()
@@ -13785,12 +14314,19 @@ impl App {
                                             .size(13.5)
                                             .strong(),
                                         );
+                                    } else if let Some(stage) = &self.update_stage {
+                                        ui.label(
+                                            RichText::new(stage.clone())
+                                                .size(13.5)
+                                                .strong(),
+                                        );
                                     } else {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Version {} is available — you're on {}.",
-                                                info.version, APP_VERSION
-                                            ))
+                                            RichText::new(if patched {
+                                                format!("Patched build available — version {} was rebuilt since you installed it.", info.version)
+                                            } else {
+                                                format!("Version {} is available — you're on {}.", info.version, APP_VERSION)
+                                            })
                                             .size(13.5)
                                             .strong(),
                                         );
@@ -13800,10 +14336,11 @@ impl App {
                                             act = Some("dismiss");
                                         }
                                         if self.update_dl.is_none()
+                                            && self.update_stage.is_none()
                                             && ui
                                                 .add(
                                                     Button::new(
-                                                        RichText::new("Download & install")
+                                                        RichText::new("Update now")
                                                             .color(Color32::WHITE),
                                                     )
                                                     .fill(self.accent()),
@@ -13817,17 +14354,33 @@ impl App {
                                 if let Some(err) = &self.update_error {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
-                                    if ui.add(Button::new("Open releases page")).clicked() {
-                                        act = Some("releases");
-                                    }
+                                    ui.horizontal(|ui| {
+                                        if self.update_manual_dmg.is_some()
+                                            && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
+                                        {
+                                            act = Some("manual");
+                                        }
+                                        if ui.add(Button::new("Open releases page")).clicked() {
+                                            act = Some("releases");
+                                        }
+                                    });
                                 }
                             });
                         match act {
                             Some("dismiss") => {
-                                self.cfg.update.dismissed = info.version.clone();
+                                if patched {
+                                    self.cfg.update.dismissed_patch = info.fingerprint();
+                                } else {
+                                    self.cfg.update.dismissed = info.version.clone();
+                                }
                                 self.save();
                             }
                             Some("download") => self.spawn_update_download(),
+                            Some("manual") => {
+                                if let Some(dmg) = self.update_manual_dmg.clone() {
+                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
+                                }
+                            }
                             Some("releases") => {
                                 let _ = open_external(&info.page_url);
                             }
@@ -13907,7 +14460,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available(), self.cfg.car.is_some(), self.cfg.weather.enabled);
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -13932,13 +14485,39 @@ impl App {
         let t_vals: Vec<i64> = devs.iter().filter_map(|d| d.temp_slider).collect();
         let has_color = devs.iter().any(|d| d.has_color);
         let sec2 = sec.clone();
-        Frame::new()
+        let gkey0 = format!("grp:{}", sec.key);
+        if self.cfg.layout.hidden_widgets.iter().any(|w| w == &gkey0) { return; }
+        let avail_w = ui.available_width();
+        let tile_w = wide_tile_width(wide_tier_of(&self.cfg.layout, &gkey0), avail_w);
+        let htier = height_tier_of(&self.cfg.layout, &gkey0);
+        let frame_resp = Frame::new()
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(R_CARD))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 32.0).clamp(0.0, ui.available_width()));
+                ui.set_width((tile_w - 32.0).clamp(0.0, tile_w));
+                if htier > 0 {
+                    let target = height_target(htier, 0.0);
+                    ui.set_min_height((target - 24.0).max(0.0));
+                    let top = ui.cursor().top() - 12.0;
+                    let clip = egui::Rect::from_min_size(egui::pos2(ui.min_rect().left() - 16.0, top), vec2(tile_w, target));
+                    ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                }
+                if self.editing {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Group controls").size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new("✕").small())
+                                .on_hover_text("Remove group controls (re-add from the edit bar)")
+                                .clicked()
+                            {
+                                self.cfg.layout.hidden_widgets.push(gkey0.clone());
+                                self.save();
+                            }
+                        });
+                    });
+                }
                 let group_inner_w = ui.available_width();
                 // v1.2.3 (Bug A): each control group is ONE
                 // unbreakable vertical mini-panel of uniform
@@ -14126,6 +14705,7 @@ impl App {
                     });
                 }
             });
+        self.resize_handle(ui, &gkey0.clone(), frame_resp.response.rect, true, avail_w, None);
         ui.add_space(12.0);
     }
 
@@ -14431,13 +15011,18 @@ impl App {
                                     self.camera_card(ui, &id, sec, cell_w,
                                         if explicit_h { 0.0 } else { row_h });
                                 } else {
-                                    // Height tier = minimum card
-                                    // height (natural 280pt base).
-                                    let want_h = locked_height(&self.cfg.layout, &id, avail)
-                                        .unwrap_or_else(|| 280.0 * grid_height_factor(
-                                            grid_height_tier_of(&self.cfg.layout, &id)));
-                                    self.device_card(ui, &id, sec, cell_w,
-                                        row_h.max(want_h));
+                                    // Compact default: content-sized.
+                                    // Explicit tiers scale a 180pt
+                                    // base; small tiers shrink below
+                                    // row height.
+                                    let htier = grid_height_tier_of(&self.cfg.layout, &id);
+                                    let locked = locked_height(&self.cfg.layout, &id, avail);
+                                    let explicit = locked.is_some() || htier != 3;
+                                    let want_h = locked.unwrap_or_else(|| if explicit {
+                                        (180.0 * grid_height_factor(htier)).max(96.0)
+                                    } else { 0.0 });
+                                    let fill = if explicit && want_h < row_h { want_h } else { row_h.max(want_h) };
+                                    self.device_card(ui, &id, sec, cell_w, fill);
                                 }
                             }
                             None => {
@@ -14691,6 +15276,12 @@ impl App {
                 ui.set_max_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 ui.set_width((card_w - 2.0 * pad_x - 2.0).max(80.0));
                 if fill_h > 0.0 {
+                    let top = ui.cursor().top() - pad_top;
+                    let clip = egui::Rect::from_min_size(
+                        egui::pos2(ui.min_rect().left() - pad_x, top),
+                        vec2(card_w, fill_h),
+                    );
+                    ui.set_clip_rect(clip.intersect(ui.clip_rect()));
                     // Stretch the frame to the row's full cell height.
                     // egui 0.37 sizes a Frame as content + inner margin + 2*stroke +
                     // outer margin (0.27 did not count the stroke), so enforce
@@ -14775,7 +15366,7 @@ impl App {
                                         });
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            if fill_h == 0.0 || fill_h >= 130.0 { ui.horizontal(|ui| {
                                 let dot_color = if dev.state && dev.online { OK_GREEN } else { pal.dim };
                                 ui.label(RichText::new("●").size(9.0).color(dot_color));
                                 ui.add(
@@ -14784,7 +15375,7 @@ impl App {
                                     )
                                     .truncate(),
                                 );
-                            });
+                            }); }
                         },
                     );
                     // trailing controls: hide lives here unless
@@ -14854,7 +15445,7 @@ impl App {
                             format!("{}K", temp_stop_kelvin(v.round() as i64))
                         });
                     }
-                    if dev.has_color || dev.has_temp {
+                    if (dev.has_color || dev.has_temp) && (fill_h == 0.0 || fill_h >= 150.0) {
                         ui.add_space(4.0);
                         let current_hex = dev
                             .hue
@@ -15805,26 +16396,45 @@ impl App {
 }
 
 impl App {
+    /// One Settings panel. When a search query is active,
+    /// non-matching panels are hidden entirely and matching
+    /// ones get an accent outline + title (highlight); the
+    /// first match scrolls into view once per query change.
     fn settings_panel<R>(
         ui: &mut Ui,
         pal: &Palette,
         title: &str,
+        query: &str,
+        accent: Color32,
+        scroll_here: bool,
         add: impl FnOnce(&mut Ui) -> R,
-    ) -> R {
+    ) -> Option<R> {
+        if !settings_matches(query, title) {
+            return None;
+        }
+        let searching = !query.trim().is_empty();
         let mut result = None;
-        Frame::new()
+        let frame = Frame::new()
             .fill(pal.card)
-            .stroke(Stroke::new(1.0, pal.border))
+            .stroke(if searching {
+                Stroke::new(2.0, accent)
+            } else {
+                Stroke::new(1.0, pal.border)
+            })
             .corner_radius(CornerRadius::same(R_CARD))
             .inner_margin(Margin::symmetric(22, 20))
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - 44.0).max(200.0));
-                ui.label(RichText::new(title).size(15.5).strong());
+                let title_text = RichText::new(title).size(15.5).strong();
+                ui.label(if searching { title_text.color(accent) } else { title_text });
                 ui.add_space(8.0);
                 result = Some(add(ui));
             });
+        if scroll_here {
+            ui.scroll_to_rect(frame.response.rect, Some(Align::TOP));
+        }
         ui.add_space(16.0);
-        result.unwrap()
+        result
     }
 
     fn view_settings(&mut self, ui: &mut Ui) {
@@ -15846,8 +16456,52 @@ impl App {
                     ui.add_space(x_off);
                     ui.vertical(|ui| {
                         ui.set_width(max_w);
+                        // A jump request (edit bar +Add thermostat/car)
+                        // must never land on a search-hidden panel.
+                        if self.settings_jump_thermostat || self.settings_jump_car {
+                            self.settings_search.clear();
+                        }
+                        // ---- Settings search ----
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut self.settings_search)
+                                    .desired_width((max_w - 92.0).max(160.0))
+                                    .hint_text("🔍 Search settings… (e.g. camera, wake, theme)"),
+                            );
+                            if resp.changed() {
+                                self.settings_search_scroll = true;
+                            }
+                            if !self.settings_search.is_empty()
+                                && ui.add(Button::new("Clear")).clicked()
+                            {
+                                self.settings_search.clear();
+                                self.settings_search_scroll = false;
+                            }
+                        });
+                        let sq = self.settings_search.clone();
+                        let sq_first = if self.settings_search_scroll {
+                            settings_first_match(&sq)
+                        } else {
+                            None
+                        };
+                        if !sq.trim().is_empty() {
+                            let n = settings_match_count(&sq);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(if n == 0 {
+                                    "No settings match that search.".to_string()
+                                } else if n == 1 {
+                                    "1 matching section".to_string()
+                                } else {
+                                    format!("{n} matching sections")
+                                })
+                                .size(12.5)
+                                .color(pal.dim),
+                            );
+                        }
+                        ui.add_space(14.0);
                         // ---- Appearance ----
-                        Self::settings_panel(ui, &pal, "Appearance", |ui| {
+                        Self::settings_panel(ui, &pal, "Appearance", &sq, accent, sq_first == Some("Appearance"), |ui| {
                             Self::field_label(ui, &pal, "Theme");
                             let mut theme = self.cfg.prefs.theme.clone();
                             ComboBox::from_id_salt("set_theme")
@@ -15902,7 +16556,7 @@ impl App {
                         });
                         // ---- App updates ----
                         let mut upd_act: Option<&str> = None;
-                        Self::settings_panel(ui, &pal, "App updates", |ui| {
+                        Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now.",
@@ -15922,7 +16576,7 @@ impl App {
                                 };
                                 ui.add(
                                     egui::ProgressBar::new(frac)
-                                        .text(format!("Downloading the installer… {}%", (frac * 100.0).round() as i64)),
+                                        .text(format!("Downloading the update… {}%", (frac * 100.0).round() as i64)),
                                 );
                             } else if let Some(info) = &self.update_info {
                                 if version_newer(&info.version, APP_VERSION) {
@@ -15936,7 +16590,7 @@ impl App {
                                         if ui
                                             .add(
                                                 Button::new(
-                                                    RichText::new("Download & install").color(Color32::WHITE),
+                                                    RichText::new("Update now").color(Color32::WHITE),
                                                 )
                                                 .fill(accent),
                                             )
@@ -15951,13 +16605,34 @@ impl App {
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(if cfg!(target_os = "macos") {
-                                            "The download's file name is verified before it opens. The disk image opens so you can drag the new version into Applications — quit and relaunch the app afterwards."
+                                            "Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
                                         } else {
-                                            "The download's file name is verified before it runs. This app closes itself once the installer starts, so the installer can replace it."
+                                            "Update now downloads the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
                                         })
                                             .size(12.5)
                                             .color(pal.dim),
                                     );
+                                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Patched build available — version {} was rebuilt since you installed it.",
+                                            info.version
+                                        ))
+                                        .size(13.5)
+                                        .strong(),
+                                    );
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Update now").color(Color32::WHITE),
+                                            )
+                                            .fill(accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        upd_act = Some("download");
+                                    }
                                 } else {
                                     ui.label(
                                         RichText::new(format!(
@@ -15968,12 +16643,23 @@ impl App {
                                     );
                                 }
                             }
+                            if let Some(stage) = &self.update_stage {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(stage.clone()).size(13.5).strong());
+                            }
                             if let Some(err) = &self.update_error {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
-                                if ui.add(Button::new("Open releases page")).clicked() {
-                                    upd_act = Some("releases");
-                                }
+                                ui.horizontal(|ui| {
+                                    if self.update_manual_dmg.is_some()
+                                        && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
+                                    {
+                                        upd_act = Some("manual");
+                                    }
+                                    if ui.add(Button::new("Open releases page")).clicked() {
+                                        upd_act = Some("releases");
+                                    }
+                                });
                             }
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -16000,6 +16686,11 @@ impl App {
                             Some("check") => self.spawn_update_check(true),
                             Some("reinstall") => self.spawn_reinstall(),
                             Some("download") => self.spawn_update_download(),
+                            Some("manual") => {
+                                if let Some(dmg) = self.update_manual_dmg.clone() {
+                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
+                                }
+                            }
                             Some("releases") => {
                                 let _ = open_external(RELEASES_PAGE);
                             }
@@ -16007,7 +16698,7 @@ impl App {
                         }
                         // ---- Startup & background (native editions) ----
                         let mut start_act: Option<(&'static str, String)> = None;
-                        Self::settings_panel(ui, &pal, "Startup & background", |ui| {
+                        Self::settings_panel(ui, &pal, "Startup & background", &sq, accent, sq_first == Some("Startup & background"), |ui| {
                             let mut on = self.cfg.prefs.start_with_windows;
                             if ui.checkbox(&mut on, AUTOSTART_LABEL).changed() {
                                 start_act = Some(("toggle", on.to_string()));
@@ -16090,7 +16781,7 @@ impl App {
                             _ => {}
                         }
                         // ---- Connection ----
-                        Self::settings_panel(ui, &pal, "Connection", |ui| {
+                        Self::settings_panel(ui, &pal, "Connection", &sq, accent, sq_first == Some("Connection"), |ui| {
                             ui.label(
                                 RichText::new("Tuya's cloud API is called straight from this app. The US and EU endpoints accept direct calls; the China endpoint (and some networks) need a CORS-style proxy in between.")
                                     .size(12.5)
@@ -16110,7 +16801,7 @@ impl App {
                             );
                         });
                         // ---- Stream gateway & cameras ----
-                        Self::settings_panel(ui, &pal, "Stream gateway & cameras", |ui| {
+                        Self::settings_panel(ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
                             ui.label(
                                 RichText::new("Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player — it just works, nothing to set up. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.")
                                     .size(12.5)
@@ -16201,7 +16892,7 @@ impl App {
                             );
                         });
                         // ---- Saved login ----
-                        Self::settings_panel(ui, &pal, "Saved login", |ui| {
+                        Self::settings_panel(ui, &pal, "Saved login", &sq, accent, sq_first == Some("Saved login"), |ui| {
                             let info = match &self.cfg.creds {
                                 Some(c) => format!(
                                     "A login is saved for {} in this device's config (used for silent re-login when the session expires).",
@@ -16223,7 +16914,7 @@ impl App {
                         });
                         // ---- Thermostat (HomeKit) ----
                         let tstat_panel_top = ui.cursor().top();
-                        Self::settings_panel(ui, &pal, "Thermostat", |ui| {
+                        Self::settings_panel(ui, &pal, "Thermostat", &sq, accent, sq_first == Some("Thermostat"), |ui| {
                             ui.label(RichText::new("HomeKit (local)").size(14.0).strong());
                             ui.label(
                                 RichText::new("Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.")
@@ -16604,12 +17295,32 @@ impl App {
                         }
                         // ---- Car (DroneMobile) ----
                         let car_panel_top = ui.cursor().top();
-                        Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
+                        Self::settings_panel(ui, &pal, "Car (DroneMobile)", &sq, accent, sq_first == Some("Car (DroneMobile)"), |ui| {
                             ui.label(
-                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
+                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Cached-status refresh interval is chosen on the Car tile itself (dropdown beside ↻ Refresh; default every 1 hour). Cached-status reads are free and do not wake the car. Manual Refresh, launch wake, and automatic wakes send a cellular command and count against DroneMobile's monthly allowance (~500/month).").size(12.5).color(pal.dim));
+                            ui.add_space(6.0);
+                            Self::field_label(ui, &pal, "Automatic wake when reading is stale");
+                            {
+                                let mut v = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+                                let label = |h: u64| if h == 0 { "Off".to_string() } else { format!("Every {}", interval_label_min(h * 60)) };
+                                ComboBox::from_id_salt("car_auto_wake")
+                                    .selected_text(label(v))
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in CAR_AUTO_WAKE_HOURS {
+                                            ui.selectable_value(&mut v, opt, label(opt));
+                                        }
+                                    });
+                                if v != self.cfg.car_auto_wake_hours {
+                                    self.cfg.car_auto_wake_hours = v;
+                                    self.save();
+                                }
+                            }
                             ui.add_space(8.0);
                             let connected_email = self
                                 .cfg
@@ -16798,7 +17509,7 @@ impl App {
                             ui.scroll_to_rect(rect, Some(Align::TOP));
                         }
                         // ---- Hidden devices ----
-                        Self::settings_panel(ui, &pal, "Hidden devices", |ui| {
+                        Self::settings_panel(ui, &pal, "Hidden devices", &sq, accent, sq_first == Some("Hidden devices"), |ui| {
                             ui.label(
                                 RichText::new("Devices and cameras you hid with the ✕ on their card. They stay hidden until you bring them back here.")
                                     .size(12.5)
@@ -16831,7 +17542,7 @@ impl App {
                             }
                         });
                         // ---- Weather ----
-                        Self::settings_panel(ui, &pal, "Weather", |ui| {
+                        Self::settings_panel(ui, &pal, "Weather", &sq, accent, sq_first == Some("Weather"), |ui| {
                             let mut enabled = self.cfg.weather.enabled;
                             if ui
                                 .checkbox(&mut enabled, "Show the Weather tile on the dashboard")
@@ -16882,13 +17593,13 @@ impl App {
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last reading is kept for offline display.")
+                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last reading is kept for offline display.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
                         });
                         // ---- Help ----
-                        Self::settings_panel(ui, &pal, "Help", |ui| {
+                        Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
                             let paras = [
                                 "How login works. This app signs in to Tuya's cloud with the same account you use in the Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands — the same approach as the classic Smart Life web dashboards. Pick the region where your account was registered; the wrong region is the most common cause of “login failed”.",
                                 "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. If you tick “Keep me logged in”, they are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Forget saved login” above to erase them.",
@@ -16897,7 +17608,7 @@ impl App {
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
                                 "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
-                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
+                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
                             ];
                             for p in paras {
@@ -16905,6 +17616,9 @@ impl App {
                                 ui.add_space(6.0);
                             }
                         });
+                        if self.settings_search_scroll {
+                            self.settings_search_scroll = false;
+                        }
                         ui.add_space(30.0);
                     });
                 });
@@ -17794,11 +18508,55 @@ impl eframe::App for App {
         if self.drag.is_some() || self.drag_pending.is_some() {
             self.update_drag(ui.ctx());
         }
+        // A staged self-update: spawn the helper (waits for
+        // this pid, installs, relaunches; rollback on failure),
+        // then quit for real — close-to-tray must not hide.
+        if let Some(plan) = self.update_launch_plan.take() {
+            let pid = std::process::id().to_string();
+            let spawned = match &plan {
+                UpdatePlan::Mac(plan) => Command::new("/bin/sh")
+                    .arg(&plan.helper_script).arg(&pid)
+                    .arg(&plan.target_app).arg(&plan.staged_app)
+                    .arg(&plan.backup_app).arg(&plan.log_file)
+                    .arg(&plan.dmg_path)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn(),
+                UpdatePlan::Windows(plan) => {
+                    let mut cmd = Command::new("powershell.exe");
+                    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass",
+                              "-WindowStyle", "Hidden", "-File"])
+                        .arg(&plan.helper_script)
+                        .arg(&pid).arg(&plan.installer)
+                        .arg(&plan.exe_path).arg(&plan.install_dir)
+                        .arg(&plan.log_file)
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    cmd.spawn()
+                }
+            };
+            match spawned {
+                Ok(_) => {
+                    crate::hap::tstat_log("self-update helper spawned; quitting to install");
+                    self.quitting = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(e) => {
+                    self.update_stage = None;
+                    self.update_error = Some(format!(
+                        "Could not start the update helper ({e}). Use the manual install button to install the downloaded file."
+                    ));
+                }
+            }
+        }
         // A verified update download (v1.4.0: the install step is
         // platform-shaped — see UpdateInstall).
         if let Some(path) = self.update_launch.take() {
             match update_install_for(std::env::consts::OS) {
-                UpdateInstall::RunInstallerAndExit => {
+                UpdateInstall::WindowsSelfUpdate => {
                     // Run the installer, then exit so the per-user
                     // installer can replace this app while it isn't
                     // running. An installer exit is a real exit —
@@ -17814,11 +18572,10 @@ impl eframe::App for App {
                         }
                     }
                 }
-                UpdateInstall::OpenDiskImage => {
-                    // macOS: open the .dmg and step aside — the
-                    // user drags the new app into Applications and
-                    // relaunches when ready. The app never exits
-                    // or replaces itself.
+                UpdateInstall::MacSelfUpdate => {
+                    // Manual fallback only (self-update staging
+                    // normally handles macOS): open the .dmg so
+                    // the user can drag the app into Applications.
                     match Command::new("open").arg(&path).spawn() {
                         Ok(_) => self.toast(
                             "Update downloaded — drag the app into Applications to replace this copy, then relaunch.",
@@ -19429,11 +20186,40 @@ mod tests {
         );
         // And the install step matches the asset: run + exit for
         // the installer, open for the disk image.
-        assert_eq!(update_install_for("macos"), UpdateInstall::OpenDiskImage);
+        assert_eq!(update_install_for("macos"), UpdateInstall::MacSelfUpdate);
         assert_eq!(
             update_install_for("windows"),
-            UpdateInstall::RunInstallerAndExit
+            UpdateInstall::WindowsSelfUpdate
         );
+        // Windows helper: waits, backs up, silent NSIS, relaunch, rollback.
+        for needle in ["PidToWait", "'/S'", "/D=", "Rollback", "Start-Process $target", "update-backup"] {
+            assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win helper missing {needle}");
+        }
+    }
+
+    #[test]
+    fn mac_self_update_bundle_and_helper() {
+        use std::path::Path;
+        assert_eq!(
+            mac_bundle_from_exe(Path::new("/Applications/Homestead.app/Contents/MacOS/Homestead")),
+            Some(std::path::PathBuf::from("/Applications/Homestead.app"))
+        );
+        assert_eq!(
+            mac_bundle_from_exe(Path::new("/Users/x/Downloads/Homestead.app/Contents/MacOS/Homestead")),
+            Some(std::path::PathBuf::from("/Users/x/Downloads/Homestead.app"))
+        );
+        // Bare dev binary / wrong layout: manual fallback.
+        assert_eq!(mac_bundle_from_exe(Path::new("/tmp/Homestead")), None);
+        assert_eq!(mac_bundle_from_exe(Path::new("/Applications/Homestead.app/Homestead")), None);
+        // Helper: waits for quit, swaps, strips quarantine,
+        // verifies, relaunches, rolls back on failure.
+        for needle in [
+            "kill -0", "mv \"$TARGET\" \"$BACKUP\"", "mv \"$STAGED\" \"$TARGET\"",
+            "xattr -dr com.apple.quarantine", "Contents/MacOS/Homestead",
+            "rollback", "open \"$TARGET\"",
+        ] {
+            assert!(MAC_UPDATE_HELPER.contains(needle), "helper missing {needle}");
+        }
     }
 
     // ---------------- v1.2.1: section order ----------------
@@ -20996,6 +21782,8 @@ mod tests {
             battery_voltage: Some(12.4),
             ..Default::default()
         }];
+        app.cfg.car_poll_interval_min = 5;
+        app.car_poll_interval_secs = 300;
         app.car_busy = true;
         app.car_tx
             .send(CarResult::FetchFailed {
@@ -21020,6 +21808,110 @@ mod tests {
         assert!(app.car_needs_sign_in);
         assert_eq!(app.car_poll_interval_secs, 1200);
         assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
+    }
+
+    #[test]
+    fn patch_detection_fingerprint() {
+        let info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
+            asset_name: "Homestead-vX.dmg".into(), asset_url: String::new(), asset_size: 100,
+            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into() };
+        assert!(!patch_available(&info, "", ""));
+        assert!(!patch_available(&info, &info.fingerprint(), ""));
+        assert!(patch_available(&info, "old|1|t|d", ""));
+        assert!(!patch_available(&info, "old|1|t|d", &info.fingerprint()));
+    }
+    #[test]
+    fn refresh_interval_defaults_and_persistence() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.weather.refresh_interval_min, 30);
+        assert_eq!(cfg.car_poll_interval_min, 60);
+        assert_eq!(cfg.car_auto_wake_hours, 2);
+        let mut cfg = cfg;
+        cfg.weather.refresh_interval_min = 5;
+        cfg.car_poll_interval_min = 5;
+        cfg.car_auto_wake_hours = 0;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.weather.refresh_interval_min, 5);
+        assert_eq!(back.car_poll_interval_min, 5);
+        assert_eq!(back.car_auto_wake_hours, 0);
+        cfg.layout.hidden_widgets = vec!["weather".into(), "car".into()];
+        let back2: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back2.layout.hidden_widgets, vec!["weather".to_string(), "car".to_string()]);
+        assert_eq!(weather_interval_min(7), 30);
+        assert_eq!(car_poll_interval_min(7), 60);
+        assert_eq!(car_auto_wake_hours(3), 2);
+    }
+
+    #[test]
+    fn settings_search_matching() {
+        assert!(settings_matches("", "Appearance"));
+        assert!(settings_matches("  ", "Weather"));
+        assert!(settings_matches("camera", "Stream gateway & cameras"));
+        assert!(settings_matches("ffmpeg", "Stream gateway & cameras"));
+        assert!(settings_matches("wake", "Car (DroneMobile)"));
+        assert!(settings_matches("resideo cloud", "Thermostat"));
+        assert!(settings_matches("THEME", "Appearance"));
+        assert!(!settings_matches("camera", "Appearance"));
+        assert!(!settings_matches("zzzz", "Help"));
+        assert_eq!(settings_first_match("wake"), Some("Car (DroneMobile)"));
+        assert_eq!(settings_first_match(""), None);
+        assert_eq!(settings_match_count("zzzz"), 0);
+        assert_eq!(settings_match_count(""), SETTINGS_CATALOG.len());
+        assert_eq!(interval_short_label(30), "30 min");
+        assert_eq!(interval_short_label(60), "1 hr");
+        assert_eq!(interval_short_label(120), "2 hrs");
+    }
+
+    #[test]
+    fn settings_search_filters_panels_and_clear_restores() {
+        let mut app = test_app(Vec::new());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        app.settings_search = "ffmpeg".to_string();
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
+        let drawn: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+        assert!(drawn.contains(&"Stream gateway & cameras"), "{drawn:?}");
+        assert!(!drawn.contains(&"Appearance"), "{drawn:?}");
+        assert!(drawn.iter().any(|t| t.contains("matching section")), "{drawn:?}");
+        // Interval dropdowns no longer live in Settings.
+        assert!(!drawn.iter().any(|t| t.contains("Car refresh interval")), "{drawn:?}");
+        app.settings_search = "zzzz".to_string();
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
+        assert!(texts.iter().any(|t| t.0.contains("No settings match")), "{texts:?}");
+        app.settings_search.clear();
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
+        assert!(texts.iter().any(|t| t.0 == "Appearance"), "{texts:?}");
+    }
+
+    #[test]
+    fn tile_interval_dropdowns_render_wide_and_narrow() {
+        let mut app = test_app(Vec::new());
+        app.cfg.weather.enabled = true;
+        app.cfg.weather.cached = Some(crate::weather::WeatherReading {
+            place: "Richmond, VA".into(), temp_f: 48.0, feels_f: 45.0,
+            humidity: 60.0, wind_mph: 9.0, code: 2, is_day: true,
+            high_f: 52.0, low_f: 38.0, fetched_ms: now_ms(),
+            ..Default::default()
+        });
+        app.cfg.car = Some(crate::drone::CarConfig::default());
+        app.car_vehicles = vec![crate::drone::VehicleStatus {
+            id: "42".into(), name: "Daily".into(),
+            battery_voltage: Some(12.4), updated_at_ms: Some(now_ms()),
+            ..Default::default()
+        }];
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for size in [vec2(1600.0, 1200.0), vec2(480.0, 1400.0), vec2(360.0, 1400.0)] {
+            let texts = render_dashboard(&mut app, &ctx, size, 3);
+            assert!(texts.iter().any(|t| t.0 == "Every 30 min"),
+                "weather dropdown missing at {size:?}: {texts:?}");
+            assert!(texts.iter().any(|t| t.0 == "Every 1 hr"),
+                "car dropdown missing at {size:?}: {texts:?}");
+            for (t, pos) in &texts {
+                assert!(pos.x >= -1.0 && pos.x <= size.x + 1.0,
+                    "text {t:?} off-screen x={} at {size:?}", pos.x);
+            }
+        }
     }
 
     // ---------------- v1.2.1: camera ids, edit/delete ----------------
@@ -22914,6 +23806,9 @@ mod tests {
             update_error: None,
             update_dl: None,
             update_launch: None,
+            update_stage: None,
+            update_manual_dmg: None,
+            update_launch_plan: None,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),
@@ -22981,7 +23876,7 @@ mod tests {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
-            car_poll_interval_secs: 300,
+            car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,
             car_controls_open: false,
@@ -22990,6 +23885,8 @@ mod tests {
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
             settings_jump_car: false,
+            settings_search: String::new(),
+            settings_search_scroll: false,
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,
@@ -23099,6 +23996,30 @@ mod tests {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new())
                     .show(ctx, |ui| app.header(ui));
+            });
+            texts = drawn_texts(&out);
+            out.textures_delta.clear();
+        }
+        texts
+    }
+
+    fn render_settings(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        frames: usize,
+    ) -> Vec<(String, egui::Pos2)> {
+        let mut texts = Vec::new();
+        for i in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(20.0 + i as f64 * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new())
+                    .show(ctx, |ui| app.view_settings(ui));
             });
             texts = drawn_texts(&out);
             out.textures_delta.clear();
