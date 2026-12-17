@@ -16454,6 +16454,20 @@ impl App {
 }
 
 impl App {
+    /// Long Settings explanation, collapsed by default behind a
+    /// "Details" disclosure so panels stay scannable; the short
+    /// summary above it carries the essentials. Expanded while a
+    /// full screenshot is being captured so the tall Settings
+    /// image still documents everything.
+    fn settings_details(&self, ui: &mut Ui, pal: &Palette, id: &str, text: &str) {
+        egui::CollapsingHeader::new(RichText::new("Details").size(12.5).color(pal.dim))
+            .id_salt(id)
+            .default_open(self.screenshot_job.is_some())
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).size(12.5).color(pal.dim));
+            });
+    }
+
     /// One Settings panel. When a search query is active,
     /// non-matching panels are hidden entirely and matching
     /// ones get an accent outline + title (highlight); the
@@ -16617,7 +16631,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now.",
+                                    "Version {}. Updates are checked on open.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)
@@ -16661,15 +16675,11 @@ impl App {
                                         }
                                     });
                                     ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(if cfg!(target_os = "macos") {
+                                    self.settings_details(ui, &pal, "upd_how", if cfg!(target_os = "macos") {
                                             "Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
                                         } else {
                                             "Update now downloads the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
-                                        })
-                                            .size(12.5)
-                                            .color(pal.dim),
-                                    );
+                                        });
                                 } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
                                     ui.label(
                                         RichText::new(format!(
@@ -16734,11 +16744,7 @@ impl App {
                                     upd_act = Some("reinstall");
                                 }
                             });
-                            ui.label(
-                                RichText::new("Reinstall latest fetches the newest published build even when the version matches — how same-version patches are picked up.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            self.settings_details(ui, &pal, "upd_reinstall", "Reinstall latest fetches the newest published build even when the version matches — how same-version patches are picked up.");
                         });
                         match upd_act {
                             Some("check") => self.spawn_update_check(true),
@@ -16793,11 +16799,8 @@ impl App {
                                 start_act = Some(("tray", ctt.to_string()));
                             }
                             ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(AUTOSTART_HELP)
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("“Launch as” applies to every launch; minimized/close-to-tray keeps refresh and camera previews running in the background.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
                         });
                         match start_act {
                             Some(("toggle", v)) => {
@@ -16840,11 +16843,8 @@ impl App {
                         }
                         // ---- Connection ----
                         Self::settings_panel(ui, &pal, "Connection", &sq, accent, sq_first == Some("Connection"), |ui| {
-                            ui.label(
-                                RichText::new("Tuya's cloud API is called straight from this app. The US and EU endpoints accept direct calls; the China endpoint (and some networks) need a CORS-style proxy in between.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("US/EU connect directly; China (and some networks) need a proxy.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "conn_help", "Tuya's cloud API is called straight from this app. The US and EU endpoints accept direct calls; the China endpoint (and some networks) need a CORS-style proxy in between.");
                             ui.add_space(8.0);
                             self.proxy_fields(ui, &pal, "set");
                             ui.add_space(10.0);
@@ -16860,11 +16860,8 @@ impl App {
                         });
                         // ---- Stream gateway & cameras ----
                         Self::settings_panel(ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
-                            ui.label(
-                                RichText::new("Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player — it just works, nothing to set up. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Cameras stream over RTSP and play in place via bundled ffmpeg — nothing to set up. Optionally point ▶ Watch at a go2rtc/MediaMTX gateway instead.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "gw_help", "Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.");
                             ui.add_space(8.0);
                             let mut previews = self.cfg.prefs.previews;
                             if ui
@@ -16876,7 +16873,7 @@ impl App {
                             }
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Live video inside each camera tile (Stream 2 on Tapo cameras, to keep it light). The ▶ Watch player always uses the quality picked on the card.")
+                                RichText::new("Live video in each tile (Stream 2 on Tapo). ▶ Watch uses the card's quality.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -16943,11 +16940,7 @@ impl App {
                                 self.save();
                             }
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            self.settings_details(ui, &pal, "player_help", "The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.");
                         });
                         // ---- Saved login ----
                         Self::settings_panel(ui, &pal, "Saved login", &sq, accent, sq_first == Some("Saved login"), |ui| {
@@ -16974,11 +16967,8 @@ impl App {
                         let tstat_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Thermostat", &sq, accent, sq_first == Some("Thermostat"), |ui| {
                             ui.label(RichText::new("HomeKit (local)").size(14.0).strong());
-                            ui.label(
-                                RichText::new("Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Local control over your home network — no cloud. Pairing is single-controller: one computer only.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "hk_help", "Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.");
                             ui.add_space(8.0);
                             let paired = self.cfg.thermostat.clone();
                             match &paired {
@@ -17013,11 +17003,7 @@ impl App {
                                         self.save();
                                         self.toast("Thermostat pairing forgotten", false);
                                     }
-                                    ui.label(
-                                        RichText::new("This only forgets the keys on this computer. To clear the thermostat side, use HomeKit Reset on the unit (Menu → Reset → HomeKit Reset). It never touches WiFi, schedule, or the Resideo link.")
-                                            .size(12.5)
-                                            .color(pal.dim),
-                                    );
+                                    self.settings_details(ui, &pal, "hk_forget", "This only forgets the keys on this computer. To clear the thermostat side, use HomeKit Reset on the unit (Menu → Reset → HomeKit Reset). It never touches WiFi, schedule, or the Resideo link.");
                                 }
                                 None => {
                                     ui.label(RichText::new("Not paired.").size(12.5));
@@ -17114,15 +17100,11 @@ impl App {
                                                     .hint_text("e.g. 123-45-678"),
                                             );
                                             ui.label(
-                                                RichText::new("Type it promptly: the thermostat may time out the pairing session. If it expires, press Start pairing and try again with the fresh code.")
+                                                RichText::new("Type it promptly — the session can time out. If it expires, Start pairing again for a fresh code.")
                                                     .size(12.5)
                                                     .color(pal.dim),
                                             );
-                                            ui.label(
-                                                RichText::new("The code is used for this pairing only and is never stored — only the derived keys are saved, like the saved Tuya login above.")
-                                                    .size(12.5)
-                                                    .color(pal.dim),
-                                            );
+                                            self.settings_details(ui, &pal, "hk_code", "The code is used for this pairing only and is never stored — only the derived keys are saved, like the saved Tuya login above.");
                                             ui.horizontal(|ui| {
                                                 if ui
                                                     .add_enabled(
@@ -17161,11 +17143,8 @@ impl App {
                             ui.separator();
                             ui.add_space(8.0);
                             ui.label(RichText::new("Resideo Connect (cloud)").size(14.0).strong());
-                            ui.label(
-                                RichText::new("Sign in with the same email and password as the Resideo Connect phone app, and this computer controls the thermostat through Resideo's cloud — no HomeKit pairing needed, works from anywhere. When this computer is paired over HomeKit, the tile uses HomeKit and the cloud is only a fallback. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Your password is never stored — only a sign-in token. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Cloud control from anywhere — no HomeKit pairing needed. HomeKit wins when paired; cloud is the fallback. Password is never stored.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "resideo_help", "Sign in with the same email and password as the Resideo Connect phone app, and this computer controls the thermostat through Resideo's cloud. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Only a sign-in token is stored. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.");
                             ui.add_space(8.0);
                             let cloud_connected = self.cfg.resideo.clone();
                             if let Some(cfg) = &cloud_connected {
@@ -17307,7 +17286,7 @@ impl App {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Diagnostics log").size(14.0).strong());
                             ui.label(
-                                RichText::new("Recent thermostat and sync activity. Copy it into a message if something misbehaves.")
+                                RichText::new("Recent thermostat/sync activity — copy it if something misbehaves.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -17323,11 +17302,8 @@ impl App {
                                     self.start_dashboard_screenshot();
                                 }
                             });
-                            ui.label(
-                                RichText::new("Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom) as two tall PNGs in your Downloads folder, then restores your view and scroll positions. The settings part may show your account email and device details. Saved locally only — never uploaded.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Screenshot may show your account email/device details — saved locally only, never uploaded.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "shot_help", "Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom, explanations expanded) as two tall PNGs in your Downloads folder, then restores your view and scroll positions.");
                             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut log_text)
@@ -17354,13 +17330,10 @@ impl App {
                         // ---- Car (DroneMobile) ----
                         let car_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Car (DroneMobile)", &sq, accent, sq_first == Some("Car (DroneMobile)"), |ui| {
-                            ui.label(
-                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Battery/status via DroneMobile's unofficial cloud API. Controls are puzzle-gated; wakes count against the monthly allowance. Password is never stored.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "car_help", "Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance (~500/month). * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.");
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Cached-status refresh interval is chosen on the Car tile itself (dropdown beside ↻ Refresh; default every 1 hour). Cached-status reads are free and do not wake the car. Manual Refresh, launch wake, and automatic wakes send a cellular command and count against DroneMobile's monthly allowance (~500/month).").size(12.5).color(pal.dim));
+                            ui.label(RichText::new("Cached-status interval is on the Car tile (default 1 hour); cached reads are free and never wake the car.").size(12.5).color(pal.dim));
                             ui.add_space(6.0);
                             Self::field_label(ui, &pal, "Automatic wake when reading is stale");
                             {
@@ -17569,7 +17542,7 @@ impl App {
                         // ---- Hidden devices ----
                         Self::settings_panel(ui, &pal, "Hidden devices", &sq, accent, sq_first == Some("Hidden devices"), |ui| {
                             ui.label(
-                                RichText::new("Devices and cameras you hid with the ✕ on their card. They stay hidden until you bring them back here.")
+                                RichText::new("Hidden with ✕ on their card — bring them back here.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -17650,11 +17623,8 @@ impl App {
                                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
                             }
                             ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last reading is kept for offline display.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Privacy: blank location = city-level IP lookup; set a location to skip it. No account or API key.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "wx_privacy", "With no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. Nothing else is sent. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last reading is kept for offline display.");
                         });
                         // ---- Help ----
                         Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
@@ -17669,9 +17639,22 @@ impl App {
                                 "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
                             ];
-                            for p in paras {
-                                ui.label(RichText::new(p).size(13.5).color(pal.dim));
-                                ui.add_space(6.0);
+                            for (i, p) in paras.iter().enumerate() {
+                                let (title, body) = match p.split_once(". ") {
+                                    Some((t, b)) => (t.to_string(), b.to_string()),
+                                    None => (format!("Topic {}", i + 1), p.to_string()),
+                                };
+                                egui::CollapsingHeader::new(
+                                    RichText::new(title).size(13.5),
+                                )
+                                .id_salt(("help_topic", i))
+                                .default_open(self.screenshot_job.is_some())
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(body).size(13.5).color(pal.dim),
+                                    );
+                                });
+                                ui.add_space(2.0);
                             }
                         });
                         if self.settings_search_scroll {
@@ -21980,6 +21963,23 @@ mod tests {
         app.settings_search.clear();
         let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
         assert!(texts.iter().any(|t| t.0 == "Appearance"), "{texts:?}");
+    }
+
+    #[test]
+    fn settings_long_explanations_collapsed_by_default() {
+        let mut app = test_app(Vec::new());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 4000.0), 3);
+        let drawn: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
+        // Disclosure affordances + short summaries visible…
+        assert!(drawn.contains(&"Details"), "{drawn:?}");
+        assert!(drawn.iter().any(|t| t.contains("US/EU connect directly")), "{drawn:?}");
+        assert!(drawn.contains(&"How login works"), "{drawn:?}");
+        // …long bodies hidden until expanded.
+        assert!(!drawn.iter().any(|t| t.contains("registry Run key") || t.contains("LaunchAgent in")), "{drawn:?}");
+        assert!(!drawn.iter().any(|t| t.contains("same approach as the classic")), "{drawn:?}");
+        assert!(!drawn.iter().any(|t| t.contains("Copy URL button gives you")), "{drawn:?}");
     }
 
     #[test]

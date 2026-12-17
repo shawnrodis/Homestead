@@ -433,6 +433,9 @@
   .card.ghtier-0 .edit-tools,.card.ghtier-1 .edit-tools,.card.ghtier-2 .edit-tools{margin-top:8px; padding-top:7px; gap:6px}
   .card.ghtier-0 .edit-tools .row,.card.ghtier-1 .edit-tools .row,.card.ghtier-2 .edit-tools .row{flex-wrap:wrap}
   .card.ghtier-0 .edit-tools .hint,.card.ghtier-1 .edit-tools .hint{display:none}
+  .panel details{margin:6px 0}
+  .panel details summary{cursor:pointer;color:var(--dim);font-size:13px}
+  .panel.help details summary{color:var(--text);font-size:14px;font-weight:600}
   .seg{display:flex; gap:6px; margin-top:12px}
   .seg .btn{flex:1; min-height:58px}
   .seg .btn.active{background:var(--accent); border-color:var(--accent); color:#fff}
@@ -637,18 +640,16 @@
 
       <div class="panel web-note" data-search="web edition desktop windows mac car dronemobile resideo thermostat limitations">
         <h3>ℹ️ Web edition</h3>
-        <p class="hint">You're using the web edition. Some features are only available in the
-        Windows app — including live camera video built into the tiles (no gateway needed),
+        <p class="hint">Desktop-only: built-in camera video, tray background running, one-click updates, Car tile, Resideo cloud thermostat.</p>
+        <details><summary>Details</summary><p class="hint">Some features are only available in the
+        Windows/Mac app — including live camera video built into the tiles (no gateway needed),
         Start-with-Windows and system-tray background running, and one-click
-        Download &amp; install updates. The DroneMobile Car tile is also desktop-only
-        (Windows and Mac — there it refreshes on launch, on manual tap, and every
-        2 hours when the reading is stale): a browser page can't hold the
-        DroneMobile sign-in session itself, and a web tile would need a local
+        Download &amp; install updates. The DroneMobile Car tile is desktop-only:
+        a browser page can't hold the DroneMobile sign-in session itself, and a web tile would need a local
         bridge through the desktop app, which isn't currently planned. The
-        Resideo Connect cloud thermostat path (v2.0.12) is likewise
-        desktop-only: Resideo's sign-in and API don't accept calls from a
+        Resideo Connect cloud thermostat path is likewise desktop-only: Resideo's sign-in and API don't accept calls from a
         browser page, so the web Thermostat tile still works through the
-        desktop app's HomeKit bridge on this computer.</p>
+        desktop app's HomeKit bridge on this computer.</p></details>
         <div>
           <a class="btn" href="https://github.com/shawnrodis/Homestead/releases/latest" target="_blank" rel="noopener">Get the Windows app</a>
         </div>
@@ -656,24 +657,24 @@
 
       <div class="panel" data-search="version check reinstall download patch patched github release update">
         <h3>App updates</h3>
-        <p class="hint">You're running version <b id="upd-current">2.0.12</b>. This page checks
-        GitHub for updates each time it opens; you can also check now.</p>
+        <p class="hint">Version <b id="upd-current">2.0.12</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
           <button class="btn" id="btn-reinstall">Reinstall latest</button>
           <a class="btn primary hidden" id="btn-download-update" href="#" download>Download the new version</a>
         </div>
-        <p class="hint" style="margin-top:10px">A web page can't overwrite its own file: save the
+        <details><summary>Details</summary><p class="hint">A web page can't overwrite its own file: save the
         downloaded HTML over your old copy and reload — your saved devices, groups and settings
         stay in this browser. The online copy at <b>shawnrodis.github.io/Homestead</b>
-        is always the latest version.</p>
+        is always the latest version.</p></details>
       </div>
 
       <div class="panel" data-search="tuya proxy cors autorefresh refresh interval region endpoint china direct">
         <h3>Connection</h3>
-        <p class="hint">Tuya's cloud API is called straight from your browser. The US and EU
-        endpoints accept direct browser calls; the China endpoint (and some networks) need a CORS proxy in between.</p>
+        <p class="hint">US/EU connect directly; China (and some networks) need a proxy.</p>
+        <details><summary>Details</summary><p class="hint">Tuya's cloud API is called straight from your browser. The US and EU
+        endpoints accept direct browser calls; the China endpoint (and some networks) need a CORS proxy in between.</p></details>
         <div class="field">
           <label for="set-proxy-preset">CORS proxy</label>
           <select id="set-proxy-preset"></select>
@@ -692,17 +693,16 @@
 
       <div class="panel" data-search="rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream">
         <h3>Stream gateway &amp; cameras</h3>
-        <p class="hint">Cameras you add (✎ Edit → ＋ Add camera) stream over RTSP, which browsers
-        can't play directly. Point this page at a small stream gateway on your network —
-        <b>go2rtc</b> or <b>MediaMTX</b> — and the stream plays right in this page: inside each
-        camera tile (when previews are on) and in the ▶ Watch player. The gateway needs a
+        <p class="hint">Browsers can't play RTSP directly — point this page at a go2rtc/MediaMTX gateway, or hand streams to VLC.</p>
+        <details><summary>Details</summary><p class="hint">The gateway needs a
         stream with the <b>same name</b> as the camera here, fed from the same RTSP address
-        (the card's Copy URL button gives you the exact address). Leave the address empty to hand
+        (the card's Copy URL button gives you the exact address); the feed then plays inside each
+        camera tile (when previews are on) and in the ▶ Watch player. Leave the address empty to hand
         streams to an external player app (such as VLC) instead. (The Windows edition needs no
-        gateway for tiles — it decodes them natively with a bundled ffmpeg.)</p>
+        gateway for tiles — it decodes them natively with a bundled ffmpeg.)</p></details>
         <div class="field">
           <label class="checkline"><input type="checkbox" id="set-previews"> Live camera previews</label>
-          <p class="hint">Show the gateway's feed inside each camera tile. Turn off to keep tiles compact.</p>
+          <p class="hint">Gateway feed inside each tile; off keeps tiles compact.</p>
         </div>
         <div class="field">
           <label for="set-gw-url">Stream gateway address (optional)</label>
@@ -738,37 +738,37 @@
             <button class="btn" id="btn-weather-refresh">Refresh now</button>
           </div>
         </div>
-        <p class="hint" style="margin-bottom:0">Privacy: with no location set, this page asks
+        <p class="hint">Privacy: blank location = city-level IP lookup; set a location to skip it. No account or API key.</p>
+        <details><summary>Details</summary><p class="hint" style="margin-bottom:0">With no location set, this page asks
         ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions
-        from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above
-        to skip the IP lookup entirely. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last
-        reading is kept in this browser for instant/offline display.</p>
+        from Open-Meteo. Nothing else is sent. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last
+        reading is kept in this browser for instant/offline display.</p></details>
       </div>
 
       <div class="panel" data-search="unhide hidden camera device restore">
         <h3>Hidden devices</h3>
-        <p class="hint">Devices and cameras you hid with the ✕ on their card. They stay hidden until you bring them back here.</p>
+        <p class="hint">Hidden with ✕ on their card — bring them back here.</p>
         <div id="hidden-list"></div>
       </div>
 
       <div class="panel help" data-search="how login credentials proxy customising customizing cameras weather limits guide">
         <h3>Help</h3>
-        <p><b>How login works.</b> This page signs in to Tuya's cloud with the same account you use in the
+        <details><summary>How login works</summary><p>This page signs in to Tuya's cloud with the same account you use in the
         Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands —
         the same approach as the classic Smart Life web dashboards. Pick the <b>region where your account
         was registered</b> (the country you chose when you created the account in the app); the wrong region
-        is the most common cause of “login failed”.</p>
-        <p><b>Your credentials.</b> Your username and password go directly to Tuya's servers
+        is the most common cause of “login failed”.</p></details>
+        <details><summary>Your credentials</summary><p>Your username and password go directly to Tuya's servers
         (<code>px1.tuya*.com</code>) over HTTPS. If you tick “Keep me logged in”, they are kept in this
         browser's local storage so the app can silently sign back in when the session token expires —
-        use it only on your own devices, and use “Forget saved login” above to erase them.</p>
-        <p><b>The proxy.</b> Browsers block some cross-site calls. The US and EU Tuya endpoints allow
+        use it only on your own devices, and use “Forget saved login” above to erase them.</p></details>
+        <details><summary>The proxy</summary><p>Browsers block some cross-site calls. The US and EU Tuya endpoints allow
         direct calls from web pages, so no proxy is normally needed there. The China endpoint doesn't,
         so in “Auto” mode CN traffic is routed through a community CORS proxy
         (<code>cors.smartathome.co.uk</code>). You can pick a different proxy or your own above —
         note a proxy can see the requests it forwards (they contain a session token, never your password
-        after sign-in… the sign-in request itself does contain your password, so only use proxies you trust for CN logins).</p>
-        <p><b>Customising.</b> Sections sort A–Z by name by default. Use ✎ Edit to drag devices into your
+        after sign-in… the sign-in request itself does contain your password, so only use proxies you trust for CN logins).</p></details>
+        <details><summary>Customising</summary><p>Sections sort A–Z by name by default. Use ✎ Edit to drag devices into your
         own order inside a section (that order then sticks, and each section has a “Reset to name order”
         button), create groups (rooms), rename devices with an alias, or hide devices you never use.
         Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section —
@@ -776,8 +776,8 @@
         Sections appear in the order <b>Cameras → Pinned → Lighting → your groups → Ungrouped →
         Scenes</b> by default; in Edit mode every section header has ↑ / ↓ buttons to move the
         section itself up or down, and your arrangement is remembered too.
-        Everything is remembered in this browser.</p>
-        <p><b>Lighting &amp; group controls.</b> Lights organise themselves: any bulb or strip that
+        Everything is remembered in this browser.</p></details>
+        <details><summary>Lighting &amp; group controls</summary><p>Lights organise themselves: any bulb or strip that
         isn't assigned to one of your groups lives in the built-in <b>Lighting</b> section, and
         cameras get their own built-in <b>Cameras</b> section the same way — assigning a device to
         a group always wins over the automatic sections. The Lighting header (and the header of
@@ -785,8 +785,8 @@
         on; clicking turns the whole group on or off), brightness and colour-temperature sliders
         showing the members' average, and colour swatches. Group controls <b>broadcast</b> — they
         send the command to each member in turn, and changing a single light afterwards simply
-        overrides it for that light. Nothing about the group itself is stored.</p>
-        <p><b>Cameras (RTSP).</b> Tapo cameras: in the Tapo app, open the camera → Settings →
+        overrides it for that light. Nothing about the group itself is stored.</p></details>
+        <details><summary>Cameras (RTSP)</summary><p>Tapo cameras: in the Tapo app, open the camera → Settings →
         Advanced Settings → <b>Camera Account</b> and create a camera account, and make sure RTSP is
         enabled for the camera. The username and password you add here are that <b>camera account</b> —
         not your TP-Link cloud account. Then use ✎ Edit → <b>＋ Add camera</b> and enter the camera's
@@ -802,8 +802,8 @@
         equivalent step), and the Thermostat and Weather tiles snap to width steps
         (25/40/55/70/85/100%). Double-click a handle to reset that tile. The video area follows
         the card's width. Their passwords are stored in this browser with the same light
-        obfuscation as the saved login.</p>
-        <p><b>Web edition.</b> You're using the web edition. Some features are only available in the
+        obfuscation as the saved login.</p></details>
+        <details><summary>Web edition</summary><p>You're using the web edition. Some features are only available in the
         Windows app — including live camera video built into the tiles (no gateway needed),
         Start-with-Windows and system-tray background running, and one-click Download &amp; install
         updates. The DroneMobile Car tile is also desktop-only (Windows and Mac — there
@@ -814,8 +814,8 @@
         is likewise desktop-only: Resideo's sign-in and API don't accept calls
         from a browser page, so the web Thermostat tile still works through the
         desktop app's HomeKit bridge on this computer. There's a
-        “Get the Windows app” link in Settings.</p>
-        <p><b>Watching a stream.</b> Web browsers can't play <code>rtsp://</code> directly. Without a
+        “Get the Windows app” link in Settings.</p></details>
+        <details><summary>Watching a stream</summary><p>Web browsers can't play <code>rtsp://</code> directly. Without a
         gateway, ▶ Watch hands the stream address to a player app installed on your device (such as
         VLC) — or use <b>Copy URL</b> and paste the address into VLC's “Open Network Stream”. For
         in-page playback, run a small stream gateway such as <b>go2rtc</b> or <b>MediaMTX</b> on
@@ -823,19 +823,19 @@
         same RTSP address — Copy URL has it), and enter the gateway's address in
         Settings → Stream gateway &amp; cameras: the feed then plays inside each camera tile and in
         the ▶ Watch player. (The Windows edition of this app decodes RTSP itself with a bundled
-        ffmpeg — no gateway needed there.)</p>
-        <p><b>Weather.</b> The Weather tile shows current conditions, an hourly strip and a
+        ffmpeg — no gateway needed there.)</p></details>
+        <details><summary>Weather</summary><p>The Weather tile shows current conditions, an hourly strip and a
         daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches
         now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and
         conditions from Open-Meteo — both free, no account or API key, and nothing else is
         sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates
         instead, which skips the IP lookup entirely. By default the tile sits beside the
         Thermostat in landscape and stacks below it in portrait; drag either tile's corner in
-        Edit mode to change how they share the row.</p>
-        <p><b>Limits.</b> Tuya rate-limits how often the device list can be fetched and how fast
+        Edit mode to change how they share the row.</p></details>
+        <details><summary>Limits</summary><p>Tuya rate-limits how often the device list can be fetched and how fast
         commands can be sent. When that happens this page quietly keeps showing the last known
         states, retries commands a moment later, and stretches its refresh interval until Tuya is
-        happy again — no action needed. Autorefresh every 30s or slower is comfortable.</p>
+        happy again — no action needed. Autorefresh every 30s or slower is comfortable.</p></details>
       </div>
     </main>
   </div>

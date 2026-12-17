@@ -223,6 +223,14 @@ instructions below.)
 ## What's new in 2.0.12
 
 - **Patched again 2026-12-17** (same-version patch, all editions):
+  **Settings explanations trimmed.** Long explanations now sit
+  behind collapsed-by-default **Details** disclosures (Help
+  topics likewise), with short summaries and all controls /
+  essential instructions still visible; no detail removed.
+  Full-screenshot capture expands them so documentation images
+  still show everything. Web edition matches.
+
+- **Patched again 2026-12-17** (same-version patch, all editions):
   **auto-scale with window size.** Narrowing the window shrinks
   the whole UI proportionally (fonts, tiles, controls) instead
   of wrapping widgets into dead space; widening grows it back.
