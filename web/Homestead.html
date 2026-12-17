@@ -2947,7 +2947,16 @@ function wxParseForecast(j, place) {
   var start = 0;
   for (var i = 0; i < times.length; i++) { if (times[i].slice(0, 13) >= String(cur.time).slice(0, 13)) { start = i; break; } }
   var hourly = times.slice(start, start + 8).map(function (t, k) {
-    return { time: t, temp: j.hourly.temperature_2m[start + k], code: j.hourly.weather_code[start + k] };
+    var isDay = null;
+    if (j.hourly.is_day && j.hourly.is_day[start + k] !== undefined) {
+      isDay = j.hourly.is_day[start + k] !== 0;
+    } else if (j.daily && j.daily.sunrise && j.daily.sunset) {
+      var di = (j.daily.time || []).indexOf(t.slice(0, 10));
+      if (di >= 0 && j.daily.sunrise[di] && j.daily.sunset[di]) {
+        isDay = t >= j.daily.sunrise[di] && t < j.daily.sunset[di];
+      }
+    }
+    return { time: t, temp: j.hourly.temperature_2m[start + k], code: j.hourly.weather_code[start + k], isDay: isDay };
   });
   return {
     place: place.label, temp: cur.temperature_2m, feels: cur.apparent_temperature,
@@ -2966,7 +2975,7 @@ function weatherRefresh() {
     var url = "https://api.open-meteo.com/v1/forecast?latitude=" + place.latitude.toFixed(4) +
       "&longitude=" + place.longitude.toFixed(4) +
       "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m" +
-      "&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+      "&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
       "&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=5";
     return wxFetchJson(url).then(function (j) { return wxParseForecast(j, place); });
   }).then(function (reading) {
@@ -3001,7 +3010,7 @@ function weatherIconSvg(kind, isDay, size) {
         return '<line x1="' + (26 + Math.cos(r) * 13.5) + '" y1="' + (26 + Math.sin(r) * 13.5) +
           '" x2="' + (26 + Math.cos(r) * 17.5) + '" y2="' + (26 + Math.sin(r) * 17.5) + '"/>';
       }).join("") + '</g><circle cx="26" cy="26" r="10" fill="' + sun + '"/>'
-    : '<path d="M34 8 A19 19 0 1 0 34 44 A15 15 0 1 1 34 8 Z" fill="' + sun + '"/>';
+    : '<path d="M30 13.6 A13 13 0 1 0 30 38.4 A12.4 12.4 0 0 1 30 13.6 Z" fill="' + sun + '"/>';
   function cloudSvg(cx, cy, w, col) {
     var h = w * 0.52;
     return '<g fill="' + col + '">' +
@@ -3132,7 +3141,9 @@ function renderWeatherSection(idx, total) {
     r.hourly.slice(0, 6).forEach(function (h) {
       var pt = el("div", "wx-point");
       pt.appendChild(el("span", null, wxHourLabel(h.time)));
-      var ic = el("span"); ic.innerHTML = weatherIconSvg(weatherCondition(h.code)[0], true, 22);
+      var hDay = (h.isDay === true || h.isDay === false) ? h.isDay
+        : (function () { var hh = parseInt(String(h.time).split("T")[1], 10) || 0; return hh >= 7 && hh < 18; })();
+      var ic = el("span"); ic.innerHTML = weatherIconSvg(weatherCondition(h.code)[0], hDay, 22);
       pt.appendChild(ic);
       pt.appendChild(el("b", null, Math.round(h.temp) + "°"));
       strip.appendChild(pt);

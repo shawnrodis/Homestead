@@ -12030,7 +12030,7 @@ impl App {
                                         Self::weather_icon(
                                             ui,
                                             crate::weather::condition_for_code(h.code).0,
-                                            true,
+                                            h.is_day(),
                                             22.0,
                                         );
                                         ui.label(
@@ -12120,23 +12120,40 @@ impl App {
                 }
                 p.circle_filled(center, r, sun);
             } else {
-                // Crescent moon: disc minus offset disc in the
-                // card colour is theme-dependent, so draw the
-                // crescent as two arcs instead.
-                let pts: Vec<egui::Pos2> = (0..=24)
-                    .map(|i| {
-                        let a = -2.2 + (i as f32 / 24.0) * 4.4;
-                        center + vec2(a.cos() * r, a.sin() * r)
-                    })
-                    .collect();
-                p.add(egui::Shape::line(pts, Stroke::new(2.6 * u, sun)));
-                let pts2: Vec<egui::Pos2> = (0..=24)
-                    .map(|i| {
-                        let a = 2.2 - (i as f32 / 24.0) * 4.4;
-                        center + vec2(r * 0.55 + a.cos() * r * 0.82, a.sin() * r * 0.82)
-                    })
-                    .collect();
-                p.add(egui::Shape::line(pts2, Stroke::new(2.6 * u, sun)));
+                // Crescent moon: one filled polygon — outer arc
+                // (tips at +/-72 degrees, bulging left) closed by
+                // an inner arc from an offset centre. (Two stroked
+                // arcs read as a weird double crescent in the
+                // field; a filled shape reads as a moon at any
+                // size, theme-independent.)
+                // Triangle strip between the outer and inner arcs
+                // (egui fan-triangulates filled paths, which would
+                // fill the crescent's cutout).
+                let tip = 72.0f32.to_radians();
+                let inner_c = center + vec2(r * 0.42, 0.0);
+                let inner_r = r * 0.957;
+                let start = tip.sin().atan2(tip.cos() - 0.42);
+                let mut mesh = egui::Mesh::default();
+                for i in 0..=32 {
+                    let t = i as f32 / 32.0;
+                    let ao = -tip - t * (std::f32::consts::TAU - 2.0 * tip);
+                    let ai = -start - t * (std::f32::consts::TAU - 2.0 * start);
+                    for pos in [
+                        center + vec2(ao.cos() * r, ao.sin() * r),
+                        inner_c + vec2(ai.cos() * inner_r, ai.sin() * inner_r),
+                    ] {
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos,
+                            uv: egui::epaint::WHITE_UV,
+                            color: sun,
+                        });
+                    }
+                    if i < 32 {
+                        let b = (i * 2) as u32;
+                        mesh.indices.extend_from_slice(&[b, b + 1, b + 2, b + 1, b + 3, b + 2]);
+                    }
+                }
+                p.add(egui::Shape::mesh(mesh));
             }
         };
         let draw_cloud = |p: &egui::Painter, center: egui::Pos2, w: f32, col: Color32| {
@@ -12154,7 +12171,7 @@ impl App {
             );
         };
         match cond {
-            C::Clear => draw_sun(&p, c, 11.0 * u),
+            C::Clear => draw_sun(&p, c, 13.0 * u),
             C::PartlyCloudy => {
                 draw_sun(&p, egui::pos2(c.x - 9.0 * u, c.y - 9.0 * u), 8.0 * u);
                 draw_cloud(&p, egui::pos2(c.x + 4.0 * u, c.y + 8.0 * u), 34.0 * u, cloud);
@@ -21259,6 +21276,7 @@ mod tests {
                         time: format!("2026-12-16T{:02}:00", i),
                         temp_f: 40.0 - i as f64,
                         code: 0,
+                        is_day: Some(true),
                     })
                     .collect(),
                 daily: (0..5)

@@ -220,6 +220,17 @@ instructions below.)
 ## What's new in 2.0.12
 
 - **Patched again 2026-12-16** (same-version patch, all editions;
+  field screenshot — Clear evening icon looked like a weird double
+  crescent and the hourly strip showed suns at 6–9 PM):
+  **weather icons fixed.** Clear-night is now a clean filled
+  crescent moon (was two stroked arcs), and hourly icons use
+  Open-Meteo's per-hour `is_day` (sunrise/sunset fallback), so
+  evening hours show moons and partly-cloudy nights get the
+  moon-behind-cloud variant. Daily icons stay daytime, as they
+  summarize the whole day. Same-version patch — install via
+  **Reinstall latest**.
+
+- **Patched again 2026-12-16** (same-version patch, all editions;
   Mac field screenshot — UI overlaps in
   Edit mode with the camera shrunk far): **edit-mode compact
   layout contained.** The camera side-controls column compacts

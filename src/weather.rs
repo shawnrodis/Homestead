@@ -53,6 +53,29 @@ pub struct HourPoint {
     pub time: String, // "2026-12-15T14:00" local to the location
     pub temp_f: f64,
     pub code: i64,
+    /// Open-Meteo hourly `is_day` for this hour. `None` only in
+    /// caches written before this field existed.
+    #[serde(default)]
+    pub is_day: Option<bool>,
+}
+
+impl HourPoint {
+    /// Whether this hour's icon should be the day variant.
+    /// Legacy caches without `is_day` fall back to a rough
+    /// local-hour window until the next refresh replaces them.
+    pub fn is_day(&self) -> bool {
+        if let Some(d) = self.is_day {
+            return d;
+        }
+        let hour: i64 = self
+            .time
+            .split('T')
+            .nth(1)
+            .and_then(|t| t.split(':').next())
+            .and_then(|h| h.parse().ok())
+            .unwrap_or(12);
+        (7..18).contains(&hour)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -170,8 +193,8 @@ pub fn forecast_url(lat: f64, lon: f64) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
          &current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m\
-         &hourly=temperature_2m,weather_code\
-         &daily=weather_code,temperature_2m_max,temperature_2m_min\
+         &hourly=temperature_2m,weather_code,is_day\
+         &daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset\
          &temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=5"
     )
 }
@@ -235,6 +258,9 @@ pub fn parse_forecast(json: &Value, place: &Place, fetched_ms: i64) -> Result<We
     let h_times = h_arr("time");
     let h_temps = h_arr("temperature_2m");
     let h_codes = h_arr("weather_code");
+    let h_is_day = h_arr("is_day");
+    let sunrises = day_arr("sunrise");
+    let sunsets = day_arr("sunset");
     // Start at the current hour (times are ISO local strings,
     // lexicographic order = chronological order).
     let cur_hour = cur_time.get(..13).unwrap_or(cur_time);
@@ -245,10 +271,34 @@ pub fn parse_forecast(json: &Value, place: &Place, fetched_ms: i64) -> Result<We
     let mut hours: Vec<HourPoint> = Vec::new();
     for i in start..(start + 8).min(h_times.len()) {
         if let Some(t) = h_temps.get(i).and_then(|v| v.as_f64()) {
+            let time = h_times[i].as_str().unwrap_or("").to_string();
+            // Prefer the API's per-hour is_day; if absent, derive
+            // it from that date's sunrise/sunset (ISO local strings
+            // compare lexicographically).
+            let is_day = match h_is_day.get(i).and_then(|v| v.as_i64()) {
+                Some(v) => Some(v != 0),
+                None => {
+                    let date = time.get(..10).unwrap_or("");
+                    let idx = dates.iter().position(|d| d.as_str() == Some(date));
+                    match idx {
+                        Some(di) => {
+                            let rise = sunrises.get(di).and_then(|v| v.as_str()).unwrap_or("");
+                            let set = sunsets.get(di).and_then(|v| v.as_str()).unwrap_or("");
+                            if rise.is_empty() || set.is_empty() {
+                                None
+                            } else {
+                                Some(time.as_str() >= rise && time.as_str() < set)
+                            }
+                        }
+                        None => None,
+                    }
+                }
+            };
             hours.push(HourPoint {
-                time: h_times[i].as_str().unwrap_or("").to_string(),
+                time,
                 temp_f: t,
                 code: h_codes.get(i).and_then(|v| v.as_i64()).unwrap_or(-1),
+                is_day,
             });
         }
     }
@@ -412,10 +462,13 @@ mod tests {
         let json = json!({
             "current": {"time":"2026-12-15T14:30","temperature_2m":48.2,"relative_humidity_2m":61,
                         "apparent_temperature":44.9,"is_day":1,"weather_code":2,"wind_speed_10m":9.4},
-            "hourly": {"time":["2026-12-15T13:00","2026-12-15T14:00","2026-12-15T15:00","2026-12-15T16:00"],
-                       "temperature_2m":[47.0,48.0,49.0,48.5],"weather_code":[3,2,2,61]},
+            "hourly": {"time":["2026-12-15T13:00","2026-12-15T14:00","2026-12-15T17:00","2026-12-15T18:00"],
+                       "temperature_2m":[47.0,48.0,49.0,48.5],"weather_code":[3,2,0,0],
+                       "is_day":[1,1,0,0]},
             "daily": {"time":["2026-12-15","2026-12-16"],"weather_code":[2,61],
-                      "temperature_2m_max":[52.0,55.0],"temperature_2m_min":[38.0,41.0]}
+                      "temperature_2m_max":[52.0,55.0],"temperature_2m_min":[38.0,41.0],
+                      "sunrise":["2026-12-15T07:20","2026-12-16T07:21"],
+                      "sunset":["2026-12-15T16:55","2026-12-16T16:56"]}
         });
         let r = parse_forecast(&json, &place, 123).unwrap();
         assert_eq!(r.place, "Richmond, VA");
@@ -430,12 +483,48 @@ mod tests {
         // Hourly starts at the current hour (14:00), not 13:00.
         assert_eq!(r.hourly.len(), 3);
         assert_eq!(r.hourly[0].time, "2026-12-15T14:00");
+        // Per-hour is_day: afternoon is day, evening hours night
+        // (the field bug showed suns at 6-9 PM).
+        assert!(r.hourly[0].is_day());
+        assert!(!r.hourly[1].is_day());
+        assert!(!r.hourly[2].is_day());
         assert_eq!(r.daily.len(), 2);
         assert_eq!(r.fetched_ms, 123);
         // Roundtrip through serde (the persisted cache shape).
         let back: WeatherReading =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn hourly_is_day_fallbacks() {
+        let place = Place { label: "Richmond, VA".into(), latitude: 37.54, longitude: -77.43 };
+        // No hourly is_day array: derive from sunrise/sunset.
+        let json = json!({
+            "current": {"time":"2026-12-15T16:30","temperature_2m":40.0,"is_day":1,"weather_code":0},
+            "hourly": {"time":["2026-12-15T16:00","2026-12-15T17:00","2026-12-15T18:00"],
+                       "temperature_2m":[41.0,40.0,39.0],"weather_code":[0,0,0]},
+            "daily": {"time":["2026-12-15"],"weather_code":[0],
+                      "temperature_2m_max":[47.0],"temperature_2m_min":[33.0],
+                      "sunrise":["2026-12-15T07:20"],"sunset":["2026-12-15T16:55"]}
+        });
+        let r = parse_forecast(&json, &place, 1).unwrap();
+        assert!(r.hourly[0].is_day());
+        assert!(!r.hourly[1].is_day());
+        assert!(!r.hourly[2].is_day());
+        // Legacy cache point (no is_day field at all).
+        let legacy: HourPoint = serde_json::from_str(
+            r#"{"time":"2026-12-15T19:00","temp_f":39.0,"code":0}"#,
+        )
+        .unwrap();
+        assert!(!legacy.is_day());
+        let legacy_day: HourPoint = serde_json::from_str(
+            r#"{"time":"2026-12-15T12:00","temp_f":45.0,"code":0}"#,
+        )
+        .unwrap();
+        assert!(legacy_day.is_day());
+        // Forecast URL asks for the per-hour flag.
+        assert!(forecast_url(37.54, -77.43).contains("hourly=temperature_2m,weather_code,is_day"));
     }
 
     #[test]
