@@ -222,6 +222,15 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-17** (same-version patch, Mac first —
+  update check on open): the on-open update/patch check now
+  reports itself. Every check logs its start and result
+  (newer / patched / up-to-date / first-check baseline /
+  dismissed / failed) to the diagnostics log, an automatic
+  detection also raises a toast pointing at the dashboard
+  banner (not just the banner, which is easy to miss when
+  scrolled), and a failed automatic check retries twice
+  (45 s apart) instead of failing silently until next launch.
 - **Patched again 2026-12-17** (same-version patch, all editions):
   **Windows self-update** joins Mac: version updates and
   same-version patches offer **Update now**; the installer

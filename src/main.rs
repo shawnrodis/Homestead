@@ -5634,6 +5634,27 @@ fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -
         && info.fingerprint() != dismissed_patch
 }
 
+/// Classify an update-check result for the diagnostics log and
+/// the on-open toast. `baseline` = first check ever, where the
+/// current release asset is recorded as this install's
+/// fingerprint (a patch that shipped before that first check
+/// cannot be told apart from the installed build).
+fn update_outcome(info: &ReleaseInfo, installed: &str, dismissed_patch: &str, dismissed: &str) -> &'static str {
+    if version_newer(&info.version, APP_VERSION) {
+        if dismissed == info.version { "newer-dismissed" } else { "newer" }
+    } else if version_newer(APP_VERSION, &info.version) {
+        "older"
+    } else if installed.is_empty() {
+        "baseline"
+    } else if patch_available(info, installed, dismissed_patch) {
+        "patched"
+    } else if info.fingerprint() == dismissed_patch {
+        "patched-dismissed"
+    } else {
+        "up-to-date"
+    }
+}
+
 /// A staged macOS self-update, ready for the helper swap.
 #[derive(Clone, Debug)]
 struct MacUpdatePlan {
@@ -6627,6 +6648,10 @@ struct App {
     update_manual_dmg: Option<std::path::PathBuf>,
     /// Staged macOS update awaiting helper spawn + quit.
     update_launch_plan: Option<UpdatePlan>,
+    /// Failed automatic (on-open) update checks retry a couple
+    /// of times instead of failing silently until next launch.
+    update_retry_at: Option<Instant>,
+    update_auto_retries: u8,
     // dashboard grid (workstream B): measured row heights per signature
     row_heights: HashMap<String, f32>,
     // drag & drop (workstream D): cell geometry + sections from the last
@@ -7047,6 +7072,8 @@ impl App {
             update_stage: None,
             update_manual_dmg: None,
             update_launch_plan: None,
+            update_retry_at: None,
+            update_auto_retries: 0,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),
@@ -7598,6 +7625,10 @@ impl App {
             return;
         }
         self.update_checking = true;
+        crate::hap::tstat_log(&format!(
+            "Update check started ({})",
+            if reinstall { "reinstall" } else if manual { "manual" } else { "on open" }
+        ));
         if manual {
             self.update_error = None;
         }
@@ -11328,6 +11359,9 @@ impl App {
                         Ok(info) => {
                             let newer = version_newer(&info.version, APP_VERSION);
                             let older = version_newer(APP_VERSION, &info.version);
+                            // Classify BEFORE the baseline write below,
+                            // or a first check logs as up-to-date.
+                            let outcome = update_outcome(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch, &self.cfg.update.dismissed);
                             if !newer && !older && self.cfg.update.installed_fingerprint.is_empty() {
                                 // First check with patch detection:
                                 // this build is the baseline.
@@ -11335,7 +11369,18 @@ impl App {
                                 self.save();
                             }
                             let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
+                            crate::hap::tstat_log(&format!(
+                                "Update check result: latest {} (installed {}), asset {} updated {} — {}",
+                                info.version, APP_VERSION, info.asset_name, info.asset_updated_at, outcome
+                            ));
+                            self.update_auto_retries = 0;
+                            self.update_retry_at = None;
                             self.update_info = Some(info.clone());
+                            if !manual && !reinstall && outcome == "patched" {
+                                self.toast("Patched build available — same version, newer build (banner at top of dashboard)", false);
+                            } else if !manual && !reinstall && outcome == "newer" {
+                                self.toast(format!("Version {} is available — you're on {}", info.version, APP_VERSION), false);
+                            }
                             if reinstall {
                                 if older {
                                     // Never silently downgrade.
@@ -11368,7 +11413,18 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            // Auto-checks fail silently; manual checks say so.
+                            crate::hap::tstat_log(&format!(
+                                "Update check failed ({}): {e}",
+                                if reinstall { "reinstall" } else if manual { "manual" } else { "on open" }
+                            ));
+                            if !manual && !reinstall && self.update_auto_retries < 2 {
+                                self.update_auto_retries += 1;
+                                self.update_retry_at = Some(Instant::now() + std::time::Duration::from_secs(45));
+                                crate::hap::tstat_log(&format!(
+                                    "Update check retry {} scheduled in 45s",
+                                    self.update_auto_retries
+                                ));
+                            }
                             if manual {
                                 self.update_error = Some(format!("Update check failed: {}", e));
                             }
@@ -18480,6 +18536,10 @@ fn stitch_captures(
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_style(ui.ctx());
+        if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
+            self.update_retry_at = None;
+            self.spawn_update_check(false);
+        }
         self.poll_net();
         self.poll_screenshot(ui.ctx());
         self.poll_recordings(ui.ctx());
@@ -21819,6 +21879,13 @@ mod tests {
         assert!(!patch_available(&info, &info.fingerprint(), ""));
         assert!(patch_available(&info, "old|1|t|d", ""));
         assert!(!patch_available(&info, "old|1|t|d", &info.fingerprint()));
+        assert_eq!(update_outcome(&info, "", "", ""), "baseline");
+        assert_eq!(update_outcome(&info, &info.fingerprint(), "", ""), "up-to-date");
+        assert_eq!(update_outcome(&info, "old|1|t|d", "", ""), "patched");
+        assert_eq!(update_outcome(&info, "old|1|t|d", &info.fingerprint(), ""), "patched-dismissed");
+        let newer = ReleaseInfo { version: "99.0.0".into(), ..info.clone() };
+        assert_eq!(update_outcome(&newer, "", "", ""), "newer");
+        assert_eq!(update_outcome(&newer, "", "", "99.0.0"), "newer-dismissed");
     }
     #[test]
     fn refresh_interval_defaults_and_persistence() {
@@ -23809,6 +23876,8 @@ mod tests {
             update_stage: None,
             update_manual_dmg: None,
             update_launch_plan: None,
+            update_retry_at: None,
+            update_auto_retries: 0,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),
