@@ -16470,7 +16470,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now.",
+                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now. Self-update test patch (2026-12-17) — if this line arrived via Update now, Mac self-update works.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)

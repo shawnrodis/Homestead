@@ -222,6 +222,12 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-17** (same-version patch, Mac only —
+  self-update test): a trivial wording change in Settings → App
+  updates ("Self-update test patch…") shipped purely so the new
+  Mac self-updater has a real patched build to detect and install
+  via **Update now**. Windows/web unchanged, still pending
+  Shawn's go-ahead for the refresh-intervals patch below.
 - **Patched again 2026-12-17** (same-version patch, Mac first —
   Windows/web pending Shawn's go-ahead): **configurable refresh
   intervals.** The Weather and Car tiles each carry a compact
