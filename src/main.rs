@@ -6630,6 +6630,7 @@ struct App {
     // render from a late repaint timer. Maxima reset each
     // 10 s window; last_pass persists across flushes.
     stat_last_pass: Option<Instant>,
+    auto_scale_init: bool,
     stat_max_pass_gap_ms: u64,
     stat_max_drain_ms: u64,
     stat_pass_window_start: Instant,
@@ -7098,6 +7099,7 @@ impl App {
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
+            auto_scale_init: false,
             stat_max_pass_gap_ms: 0,
             stat_max_drain_ms: 0,
             stat_pass_window_start: Instant::now(),
@@ -18533,8 +18535,38 @@ fn stitch_captures(
     }
 }
 
+/// Auto-scale (Shawn 2026-12-17): UI zoom follows window width so a
+/// narrow window shrinks everything proportionally instead of
+/// wrapping widgets into dead space. 1500pt unzoomed = 100%.
+fn auto_ui_scale(unzoomed_width: f32) -> f32 {
+    (unzoomed_width / 1500.0).clamp(0.70, 1.15)
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // Auto-scale with window size: unzoomed width is invariant
+        // under zoom changes, so no feedback loop. Snap on first
+        // frame, ease afterwards; repaint while easing.
+        {
+            let ctx = ui.ctx();
+            let cur = ctx.zoom_factor();
+            let unzoomed = ctx.content_rect().width() * cur;
+            if unzoomed > 1.0 {
+                let target = auto_ui_scale(unzoomed);
+                let next = if !self.auto_scale_init {
+                    self.auto_scale_init = true;
+                    target
+                } else if (target - cur).abs() < 0.002 {
+                    target
+                } else {
+                    ctx.request_repaint();
+                    cur + (target - cur) * 0.35
+                };
+                if (next - cur).abs() > 0.0005 {
+                    ctx.set_zoom_factor(next);
+                }
+            }
+        }
         self.apply_style(ui.ctx());
         if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.update_retry_at = None;
@@ -23901,6 +23933,7 @@ mod tests {
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
+            auto_scale_init: false,
             stat_max_pass_gap_ms: 0,
             stat_max_drain_ms: 0,
             stat_pass_window_start: Instant::now(),
@@ -24737,5 +24770,30 @@ mod tests {
         // (102.6pt at 15pt proportional, measured in the harness).
         let b = header_name_budget(166.0, TRAILING_DEDUCT_HIDE_ONLY);
         assert!(b >= 103.0, "two-row trough budget {b} < 103");
+    }
+
+    #[test]
+    fn auto_scale_follows_window_width() {
+        assert_eq!(auto_ui_scale(1500.0), 1.0);
+        assert_eq!(auto_ui_scale(600.0), 0.70); // floor
+        assert_eq!(auto_ui_scale(3000.0), 1.15); // ceiling
+        assert!((auto_ui_scale(1100.0) - 0.7333).abs() < 0.001);
+        // Render at narrow/wide physical widths with the zoom the
+        // app would pick: logical width stays near reference and
+        // no drawn text starts off-screen.
+        for phys in [800.0f32, 1100.0, 1500.0, 2200.0] {
+            let zoom = auto_ui_scale(phys);
+            let logical = phys / zoom;
+            let mut app = gate_app();
+            app.editing = true;
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            let texts = render_dashboard(&mut app, &ctx, egui::vec2(logical, 900.0), 3);
+            assert!(!texts.is_empty(), "no texts at {phys}");
+            for (t, pos) in &texts {
+                assert!(pos.x >= -1.0 && pos.x <= logical + 1.0,
+                    "text {t:?} at x={} outside logical {logical} (phys {phys})", pos.x);
+            }
+        }
     }
 }

@@ -222,7 +222,13 @@ instructions below.)
 
 ## What's new in 2.0.12
 
-- **Patched again 2026-12-17** (same-version patch, Mac first —
+- **Patched again 2026-12-17** (same-version patch, all editions):
+  **auto-scale with window size.** Narrowing the window shrinks
+  the whole UI proportionally (fonts, tiles, controls) instead
+  of wrapping widgets into dead space; widening grows it back.
+  1500pt wide = 100%, clamped 70%–115%, eased smoothly on
+  resize. Web edition matches.
+- **Patched again 2026-12-17** (same-version patch, all editions —
   update check on open): the on-open update/patch check now
   reports itself. Every check logs its start and result
   (newer / patched / up-to-date / first-check baseline /
