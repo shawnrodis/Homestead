@@ -222,14 +222,19 @@ instructions below.)
 
 ## What's new in 2.0.12
 
-- **Patched again 2026-12-17** (same-version patch, Mac only —
-  self-update test): a trivial wording change in Settings → App
-  updates ("Self-update test patch…") shipped purely so the new
-  Mac self-updater has a real patched build to detect and install
-  via **Update now**. Windows/web unchanged, still pending
-  Shawn's go-ahead for the refresh-intervals patch below.
-- **Patched again 2026-12-17** (same-version patch, Mac first —
-  Windows/web pending Shawn's go-ahead): **configurable refresh
+- **Patched again 2026-12-17** (same-version patch, all editions):
+  **Windows self-update** joins Mac: version updates and
+  same-version patches offer **Update now**; the installer
+  downloads in-app (verified name/size/SHA-256), the app quits,
+  a helper runs the installer silently (`/S`, no wizard),
+  relaunches, and restores the previous executable if anything
+  fails, with the downloaded installer offered for manual
+  install. The refresh-intervals / Settings-search / compact
+  cards / widget add-remove patch below (first shipped Mac-only,
+  including a Mac self-update test patch) now ships to Windows
+  and web too.
+- **Patched again 2026-12-17** (same-version patch, all editions;
+  first shipped Mac first): **configurable refresh
   intervals.** The Weather and Car tiles each carry a compact
   dropdown beside ↻ Refresh (not in Settings): Every
   5/15/30/60/120 minutes (defaults: Weather 30 minutes,

@@ -5326,7 +5326,7 @@ enum NetResult {
     UpdateChecked { manual: bool, reinstall: bool, result: Result<ReleaseInfo, String> },
     UpdateProgress { got: u64, total: u64 },
     UpdateDownloaded { result: Result<std::path::PathBuf, String> },
-    UpdatePrepared { result: Result<MacUpdatePlan, String>, dmg: std::path::PathBuf },
+    UpdatePrepared { result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
     GroupDone { title: String, total: usize, failed: Vec<String> },
 }
 
@@ -5571,9 +5571,9 @@ fn select_update_asset<'a>(assets: &'a [Value], version: &str, os: &str) -> Opti
 /// What "install" means once the asset is downloaded & verified.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum UpdateInstall {
-    /// Windows: run the Setup .exe, then exit so it can replace
-    /// the running app.
-    RunInstallerAndExit,
+    /// Windows: helper waits for quit, runs Setup silently
+    /// (/S), relaunches; rollback + manual fallback.
+    WindowsSelfUpdate,
     /// macOS: stage the new bundle from the .dmg, helper-swap
     /// it in place after quit, relaunch (manual .dmg fallback).
     MacSelfUpdate,
@@ -5583,7 +5583,7 @@ fn update_install_for(os: &str) -> UpdateInstall {
     if os == "macos" {
         UpdateInstall::MacSelfUpdate
     } else {
-        UpdateInstall::RunInstallerAndExit
+        UpdateInstall::WindowsSelfUpdate
     }
 }
 
@@ -5643,6 +5643,94 @@ struct MacUpdatePlan {
     helper_script: std::path::PathBuf,
     log_file: std::path::PathBuf,
     dmg_path: std::path::PathBuf,
+}
+
+
+/// A staged Windows self-update, ready for the helper.
+#[derive(Clone, Debug)]
+struct WindowsUpdatePlan {
+    installer: std::path::PathBuf,
+    exe_path: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+    helper_script: std::path::PathBuf,
+    log_file: std::path::PathBuf,
+}
+
+#[derive(Clone, Debug)]
+enum UpdatePlan {
+    Mac(MacUpdatePlan),
+    Windows(WindowsUpdatePlan),
+}
+
+/// PowerShell helper: wait for pid, back up current exe, run
+/// NSIS silently, verify + relaunch; on failure restore the
+/// backup exe and relaunch it. Paths via argv.
+const WINDOWS_UPDATE_HELPER: &str = r#"
+param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile)
+$ErrorActionPreference = 'Continue'
+function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
+Log "helper: waiting for pid $PidToWait"
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app did not quit in 60s, aborting'; exit 1 }
+$backup = "$ExePath.update-backup"
+$hadBackup = $false
+if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
+function Rollback {
+  Log 'helper: rolling back'
+  if ($hadBackup) { Copy-Item $backup $ExePath -Force }
+  if (Test-Path $ExePath) { Start-Process $ExePath }
+}
+$args = @('/S')
+# NSIS /D must be last and unquoted; only pass it when the path
+# has no spaces, otherwise the installer default
+# (%LOCALAPPDATA%\Homestead) is used.
+if ($InstallDir -notmatch ' ') { $args += "/D=$InstallDir" }
+Log "helper: running installer silently args=$($args -join ' ')"
+try {
+  $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru
+  Log "helper: installer exit $($proc.ExitCode)"
+  if ($proc.ExitCode -ne 0) { Rollback; exit 1 }
+} catch { Log "helper: installer failed $_"; Rollback; exit 1 }
+$target = $ExePath
+if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
+if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; exit 1 }
+Start-Process $target
+Log 'helper: update installed and relaunched'
+if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
+Remove-Item $Installer -Force -ErrorAction SilentlyContinue
+exit 0
+"#;
+
+/// Verify a downloaded Windows installer (size + SHA-256 when
+/// provided) and write the helper script.
+fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
+    use sha2::Digest;
+    let meta = std::fs::metadata(installer).map_err(|e| e.to_string())?;
+    if info.asset_size > 0 && meta.len() != info.asset_size {
+        return Err(format!("downloaded size {} does not match release size {}", meta.len(), info.asset_size));
+    }
+    if let Some(want) = info.asset_digest.strip_prefix("sha256:") {
+        let bytes = std::fs::read(installer).map_err(|e| e.to_string())?;
+        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
+        if !got.eq_ignore_ascii_case(want) {
+            return Err("downloaded file failed SHA-256 verification".to_string());
+        }
+    }
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let install_dir = exe_path.parent().map(|p| p.to_path_buf())
+        .ok_or_else(|| "executable has no parent directory".to_string())?;
+    let staging = std::env::temp_dir().join(format!("homestead-update-{}", std::process::id()));
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let helper_script = staging.join("homestead-update-helper.ps1");
+    std::fs::write(&helper_script, WINDOWS_UPDATE_HELPER).map_err(|e| e.to_string())?;
+    Ok(WindowsUpdatePlan {
+        installer: installer.to_path_buf(),
+        exe_path,
+        install_dir,
+        helper_script,
+        log_file: staging.join("update.log"),
+    })
 }
 
 /// Derive the .app bundle from an executable path inside it
@@ -6538,7 +6626,7 @@ struct App {
     /// self-update preparation fails.
     update_manual_dmg: Option<std::path::PathBuf>,
     /// Staged macOS update awaiting helper spawn + quit.
-    update_launch_plan: Option<MacUpdatePlan>,
+    update_launch_plan: Option<UpdatePlan>,
     // dashboard grid (workstream B): measured row heights per signature
     row_heights: HashMap<String, f32>,
     // drag & drop (workstream D): cell geometry + sections from the last
@@ -11346,11 +11434,10 @@ impl App {
                                     self.cfg.update.dismissed_patch.clear();
                                     self.save();
                                 }
-                                if update_install_for(std::env::consts::OS)
-                                    == UpdateInstall::MacSelfUpdate
                                 {
-                                    // Stage the new bundle off-thread;
-                                    // swap+relaunch via helper after quit.
+                                    // Stage off-thread; helper installs
+                                    // + relaunches after quit (Mac bundle
+                                    // swap / Windows silent NSIS).
                                     self.update_stage =
                                         Some("Preparing update…".to_string());
                                     self.update_manual_dmg = Some(path.clone());
@@ -11358,16 +11445,18 @@ impl App {
                                         let tx = self.tx.clone();
                                         let dmg = path.clone();
                                         std::thread::spawn(move || {
-                                            let result =
-                                                prepare_mac_update(&dmg, &info);
+                                            let result = match update_install_for(std::env::consts::OS) {
+                                                UpdateInstall::MacSelfUpdate =>
+                                                    prepare_mac_update(&dmg, &info).map(UpdatePlan::Mac),
+                                                UpdateInstall::WindowsSelfUpdate =>
+                                                    prepare_windows_update(&dmg, &info).map(UpdatePlan::Windows),
+                                            };
                                             let _ = tx.send(NetResult::UpdatePrepared {
                                                 result,
                                                 dmg,
                                             });
                                         });
                                     }
-                                } else {
-                                    self.update_launch = Some(path);
                                 }
                             } else {
                                 self.update_error = Some(
@@ -11394,10 +11483,10 @@ impl App {
                             self.update_stage = None;
                             self.update_manual_dmg = Some(dmg);
                             crate::hap::tstat_log(&format!(
-                                "mac self-update preparation failed: {e}"
+                                "self-update preparation failed: {e}"
                             ));
                             self.update_error = Some(format!(
-                                "Automatic update failed ({e}). Use “Open downloaded disk image” to install manually."
+                                "Automatic update failed ({e}). Use the manual install button below."
                             ));
                         }
                     }
@@ -14251,7 +14340,7 @@ impl App {
                                             && ui
                                                 .add(
                                                     Button::new(
-                                                        RichText::new(if cfg!(target_os = "macos") { "Update now" } else if patched { "Reinstall patched build" } else { "Download & install" })
+                                                        RichText::new("Update now")
                                                             .color(Color32::WHITE),
                                                     )
                                                     .fill(self.accent()),
@@ -14267,7 +14356,7 @@ impl App {
                                     ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
                                     ui.horizontal(|ui| {
                                         if self.update_manual_dmg.is_some()
-                                            && ui.add(Button::new("Open downloaded disk image")).clicked()
+                                            && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
                                         {
                                             act = Some("manual");
                                         }
@@ -14289,7 +14378,7 @@ impl App {
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = Command::new("open").arg(&dmg).spawn();
+                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
                                 }
                             }
                             Some("releases") => {
@@ -16470,7 +16559,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now. Self-update test patch (2026-12-17) — if this line arrived via Update now, Mac self-update works.",
+                                    "You're running version {}. The app checks GitHub for updates each time it opens; you can also check now.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)
@@ -16501,7 +16590,7 @@ impl App {
                                         if ui
                                             .add(
                                                 Button::new(
-                                                    RichText::new(if cfg!(target_os = "macos") { "Update now" } else { "Download & install" }).color(Color32::WHITE),
+                                                    RichText::new("Update now").color(Color32::WHITE),
                                                 )
                                                 .fill(accent),
                                             )
@@ -16518,7 +16607,7 @@ impl App {
                                         RichText::new(if cfg!(target_os = "macos") {
                                             "Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
                                         } else {
-                                            "The download's file name is verified before it runs. This app closes itself once the installer starts, so the installer can replace it."
+                                            "Update now downloads the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
                                         })
                                             .size(12.5)
                                             .color(pal.dim),
@@ -16536,7 +16625,7 @@ impl App {
                                     if ui
                                         .add(
                                             Button::new(
-                                                RichText::new(if cfg!(target_os = "macos") { "Update now" } else { "Reinstall patched build" }).color(Color32::WHITE),
+                                                RichText::new("Update now").color(Color32::WHITE),
                                             )
                                             .fill(accent),
                                         )
@@ -16563,7 +16652,7 @@ impl App {
                                 ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
                                 ui.horizontal(|ui| {
                                     if self.update_manual_dmg.is_some()
-                                        && ui.add(Button::new("Open downloaded disk image")).clicked()
+                                        && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
                                     {
                                         upd_act = Some("manual");
                                     }
@@ -16599,7 +16688,7 @@ impl App {
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = Command::new("open").arg(&dmg).spawn();
+                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
                                 }
                             }
                             Some("releases") => {
@@ -18419,34 +18508,46 @@ impl eframe::App for App {
         if self.drag.is_some() || self.drag_pending.is_some() {
             self.update_drag(ui.ctx());
         }
-        // A staged macOS self-update: spawn the helper (it waits
-        // for this pid to exit, swaps the bundle, strips
-        // quarantine, relaunches; rollback on failure), then quit
-        // for real — close-to-tray must not turn this into a hide.
+        // A staged self-update: spawn the helper (waits for
+        // this pid, installs, relaunches; rollback on failure),
+        // then quit for real — close-to-tray must not hide.
         if let Some(plan) = self.update_launch_plan.take() {
             let pid = std::process::id().to_string();
-            let spawned = Command::new("/bin/sh")
-                .arg(&plan.helper_script)
-                .arg(&pid)
-                .arg(&plan.target_app)
-                .arg(&plan.staged_app)
-                .arg(&plan.backup_app)
-                .arg(&plan.log_file)
-                .arg(&plan.dmg_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let spawned = match &plan {
+                UpdatePlan::Mac(plan) => Command::new("/bin/sh")
+                    .arg(&plan.helper_script).arg(&pid)
+                    .arg(&plan.target_app).arg(&plan.staged_app)
+                    .arg(&plan.backup_app).arg(&plan.log_file)
+                    .arg(&plan.dmg_path)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                    .spawn(),
+                UpdatePlan::Windows(plan) => {
+                    let mut cmd = Command::new("powershell.exe");
+                    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass",
+                              "-WindowStyle", "Hidden", "-File"])
+                        .arg(&plan.helper_script)
+                        .arg(&pid).arg(&plan.installer)
+                        .arg(&plan.exe_path).arg(&plan.install_dir)
+                        .arg(&plan.log_file)
+                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    }
+                    cmd.spawn()
+                }
+            };
             match spawned {
                 Ok(_) => {
-                    crate::hap::tstat_log("mac self-update helper spawned; quitting to swap bundle");
+                    crate::hap::tstat_log("self-update helper spawned; quitting to install");
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Err(e) => {
                     self.update_stage = None;
                     self.update_error = Some(format!(
-                        "Could not start the update helper ({e}). Use “Open downloaded disk image” to install manually."
+                        "Could not start the update helper ({e}). Use the manual install button to install the downloaded file."
                     ));
                 }
             }
@@ -18455,7 +18556,7 @@ impl eframe::App for App {
         // platform-shaped — see UpdateInstall).
         if let Some(path) = self.update_launch.take() {
             match update_install_for(std::env::consts::OS) {
-                UpdateInstall::RunInstallerAndExit => {
+                UpdateInstall::WindowsSelfUpdate => {
                     // Run the installer, then exit so the per-user
                     // installer can replace this app while it isn't
                     // running. An installer exit is a real exit —
@@ -20088,8 +20189,12 @@ mod tests {
         assert_eq!(update_install_for("macos"), UpdateInstall::MacSelfUpdate);
         assert_eq!(
             update_install_for("windows"),
-            UpdateInstall::RunInstallerAndExit
+            UpdateInstall::WindowsSelfUpdate
         );
+        // Windows helper: waits, backs up, silent NSIS, relaunch, rollback.
+        for needle in ["PidToWait", "'/S'", "/D=", "Rollback", "Start-Process $target", "update-backup"] {
+            assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win helper missing {needle}");
+        }
     }
 
     #[test]
