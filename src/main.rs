@@ -506,7 +506,23 @@ struct Config {
     /// display. Old configs without this field load fine.
     #[serde(default)]
     weather: WeatherCfg,
+    /// Car cached-status poll interval, minutes (default 60).
+    #[serde(default = "default_car_poll_min")]
+    car_poll_interval_min: u64,
+    /// Car automatic wake interval, hours; 0 = off (default 2).
+    #[serde(default = "default_car_auto_wake_hours")]
+    car_auto_wake_hours: u64,
 }
+fn default_car_poll_min() -> u64 { 60 }
+fn default_car_auto_wake_hours() -> u64 { 2 }
+const WEATHER_INTERVALS_MIN: [u64; 5] = [5, 15, 30, 60, 120];
+const CAR_POLL_INTERVALS_MIN: [u64; 5] = [5, 15, 30, 60, 120];
+const CAR_AUTO_WAKE_HOURS: [u64; 4] = [0, 1, 2, 4];
+fn weather_interval_min(v: u64) -> u64 { if WEATHER_INTERVALS_MIN.contains(&v) { v } else { 30 } }
+fn car_poll_interval_min(v: u64) -> u64 { if CAR_POLL_INTERVALS_MIN.contains(&v) { v } else { 60 } }
+fn car_auto_wake_hours(v: u64) -> u64 { if CAR_AUTO_WAKE_HOURS.contains(&v) { v } else { 2 } }
+fn interval_label_min(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hour{}", if h==1 {""} else {"s"}) } else { format!("{v} minutes") } }
+
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WeatherCfg {
@@ -518,11 +534,14 @@ struct WeatherCfg {
     location_override: String,
     #[serde(default)]
     cached: Option<crate::weather::WeatherReading>,
+    #[serde(default = "default_weather_interval_min")]
+    refresh_interval_min: u64,
 }
+fn default_weather_interval_min() -> u64 { 30 }
 
 impl Default for WeatherCfg {
     fn default() -> Self {
-        Self { enabled: true, location_override: String::new(), cached: None }
+        Self { enabled: true, location_override: String::new(), cached: None, refresh_interval_min: 30 }
     }
 }
 
@@ -6778,7 +6797,7 @@ impl App {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
-            car_poll_interval_secs: 300,
+            car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,
             car_controls_open: false,
@@ -6829,6 +6848,7 @@ impl App {
             app.li_keep = true;
         }
         let saved_session = cfg.session.clone();
+        app.car_poll_interval_secs = car_poll_interval_min(cfg.car_poll_interval_min) * 60;
         app.cfg = cfg;
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -9647,7 +9667,7 @@ impl App {
                     self.car_needs_sign_in = false;
                     self.car_error = fetch_error.clone();
                     self.car_last_attempt = Some(Instant::now());
-                    self.car_poll_interval_secs = if fetch_error.is_some() { 600 } else { 300 };
+                    self.car_poll_interval_secs = if fetch_error.is_some() { self.car_base_poll_secs().saturating_mul(2) } else { self.car_base_poll_secs() };
                     self.save();
                     self.apply_car_vehicles(vehicles);
                     crate::hap::tstat_log("DroneMobile sign-in ok");
@@ -9695,7 +9715,7 @@ impl App {
                     self.car_session = Some(session);
                     self.car_error = None;
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.save();
                     self.apply_car_vehicles(vehicles);
                     self.maybe_car_launch_refresh();
@@ -9722,7 +9742,7 @@ impl App {
                     self.cfg.car = Some(config);
                     self.car_session = Some(session);
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.car_last_attempt = Some(Instant::now());
                     self.save();
                     self.apply_car_vehicles(vehicles);
@@ -9780,7 +9800,7 @@ impl App {
                     self.cfg.car = Some(config);
                     self.car_session = Some(session);
                     self.car_needs_sign_in = false;
-                    self.car_poll_interval_secs = 300;
+                    self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.car_last_attempt = Some(Instant::now());
                     self.save();
                     self.apply_car_vehicles(vehicles);
@@ -9829,8 +9849,9 @@ impl App {
                     }
                     self.car_error = Some(error.clone());
                     self.car_needs_sign_in = needs_sign_in;
+                    let base = self.car_base_poll_secs();
                     self.car_poll_interval_secs =
-                        (self.car_poll_interval_secs.saturating_mul(2)).clamp(600, 1800);
+                        (self.car_poll_interval_secs.saturating_mul(2)).clamp(base, base.saturating_mul(8).max(1800));
                     crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
                 }
             }
@@ -9848,7 +9869,7 @@ impl App {
         self.car_needs_sign_in = false;
         self.car_low_battery_state = None;
         self.car_last_attempt = None;
-        self.car_poll_interval_secs = 300;
+        self.car_poll_interval_secs = self.car_base_poll_secs();
         self.car_waking = false;
         self.car_launch_refresh_done = false;
         self.car_last_wake_attempt = None;
@@ -10251,6 +10272,7 @@ impl App {
         }
     }
 
+    fn car_base_poll_secs(&self) -> u64 { car_poll_interval_min(self.cfg.car_poll_interval_min) * 60 }
     fn maybe_poll_car(&mut self, ctx: &egui::Context) {
         if self.cfg.car.is_none()
             || self.car_busy
@@ -10268,11 +10290,13 @@ impl App {
             let updated = self
                 .selected_car_vehicle()
                 .and_then(|v| v.updated_at_ms);
-            let wake_attempt_old = self
+            let wake_hours = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+            let wake_attempt_old = wake_hours > 0 && self
                 .car_last_wake_attempt
-                .map(|t| t.elapsed() >= Duration::from_secs(2 * 60 * 60))
+                .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
                 .unwrap_or(true);
-            if wake_attempt_old && crate::drone::should_auto_wake(updated, now_ms()) {
+            let stale = updated.map(|u| now_ms() - u >= (wake_hours * 3600 * 1000) as i64).unwrap_or(true);
+            if wake_attempt_old && stale {
                 self.spawn_car_forced_refresh("auto");
                 return;
             }
@@ -11577,8 +11601,7 @@ impl App {
         }
     }
 
-    /// ~30 min cadence while the dashboard is up; a failed
-    /// attempt retries after 10 min instead of every frame.
+    /// Configured cadence (default 30 min) while dashboard is up.
     fn maybe_weather(&mut self, ctx: &egui::Context) {
         if !self.cfg.weather.enabled || self.view != View::Dashboard {
             return;
@@ -11590,11 +11613,13 @@ impl App {
             .as_ref()
             .map(|r| now_ms() - r.fetched_ms);
         let attempt_age = self.weather_last_attempt.map(|t| t.elapsed());
+        let interval_ms = (weather_interval_min(self.cfg.weather.refresh_interval_min) * 60 * 1000) as i64;
+        let retry = Duration::from_secs((interval_ms as u64 / 1000).min(600));
         let due = match (cached_age_ms, attempt_age) {
             (None, None) => true,
-            (None, Some(a)) => a >= Duration::from_secs(600),
-            (Some(age), _) if age >= 30 * 60 * 1000 => {
-                attempt_age.map(|a| a >= Duration::from_secs(600)).unwrap_or(true)
+            (None, Some(a)) => a >= retry,
+            (Some(age), _) if age >= interval_ms => {
+                attempt_age.map(|a| a >= retry).unwrap_or(true)
             }
             _ => false,
         };
@@ -16606,10 +16631,47 @@ impl App {
                         let car_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Car (DroneMobile)", |ui| {
                             ui.label(
-                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically every 2 hours when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
+                                RichText::new("Battery and status tile using DroneMobile's unofficial cloud API. Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance. Your password is never stored. * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
+                            ui.add_space(8.0);
+                            Self::field_label(ui, &pal, "Car refresh interval (cached status)");
+                            {
+                                let mut v = car_poll_interval_min(self.cfg.car_poll_interval_min);
+                                ComboBox::from_id_salt("car_poll_interval")
+                                    .selected_text(format!("Every {}", interval_label_min(v)))
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in CAR_POLL_INTERVALS_MIN {
+                                            ui.selectable_value(&mut v, opt, format!("Every {}", interval_label_min(opt)));
+                                        }
+                                    });
+                                if v != self.cfg.car_poll_interval_min {
+                                    self.cfg.car_poll_interval_min = v;
+                                    self.car_poll_interval_secs = v * 60;
+                                    self.save();
+                                }
+                            }
+                            ui.label(RichText::new("Cached-status reads are free and do not wake the car. Manual Refresh, launch wake, and automatic wakes send a cellular command and count against DroneMobile's monthly allowance (~500/month).").size(12.5).color(pal.dim));
+                            ui.add_space(6.0);
+                            Self::field_label(ui, &pal, "Automatic wake when reading is stale");
+                            {
+                                let mut v = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+                                let label = |h: u64| if h == 0 { "Off".to_string() } else { format!("Every {}", interval_label_min(h * 60)) };
+                                ComboBox::from_id_salt("car_auto_wake")
+                                    .selected_text(label(v))
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in CAR_AUTO_WAKE_HOURS {
+                                            ui.selectable_value(&mut v, opt, label(opt));
+                                        }
+                                    });
+                                if v != self.cfg.car_auto_wake_hours {
+                                    self.cfg.car_auto_wake_hours = v;
+                                    self.save();
+                                }
+                            }
                             ui.add_space(8.0);
                             let connected_email = self
                                 .cfg
@@ -16844,6 +16906,23 @@ impl App {
                                 }
                             }
                             ui.add_space(8.0);
+                            Self::field_label(ui, &pal, "Refresh interval");
+                            {
+                                let mut v = weather_interval_min(self.cfg.weather.refresh_interval_min);
+                                ComboBox::from_id_salt("weather_interval")
+                                    .selected_text(format!("Every {}", interval_label_min(v)))
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in WEATHER_INTERVALS_MIN {
+                                            ui.selectable_value(&mut v, opt, format!("Every {}", interval_label_min(opt)));
+                                        }
+                                    });
+                                if v != self.cfg.weather.refresh_interval_min {
+                                    self.cfg.weather.refresh_interval_min = v;
+                                    self.save();
+                                }
+                            }
+                            ui.add_space(8.0);
                             Self::field_label(ui, &pal, "Location (optional)");
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -16882,7 +16961,7 @@ impl App {
                             }
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last reading is kept for offline display.")
+                                RichText::new("Privacy: with no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above to skip the IP lookup entirely. Weather refreshes at the interval above (default every 30 minutes); the last reading is kept for offline display.")
                                     .size(12.5)
                                     .color(pal.dim),
                             );
@@ -16897,7 +16976,7 @@ impl App {
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
                                 "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
-                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed about every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
+                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen in Settings → Weather, default every 30 minutes (↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
                             ];
                             for p in paras {
@@ -20996,6 +21075,8 @@ mod tests {
             battery_voltage: Some(12.4),
             ..Default::default()
         }];
+        app.cfg.car_poll_interval_min = 5;
+        app.car_poll_interval_secs = 300;
         app.car_busy = true;
         app.car_tx
             .send(CarResult::FetchFailed {
@@ -21020,6 +21101,25 @@ mod tests {
         assert!(app.car_needs_sign_in);
         assert_eq!(app.car_poll_interval_secs, 1200);
         assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
+    }
+
+    #[test]
+    fn refresh_interval_defaults_and_persistence() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.weather.refresh_interval_min, 30);
+        assert_eq!(cfg.car_poll_interval_min, 60);
+        assert_eq!(cfg.car_auto_wake_hours, 2);
+        let mut cfg = cfg;
+        cfg.weather.refresh_interval_min = 5;
+        cfg.car_poll_interval_min = 5;
+        cfg.car_auto_wake_hours = 0;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.weather.refresh_interval_min, 5);
+        assert_eq!(back.car_poll_interval_min, 5);
+        assert_eq!(back.car_auto_wake_hours, 0);
+        assert_eq!(weather_interval_min(7), 30);
+        assert_eq!(car_poll_interval_min(7), 60);
+        assert_eq!(car_auto_wake_hours(3), 2);
     }
 
     // ---------------- v1.2.1: camera ids, edit/delete ----------------
@@ -22981,7 +23081,7 @@ mod tests {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
-            car_poll_interval_secs: 300,
+            car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,
             car_controls_open: false,

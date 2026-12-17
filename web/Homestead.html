@@ -707,6 +707,12 @@
           <label class="checkline"><input type="checkbox" id="set-weather-enabled"> Show the Weather tile on the dashboard</label>
         </div>
         <div class="field">
+          <label for="set-weather-interval">Refresh interval</label>
+          <select id="set-weather-interval">
+            <option value="5">Every 5 minutes</option><option value="15">Every 15 minutes</option>
+            <option value="30">Every 30 minutes</option><option value="60">Every 1 hour</option>
+            <option value="120">Every 2 hours</option>
+          </select>
           <label for="set-weather-loc">Location (optional)</label>
           <input type="text" id="set-weather-loc" placeholder="City, ZIP code, or lat, lon — blank = locate by IP">
           <p class="hint" id="weather-status"></p>
@@ -719,7 +725,7 @@
         <p class="hint" style="margin-bottom:0">Privacy: with no location set, this page asks
         ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions
         from Open-Meteo. No account, no API key, and nothing else is sent. Set a location above
-        to skip the IP lookup entirely. Weather refreshes about every 30 minutes; the last
+        to skip the IP lookup entirely. Weather refreshes at the interval above (default every 30 minutes); the last
         reading is kept in this browser for instant/offline display.</p>
       </div>
 
@@ -2891,15 +2897,16 @@ function tstatRender() {
    conditions from Open-Meteo. No key, no account. The last
    reading is cached in localStorage ("weather") so the tile
    renders instantly and survives offline. Refresh ~30 min. */
-var WEATHER = { enabled: true, loc: "", cached: null, busy: false, error: null, lastAttempt: 0 };
+var WEATHER = { enabled: true, loc: "", cached: null, busy: false, error: null, lastAttempt: 0, intervalMin: 30 };
 function loadWeather() {
   var w = slcGet("weather", null) || {};
   WEATHER.enabled = w.enabled !== false;
   WEATHER.loc = typeof w.loc === "string" ? w.loc : "";
   WEATHER.cached = w.cached || null;
+  WEATHER.intervalMin = [5,15,30,60,120].indexOf(w.intervalMin) >= 0 ? w.intervalMin : 30;
 }
 function saveWeather() {
-  slcSet("weather", { enabled: WEATHER.enabled, loc: WEATHER.loc, cached: WEATHER.cached });
+  slcSet("weather", { enabled: WEATHER.enabled, loc: WEATHER.loc, cached: WEATHER.cached, intervalMin: WEATHER.intervalMin });
 }
 function wxFetchJson(url) {
   return fetch(url).then(function (r) {
@@ -2995,9 +3002,11 @@ function maybeWeather() {
   var now = Date.now();
   var age = WEATHER.cached ? now - WEATHER.cached.fetchedMs : null;
   var attemptAge = WEATHER.lastAttempt ? now - WEATHER.lastAttempt : null;
+  var intervalMs = WEATHER.intervalMin * 60000;
+  var retryMs = Math.min(600000, intervalMs);
   var due = (age === null && attemptAge === null) ||
-    (age === null && attemptAge >= 600000) ||
-    (age !== null && age >= 1800000 && (attemptAge === null || attemptAge >= 600000));
+    (age === null && attemptAge >= retryMs) ||
+    (age !== null && age >= intervalMs && (attemptAge === null || attemptAge >= retryMs));
   if (due) weatherRefresh();
 }
 /* Inline SVG condition icon (drawn shapes, no emoji). */
@@ -4334,6 +4343,7 @@ function renderSettings() {
   $("set-previews").checked = S.prefs.previews !== false;
   $("set-weather-enabled").checked = WEATHER.enabled;
   $("set-weather-loc").value = WEATHER.loc;
+  $("set-weather-interval").value = String(WEATHER.intervalMin);
   $("weather-status").textContent = WEATHER.cached
     ? "Showing weather for " + WEATHER.cached.place + " (" + Math.round(WEATHER.cached.temp) + "°F, " +
       weatherCondition(WEATHER.cached.code)[1] + ")."
@@ -4413,6 +4423,9 @@ function init() {
   $("set-weather-enabled").addEventListener("change", function (ev) {
     WEATHER.enabled = ev.target.checked; saveWeather(); renderAll();
     if (WEATHER.enabled) weatherRefresh();
+  });
+  $("set-weather-interval").addEventListener("change", function (ev) {
+    WEATHER.intervalMin = parseInt(ev.target.value, 10) || 30; saveWeather(); maybeWeather();
   });
   $("btn-weather-apply").addEventListener("click", function () {
     WEATHER.loc = $("set-weather-loc").value.trim(); saveWeather();

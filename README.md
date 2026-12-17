@@ -219,6 +219,17 @@ instructions below.)
 
 ## What's new in 2.0.12
 
+- **Patched again 2026-12-17** (same-version patch, Mac first —
+  Windows/web pending Shawn's go-ahead): **configurable refresh
+  intervals.** Settings → Weather and Settings → Car each offer
+  Every 5/15/30/60/120 minutes (defaults: Weather 30 minutes,
+  Car cached status 1 hour), applied live and persisted. Car
+  cached-status reads are free and never wake the car; manual,
+  launch, and automatic wakes (now also configurable:
+  Off/1/2/4 hours, default 2) count against DroneMobile's
+  monthly command allowance. Same-version patch — install via
+  **Reinstall latest**.
+
 - **Patched again 2026-12-16** (same-version patch, all editions;
   field screenshot — Clear evening icon looked like a weird double
   crescent and the hourly strip showed suns at 6–9 PM):
