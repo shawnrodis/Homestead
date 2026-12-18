@@ -19,6 +19,7 @@ const COGNITO_CLIENT_ID: &str = "3l3gtebtua7qft45b4splbeuiu";
 const VEHICLE_URL: &str = "https://api.dronemobile.com/api/v1/vehicle?limit=100";
 const COMMAND_URL: &str = "https://api.dronemobile.com/api/v1/iot/command";
 pub const LOW_BATTERY_VOLTAGE: f64 = 11.8;
+pub const JUMP_START_VOLTAGE: f64 = 11.0;
 
 /// The DroneMobile data persisted in Homestead's config. The account
 /// password and MFA codes are never stored; the refresh token and the
@@ -1555,6 +1556,24 @@ pub fn voltage_gauge(voltage: f64) -> (usize, VoltageGaugeZone) {
 }
 
 
+/// Warning for a battery too low to reliably crank, or None.
+/// Cold weather cuts cranking power further, so mention the
+/// outside temperature when the weather reading is available.
+pub fn jump_start_warning(voltage: f64, outside_temp_f: Option<f64>) -> Option<String> {
+    if voltage > JUMP_START_VOLTAGE {
+        return None;
+    }
+    Some(match outside_temp_f {
+        Some(t) if t <= 32.0 => format!(
+            "⚠ Likely needs a jump start — and it's {t:.0}°F out, which makes cranking even harder."
+        ),
+        Some(t) if t < 50.0 => format!(
+            "⚠ Likely needs a jump start — the cold ({t:.0}°F) makes cranking harder."
+        ),
+        _ => "⚠ Likely needs a jump start.".to_string(),
+    })
+}
+
 /// Colour zone for a temperature gauge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TempGaugeZone {
@@ -1785,6 +1804,25 @@ mod tests {
         // Full at 12.7 V and pegged full at charging voltage.
         assert_eq!(voltage_gauge(12.7), (14, Green));
         assert_eq!(voltage_gauge(14.4), (14, Green));
+    }
+
+    #[test]
+    fn jump_start_warning_thresholds() {
+        assert_eq!(jump_start_warning(11.1, Some(20.0)), None);
+        assert_eq!(
+            jump_start_warning(11.0, None).as_deref(),
+            Some("⚠ Likely needs a jump start.")
+        );
+        assert!(jump_start_warning(10.8, Some(28.0))
+            .unwrap()
+            .contains("28°F out"));
+        assert!(jump_start_warning(10.8, Some(45.0))
+            .unwrap()
+            .contains("cold (45°F)"));
+        assert_eq!(
+            jump_start_warning(10.8, Some(70.0)).as_deref(),
+            Some("⚠ Likely needs a jump start.")
+        );
     }
 
 

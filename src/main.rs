@@ -13878,6 +13878,19 @@ impl App {
                             .color(DANGER),
                     );
                 }
+                if let Some(warning) = v.battery_voltage.and_then(|voltage| {
+                    crate::drone::jump_start_warning(
+                        voltage,
+                        self.cfg.weather.cached.as_ref().map(|r| r.temp_f),
+                    )
+                }) {
+                    ui.label(
+                        RichText::new(warning)
+                            .size(13.0)
+                            .strong()
+                            .color(DANGER),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("* DroneMobile measures voltage at the module's connection point, which reads lower than true battery voltage — actual voltage is somewhat higher.")
