@@ -11201,7 +11201,7 @@ impl App {
                     use base64::Engine as _;
                     Some(base64::engine::general_purpose::STANDARD.encode(png_bytes))
                 });
-            json!({ "name": c.name, "fps_mode": c.fps_mode, "frame_png": frame })
+            json!({ "id": c.id, "name": c.name, "fps_mode": c.fps_mode, "template": c.template, "frame_png": frame })
         }).collect();
         // Sensors, locks and other non-lighting devices. Lights,
         // smart plugs (switches) and scenes stay out by design.
@@ -11231,6 +11231,33 @@ impl App {
         let reply = job.reply;
         match job.request {
             bridge::BridgeRequest::Widgets => {
+                let _ = reply.send(bridge::BridgeResponse {
+                    status: 200,
+                    body: self.widgets_snapshot(),
+                });
+            }
+            bridge::BridgeRequest::CameraSet { id, fps_mode, template } => {
+                // Widget host (Picket) changed frame rate / quality:
+                // write it onto the camera record (same fields the
+                // desktop tile edits), save, and answer with the
+                // fresh snapshot so both sides agree immediately.
+                // The pump restarts via its source key.
+                let Some(ci) = self.cfg.cameras.iter().position(|c| c.id == id) else {
+                    let _ = reply.send(bridge::BridgeResponse {
+                        status: 404,
+                        body: json!({ "error": "no such camera" }),
+                    });
+                    return;
+                };
+                if let Some(m) = fps_mode { self.cfg.cameras[ci].fps_mode = m; }
+                if let Some(t) = template {
+                    // Quality switch only exists for Tapo templates.
+                    if self.cfg.cameras[ci].template == "tapo1"
+                        || self.cfg.cameras[ci].template == "tapo2" {
+                        self.cfg.cameras[ci].template = t;
+                    }
+                }
+                self.save();
                 let _ = reply.send(bridge::BridgeResponse {
                     status: 200,
                     body: self.widgets_snapshot(),

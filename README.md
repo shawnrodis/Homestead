@@ -100,6 +100,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.0.14
 
+- **Patched 2026-12-19:** camera frame rate and quality are linked
+  with Picket both ways — the widget snapshot carries each camera's
+  fps/quality and Picket writes changes back to the camera record,
+  so changing either app updates the other immediately.
+
 - **Companion v0.2.0 + desktop power endpoint:** Wake-on-LAN 1×1
   widget (per-widget machine picker), awake/asleep state confirmed
   by desktop Homestead over the LAN (green = awake), puzzle-gated

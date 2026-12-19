@@ -102,6 +102,14 @@ pub enum BridgeRequest {
     /// weather/car/thermostat/camera/device state, no credentials,
     /// no lighting/plugs/scenes.
     Widgets,
+    /// Camera frame-rate / quality change from a widget host
+    /// (Picket): applied to the camera record itself, so the
+    /// desktop tile and the widget always show the same setting.
+    CameraSet {
+        id: String,
+        fps_mode: Option<String>,
+        template: Option<String>,
+    },
     Status,
     Discover,
     /// A pairing finished on the bridge's own threads, for the UI
@@ -376,6 +384,34 @@ fn parse_set_body(body: &[u8]) -> Result<BridgeRequest, &'static str> {
     Ok(BridgeRequest::Set(req))
 }
 
+fn parse_camera_set_body(body: &[u8]) -> Result<BridgeRequest, &'static str> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "malformed JSON body")?;
+    let obj = v.as_object().ok_or("camera body must be a JSON object")?;
+    let id = obj.get("id").and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("camera set needs an id string")?.to_string();
+    let fps_mode = match obj.get("fps_mode") {
+        None => None,
+        Some(m) => match m.as_str() {
+            Some("low") => Some("low".to_string()),
+            Some("native") => Some("native".to_string()),
+            _ => return Err("fps_mode must be low or native"),
+        },
+    };
+    let template = match obj.get("template") {
+        None => None,
+        Some(m) => match m.as_str() {
+            Some("tapo1") => Some("tapo1".to_string()),
+            Some("tapo2") => Some("tapo2".to_string()),
+            _ => return Err("template must be tapo1 or tapo2"),
+        },
+    };
+    if fps_mode.is_none() && template.is_none() {
+        return Err("nothing to set");
+    }
+    Ok(BridgeRequest::CameraSet { id, fps_mode, template })
+}
+
 /// Route one request. Never panics on hostile input: every parse
 /// failure becomes a 400, every unknown path a 404. Bodies are never
 /// echoed back (a finish body contains the setup code). Pairing runs
@@ -401,6 +437,11 @@ pub fn handle_http(
         // Widget snapshot is Windows-only (Picket desktop widgets).
         ("GET", "/widgets") if cfg!(windows) =>
             backend_reply(backend(BridgeRequest::Widgets)),
+        ("POST", "/widgets/camera") if cfg!(windows) =>
+            match parse_camera_set_body(body) {
+                Ok(req) => backend_reply(backend(req)),
+                Err(m) => err_reply(400, m),
+            },
         ("GET", "/thermostat/status") => backend_reply(backend(BridgeRequest::Status)),
         ("GET", "/thermostat/discover") => backend_reply(backend(BridgeRequest::Discover)),
         ("POST", "/thermostat/pair/begin") => match parse_begin_body(body) {
@@ -482,6 +523,7 @@ pub fn handle_http(
             let known = matches!(
                 path,
                 "/widgets"
+                    | "/widgets/camera"
                     | "/thermostat/status"
                     | "/thermostat/discover"
                     | "/thermostat/pair/begin"
@@ -735,6 +777,22 @@ mod tests {
             &PairSessions::new(),
         );
         assert_eq!(r.status, 405);
+    }
+
+    #[test]
+    fn camera_set_body_validates() {
+        match parse_camera_set_body(br#"{"id":"c1","fps_mode":"native","template":"tapo2"}"#) {
+            Ok(BridgeRequest::CameraSet { id, fps_mode, template }) => {
+                assert_eq!(id, "c1");
+                assert_eq!(fps_mode.as_deref(), Some("native"));
+                assert_eq!(template.as_deref(), Some("tapo2"));
+            }
+            _ => panic!("expected CameraSet"),
+        }
+        assert!(parse_camera_set_body(br#"{"fps_mode":"low"}"#).is_err());
+        assert!(parse_camera_set_body(br#"{"id":"c1"}"#).is_err());
+        assert!(parse_camera_set_body(br#"{"id":"c1","fps_mode":"fast"}"#).is_err());
+        assert!(parse_camera_set_body(br#"{"id":"c1","template":"custom"}"#).is_err());
     }
 
     #[test]
