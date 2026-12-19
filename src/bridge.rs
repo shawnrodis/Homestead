@@ -398,7 +398,9 @@ pub fn handle_http(
     }
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     match (method, path) {
-        ("GET", "/widgets") => backend_reply(backend(BridgeRequest::Widgets)),
+        // Widget snapshot is Windows-only (Picket desktop widgets).
+        ("GET", "/widgets") if cfg!(windows) =>
+            backend_reply(backend(BridgeRequest::Widgets)),
         ("GET", "/thermostat/status") => backend_reply(backend(BridgeRequest::Status)),
         ("GET", "/thermostat/discover") => backend_reply(backend(BridgeRequest::Discover)),
         ("POST", "/thermostat/pair/begin") => match parse_begin_body(body) {
