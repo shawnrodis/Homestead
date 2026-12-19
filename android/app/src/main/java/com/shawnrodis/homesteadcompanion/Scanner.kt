@@ -52,11 +52,11 @@ fun QrScanner(onFound: (String) -> Unit, onCancel: () -> Unit) {
         Modifier.fillMaxSize().background(Color.Black).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Scan the pairing QR code", color = Txt, fontSize = 18.sp)
+        Text("Scan the pairing QR code", color = Color.White, fontSize = 18.sp)
         Text(
             "Point the camera at the code on the desktop screen. " +
                 "It reads live — no photo needed.",
-            color = Dim, fontSize = 13.sp,
+            color = Color(0xFFBDBDBD), fontSize = 13.sp,
         )
         Box(Modifier.fillMaxWidth().weight(1f)) {
             if (granted) {
@@ -113,13 +113,13 @@ fun QrScanner(onFound: (String) -> Unit, onCancel: () -> Unit) {
                 Text(
                     if (denied) "Camera permission denied — paste the pairing code instead."
                     else "Waiting for camera permission…",
-                    color = Dim, fontSize = 14.sp,
+                    color = Color(0xFFBDBDBD), fontSize = 14.sp,
                     modifier = Modifier.align(Alignment.Center),
                 )
             }
         }
         OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
-            Text("Cancel", color = Txt)
+            Text("Cancel", color = Color.White)
         }
     }
 }

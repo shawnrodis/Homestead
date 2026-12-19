@@ -25,7 +25,9 @@ Widgets, styled like the desktop tiles:
   puzzle-gated hibernate (primary) / sleep.
 - **PC stats row (4×1)** — CPU/GPU/RAM gauges from desktop
   Homestead. Widget refresh is Android-paced (~30 min); the
-  Home card polls about once a second for the live view.
+  Home and Widgets-tab cards poll every 3 seconds for the live
+  view. PC stats are opt-in on the desktop (off by default); the
+  card says so plainly while off.
 
 Find My Phone (Widgets tab): with listening on, desktop
 Homestead can ring this phone at alarm volume + vibrate +
@@ -42,7 +44,13 @@ allowance) — tap ↻ for a cached refresh, or use Wake in the app.
 Pairing: on desktop, Settings → Accounts → Pair phone, then scan
 the QR code here (Accounts tab). That brings over account emails
 and settings over your Wi-Fi — no passwords or sessions; sign in
-to each account on the phone.
+to each account on the phone. The phone vibrates on the result
+(two short pulses = paired, three longer buzzes = failed) and
+shows a checklist of everything connected; the desktop shows the
+same list plus phone registration.
+
+Theme follows the Android system light/dark setting; dark is
+OLED true black.
 
 Updates: the app checks GitHub on open (once a day) and offers the
 new APK in-app, same as desktop. Companion releases are tagged

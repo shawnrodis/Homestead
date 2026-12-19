@@ -35,8 +35,13 @@ class WolConfigActivity : ComponentActivity() {
         ) ?: AppWidgetManager.INVALID_APPWIDGET_ID
         if (widgetId == AppWidgetManager.INVALID_APPWIDGET_ID) { finish(); return }
         setContent {
+            val dark = androidx.compose.foundation.isSystemInDarkTheme()
+            applySystemTheme(dark)
             MaterialTheme(
-                colorScheme = darkColorScheme(
+                colorScheme = if (dark) darkColorScheme(
+                    primary = Accent, background = Bg, surface = Card,
+                    onBackground = Txt, onSurface = Txt,
+                ) else lightColorScheme(
                     primary = Accent, background = Bg, surface = Card,
                     onBackground = Txt, onSurface = Txt,
                 )

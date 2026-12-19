@@ -100,6 +100,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.0.14
 
+- **Patched 2026-12-19:** QR pairing now confirms itself on both
+  ends — the phone vibrates (two short pulses for success, three
+  longer buzzes for failure) and pops up a checklist of everything
+  connected with actual values (accounts, thermostat, weather,
+  intervals, theme, Wake-on-LAN machine, PC power, Find My Phone,
+  PC stats opt-in state), and the desktop pops up the same list
+  plus whether the phone registered for Find My Phone. Companion
+  also follows the Android system light/dark theme (dark is OLED
+  true black), and the PC stats card now lives in the Widgets tab
+  too, saying plainly when stats are off.
+
 - **Patched 2026-12-19:** camera frame rate and quality are linked
   with Picket both ways — the widget snapshot carries each camera's
   fps/quality and Picket writes changes back to the camera record,

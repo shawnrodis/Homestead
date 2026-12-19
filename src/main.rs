@@ -724,6 +724,95 @@ fn companion_payload(cfg: &Config) -> Value {
     })
 }
 
+/// Plain-language summary of what QR pairing sends, for the
+/// confirmation popup: (connected?, line) per item, mirroring
+/// companion_payload so the popup never promises more than the
+/// payload carries.
+fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let email = |lines: &mut Vec<(bool, String)>, label: &str,
+                 value: Option<&str>, missing: &str| {
+        match value.filter(|v| !v.is_empty()) {
+            Some(v) => lines.push((true, format!(
+                "{label}: {v} — sign in on the phone to finish"))),
+            None => lines.push((false, format!("{label}: {missing}"))),
+        }
+    };
+    email(&mut lines, "Car account (DroneMobile)",
+        cfg.car.as_ref().map(|c| c.email.as_str()),
+        "not connected here, so nothing sent");
+    email(&mut lines, "Thermostat account (Resideo)",
+        cfg.resideo.as_ref().map(|c| c.email.as_str()),
+        "not connected here, so nothing sent");
+    email(&mut lines, "Smart Life account",
+        cfg.creds.as_ref().map(|c| c.user_name.as_str()),
+        "not connected here, so nothing sent");
+    match cfg.resideo.as_ref().filter(|r| {
+        !r.device_name.is_empty() || !r.device_mac.is_empty()
+    }) {
+        Some(r) => lines.push((true, format!(
+            "Thermostat: {}{}",
+            r.device_name,
+            if r.device_mac.is_empty() { String::new() }
+            else { format!(" · {}", r.device_mac) }))),
+        None => lines.push((false,
+            "Thermostat: no thermostat set up here, so nothing sent".into())),
+    }
+    if cfg.weather.enabled {
+        lines.push((true, format!(
+            "Weather: on · {}",
+            if cfg.weather.location_override.is_empty() {
+                "location automatic (by network)".to_string()
+            } else {
+                cfg.weather.location_override.clone()
+            })));
+    } else {
+        lines.push((false, "Weather: off here".into()));
+    }
+    lines.push((true, format!(
+        "Refresh intervals: car every {}, weather every {}, thermostat every {}s{}",
+        interval_label_min(cfg.car_poll_interval_min),
+        interval_label_min(cfg.weather.refresh_interval_min),
+        cfg.prefs.interval,
+        if cfg.car_auto_wake_hours > 0 {
+            format!(", car auto-wake every {} hour{}",
+                cfg.car_auto_wake_hours,
+                if cfg.car_auto_wake_hours == 1 { "" } else { "s" })
+        } else {
+            ", car auto-wake off".to_string()
+        })));
+    lines.push((true, format!(
+        "Theme: {} · accent {} (phone follows Android light/dark; dark is OLED black)",
+        cfg.prefs.theme, cfg.prefs.accent)));
+    match crate::power::lan_ip() {
+        Some(host) => lines.push((true, format!(
+            "PC power control: {} at {}:{} — awake status, sleep/hibernate",
+            crate::power::hostname(), host, crate::power::POWER_PORT))),
+        None => lines.push((false,
+            "PC power control: no LAN address found, so awake status and sleep/hibernate will not work".into())),
+    }
+    match crate::power::mac_address() {
+        Some(mac) => lines.push((true, format!(
+            "Wake-on-LAN machine: {} · {} — the phone can wake this computer",
+            crate::power::hostname(), mac))),
+        None => lines.push((false, format!(
+            "Wake-on-LAN machine: {} — this computer's MAC address could not be read, so the phone cannot wake it",
+            crate::power::hostname()))),
+    }
+    lines.push((true,
+        "Find My Phone: pairing turns phone listening on and registers the phone here".into()));
+    if cfg.pc_stats_enabled {
+        lines.push((true,
+            "PC stats: on (you opted in here) — CPU/GPU/RAM shared with the phone".into()));
+    } else {
+        lines.push((false,
+            "PC stats: off — not opted in here (Settings \u{2192} Accounts \u{2192} \"Share PC stats\"), so nothing is sampled or shared".into()));
+    }
+    lines.push((true,
+        "Passwords and sessions: never sent — the phone signs in to each account itself".into()));
+    lines
+}
+
 /// Settings search catalog: (panel title, extra keywords for
 /// controls/synonyms inside it). Single source for filtering,
 /// match counts, and first-match jump.
@@ -7094,6 +7183,12 @@ struct App {
     /// Companion QR pairing (v2.0.13): live one-shot session + QR texture.
     pairing: Option<crate::pairing::PairingSession>,
     pairing_qr: Option<egui::TextureHandle>,
+    /// Snapshot of what the current pairing session sends, plus
+    /// the confirmation popup shown once it finishes:
+    /// (success?, lines). Phone registration is read live.
+    pairing_sent: Vec<(bool, String)>,
+    pairing_popup: Option<(bool, Vec<(bool, String)>)>,
+    pairing_popup_shown: bool,
     /// Live companion power token, shared with the LAN server so a
     /// Settings reset takes effect immediately.
     power_token: Arc<std::sync::RwLock<String>>,
@@ -7428,6 +7523,9 @@ impl App {
             backup_status: None,
             pairing: None,
             pairing_qr: None,
+            pairing_sent: Vec::new(),
+            pairing_popup: None,
+            pairing_popup_shown: false,
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
@@ -14560,6 +14658,85 @@ impl App {
         }
     }
 
+    /// Companion pairing confirmation popup: once a pairing
+    /// session finishes (paired, expired, or failed — not when
+    /// cancelled here), list everything that was sent with a
+    /// \u{2713}/\u{2717} per item, plus whether the phone has
+    /// registered for Find My Phone (read live, it registers
+    /// just after fetching the payload).
+    fn pairing_popup_window(&mut self, ctx: &egui::Context) {
+        if !self.pairing_popup_shown {
+            if let Some(session) = &self.pairing {
+                if let Some(ok) = session.outcome() {
+                    if !session.status().starts_with("Cancelled") {
+                        let lines = if ok {
+                            self.pairing_sent.clone()
+                        } else {
+                            vec![(false, session.status())]
+                        };
+                        self.pairing_popup = Some((ok, lines));
+                    }
+                    self.pairing_popup_shown = true;
+                }
+            }
+        }
+        let Some((ok, lines)) = self.pairing_popup.clone() else { return };
+        let pal = self.pal();
+        let phone = self.phone_addr.read().ok().and_then(|slot| slot.clone());
+        let mut close = false;
+        egui::Window::new(if ok { "Phone paired \u{2713}" } else { "Pairing didn't finish" })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(470.0);
+                ui.label(RichText::new(if ok {
+                    "The phone picked up everything below. Anything marked \u{2717} was not set up \u{2014} the line says why."
+                } else {
+                    "Nothing was sent to the phone."
+                }).size(12.5).color(pal.dim));
+                ui.add_space(8.0);
+                ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for (item_ok, line) in &lines {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(if *item_ok { "\u{2713}" } else { "\u{2717}" })
+                                .size(13.0)
+                                .color(if *item_ok { OK_GREEN } else { DANGER }));
+                            ui.label(RichText::new(line).size(13.0));
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if ok {
+                        // Live: the phone registers right after
+                        // fetching, so this flips to \u{2713}
+                        // while the popup is open.
+                        let (mark, color, text) = match &phone {
+                            Some((host, port)) => ("\u{2713}", OK_GREEN, format!(
+                                "Phone registered for Find My Phone at {host}:{port} \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
+                            None => ("\u{2717}", DANGER,
+                                "Phone not registered for Find My Phone yet \u{2014} in Companion, Widgets tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(mark).size(13.0).color(color));
+                            ui.label(RichText::new(text).size(13.0));
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("Done")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if ok && phone.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if close {
+            self.pairing_popup = None;
+        }
+    }
+
     /// Puzzle confirmation dialog for car commands: names the
     /// exact action + vehicle, notes the cellular allowance,
     /// Confirm disabled until the arithmetic answer is right;
@@ -17124,6 +17301,9 @@ impl App {
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {
                                 if ui.add(Button::new("Pair phone")).clicked() {
+                                    self.pairing_sent = companion_pairing_lines(&self.cfg);
+                                    self.pairing_popup = None;
+                                    self.pairing_popup_shown = false;
                                     match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
                                         Ok(session) => {
                                             self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
@@ -19439,6 +19619,7 @@ impl eframe::App for App {
         if self.car_confirm.is_some() {
             self.car_confirm_window(ui.ctx());
         }
+        self.pairing_popup_window(ui.ctx());
         self.drag_ghost(ui.ctx());
         self.show_toasts(ui.ctx());
     }
@@ -21264,6 +21445,30 @@ mod tests {
         assert_eq!(reds, vec![99, 0, 1, 2, 3, 4, 5, 6]);
     }
 
+
+    #[test]
+    fn pairing_lines_cover_everything_and_pc_stats_opt_in() {
+        // Default config: nothing connected, PC stats off.
+        let cfg = Config::default();
+        let lines = companion_pairing_lines(&cfg);
+        let find = |needle: &str| {
+            lines.iter().find(|(_, l)| l.contains(needle))
+                .unwrap_or_else(|| panic!("no line for {needle}: {lines:?}"))
+        };
+        assert!(!find("Car account").0);
+        assert!(!find("Thermostat account").0);
+        assert!(!find("Smart Life account").0);
+        assert!(find("Find My Phone").0);
+        assert!(find("Passwords and sessions").0);
+        let stats = find("PC stats");
+        assert!(!stats.0 && stats.1.contains("off"), "{stats:?}");
+        // Opted in flips the line to connected.
+        let mut cfg = Config::default();
+        cfg.pc_stats_enabled = true;
+        let lines = companion_pairing_lines(&cfg);
+        let stats = lines.iter().find(|(_, l)| l.contains("PC stats")).unwrap();
+        assert!(stats.0 && stats.1.contains("opted in"), "{stats:?}");
+    }
 
     #[test]
     fn legacy_pairing_config_still_loads() {
@@ -24780,6 +24985,9 @@ mod tests {
             backup_status: None,
             pairing: None,
             pairing_qr: None,
+            pairing_sent: Vec::new(),
+            pairing_popup: None,
+            pairing_popup_shown: false,
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),

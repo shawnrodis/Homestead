@@ -2,6 +2,10 @@ package com.shawnrodis.homesteadcompanion
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Base64
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -15,6 +19,31 @@ import javax.crypto.spec.SecretKeySpec
  *  Payload (account metadata + settings + PC power token, no account passwords) is
  *  fetched over the LAN and decrypted with that key. */
 object Pairing {
+    /** One line of the pairing confirmation: what connected (or
+     *  did not), with the actual value/state from the desktop. */
+    data class Item(val ok: Boolean, val label: String, val detail: String)
+
+    data class Report(val items: List<Item>) {
+        val summary: String
+            get() = "✓ Paired — ${items.count { it.ok }} of ${items.size} " +
+                "things set up. Sign in to each account below."
+    }
+
+    /** Distinct haptics so the result is felt, not just seen:
+     *  success = two short pulses, failure = three longer buzzes. */
+    fun vibrate(ctx: Context, success: Boolean) {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31)
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager)
+                    .defaultVibrator
+            else @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            val pattern = if (success) longArrayOf(0, 60, 90, 60)
+                          else longArrayOf(0, 200, 110, 200, 110, 350)
+            vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        } catch (e: Exception) { /* haptics are best-effort */ }
+    }
+
     fun scanPhoto(ctx: Context, uri: Uri, done: (String?, String?) -> Unit) {
         try {
             val image = InputImage.fromFilePath(ctx, uri)
@@ -30,8 +59,10 @@ object Pairing {
         }
     }
 
-    /** Returns a summary of what was applied. Blocking; call off-main. */
-    fun pair(ctx: Context, qrText: String): String {
+    /** Applies the pairing payload and returns a per-item report of
+     *  everything connected (and anything that was not).
+     *  Blocking; call off-main. */
+    fun pair(ctx: Context, qrText: String): Report {
         // Compact form hsp1:host:port:key (base64url, no padding)
         // keeps the QR sparse; legacy JSON still accepted.
         val text = qrText.trim()
@@ -74,113 +105,217 @@ object Pairing {
         }
         val payload = JSONObject(plain)
         val store = Store(ctx)
-        val applied = mutableListOf<String>()
-        payload.optJSONObject("accounts")?.let { acc ->
-            acc.optString("drone_email").ifEmpty { null }?.let {
-                store.put("drone_email", it); applied += "DroneMobile email"
-            }
-            acc.optString("resideo_email").ifEmpty { null }?.let {
-                store.put("resideo_email", it); applied += "Resideo email"
-            }
-            acc.optString("tuya_email").ifEmpty { null }?.let {
-                store.put("tuya_email", it); applied += "Smart Life email"
-            }
-        }
-        payload.optString("thermostat_name").ifEmpty { null }?.let {
-            store.put("resideo_name", it); applied += "thermostat name"
-        }
-        payload.optString("thermostat_mac").ifEmpty { null }?.let {
-            store.put("resideo_mac", it); applied += "thermostat device"
-        }
-        payload.optJSONObject("weather")?.let { w ->
-            store.put("weather_enabled", if (w.optBoolean("enabled", true)) "1" else "0")
-            w.optString("location").ifEmpty { null }?.let {
-                store.put("weather_location", it); applied += "weather location"
+        val items = mutableListOf<Item>()
+
+        // Account emails (sign-in itself still happens on the phone;
+        // no passwords or sessions are ever sent).
+        val acc = payload.optJSONObject("accounts")
+        fun emailItem(label: String, key: String, storeKey: String, missing: String) {
+            val value = acc?.optString(key).orEmpty()
+            if (value.isNotEmpty()) {
+                store.put(storeKey, value)
+                items += Item(true, label, "$value — sign in below to finish")
+            } else {
+                items += Item(false, label, missing)
             }
         }
-        payload.optJSONObject("intervals")?.let { iv ->
+        emailItem("Car account (DroneMobile)", "drone_email", "drone_email",
+            "no car account on the desktop — sign in manually below")
+        emailItem("Thermostat account (Resideo)", "resideo_email", "resideo_email",
+            "no Resideo account on the desktop — sign in manually below")
+        emailItem("Smart Life account", "tuya_email", "tuya_email",
+            "no Smart Life account on the desktop")
+
+        // Thermostat device.
+        val thermoName = payload.optString("thermostat_name")
+        val thermoMac = payload.optString("thermostat_mac")
+        if (thermoName.isNotEmpty()) store.put("resideo_name", thermoName)
+        if (thermoMac.isNotEmpty()) store.put("resideo_mac", thermoMac)
+        items += if (thermoName.isNotEmpty() || thermoMac.isNotEmpty())
+            Item(true, "Thermostat",
+                listOf(thermoName, thermoMac).filter { it.isNotEmpty() }.joinToString(" · "))
+        else
+            Item(false, "Thermostat", "no thermostat set up on the desktop")
+
+        // Weather.
+        val weather = payload.optJSONObject("weather")
+        if (weather == null) {
+            items += Item(false, "Weather", "not sent by the desktop")
+        } else {
+            val on = weather.optBoolean("enabled", true)
+            store.put("weather_enabled", if (on) "1" else "0")
+            val loc = weather.optString("location")
+            if (loc.isNotEmpty()) store.put("weather_location", loc)
+            items += if (on)
+                Item(true, "Weather",
+                    "on · " + if (loc.isNotEmpty()) loc else "location automatic (by network)")
+            else
+                Item(false, "Weather", "off on the desktop")
+        }
+
+        // Refresh intervals + car auto-wake.
+        val iv = payload.optJSONObject("intervals")
+        if (iv == null) {
+            items += Item(false, "Refresh intervals", "not sent by the desktop")
+        } else {
             val carMin = iv.optInt("car_poll_interval_min", 0)
             if (carMin > 0) {
-                store.carIntervalMin = carMin; applied += "car refresh interval"
+                store.carIntervalMin = carMin
+                items += Item(true, "Car refresh", "every ${store.carIntervalMin} minutes")
+            } else {
+                items += Item(false, "Car refresh",
+                    "not sent — phone keeps every ${store.carIntervalMin} minutes")
             }
-            val thermoMin = iv.optInt("thermostat_interval_sec", 0) / 60
+            val thermoSec = iv.optInt("thermostat_interval_sec", 0)
+            val thermoMin = thermoSec / 60
             if (thermoMin > 0) {
                 store.thermoIntervalMin = thermoMin
-                applied += "thermostat refresh interval"
+                items += Item(true, "Thermostat refresh", "every ${store.thermoIntervalMin} minutes")
+            } else {
+                items += Item(false, "Thermostat refresh",
+                    "desktop checks every ${thermoSec}s — too often for the phone, " +
+                        "which keeps every ${store.thermoIntervalMin} minutes")
             }
             val weatherMin = iv.optInt("weather_refresh_interval_min", 0)
-            if (weatherMin > 0) store.put("weather_refresh_min", weatherMin.toString())
+            if (weatherMin > 0) {
+                store.put("weather_refresh_min", weatherMin.toString())
+                items += Item(true, "Weather refresh", "every $weatherMin minutes")
+            } else {
+                items += Item(false, "Weather refresh", "not sent by the desktop")
+            }
             val wakeH = iv.optInt("car_auto_wake_hours", -1)
-            if (wakeH >= 0) store.put("car_auto_wake_hours", wakeH.toString())
-        }
-        payload.optJSONObject("prefs")?.let { prefs ->
-            prefs.optString("accent").ifEmpty { null }?.let {
-                store.put("accent", it); applied += "accent colour"
-            }
-            prefs.optString("theme").ifEmpty { null }?.let {
-                store.put("theme", it); applied += "theme"
-            }
-        }
-        payload.optJSONObject("power")?.let { power ->
-            val host = power.optString("host")
-            val token = power.optString("token")
-            if (host.isNotEmpty() && token.isNotEmpty()) {
-                store.put("power_host", host)
-                store.put("power_port", power.optInt("port", 18781).toString())
-                store.put("power_hostname", power.optString("hostname", "Desktop"))
-                store.putSecret("power_token", token)
-                applied += "PC power control"
+            if (wakeH >= 0) {
+                store.put("car_auto_wake_hours", wakeH.toString())
+                items += if (wakeH > 0)
+                    Item(true, "Car auto-wake", "every $wakeH hour${if (wakeH == 1) "" else "s"}")
+                else
+                    Item(false, "Car auto-wake", "off on the desktop")
+            } else {
+                items += Item(false, "Car auto-wake", "not sent by the desktop")
             }
         }
+
+        // Theme / accent from the desktop. The phone follows the
+        // Android system light/dark setting (dark is OLED true
+        // black), so these are saved, not forced.
+        val prefs = payload.optJSONObject("prefs")
+        val theme = prefs?.optString("theme").orEmpty()
+        val accent = prefs?.optString("accent").orEmpty()
+        if (theme.isNotEmpty()) store.put("theme", theme)
+        if (accent.isNotEmpty()) store.put("accent", accent)
+        items += if (theme.isNotEmpty() || accent.isNotEmpty())
+            Item(true, "Theme",
+                "desktop theme ${theme.ifEmpty { "—" }}" +
+                    (if (accent.isNotEmpty()) ", accent $accent" else "") +
+                    " — phone follows Android light/dark (dark is OLED black)")
+        else
+            Item(false, "Theme",
+                "not sent — phone follows Android light/dark (dark is OLED black)")
+
+        // PC power control (awake status + sleep/hibernate).
+        val power = payload.optJSONObject("power")
+        val powerHost = power?.optString("host").orEmpty()
+        val powerToken = power?.optString("token").orEmpty()
+        if (power != null && powerHost.isNotEmpty() && powerToken.isNotEmpty()) {
+            val powerPort = power.optInt("port", 18781)
+            val hostname = power.optString("hostname", "Desktop").ifEmpty { "Desktop" }
+            store.put("power_host", powerHost)
+            store.put("power_port", powerPort.toString())
+            store.put("power_hostname", hostname)
+            store.putSecret("power_token", powerToken)
+            items += Item(true, "PC power control",
+                "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate")
+        } else {
+            items += Item(false, "PC power control",
+                "desktop sent no power endpoint — awake status and sleep/hibernate unavailable")
+        }
+
         // Wake-on-LAN machines from the desktop (this computer,
         // power-linked): add/update by MAC so re-pairing does
         // not duplicate the target.
-        payload.optJSONArray("wol")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val m = arr.optJSONObject(i) ?: continue
-                val mac = Wol.normalizeMac(m.optString("mac")) ?: continue
+        val wolArr = payload.optJSONArray("wol")
+        var wolAdded = 0
+        if (wolArr != null) {
+            for (i in 0 until wolArr.length()) {
+                val m = wolArr.optJSONObject(i) ?: continue
+                val name = m.optString("name", "Desktop").ifEmpty { "Desktop" }
+                val mac = Wol.normalizeMac(m.optString("mac"))
+                if (mac == null) {
+                    items += Item(false, "Wake-on-LAN machine",
+                        "$name — desktop could not read its MAC address, " +
+                            "so it cannot be woken from the phone")
+                    continue
+                }
                 val existing = Wol.targets(ctx)
                     .firstOrNull { Wol.normalizeMac(it.mac) == mac }
-                Wol.upsert(ctx, WolTarget(
+                val target = WolTarget(
                     id = existing?.id ?: "paired-" +
                         mac.replace(":", "").lowercase(),
-                    name = m.optString("name", "Desktop").ifEmpty { "Desktop" },
+                    name = name,
                     mac = mac,
                     host = m.optString("host"),
                     port = m.optInt("port", 9).takeIf { it in 1..65535 } ?: 9,
                     power = m.optBoolean("power", true),
-                ))
-                applied += "Wake-on-LAN machine"
+                )
+                Wol.upsert(ctx, target)
+                wolAdded++
+                items += Item(true, "Wake-on-LAN machine",
+                    "${target.name} · $mac" +
+                        (if (target.host.isNotBlank()) " · ${target.host}" else "") +
+                        " · port ${target.port}" +
+                        (if (target.power) " · awake status + sleep/hibernate linked" else ""))
             }
         }
+        if (wolAdded == 0 && (wolArr == null || wolArr.length() == 0)) {
+            items += Item(false, "Wake-on-LAN machine", "none sent by the desktop")
+        }
+
         // Find My Phone: turn listening on and register with
         // the desktop so Ring works right after pairing.
         if (payload.optJSONObject("find_phone")?.optBoolean("enable") == true) {
             try {
                 FindPhone.setListening(ctx, true)
                 val err = FindPhone.register(ctx)
-                applied += if (err == null) "Find My Phone"
-                    else "Find My Phone (listening on; $err)"
+                items += if (err == null)
+                    Item(true, "Find My Phone",
+                        "listening on and registered with the desktop — Ring works now")
+                else
+                    Item(false, "Find My Phone", "listening on, but not registered: $err")
             } catch (e: Exception) {
-                applied += "Find My Phone (could not start listening: ${e.message})"
+                items += Item(false, "Find My Phone",
+                    "could not start listening: ${e.message}")
             }
+        } else {
+            items += Item(false, "Find My Phone",
+                "not turned on by pairing — enable it in the Widgets tab")
         }
+
         // PC stats widget: same power endpoint; fetch once now
         // so the widget shows CPU/GPU/RAM immediately.
         // Explicit opt-in on desktop, default off: record it so
         // the card/widget never poll stats unless enabled there.
         val pcStatsOn = payload.optJSONObject("pc_stats")?.optBoolean("enable") == true
-        Store(ctx).put("pc_stats_enabled", if (pcStatsOn) "1" else null)
+        store.put("pc_stats_enabled", if (pcStatsOn) "1" else null)
         if (pcStatsOn) {
             try {
-                Power.cacheStats(ctx, Power.stats(ctx))
-                applied += "PC stats"
+                val st = Power.stats(ctx)
+                Power.cacheStats(ctx, st)
+                fun pct(v: Double?) = v?.let { "%.0f%%".format(it) } ?: "--%"
+                items += Item(true, "PC stats",
+                    "on (opted in on desktop) · CPU ${pct(st.cpuPct)} · " +
+                        "GPU ${pct(st.gpuPct)} · RAM ${pct(st.ramPct)}")
             } catch (e: Exception) {
-                applied += "PC stats (will fill in when the desktop is reachable)"
+                items += Item(false, "PC stats",
+                    "on (opted in on desktop), but the desktop did not answer yet — " +
+                        "it will fill in when reachable")
             }
+        } else {
+            items += Item(false, "PC stats",
+                "off — not opted in on the desktop (Settings → Accounts → " +
+                    "\"Share PC stats\"), then pair again. Nothing is sampled while off")
         }
+
         Widgets.updateAll(ctx)
-        return if (applied.isEmpty()) "✓ Paired. Sign in to each account below."
-        else "✓ Paired — brought over ${applied.joinToString(", ")}. Sign in to each account below."
+        return Report(items)
     }
 }

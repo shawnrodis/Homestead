@@ -39,9 +39,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.random.Random
 
-val Bg = Color(0xFF0B0E14); val Card = Color(0xFF151A24); val Border = Color(0xFF232B3A)
-val Txt = Color(0xFFE7EBF2); val Dim = Color(0xFF8B94A7); val Accent = Color(0xFF6366F1)
+// Theme follows the Android system light/dark setting; dark is
+// OLED true black (backgrounds #000000) by default. Palette vars
+// are Compose state so every screen recolours when it flips.
+var Bg by mutableStateOf(Color(0xFF000000))
+var Card by mutableStateOf(Color(0xFF000000))
+var Border by mutableStateOf(Color(0xFF2A2A2A))
+var Txt by mutableStateOf(Color(0xFFF2F2F2))
+var Dim by mutableStateOf(Color(0xFF9E9E9E))
+val Accent = Color(0xFF6366F1)
 val Danger = Color(0xFFF43F5E); val Green = Color(0xFF22C55E); val Orange = Color(0xFFF97316)
+
+fun applySystemTheme(dark: Boolean) {
+    if (dark) {
+        Bg = Color(0xFF000000); Card = Color(0xFF000000)
+        Border = Color(0xFF2A2A2A); Txt = Color(0xFFF2F2F2); Dim = Color(0xFF9E9E9E)
+    } else {
+        Bg = Color(0xFFF5F6F8); Card = Color(0xFFFFFFFF)
+        Border = Color(0xFFD8DCE6); Txt = Color(0xFF14181F); Dim = Color(0xFF5B6474)
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private var pendingCommand by mutableStateOf<String?>(null)
@@ -55,8 +72,13 @@ class MainActivity : ComponentActivity() {
         pendingPower = intent?.getStringExtra("power_target")
         Repo.schedule(this)
         setContent {
+            val dark = androidx.compose.foundation.isSystemInDarkTheme()
+            applySystemTheme(dark)
             MaterialTheme(
-                colorScheme = darkColorScheme(
+                colorScheme = if (dark) darkColorScheme(
+                    primary = Accent, background = Bg, surface = Card,
+                    onBackground = Txt, onSurface = Txt,
+                ) else lightColorScheme(
                     primary = Accent, background = Bg, surface = Card,
                     onBackground = Txt, onSurface = Txt,
                 )
@@ -580,9 +602,22 @@ fun HomeTab(
  *  polled every 3 seconds while Home is open — little delay.
  *  The home-screen widget refreshes far slower (Android-paced). */
 @Composable
-fun PcStatsCard(run: (String, () -> Unit) -> Unit) {
+fun PcStatsCard(run: (String, () -> Unit) -> Unit, alwaysShow: Boolean = false) {
     val ctx = LocalContext.current
-    val endpoint = remember { Power.endpoint(ctx) } ?: return
+    val endpoint = remember { Power.endpoint(ctx) }
+    if (endpoint == null) {
+        if (alwaysShow) {
+            Text("PC stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+            CardBox {
+                Text("Not paired with a desktop yet. Pair in Accounts → Pair with " +
+                    "desktop (QR); PC stats also need \"Share PC stats\" turned " +
+                    "on in desktop Homestead Settings → Accounts (off by default — " +
+                    "nothing is sampled while off).",
+                    color = Dim, fontSize = 12.sp)
+            }
+        }
+        return
+    }
     if (remember { Store(ctx).get("pc_stats_enabled") } != "1") {
         Text("PC — ${endpoint.hostname}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
         CardBox {
@@ -890,16 +925,84 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
             color = Dim, fontSize = 12.sp,
         )
         var pairMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // text to isError
+        var pairReport by remember { mutableStateOf<Pairing.Report?>(null) }
+        var pairError by remember { mutableStateOf<String?>(null) }
         var pasteQr by remember { mutableStateOf("") }
         var scanning by remember { mutableStateOf(false) }
         fun doPair(code: String) {
             run("Pairing…") {
-                pairMsg = try {
-                    Pairing.pair(ctx, code) to false
+                try {
+                    val report = Pairing.pair(ctx, code)
+                    Pairing.vibrate(ctx, success = true)
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        pairMsg = report.summary to false
+                        pairReport = report
+                    }
                 } catch (e: Exception) {
-                    ("✗ " + (e.message ?: "Pairing failed for an unknown reason. Generate a fresh code on the desktop and try again.")) to true
+                    Pairing.vibrate(ctx, success = false)
+                    val msg = e.message
+                        ?: "Pairing failed for an unknown reason. Generate a fresh code on the desktop and try again."
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        pairMsg = "✗ $msg" to true
+                        pairError = msg
+                    }
                 }
             }
+        }
+        pairReport?.let { report ->
+            AlertDialog(
+                onDismissRequest = { pairReport = null },
+                containerColor = Card,
+                title = { Text("✓ Paired with desktop", color = Txt) },
+                text = {
+                    Column(
+                        Modifier.heightIn(max = 460.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "Everything the desktop sent, and anything it did not. " +
+                                "Account passwords and sessions are never sent — " +
+                                "sign in to each account below to finish.",
+                            color = Dim, fontSize = 12.sp,
+                        )
+                        report.items.forEach { item ->
+                            Row {
+                                Text(
+                                    if (item.ok) "✓ " else "✗ ",
+                                    color = if (item.ok) Green else Danger,
+                                    fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                                )
+                                Column {
+                                    Text(item.label, color = Txt, fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold)
+                                    Text(item.detail, color = Dim, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { pairReport = null },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                    ) { Text("Done") }
+                },
+            )
+        }
+        pairError?.let { msg ->
+            AlertDialog(
+                onDismissRequest = { pairError = null },
+                containerColor = Card,
+                title = { Text("✗ Pairing didn't finish", color = Txt) },
+                text = { Text(msg, color = Dim, fontSize = 13.sp) },
+                confirmButton = {
+                    Button(
+                        onClick = { pairError = null },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                    ) { Text("OK") }
+                },
+            )
         }
         if (scanning) {
             Box(Modifier.fillMaxWidth().height(480.dp)) {
@@ -955,8 +1058,9 @@ fun WidgetsTab(
         Text("1×1 — Wake-on-LAN", fontWeight = FontWeight.Bold, color = Txt)
         Text("One-tap magic packet to a PC/server. Placing the widget asks which machine it wakes; add as many as you like below, one widget each. Linked to the paired desktop it also shows awake (green) vs asleep, and tapping while awake offers puzzle-gated hibernate/sleep.", color = Dim, fontSize = 12.sp)
         Text("Full row — PC stats", fontWeight = FontWeight.Bold, color = Txt)
-        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home card polls every 3 seconds for the live view.", color = Dim, fontSize = 12.sp)
+        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home and Widgets cards below poll every 3 seconds for the live view.", color = Dim, fontSize = 12.sp)
     }
+    PcStatsCard(run, alwaysShow = true)
     WolManager(run)
     FindPhoneCard(run)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
