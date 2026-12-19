@@ -32,14 +32,27 @@ object Pairing {
 
     /** Returns a summary of what was applied. Blocking; call off-main. */
     fun pair(ctx: Context, qrText: String): String {
-        val qr = try { JSONObject(qrText.trim()) } catch (e: Exception) {
-            throw ApiException("That QR code isn't a Homestead pairing code.")
+        // Compact form hsp1:host:port:key (base64url, no padding)
+        // keeps the QR sparse; legacy JSON still accepted.
+        val text = qrText.trim()
+        val host: String; val port: Int; val key: ByteArray
+        if (text.startsWith("hsp1:")) {
+            val parts = text.split(":")
+            if (parts.size != 4)
+                throw ApiException("That pairing code is incomplete. Generate a fresh one on desktop.")
+            host = parts[1]; port = parts[2].toIntOrNull() ?: 0
+            key = try {
+                Base64.decode(parts[3], Base64.URL_SAFE or Base64.NO_PADDING)
+            } catch (e: Exception) { ByteArray(0) }
+        } else {
+            val qr = try { JSONObject(text) } catch (e: Exception) {
+                throw ApiException("That QR code isn't a Homestead pairing code.")
+            }
+            if (qr.optString("kind") != "homestead-pair")
+                throw ApiException("That QR code isn't a Homestead pairing code.")
+            host = qr.optString("host"); port = qr.optInt("port")
+            key = Base64.decode(qr.optString("key"), Base64.DEFAULT)
         }
-        if (qr.optString("kind") != "homestead-pair")
-            throw ApiException("That QR code isn't a Homestead pairing code.")
-        val host = qr.optString("host")
-        val port = qr.optInt("port")
-        val key = Base64.decode(qr.optString("key"), Base64.DEFAULT)
         if (host.isEmpty() || port == 0 || key.size != 32)
             throw ApiException("That pairing code is incomplete. Generate a fresh one on desktop.")
         val r = try {

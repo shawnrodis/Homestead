@@ -5,24 +5,24 @@
     android:gravity="center_vertical" android:padding="8dp">
     <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="vertical">
         <TextView android:id="@+id/value" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="72°F" android:textColor="#E7EBF2" android:textSize="20sp" android:textStyle="bold" />
+            android:text="72°F" android:textColor="#E7EBF2" android:textSize="20sp" android:textStyle="bold"  android:fontFamily="sans-serif" />
         <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="Indoor" android:textColor="#8B94A7" android:textSize="9sp" android:maxLines="1" />
+            android:text="Indoor" android:textColor="#8B94A7" android:textSize="9sp" android:maxLines="1"  android:fontFamily="sans-serif" />
     </LinearLayout>
     <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
         android:orientation="vertical" android:layout_marginStart="10dp" android:layout_marginEnd="10dp">
         <ImageView android:id="@+id/gauge" android:layout_width="match_parent" android:layout_height="20dp"
             android:scaleType="fitXY"  android:src="@drawable/preview_gauge" />
         <TextView android:id="@+id/stat_mode" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="Heating to 72°F" android:textColor="#8B94A7" android:textSize="10sp" android:maxLines="1" />
+            android:text="Heating to 72°F" android:textColor="#8B94A7" android:textSize="10sp" android:maxLines="1"  android:fontFamily="sans-serif" />
     </LinearLayout>
     <TextView android:id="@+id/btn_minus" android:layout_width="36dp" android:layout_height="36dp"
         android:background="@drawable/widget_btn" android:gravity="center"
-        android:text="−" android:textColor="#E7EBF2" android:textSize="18sp" />
+        android:text="−" android:textColor="#E7EBF2" android:textSize="18sp"  android:fontFamily="sans-serif" />
     <TextView android:id="@+id/setpoint" android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:layout_marginStart="6dp" android:layout_marginEnd="6dp"
-        android:text="72°" android:textColor="#E7EBF2" android:textSize="16sp" android:textStyle="bold" />
+        android:text="72°" android:textColor="#E7EBF2" android:textSize="16sp" android:textStyle="bold"  android:fontFamily="sans-serif" />
     <TextView android:id="@+id/btn_plus" android:layout_width="36dp" android:layout_height="36dp"
         android:background="@drawable/widget_btn" android:gravity="center"
-        android:text="+" android:textColor="#E7EBF2" android:textSize="18sp" />
+        android:text="+" android:textColor="#E7EBF2" android:textSize="18sp"  android:fontFamily="sans-serif" />
 </LinearLayout>

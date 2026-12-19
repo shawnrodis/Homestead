@@ -89,15 +89,12 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
     })
     .to_string();
 
-    let qr_text = json!({
-        "v": 1,
-        "kind": "homestead-pair",
-        "host": host,
-        "port": port,
-        "key": b64(&key),
-        "name": "Homestead desktop",
-    })
-    .to_string();
+    // Compact QR text (~70 chars vs ~130 for JSON): far fewer QR
+    // modules, so the code scans reliably off a monitor. Key is
+    // base64url without padding. The app still accepts the old
+    // JSON form.
+    let key_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let qr_text = format!("hsp1:{host}:{port}:{key_url}");
     let fallback = format!("{host}:{port}");
 
     let status = Arc::new(Mutex::new(
@@ -176,7 +173,7 @@ pub fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     let width = code.width();
     let colors = code.to_colors();
-    let quiet = 2usize;
+    let quiet = 4usize; // full quiet zone helps phone scanners
     let size = width + quiet * 2;
     let mut out = vec![vec![false; size]; size];
     for y in 0..width {
@@ -205,11 +202,12 @@ mod tests {
         let Ok(session) = start_pairing(json!({"hello": "phone"})) else {
             return;
         };
-        let qr: Value = serde_json::from_str(&session.qr_text).unwrap();
-        let host = qr["host"].as_str().unwrap();
-        let port = qr["port"].as_u64().unwrap();
-        let key = base64::engine::general_purpose::STANDARD
-            .decode(qr["key"].as_str().unwrap())
+        let parts: Vec<&str> = session.qr_text.split(':').collect();
+        assert_eq!(parts[0], "hsp1");
+        let host = parts[1];
+        let port: u64 = parts[2].parse().unwrap();
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[3])
             .unwrap();
         let _ = host;
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port as u16)).unwrap();

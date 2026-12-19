@@ -67,7 +67,7 @@ object Capture {
 
     /** Render each widget's preview layout at a representative size. */
     fun widgets(ctx: Context): List<Uri> {
-        val density = ctx.resources.displayMetrics.density
+        val density = ctx.resources.displayMetrics.density * 2f // supersample: crisp text in captures
         val specs = listOf(
             Triple("widget-voltage", R.layout.preview_widget_voltage, 110 to 110),
             Triple("widget-thermostat", R.layout.preview_widget_thermostat, 110 to 110),

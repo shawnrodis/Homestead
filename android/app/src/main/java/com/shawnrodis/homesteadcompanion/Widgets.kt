@@ -15,24 +15,24 @@ import android.graphics.RectF
 import android.widget.RemoteViews
 
 object Draw {
-    private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+    private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG).apply { this.color = color }
 
     /** 14-segment gauge, same as desktop. litColors per segment. */
     fun gauge(lit: Int, colorFor: (Int) -> Int, marker: Float? = null): Bitmap {
-        val w = 560; val h = 64
+        val w = 1120; val h = 128 // supersampled; launcher downscales, edges stay smooth
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         val n = Gauges.SEGMENTS
-        val gap = 10f
+        val gap = 20f
         val segW = (w - (n - 1) * gap) / n
         for (i in 0 until n) {
             val x = i * (segW + gap)
             val p = paint(if (i < lit) colorFor(i) else Pal.TRACK)
-            c.drawRoundRect(RectF(x, 6f, x + segW, h - 6f), 6f, 6f, p)
+            c.drawRoundRect(RectF(x, 12f, x + segW, h - 12f), 12f, 12f, p)
         }
         if (marker != null) {
             val x = marker.coerceIn(0f, 1f) * w
-            val p = paint(Pal.TEXT).apply { strokeWidth = 5f }
+            val p = paint(Pal.TEXT).apply { strokeWidth = 10f }
             c.drawLine(x, 0f, x, h.toFloat(), p)
         }
         return bmp
@@ -50,7 +50,7 @@ object Draw {
      *  (118x64 design space, trunk left / hood right, orange =
      *  open panel, swing lines on open doors). */
     fun carDiagram(car: CarState?): Bitmap {
-        val k = 4f
+        val k = 8f // supersampled diagram
         val bmp = Bitmap.createBitmap((118 * k).toInt(), (64 * k).toInt(), Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         fun r(x: Float, y: Float, w: Float, h: Float, radius: Float, color: Int) {

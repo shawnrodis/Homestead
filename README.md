@@ -116,7 +116,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   defaults 30/60; widgets follow, Android background floor is
   15 minutes), proper widget-picker previews for every widget,
   a manual Check for updates button, and Capture all screens
-  (app tabs + widgets to Pictures/HomesteadCompanion).
+  (app tabs + widgets to Pictures/HomesteadCompanion). Patched
+  again 2026-12-19: widget-picker previews re-rendered at double
+  resolution with supersampled anti-aliasing (jagged picker text),
+  smoother gauge/car-diagram rendering in app and widgets; live
+  viewfinder QR scanner in the app (photo scan failed on dense
+  codes), shorter pairing QR payload and a bigger desktop QR
+  (desktop v2.0.13 patched the same day), pairing errors in red.
 - **Companion pairing** (desktop): Settings → Accounts → Pair phone
   shows a QR code; Homestead Companion scans it and receives account
   emails and settings over your Wi-Fi (one-time key, encrypted, no

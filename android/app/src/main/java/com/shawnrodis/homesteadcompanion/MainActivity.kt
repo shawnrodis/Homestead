@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -284,7 +285,6 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
     }
 }
 
-private var pairPhotoUri: Uri? = null
 
 fun commandLabel(apiName: String) = when (apiName) {
     "ARM" -> "Lock"; "DISARM" -> "Unlock"; "REMOTE_START" -> "Remote start"
@@ -302,7 +302,7 @@ fun CardBox(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 fun GaugeImage(bitmap: Bitmap, modifier: Modifier = Modifier) {
-    Image(bitmap.asImageBitmap(), null, modifier.height(26.dp).fillMaxWidth())
+    Image(bitmap.asImageBitmap(), null, modifier.height(26.dp).fillMaxWidth(), filterQuality = FilterQuality.High)
 }
 
 @Composable
@@ -484,7 +484,7 @@ fun HomeTab(
             }
             Text("Status", color = Dim, fontSize = 12.sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Image(Draw.carDiagram(car).asImageBitmap(), null, Modifier.width(118.dp).height(64.dp))
+                Image(Draw.carDiagram(car).asImageBitmap(), null, Modifier.width(118.dp).height(64.dp), filterQuality = FilterQuality.High)
                 Spacer(Modifier.width(14.dp))
                 Column {
                     car.armed?.let {
@@ -755,40 +755,39 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 "to each account here). Same Wi-Fi network.",
             color = Dim, fontSize = 12.sp,
         )
-        var pairMsg by remember { mutableStateOf<String?>(null) }
+        var pairMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // text to isError
         var pasteQr by remember { mutableStateOf("") }
-        val camera = rememberLauncherForActivityResult(
-            ActivityResultContracts.TakePicture()
-        ) { ok ->
-            val uri = pairPhotoUri
-            if (ok && uri != null) {
-                Pairing.scanPhoto(ctx, uri) { raw, err ->
-                    if (raw != null) {
-                        run("Pairing…") {
-                            pairMsg = Pairing.pair(ctx, raw)
-                        }
-                    } else pairMsg = err
+        var scanning by remember { mutableStateOf(false) }
+        fun doPair(code: String) {
+            run("Pairing…") {
+                pairMsg = try {
+                    Pairing.pair(ctx, code) to false
+                } catch (e: Exception) {
+                    (e.message ?: "Pairing failed.") to true
                 }
             }
         }
-        Button(
-            onClick = {
-                val file = java.io.File(ctx.cacheDir, "pair-qr.jpg")
-                pairPhotoUri = FileProvider.getUriForFile(
-                    ctx, ctx.packageName + ".files", file,
+        if (scanning) {
+            Box(Modifier.fillMaxWidth().height(480.dp)) {
+                QrScanner(
+                    onFound = { raw -> scanning = false; doPair(raw) },
+                    onCancel = { scanning = false },
                 )
-                pairPhotoUri?.let { camera.launch(it) }
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = Accent),
-        ) { Text("Scan QR code") }
+            }
+        } else {
+            Button(
+                onClick = { scanning = true },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent),
+            ) { Text("Scan QR code") }
+        }
         OutlinedTextField(pasteQr, { pasteQr = it }, label = { Text("…or paste pairing code") },
             modifier = Modifier.fillMaxWidth())
         if (pasteQr.isNotBlank()) {
-            OutlinedButton(onClick = {
-                run("Pairing…") { pairMsg = Pairing.pair(ctx, pasteQr) }
-            }) { Text("Pair", color = Txt) }
+            OutlinedButton(onClick = { doPair(pasteQr) }) { Text("Pair", color = Txt) }
         }
-        pairMsg?.let { Text(it, color = Green, fontSize = 12.sp) }
+        pairMsg?.let { (msg, isError) ->
+            Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
+        }
     }
 }
 

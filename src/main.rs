@@ -16916,7 +16916,7 @@ impl App {
                                 if !session.done() {
                                     if let Some(tex) = &self.pairing_qr {
                                         ui.add_space(6.0);
-                                        ui.image((tex.id(), vec2(220.0, 220.0)));
+                                        ui.image((tex.id(), vec2(360.0, 360.0))); // big modules scan off a monitor
                                     }
                                     ui.label(RichText::new(format!(
                                         "No camera? In the app, paste the pairing code from this computer at {}. The code works once and expires in 5 minutes.",

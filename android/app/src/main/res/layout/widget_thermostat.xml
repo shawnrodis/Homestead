@@ -4,17 +4,17 @@
     android:background="@drawable/widget_bg" android:orientation="vertical"
     android:gravity="center" android:padding="4dp">
     <TextView android:id="@+id/value" android:layout_width="wrap_content" android:layout_height="wrap_content"
-        android:text="--°" android:textColor="#E7EBF2" android:textSize="20sp" android:textStyle="bold" />
+        android:text="--°" android:textColor="#E7EBF2" android:textSize="20sp" android:textStyle="bold"  android:fontFamily="sans-serif" />
     <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
-        android:text="Thermostat" android:textColor="#8B94A7" android:textSize="10sp" android:maxLines="1" />
+        android:text="Thermostat" android:textColor="#8B94A7" android:textSize="10sp" android:maxLines="1"  android:fontFamily="sans-serif" />
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="horizontal" android:gravity="center" android:layout_marginTop="2dp">
         <TextView android:id="@+id/btn_minus" android:layout_width="0dp" android:layout_weight="1"
             android:layout_height="wrap_content" android:background="@drawable/widget_btn"
-            android:gravity="center" android:text="−" android:textColor="#E7EBF2" android:textSize="14sp" />
+            android:gravity="center" android:text="−" android:textColor="#E7EBF2" android:textSize="14sp"  android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_plus" android:layout_width="0dp" android:layout_weight="1"
             android:layout_height="wrap_content" android:layout_marginStart="4dp"
             android:background="@drawable/widget_btn" android:gravity="center"
-            android:text="+" android:textColor="#E7EBF2" android:textSize="14sp" />
+            android:text="+" android:textColor="#E7EBF2" android:textSize="14sp"  android:fontFamily="sans-serif" />
     </LinearLayout>
 </LinearLayout>
