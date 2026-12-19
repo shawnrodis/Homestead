@@ -11086,6 +11086,55 @@ impl App {
         });
     }
 
+    /// Cached-state snapshot for widget hosts (Picket desktop
+    /// widgets). Everything except lighting, smart plugs and
+    /// scenes. No credentials, camera hosts or stream URLs ever
+    /// leave through here — names and readings only.
+    fn widgets_snapshot(&self) -> Value {
+        let weather = self.cfg.weather.cached.as_ref().map(|r| json!({
+            "place": r.place, "temp_f": r.temp_f, "feels_f": r.feels_f,
+            "humidity": r.humidity, "wind_mph": r.wind_mph,
+            "high_f": r.high_f, "low_f": r.low_f, "is_day": r.is_day,
+            "fetched_ms": r.fetched_ms,
+        }));
+        let car = self.selected_car_vehicle().map(|v| json!({
+            "name": v.display_name(),
+            "battery_voltage": v.battery_voltage,
+            "low_battery": v.low_battery(),
+            "engine_on": v.engine_on, "armed": v.armed,
+            "door_open": v.door_open, "trunk_open": v.trunk_open,
+            "hood_open": v.hood_open,
+            "cabin_temp_f": v.cabin_temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
+            "updated_at_ms": v.updated_at_ms,
+        }));
+        let thermostat = self.resideo_state.as_ref().map(|t| json!({
+            "name": t.name, "online": t.online, "mode": t.mode,
+            "temp_f": t.current_temp_f, "humidity": t.humidity,
+            "heat_setpoint_f": t.heat_setpoint_f,
+            "cool_setpoint_f": t.cool_setpoint_f,
+            "fan": t.fan_position, "operation": t.operation_mode,
+        })).or_else(|| self.tstat_state.as_ref()
+            .map(bridge::state_to_json));
+        let cameras: Vec<Value> = self.cfg.cameras.iter()
+            .map(|c| json!({ "name": c.name })).collect();
+        // Sensors, locks and other non-lighting devices. Lights,
+        // smart plugs (switches) and scenes stay out by design.
+        let devices: Vec<Value> = self.devices.iter()
+            .filter(|d| !d.is_scene
+                && d.kind != "light" && d.kind != "switch"
+                && d.kind != "scene")
+            .map(|d| json!({
+                "name": d.name, "kind": d.icon_kind,
+                "online": d.online, "state": d.state,
+            })).collect();
+        json!({
+            "app": "Homestead",
+            "weather": weather, "car": car,
+            "thermostat": thermostat, "cameras": cameras,
+            "devices": devices,
+        })
+    }
+
     fn poll_bridge(&mut self) {
         while let Ok(job) = self.bridge_rx.try_recv() {
             self.dispatch_bridge(job);
@@ -11095,6 +11144,12 @@ impl App {
     fn dispatch_bridge(&mut self, job: bridge::BridgeJob) {
         let reply = job.reply;
         match job.request {
+            bridge::BridgeRequest::Widgets => {
+                let _ = reply.send(bridge::BridgeResponse {
+                    status: 200,
+                    body: self.widgets_snapshot(),
+                });
+            }
             bridge::BridgeRequest::Status => {
                 if self.cfg.thermostat.is_none() {
                     let _ = reply.send(bridge::BridgeResponse {

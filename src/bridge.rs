@@ -98,6 +98,10 @@ pub struct SetRequest {
 /// pairing (no code ever reaches it: the bridge hands the UI thread
 /// the finished pairing, never the pin).
 pub enum BridgeRequest {
+    /// Widget snapshot for desktop widget hosts (Picket): cached
+    /// weather/car/thermostat/camera/device state, no credentials,
+    /// no lighting/plugs/scenes.
+    Widgets,
     Status,
     Discover,
     /// A pairing finished on the bridge's own threads, for the UI
@@ -394,6 +398,7 @@ pub fn handle_http(
     }
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     match (method, path) {
+        ("GET", "/widgets") => backend_reply(backend(BridgeRequest::Widgets)),
         ("GET", "/thermostat/status") => backend_reply(backend(BridgeRequest::Status)),
         ("GET", "/thermostat/discover") => backend_reply(backend(BridgeRequest::Discover)),
         ("POST", "/thermostat/pair/begin") => match parse_begin_body(body) {
@@ -474,7 +479,8 @@ pub fn handle_http(
         _ => {
             let known = matches!(
                 path,
-                "/thermostat/status"
+                "/widgets"
+                    | "/thermostat/status"
                     | "/thermostat/discover"
                     | "/thermostat/pair/begin"
                     | "/thermostat/pair/finish"
