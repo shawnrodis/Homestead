@@ -100,6 +100,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** pairing no longer dies silently at
+  Windows Firewall. The pairing and phone-power listeners bind
+  0.0.0.0, but inbound needs a firewall program rule the
+  per-user installer can't add — so the phone timed out on Wi-Fi
+  and VPN alike while other LAN services worked. Starting
+  pairing now checks for the "Homestead Companion" rule and
+  asks once via the admin prompt to add it (all profiles, so
+  VPN-routed traffic counts); Settings → Accounts also has an
+  **Allow through Windows Firewall** button. Listener bind and
+  incoming peer are in the diagnostics log.
+
 - **Companion v0.3.2 (2026-12-19):** PC stats get their own **PC**
   tab in the app — live CPU/GPU/RAM gauges from the paired desktop,
   polling every second while open, instead of only the home-screen

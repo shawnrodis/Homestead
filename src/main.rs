@@ -17495,6 +17495,20 @@ impl App {
                             }
                             ui.label(RichText::new("Off by default. While off, nothing is sampled. While on, CPU/RAM sample every 3 seconds and GPU every 6. Pair again after turning it on so the phone picks it up.").size(11.5).color(pal.dim));
                             ui.add_space(6.0);
+                            #[cfg(target_os = "windows")]
+                            {
+                                ui.label(RichText::new(
+                                    "Windows Firewall blocks the phone from reaching Homestead until it's allowed inbound — pairing checks and asks once (admin prompt). If pairing times out on Wi-Fi or VPN, use this:"
+                                ).size(11.5).color(pal.dim));
+                                if ui.add(Button::new("Allow through Windows Firewall")).clicked() {
+                                    std::thread::spawn(|| {
+                                        let msg = crate::pairing::ensure_firewall_rule();
+                                        crate::hap::tstat_log(&format!("firewall: {msg}"));
+                                    });
+                                    self.toast("Checking Windows Firewall — approve the admin prompt if it appears", false);
+                                }
+                                ui.add_space(6.0);
+                            }
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {
                                 if ui.add(Button::new("Pair phone")).clicked() {

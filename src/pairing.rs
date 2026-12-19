@@ -56,6 +56,80 @@ impl PairingSession {
     }
 }
 
+pub const FIREWALL_RULE: &str = "Homestead Companion";
+
+/// Windows Firewall blocks inbound connections to an app with no
+/// rule — silently, as a timeout on the phone. The per-user
+/// installer cannot add a rule (that needs admin), and Windows'
+/// own allow prompt only appears for some network profiles, so
+/// pairing/PC-stats/Find-My-Phone inbound can be dead on LAN and
+/// VPN alike while every other LAN service works. Check for our
+/// program rule; if missing, ask once via UAC and add it
+/// (profile=any so VPN-routed traffic counts too). The listeners
+/// themselves already bind 0.0.0.0. Returns a plain status line.
+#[cfg(target_os = "windows")]
+pub fn ensure_firewall_rule() -> String {
+    use std::os::windows::process::CommandExt;
+    let run = |args: &[&str]| {
+        std::process::Command::new("netsh")
+            .args(args)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+    };
+    let show = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
+    if let Ok(out) = &show {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && text.contains(FIREWALL_RULE) {
+            crate::hap::tstat_log("firewall: Homestead Companion rule present");
+            return "Windows Firewall already allows Homestead.".to_string();
+        }
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.display().to_string(),
+        Err(e) => return format!("Could not find Homestead.exe to allow through the firewall: {e}"),
+    };
+    crate::hap::tstat_log("firewall: rule missing, requesting admin to add it");
+    // Elevated netsh via PowerShell Start-Process -Verb RunAs.
+    let add_args = format!(
+        "advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes"
+    );
+    let ps = format!(
+        "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add_args}'"
+    );
+    let result = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x0800_0000)
+        .output();
+    match result {
+        Ok(out) if out.status.success() => {
+            // Verify rather than trust the elevation exit code.
+            let verify = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
+            let ok = verify
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(FIREWALL_RULE))
+                .unwrap_or(false);
+            crate::hap::tstat_log(&format!("firewall: add rule verified={ok}"));
+            if ok {
+                "Windows Firewall now allows Homestead — pairing should reach this computer.".to_string()
+            } else {
+                "Firewall rule still not present — the admin prompt may have been declined. Use “Allow through Windows Firewall” and approve it.".to_string()
+            }
+        }
+        Ok(out) => {
+            crate::hap::tstat_log(&format!(
+                "firewall: elevation failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            "Could not add the firewall rule (admin prompt declined?). Pairing will time out until Homestead is allowed inbound.".to_string()
+        }
+        Err(e) => format!("Could not run the firewall helper: {e}"),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_firewall_rule() -> String {
+    "No Windows Firewall on this platform.".to_string()
+}
+
 fn b64(raw: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(raw)
 }
@@ -80,6 +154,15 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
         .local_addr()
         .map_err(|e| format!("Could not start the pairing server: {e}"))?
         .port();
+    crate::hap::tstat_log(&format!(
+        "pair: listening on 0.0.0.0:{port}, advertising {host}:{port}"
+    ));
+    // Inbound is firewall-blocked without a program rule; check
+    // (and prompt once) off-thread so the QR shows immediately.
+    #[cfg(all(target_os = "windows", not(test)))]
+    std::thread::spawn(|| {
+        let _ = ensure_firewall_rule();
+    });
 
     let mut key = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut key);
@@ -133,7 +216,8 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                     return;
                 }
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((mut stream, peer)) => {
+                        crate::hap::tstat_log(&format!("pair: connection from {peer}"));
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let mut buf = [0u8; 2048];
