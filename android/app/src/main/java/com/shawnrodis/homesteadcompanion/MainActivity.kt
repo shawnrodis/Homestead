@@ -150,7 +150,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
-                for ((i, name) in listOf("home", "pc", "accounts", "widgets").withIndex()) {
+                for ((i, name) in listOf("home", "pcs", "accounts", "widgets").withIndex()) {
                     tab = i; refreshTick++
                     delay(700)
                     Capture.window(activity, name)?.let { uris += it }
@@ -231,7 +231,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         containerColor = Bg,
         bottomBar = {
             NavigationBar(containerColor = Card) {
-                listOf("Home" to Icons.Filled.Home, "PC" to Icons.Filled.Computer,
+                listOf("Home" to Icons.Filled.Home, "PCs" to Icons.Filled.Computer,
                     "Accounts" to Icons.Filled.Person,
                     "Widgets" to Icons.Filled.Widgets).forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(
@@ -331,7 +331,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             onConfirm = {
                 powerPuzzleFor = null
                 run("Hibernating ${target.name}…") {
-                    Power.powerAction(ctx, "hibernate")
+                    Power.powerAction(ctx, "hibernate", Pcs.forTarget(ctx, target))
                     Power.recordAwake(ctx, target.id, false)
                     Widgets.updateAll(ctx)
                 }
@@ -339,7 +339,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             onAlt = {
                 powerPuzzleFor = null
                 run("Sleeping ${target.name}…") {
-                    Power.powerAction(ctx, "sleep")
+                    Power.powerAction(ctx, "sleep", Pcs.forTarget(ctx, target))
                     Power.recordAwake(ctx, target.id, false)
                     Widgets.updateAll(ctx)
                 }
@@ -605,18 +605,55 @@ fun HomeTab(
     PcStatsCard(run)
 }
 
-/** Dedicated in-app PC screen: live CPU/GPU/RAM from the paired
- *  desktop, not just the home-screen widget. */
+/** PCs tab: every paired desktop, unlimited. The selected PC
+ *  drives the Home card and widget; tap Select on any PC to switch.
+ *  Selected polls every second, the rest every 5 seconds. */
 @Composable
 fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit) {
-    Text("PC stats", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    val ctx = LocalContext.current
+    var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
+    var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
+    Text("PCs", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
     Text(
-        "Live CPU, GPU and RAM from desktop Homestead over your Wi-Fi. " +
-            "This screen polls every second while open; the home-screen " +
-            "widget refreshes far slower (Android-paced).",
+        if (pcs.isEmpty())
+            "No PCs paired yet. Pair a desktop in Accounts — you can pair " +
+                "as many as you like (main rig, server, …), no limit."
+        else
+            "${pcs.size} paired PC${if (pcs.size == 1) "" else "s"} — no limit, " +
+                "pair more in Accounts. The selected PC drives the Home card " +
+                "and widget and polls every second; the rest every 5 seconds.",
         color = Dim, fontSize = 12.sp,
     )
-    PcStatsCard(run, alwaysShow = true, detailed = true, goAccounts = goAccounts)
+    if (pcs.isEmpty()) {
+        CardBox {
+            Text("Pair with desktop (QR) in Accounts. PC stats also need " +
+                "\"Share PC stats\" on in desktop Homestead Settings → Accounts.",
+                color = Dim, fontSize = 12.sp)
+            Button(onClick = goAccounts,
+                colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                Text("Open Accounts")
+            }
+        }
+    }
+    pcs.forEach { pc ->
+        key(pc.id) {
+            PcStatsCard(
+                run, alwaysShow = true, detailed = pc.id == selectedId,
+                goAccounts = goAccounts, pc = pc,
+                pollMs = if (pc.id == selectedId) 1000L else 5000L,
+                selected = pc.id == selectedId,
+                onSelect = {
+                    Pcs.select(ctx, pc.id); selectedId = pc.id
+                    Widgets.updateAll(ctx); run("Selected ${pc.name}.") {}
+                },
+                onRemove = {
+                    Pcs.remove(ctx, pc.id)
+                    pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
+                    Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
+                },
+            )
+        }
+    }
 }
 
 /** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
@@ -631,9 +668,15 @@ fun PcStatsCard(
     alwaysShow: Boolean = false,
     detailed: Boolean = false,
     goAccounts: (() -> Unit)? = null,
+    pc: PairedPc? = null,
+    pollMs: Long = 1000L,
+    selected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
-    val endpoint = Power.endpoint(ctx)
+    val thisPc = pc ?: Pcs.selected(ctx)
+    val endpoint = Power.endpoint(ctx, thisPc)
     if (endpoint == null) {
         if (alwaysShow) {
             Text("PC stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
@@ -652,21 +695,22 @@ fun PcStatsCard(
         }
         return
     }
-    var stats by remember { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx)?.first) }
+    var stats by remember(thisPc?.id) { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx, thisPc)?.first) }
     var awake by remember { mutableStateOf<Boolean?>(null) }
-    var lastOkMs by remember { mutableLongStateOf(Power.cachedStats(ctx)?.second ?: 0L) }
+    var lastOkMs by remember(thisPc?.id) { mutableLongStateOf(Power.cachedStats(ctx, thisPc)?.second ?: 0L) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(endpoint.host, endpoint.port) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
-                    val st = Power.stats(ctx)
-                    Power.cacheStats(ctx, st)
+                    val st = Power.stats(ctx, thisPc)
+                    Power.cacheStats(ctx, st, thisPc)
                     st.enabled?.let { on ->
-                        Store(ctx).put("pc_stats_enabled", if (on) "1" else null)
+                        thisPc?.let { Pcs.setStatsEnabled(ctx, it.id, on) }
                     }
-                    Wol.targets(ctx).filter { it.power }
-                        .forEach { Power.recordAwake(ctx, it.id, true) }
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == thisPc?.id
+                    }.forEach { Power.recordAwake(ctx, it.id, true) }
                     Triple(st, true, null as String?)
                 } catch (e: Exception) {
                     Triple(null as Power.Stats?, false, e.message)
@@ -680,11 +724,11 @@ fun PcStatsCard(
                 error = result.third
             }
             awake = result.second
-            delay(1000)
+            delay(pollMs)
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("PC \u2014 ${stats?.hostname ?: endpoint.hostname}",
+        Text("${stats?.hostname ?: endpoint.hostname}" + (if (selected) " \u00b7 selected" else ""),
             fontSize = if (detailed) 18.sp else 16.sp,
             fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
         Text(
@@ -716,7 +760,7 @@ fun PcStatsCard(
                 fun statRow(label: String, pct: Double?, detail: String) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(label, color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
-                            modifier = Modifier.width(if (detailed) 52.dp else 44.dp))
+                            modifier = Modifier.width(if (detailed) 76.dp else 68.dp))
                         Box(Modifier.weight(1f)) {
                             GaugeImage(Draw.pctGauge(pct), Modifier.height(if (detailed) 30.dp else 20.dp))
                         }
@@ -729,7 +773,7 @@ fun PcStatsCard(
                     }
                 }
                 statRow("CPU", st.cpuPct, "")
-                statRow("GPU", st.gpuPct,
+                statRow("GPU core", st.gpuPct,
                     if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null)
                         " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb) else "")
                 statRow("RAM", st.ramPct,
@@ -742,10 +786,25 @@ fun PcStatsCard(
                         " \u2014 desktop not answering now.",
                         color = Orange, fontSize = 11.sp)
                 } else if (detailed) {
-                    Text("Updating every second \u00b7 desktop samples CPU/RAM every 3s, GPU every 6s.",
+                    Text("Updating every second \u00b7 GPU core is nvidia-smi utilization.gpu, the metric NVIDIA overlay reports; CPU/RAM sample every 3s.",
                         color = Dim, fontSize = 11.sp)
                 }
             }
+        }
+    }
+    if (onSelect != null || onRemove != null) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!selected) onSelect?.let {
+                Button(onClick = it,
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                    Text("Select")
+                }
+            }
+            onRemove?.let {
+                OutlinedButton(onClick = it) { Text("Remove", color = Danger) }
+            }
+            Text("${endpoint.host}:${endpoint.port}", color = Dim, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.CenterVertically))
         }
     }
 }
@@ -974,6 +1033,41 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                     colors = ButtonDefaults.buttonColors(containerColor = Accent),
                 ) { Text("Finish sign-in") }
             }
+        }
+    }
+
+    CardBox {
+        Text("Paired PCs", fontWeight = FontWeight.Bold, color = Txt)
+        val paired = Pcs.list(ctx)
+        if (paired.isEmpty()) {
+            Text("None yet — pair a desktop below. As many as you like, no limit.",
+                color = Dim, fontSize = 12.sp)
+        } else {
+            paired.forEach { pc ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(pc.name + if (pc.id == Pcs.selected(ctx)?.id) " · selected" else "",
+                            color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text("${pc.host}:${pc.port}" +
+                            if (pc.statsEnabled) " · stats on" else " · stats off",
+                            color = Dim, fontSize = 11.sp)
+                    }
+                    if (pc.id != Pcs.selected(ctx)?.id) {
+                        OutlinedButton(onClick = {
+                            Pcs.select(ctx, pc.id); Widgets.updateAll(ctx)
+                            run("Selected ${pc.name}.") {}
+                        }) { Text("Select", color = Txt) }
+                    }
+                    OutlinedButton(onClick = {
+                        Pcs.remove(ctx, pc.id); Widgets.updateAll(ctx)
+                        run("Removed ${pc.name}.") {}
+                    }) { Text("Remove", color = Danger) }
+                }
+            }
+            Text("Pair another below — main rig, server, however many. " +
+                "Pairing an additional PC keeps the account emails and " +
+                "settings already on the phone.",
+                color = Dim, fontSize = 12.sp)
         }
     }
 

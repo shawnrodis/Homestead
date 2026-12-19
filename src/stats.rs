@@ -1,5 +1,5 @@
 //! PC stats for Companion (desktop v2.0.14): CPU / GPU / RAM usage,
-//! sampled every 3 seconds (GPU every 6) only when explicitly enabled on a background thread and served
+//! sampled every 3 seconds (GPU core every second) only when explicitly enabled on a background thread and served
 //! from cache at GET /power/stats (same token auth as power.rs), so
 //! the phone can poll ~1s in-app with little delay. The widget
 //! refreshes far slower (Android limits) — in-app is the live view.
@@ -39,6 +39,9 @@ impl PcStats {
             "ram_used_gb": self.ram_used_gb,
             "ram_total_gb": self.ram_total_gb,
             "gpu_pct": self.gpu_pct,
+            // nvidia-smi utilization.gpu: GPU core utilization,
+            // the metric NVIDIA overlay reports as GPU usage.
+            "gpu_util_source": "utilization.gpu",
             "gpu_mem_used_gb": self.gpu_mem_used_gb,
             "gpu_mem_total_gb": self.gpu_mem_total_gb,
             "gpu_name": self.gpu_name,
@@ -313,10 +316,29 @@ mod os {
 /// all (no nvidia-smi, no counters) — the thread just waits.
 pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     let cache = Arc::new(RwLock::new(PcStats::default()));
+    // GPU core on its own 1s thread: utilization.gpu is the metric
+    // NVIDIA overlay shows, and at the old 6s cadence it visibly
+    // lagged the overlay. nvidia-smi spawn ~1/s only while enabled.
+    {
+        let shared = cache.clone();
+        let enabled = enabled.clone();
+        std::thread::spawn(move || loop {
+            if enabled.load(Ordering::Relaxed) {
+                let mut gpu = PcStats::default();
+                sample_gpu(&mut gpu);
+                if let Ok(mut slot) = shared.write() {
+                    slot.gpu_pct = gpu.gpu_pct;
+                    slot.gpu_mem_used_gb = gpu.gpu_mem_used_gb;
+                    slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
+                    slot.gpu_name = gpu.gpu_name;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+        });
+    }
     let shared = cache.clone();
     std::thread::spawn(move || {
         let mut sampler = os::Sampler::new();
-        let mut tick = 0u64;
         loop {
             if !enabled.load(Ordering::Relaxed) {
                 if let Ok(mut slot) = shared.write() {
@@ -327,16 +349,17 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
             }
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
             sampler.sample(&mut stats);
-            // GPU every other tick: nvidia-smi is the expensive one.
-            if tick % 2 == 0 {
-                sample_gpu(&mut stats);
-            }
             stats.sampled_ms = now_ms();
             stats.enabled = true;
             if let Ok(mut slot) = shared.write() {
+                // GPU thread may have written fresher core values
+                // since our clone; don't roll them back.
+                stats.gpu_pct = slot.gpu_pct;
+                stats.gpu_mem_used_gb = slot.gpu_mem_used_gb;
+                stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
+                stats.gpu_name = slot.gpu_name.clone();
                 *slot = stats;
             }
-            tick += 1;
             std::thread::sleep(Duration::from_millis(3000));
         }
     });

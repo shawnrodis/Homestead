@@ -50,28 +50,37 @@ object FindPhone {
         }
     }
 
-    /** Tell the paired desktop where this phone listens. Blocking. */
+    /** Tell every paired desktop where this phone listens, so Ring
+     *  works from any of them. Blocking. Null if at least one PC
+     *  registered; otherwise the failure. */
     fun register(ctx: Context): String? {
-        val ep = Power.endpoint(ctx) ?: return "Pair with desktop first (Accounts tab)."
-        val token = Store(ctx).secret("power_token") ?: return "Pair with desktop first (Accounts tab)."
+        val pcs = Pcs.list(ctx)
+        if (pcs.isEmpty()) return "Pair with desktop first (Accounts tab)."
         val host = lanIp() ?: return "No LAN address — connect to Wi-Fi."
-        return try {
-            val r = Http.request(
-                "POST", "http://${ep.host}:${ep.port}/power/register-phone",
-                headers = mapOf(
-                    "Authorization" to "Bearer $token",
-                    "Content-Type" to "application/json",
-                ),
-                body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
-                timeoutMs = 5000,
-            )
-            DiagLog.log(ctx, "find-phone: register $host:$PORT -> desktop ${ep.host}:${ep.port} HTTP ${r.status}")
-            if (r.status == 200) null
-            else "Desktop refused registration (HTTP ${r.status}) — pair again."
-        } catch (e: Exception) {
-            DiagLog.log(ctx, "find-phone: register failed ${e.javaClass.simpleName}: ${e.message}")
-            "Could not reach desktop to register — is Homestead running?"
+        var ok = 0
+        var lastError: String? = null
+        for (pc in pcs) {
+            val token = Pcs.token(ctx, pc)
+            if (token == null) { lastError = "No token for ${pc.name} — pair with it again."; continue }
+            try {
+                val r = Http.request(
+                    "POST", "http://${pc.host}:${pc.port}/power/register-phone",
+                    headers = mapOf(
+                        "Authorization" to "Bearer $token",
+                        "Content-Type" to "application/json",
+                    ),
+                    body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
+                    timeoutMs = 5000,
+                )
+                DiagLog.log(ctx, "find-phone: register $host:$PORT -> ${pc.name} ${pc.host}:${pc.port} HTTP ${r.status}")
+                if (r.status == 200) ok++
+                else lastError = "${pc.name} refused registration (HTTP ${r.status}) — pair again."
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "find-phone: register with ${pc.name} failed ${e.javaClass.simpleName}: ${e.message}")
+                lastError = "Could not reach ${pc.name} to register — is Homestead running?"
+            }
         }
+        return if (ok > 0) null else lastError
     }
 
     /** DND bypass needs notification-policy access, granted by the
@@ -150,8 +159,9 @@ class FindPhoneService : Service() {
                 if (line.startsWith("Authorization:", ignoreCase = true))
                     auth = line.substringAfter(':').trim().removePrefix("Bearer ").trim()
             }
-            val expected = Store(this).secret("power_token") ?: ""
-            val ok = expected.isNotEmpty() && auth == expected
+            // Any paired PC may ring/stop/locate the phone.
+            val ok = auth.isNotEmpty() && Pcs.list(this)
+                .any { Pcs.token(this, it) == auth }
             DiagLog.log(this, "find-phone: request $first auth=${if (ok) "ok" else "REFUSED"}")
             val (status, body) = when {
                 !ok -> 401 to """{"error":"unauthorized"}"""

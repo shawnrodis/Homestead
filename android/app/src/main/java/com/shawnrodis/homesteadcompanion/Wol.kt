@@ -25,10 +25,12 @@ data class WolTarget(
     /** Use the paired desktop's power endpoint for awake status +
      *  sleep/hibernate (this target is that computer). */
     val power: Boolean = false,
+    /** Paired PC this target is (multi-PC pairing), if known. */
+    val pcId: String = "",
 ) {
     fun toJson() = JSONObject().apply {
         put("id", id); put("name", name); put("mac", mac)
-        put("host", host); put("port", port); put("power", power)
+        put("host", host); put("port", port); put("power", power); put("pc_id", pcId)
     }
 
     companion object {
@@ -39,6 +41,7 @@ data class WolTarget(
             host = o.optString("host"),
             port = o.optInt("port", 9).takeIf { it in 1..65535 } ?: 9,
             power = o.optBoolean("power"),
+            pcId = o.optString("pc_id"),
         )
     }
 }
@@ -199,34 +202,30 @@ object Power {
         val enabled: Boolean? = null, val sampledMs: Long? = null,
     )
 
-    fun endpoint(ctx: Context): Endpoint? {
-        val store = Store(ctx)
-        val host = store.get("power_host") ?: return null
-        if (store.secret("power_token") == null) return null
-        return Endpoint(
-            host,
-            store.get("power_port")?.toIntOrNull() ?: 18781,
-            store.get("power_hostname") ?: "Desktop",
-        )
+    /** Endpoint for [pc], or the selected paired PC by default. */
+    fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
+        if (pc == null || Pcs.token(ctx, pc) == null) return null
+        return Endpoint(pc.host, pc.port, pc.name)
     }
 
-    private fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000): org.json.JSONObject {
-        val ep = endpoint(ctx) ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
-        val token = Store(ctx).secret("power_token") ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+    private fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
+                     pc: PairedPc? = Pcs.selected(ctx)): org.json.JSONObject {
+        val ep = endpoint(ctx, pc) ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+        val token = pc?.let { Pcs.token(ctx, it) } ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
         val r = try {
             Http.request(method, "http://${ep.host}:${ep.port}$path",
                 headers = mapOf("Authorization" to "Bearer $token"), timeoutMs = timeoutMs)
         } catch (e: Exception) {
-            throw ApiException("Desktop unreachable — asleep, off, or Homestead not running.")
+            throw ApiException("${ep.hostname} unreachable — asleep, off, or Homestead not running.")
         }
-        if (r.status == 401) throw ApiException("Desktop refused the power token — pair with desktop again.")
-        if (r.status != 200) throw ApiException("Desktop power endpoint error (HTTP ${r.status}).")
+        if (r.status == 401) throw ApiException("${ep.hostname} refused the power token — pair with it again.")
+        if (r.status != 200) throw ApiException("${ep.hostname} power endpoint error (HTTP ${r.status}).")
         return r.json()
     }
 
-    /** True = desktop answered (awake), false = unreachable. Blocking. */
-    fun isAwake(ctx: Context): Boolean = try {
-        call(ctx, "GET", "/power/status", timeoutMs = 2500).optBoolean("awake")
+    /** True = that PC answered (awake), false = unreachable. Blocking. */
+    fun isAwake(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean = try {
+        call(ctx, "GET", "/power/status", timeoutMs = 2500, pc = pc).optBoolean("awake")
     } catch (e: Exception) { false }
 
     fun recordAwake(ctx: Context, targetId: String, awake: Boolean) {
@@ -242,24 +241,25 @@ object Power {
         }
     }
 
-    /** Refresh + record awake state for a power-linked target. Blocking. */
+    /** Refresh + record awake state for a power-linked target,
+     *  asking that target's own paired PC. Blocking. */
     fun refreshAwake(ctx: Context, target: WolTarget): Boolean {
-        val awake = isAwake(ctx)
+        val awake = isAwake(ctx, Pcs.forTarget(ctx, target))
         recordAwake(ctx, target.id, awake)
         return awake
     }
 
-    /** "hibernate" (primary) or "sleep". Blocking; throws on failure. */
-    fun powerAction(ctx: Context, action: String): String {
-        val body = call(ctx, "POST", "/power/$action", timeoutMs = 6000)
-        return body.optString("hostname", "Desktop")
+    /** "hibernate" (primary) or "sleep" on [pc] (selected default). */
+    fun powerAction(ctx: Context, action: String, pc: PairedPc? = Pcs.selected(ctx)): String {
+        val body = call(ctx, "POST", "/power/$action", timeoutMs = 6000, pc = pc)
+        return body.optString("hostname", pc?.name ?: "Desktop")
     }
 
-    fun stats(ctx: Context): Stats {
-        val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000)
+    fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
+        val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
         return Stats(
-            hostname = o.optString("hostname", "Desktop"),
+            hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
             ramUsedGb = d("ram_used_gb"), ramTotalGb = d("ram_total_gb"),
             gpuPct = d("gpu_pct"), gpuMemUsedGb = d("gpu_mem_used_gb"),
@@ -270,7 +270,7 @@ object Power {
         )
     }
 
-    fun cacheStats(ctx: Context, stats: Stats) {
+    fun cacheStats(ctx: Context, stats: Stats, pc: PairedPc? = Pcs.selected(ctx)) {
         val o = org.json.JSONObject()
         o.put("hostname", stats.hostname)
         stats.cpuPct?.let { o.put("cpu", it) }; stats.ramPct?.let { o.put("ram", it) }
@@ -281,15 +281,18 @@ object Power {
         stats.enabled?.let { o.put("enabled", it) }
         stats.sampledMs?.let { o.put("sampled_ms", it) }
         o.put("ms", System.currentTimeMillis())
-        Store(ctx).put("pc_stats_json", o.toString())
+        if (pc != null) Store(ctx).put("pc_stats_json_${pc.id}", o.toString())
+        if (pc == null || pc.id == Pcs.selected(ctx)?.id)
+            Store(ctx).put("pc_stats_json", o.toString())
     }
 
-    fun cachedStats(ctx: Context): Pair<Stats, Long>? {
-        val raw = Store(ctx).get("pc_stats_json") ?: return null
+    fun cachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Pair<Stats, Long>? {
+        val raw = (pc?.let { Store(ctx).get("pc_stats_json_${it.id}") })
+            ?: Store(ctx).get("pc_stats_json") ?: return null
         return try {
             val o = org.json.JSONObject(raw)
             fun d(k: String) = if (o.has(k)) o.getDouble(k) else null
-            Stats(o.optString("hostname", "Desktop"), d("cpu"), d("ram"), d("ram_used"),
+            Stats(o.optString("hostname", pc?.name ?: "Desktop"), d("cpu"), d("ram"), d("ram_used"),
                 d("ram_total"), d("gpu"), d("gpu_used"), d("gpu_total"),
                 o.optString("gpu_name").ifEmpty { null },
                 if (o.has("enabled")) o.optBoolean("enabled") else null,

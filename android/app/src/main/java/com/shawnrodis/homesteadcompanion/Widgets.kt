@@ -344,7 +344,7 @@ object Widgets {
         v.setTextViewText(R.id.sub, "updated ${Gauges.ago(ms)} · live in app")
         fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
         v.setTextViewText(R.id.cpu, "CPU ${pct(stats.cpuPct)}")
-        v.setTextViewText(R.id.gpu, "GPU ${pct(stats.gpuPct)}")
+        v.setTextViewText(R.id.gpu, "GPU core ${pct(stats.gpuPct)}")
         v.setTextViewText(R.id.ram, "RAM ${pct(stats.ramPct)}")
         try {
             v.setImageViewBitmap(R.id.cpu_gauge, Draw.pctGauge(stats.cpuPct))
@@ -358,10 +358,12 @@ object Widgets {
      *  redraw widgets. Blocking; call off-main. */
     fun refreshPower(ctx: Context) {
         if (Power.endpoint(ctx) == null) return
-        val awake = Power.isAwake(ctx)
-        Wol.targets(ctx).filter { it.power }.forEach { Power.recordAwake(ctx, it.id, awake) }
-        if (awake && Store(ctx).get("pc_stats_enabled") == "1") {
-            try { Power.cacheStats(ctx, Power.stats(ctx)) } catch (e: Exception) {}
+        val pc = Pcs.selected(ctx) ?: return
+        val awake = Power.isAwake(ctx, pc)
+        Wol.targets(ctx).filter { it.power && Pcs.forTarget(ctx, it)?.id == pc.id }
+            .forEach { Power.recordAwake(ctx, it.id, awake) }
+        if (awake && pc.statsEnabled) {
+            try { Power.cacheStats(ctx, Power.stats(ctx, pc), pc) } catch (e: Exception) {}
         }
         updateAll(ctx)
     }

@@ -17,7 +17,7 @@
         </LinearLayout>
         <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical" android:paddingEnd="6dp">
             <TextView android:id="@+id/gpu" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:text="GPU --%" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:fontFamily="sans-serif" />
+                android:text="GPU core --%" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:fontFamily="sans-serif" />
             <ImageView android:id="@+id/gpu_gauge" android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="2dp" android:scaleType="fitXY" />
         </LinearLayout>
         <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">

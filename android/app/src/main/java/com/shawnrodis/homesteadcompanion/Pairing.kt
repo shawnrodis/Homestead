@@ -176,125 +176,144 @@ object Pairing {
         val payload = JSONObject(plain)
         val store = Store(ctx)
         val items = mutableListOf<Item>()
-
-        // Account emails (sign-in itself still happens on the phone;
-        // no passwords or sessions are ever sent).
-        val acc = payload.optJSONObject("accounts")
-        fun emailItem(label: String, key: String, storeKey: String, missing: String) {
-            val value = acc?.optString(key).orEmpty()
-            if (value.isNotEmpty()) {
-                store.put(storeKey, value)
-                items += Item(true, label, "$value — sign in below to finish")
-            } else {
-                items += Item(false, label, missing)
-            }
+        // Multi-PC: pairing another computer must not overwrite the
+        // account emails/settings already on the phone. Only the
+        // first PC (or re-pairing the same one) applies those.
+        val incomingName = payload.optJSONObject("power")?.optString("hostname").orEmpty()
+        val incomingHost = payload.optJSONObject("power")?.optString("host").orEmpty()
+        val existingPcs = Pcs.list(ctx)
+        val additionalPc = existingPcs.isNotEmpty() && existingPcs.none {
+            it.name.equals(incomingName, ignoreCase = true) || it.host == incomingHost
         }
-        emailItem("Car account (DroneMobile)", "drone_email", "drone_email",
-            "no car account on the desktop — sign in manually below")
-        emailItem("Thermostat account (Resideo)", "resideo_email", "resideo_email",
-            "no Resideo account on the desktop — sign in manually below")
-        emailItem("Smart Life account", "tuya_email", "tuya_email",
-            "no Smart Life account on the desktop")
+        if (additionalPc) {
+            items += Item(true, "Additional PC",
+                "$incomingName added alongside ${existingPcs.joinToString { it.name }} — " +
+                    "account emails and settings already on the phone were kept. " +
+                    "Switch PCs in the PCs tab.")
+        }
 
-        // Thermostat device.
-        val thermoName = payload.optString("thermostat_name")
-        val thermoMac = payload.optString("thermostat_mac")
-        if (thermoName.isNotEmpty()) store.put("resideo_name", thermoName)
-        if (thermoMac.isNotEmpty()) store.put("resideo_mac", thermoMac)
-        items += if (thermoName.isNotEmpty() || thermoMac.isNotEmpty())
-            Item(true, "Thermostat",
-                listOf(thermoName, thermoMac).filter { it.isNotEmpty() }.joinToString(" · "))
-        else
-            Item(false, "Thermostat", "no thermostat set up on the desktop")
+        if (!additionalPc) {
+            // Account emails (sign-in itself still happens on the phone;
+            // no passwords or sessions are ever sent).
+            val acc = payload.optJSONObject("accounts")
+            fun emailItem(label: String, key: String, storeKey: String, missing: String) {
+                val value = acc?.optString(key).orEmpty()
+                if (value.isNotEmpty()) {
+                    store.put(storeKey, value)
+                    items += Item(true, label, "$value — sign in below to finish")
+                } else {
+                    items += Item(false, label, missing)
+                }
+            }
+            emailItem("Car account (DroneMobile)", "drone_email", "drone_email",
+                "no car account on the desktop — sign in manually below")
+            emailItem("Thermostat account (Resideo)", "resideo_email", "resideo_email",
+                "no Resideo account on the desktop — sign in manually below")
+            emailItem("Smart Life account", "tuya_email", "tuya_email",
+                "no Smart Life account on the desktop")
 
-        // Weather.
-        val weather = payload.optJSONObject("weather")
-        if (weather == null) {
-            items += Item(false, "Weather", "not sent by the desktop")
-        } else {
-            val on = weather.optBoolean("enabled", true)
-            store.put("weather_enabled", if (on) "1" else "0")
-            val loc = weather.optString("location")
-            if (loc.isNotEmpty()) store.put("weather_location", loc)
-            items += if (on)
-                Item(true, "Weather",
-                    "on · " + if (loc.isNotEmpty()) loc else "location automatic (by network)")
+            // Thermostat device.
+            val thermoName = payload.optString("thermostat_name")
+            val thermoMac = payload.optString("thermostat_mac")
+            if (thermoName.isNotEmpty()) store.put("resideo_name", thermoName)
+            if (thermoMac.isNotEmpty()) store.put("resideo_mac", thermoMac)
+            items += if (thermoName.isNotEmpty() || thermoMac.isNotEmpty())
+                Item(true, "Thermostat",
+                    listOf(thermoName, thermoMac).filter { it.isNotEmpty() }.joinToString(" · "))
             else
-                Item(false, "Weather", "off on the desktop")
-        }
+                Item(false, "Thermostat", "no thermostat set up on the desktop")
 
-        // Refresh intervals + car auto-wake.
-        val iv = payload.optJSONObject("intervals")
-        if (iv == null) {
-            items += Item(false, "Refresh intervals", "not sent by the desktop")
-        } else {
-            val carMin = iv.optInt("car_poll_interval_min", 0)
-            if (carMin > 0) {
-                store.carIntervalMin = carMin
-                items += Item(true, "Car refresh", "every ${store.carIntervalMin} minutes")
+            // Weather.
+            val weather = payload.optJSONObject("weather")
+            if (weather == null) {
+                items += Item(false, "Weather", "not sent by the desktop")
             } else {
-                items += Item(false, "Car refresh",
-                    "not sent — phone keeps every ${store.carIntervalMin} minutes")
-            }
-            val thermoSec = iv.optInt("thermostat_interval_sec", 0)
-            val thermoMin = thermoSec / 60
-            if (thermoMin > 0) {
-                store.thermoIntervalMin = thermoMin
-                items += Item(true, "Thermostat refresh", "every ${store.thermoIntervalMin} minutes")
-            } else {
-                items += Item(false, "Thermostat refresh",
-                    "desktop checks every ${thermoSec}s — too often for the phone, " +
-                        "which keeps every ${store.thermoIntervalMin} minutes")
-            }
-            val weatherMin = iv.optInt("weather_refresh_interval_min", 0)
-            if (weatherMin > 0) {
-                store.put("weather_refresh_min", weatherMin.toString())
-                items += Item(true, "Weather refresh", "every $weatherMin minutes")
-            } else {
-                items += Item(false, "Weather refresh", "not sent by the desktop")
-            }
-            val wakeH = iv.optInt("car_auto_wake_hours", -1)
-            if (wakeH >= 0) {
-                store.put("car_auto_wake_hours", wakeH.toString())
-                items += if (wakeH > 0)
-                    Item(true, "Car auto-wake", "every $wakeH hour${if (wakeH == 1) "" else "s"}")
+                val on = weather.optBoolean("enabled", true)
+                store.put("weather_enabled", if (on) "1" else "0")
+                val loc = weather.optString("location")
+                if (loc.isNotEmpty()) store.put("weather_location", loc)
+                items += if (on)
+                    Item(true, "Weather",
+                        "on · " + if (loc.isNotEmpty()) loc else "location automatic (by network)")
                 else
-                    Item(false, "Car auto-wake", "off on the desktop")
-            } else {
-                items += Item(false, "Car auto-wake", "not sent by the desktop")
+                    Item(false, "Weather", "off on the desktop")
             }
-        }
 
-        // Theme / accent from the desktop. The phone follows the
-        // Android system light/dark setting (dark is OLED true
-        // black), so these are saved, not forced.
-        val prefs = payload.optJSONObject("prefs")
-        val theme = prefs?.optString("theme").orEmpty()
-        val accent = prefs?.optString("accent").orEmpty()
-        if (theme.isNotEmpty()) store.put("theme", theme)
-        if (accent.isNotEmpty()) store.put("accent", accent)
-        items += if (theme.isNotEmpty() || accent.isNotEmpty())
-            Item(true, "Theme",
-                "desktop theme ${theme.ifEmpty { "—" }}" +
-                    (if (accent.isNotEmpty()) ", accent $accent" else "") +
-                    " — phone follows Android light/dark (dark is OLED black)")
-        else
-            Item(false, "Theme",
-                "not sent — phone follows Android light/dark (dark is OLED black)")
+            // Refresh intervals + car auto-wake.
+            val iv = payload.optJSONObject("intervals")
+            if (iv == null) {
+                items += Item(false, "Refresh intervals", "not sent by the desktop")
+            } else {
+                val carMin = iv.optInt("car_poll_interval_min", 0)
+                if (carMin > 0) {
+                    store.carIntervalMin = carMin
+                    items += Item(true, "Car refresh", "every ${store.carIntervalMin} minutes")
+                } else {
+                    items += Item(false, "Car refresh",
+                        "not sent — phone keeps every ${store.carIntervalMin} minutes")
+                }
+                val thermoSec = iv.optInt("thermostat_interval_sec", 0)
+                val thermoMin = thermoSec / 60
+                if (thermoMin > 0) {
+                    store.thermoIntervalMin = thermoMin
+                    items += Item(true, "Thermostat refresh", "every ${store.thermoIntervalMin} minutes")
+                } else {
+                    items += Item(false, "Thermostat refresh",
+                        "desktop checks every ${thermoSec}s — too often for the phone, " +
+                            "which keeps every ${store.thermoIntervalMin} minutes")
+                }
+                val weatherMin = iv.optInt("weather_refresh_interval_min", 0)
+                if (weatherMin > 0) {
+                    store.put("weather_refresh_min", weatherMin.toString())
+                    items += Item(true, "Weather refresh", "every $weatherMin minutes")
+                } else {
+                    items += Item(false, "Weather refresh", "not sent by the desktop")
+                }
+                val wakeH = iv.optInt("car_auto_wake_hours", -1)
+                if (wakeH >= 0) {
+                    store.put("car_auto_wake_hours", wakeH.toString())
+                    items += if (wakeH > 0)
+                        Item(true, "Car auto-wake", "every $wakeH hour${if (wakeH == 1) "" else "s"}")
+                    else
+                        Item(false, "Car auto-wake", "off on the desktop")
+                } else {
+                    items += Item(false, "Car auto-wake", "not sent by the desktop")
+                }
+            }
+
+            // Theme / accent from the desktop. The phone follows the
+            // Android system light/dark setting (dark is OLED true
+            // black), so these are saved, not forced.
+            val prefs = payload.optJSONObject("prefs")
+            val theme = prefs?.optString("theme").orEmpty()
+            val accent = prefs?.optString("accent").orEmpty()
+            if (theme.isNotEmpty()) store.put("theme", theme)
+            if (accent.isNotEmpty()) store.put("accent", accent)
+            items += if (theme.isNotEmpty() || accent.isNotEmpty())
+                Item(true, "Theme",
+                    "desktop theme ${theme.ifEmpty { "—" }}" +
+                        (if (accent.isNotEmpty()) ", accent $accent" else "") +
+                        " — phone follows Android light/dark (dark is OLED black)")
+            else
+                Item(false, "Theme",
+                    "not sent — phone follows Android light/dark (dark is OLED black)")
+        }
 
         // PC power control (awake status + sleep/hibernate).
+        // Unlimited paired PCs: this one is added/updated in the
+        // list and selected, others are kept.
         val power = payload.optJSONObject("power")
         val powerHost = power?.optString("host").orEmpty()
         val powerToken = power?.optString("token").orEmpty()
+        val pcStatsOn = payload.optJSONObject("pc_stats")?.optBoolean("enable") == true
+        var pairedPc: PairedPc? = null
         if (power != null && powerHost.isNotEmpty() && powerToken.isNotEmpty()) {
             val powerPort = power.optInt("port", 18781)
             val hostname = power.optString("hostname", "Desktop").ifEmpty { "Desktop" }
-            store.put("power_host", powerHost)
-            store.put("power_port", powerPort.toString())
-            store.put("power_hostname", hostname)
-            store.putSecret("power_token", powerToken)
+            pairedPc = Pcs.upsert(ctx, hostname, powerHost, powerPort, powerToken, pcStatsOn)
             items += Item(true, "PC power control",
-                "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate")
+                "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
+                    "${Pcs.list(ctx).size} PC(s) paired; this one is selected in the PCs tab.")
         } else {
             items += Item(false, "PC power control",
                 "desktop sent no power endpoint — awake status and sleep/hibernate unavailable")
@@ -326,6 +345,7 @@ object Pairing {
                     host = m.optString("host"),
                     port = m.optInt("port", 9).takeIf { it in 1..65535 } ?: 9,
                     power = m.optBoolean("power", true),
+                    pcId = pairedPc?.id ?: "",
                 )
                 Wol.upsert(ctx, target)
                 wolAdded++
@@ -364,16 +384,14 @@ object Pairing {
         // so the widget shows CPU/GPU/RAM immediately.
         // Explicit opt-in on desktop, default off: record it so
         // the card/widget never poll stats unless enabled there.
-        val pcStatsOn = payload.optJSONObject("pc_stats")?.optBoolean("enable") == true
-        store.put("pc_stats_enabled", if (pcStatsOn) "1" else null)
-        if (pcStatsOn) {
+        if (pcStatsOn && pairedPc != null) {
             try {
-                val st = Power.stats(ctx)
-                Power.cacheStats(ctx, st)
+                val st = Power.stats(ctx, pairedPc)
+                Power.cacheStats(ctx, st, pairedPc)
                 fun pct(v: Double?) = v?.let { "%.0f%%".format(it) } ?: "--%"
                 items += Item(true, "PC stats",
                     "on (opted in on desktop) · CPU ${pct(st.cpuPct)} · " +
-                        "GPU ${pct(st.gpuPct)} · RAM ${pct(st.ramPct)}")
+                        "GPU core ${pct(st.gpuPct)} · RAM ${pct(st.ramPct)}")
             } catch (e: Exception) {
                 items += Item(false, "PC stats",
                     "on (opted in on desktop), but the desktop did not answer yet — " +

@@ -100,6 +100,23 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Companion v0.3.3 (2026-12-19):** multi-PC pairing — pair as
+  many desktops as you like (main rig, server, …), no cap. The
+  **PCs** tab lists every paired PC with live CPU/GPU/RAM; the
+  selected one drives the Home card and widget and polls every
+  second, the rest every 5 seconds. Each PC keeps its own power
+  token, stats opt-in and cached stats; Wake-on-LAN sleep/hibernate
+  goes to that target's own PC, and Find My Phone registers with
+  (and can be rung by) every paired PC. Pairing an additional PC
+  keeps the account emails/settings already on the phone. Existing
+  single pairing migrates automatically.
+
+- **Patched 2026-12-19:** PC-stats GPU is labelled **GPU core**
+  in Companion (app, PC tab and widget). It was already
+  nvidia-smi `utilization.gpu` — the core-utilization metric
+  NVIDIA overlay reports — but sampled every 6 seconds, so it
+  lagged the overlay; desktop now samples it every second.
+
 - **Patched 2026-12-19:** pairing no longer dies silently at
   Windows Firewall. The pairing and phone-power listeners bind
   0.0.0.0, but inbound needs a firewall program rule the

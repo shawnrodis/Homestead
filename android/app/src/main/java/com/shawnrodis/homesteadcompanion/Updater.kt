@@ -20,7 +20,7 @@ import java.io.File
  *  system installer prompt for sideloaded apps — the download is
  *  verified (size + APK magic) before it is handed over. */
 object Updater {
-    const val VERSION = "0.3.2"
+    const val VERSION = "0.3.3"
     private const val RELEASES =
         "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20"
 
