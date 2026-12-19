@@ -1,6 +1,8 @@
 package com.shawnrodis.homesteadcompanion
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
@@ -8,6 +10,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Base64
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import org.json.JSONObject
@@ -44,19 +47,77 @@ object Pairing {
         } catch (e: Exception) { /* haptics are best-effort */ }
     }
 
+    /** Decode a pairing QR from an uploaded screenshot/image.
+     *  Full-screen screenshots make the QR small, so after the
+     *  whole image we also try overlapping quadrants. A Homestead
+     *  code is preferred if the image contains other QR codes. */
     fun scanPhoto(ctx: Context, uri: Uri, done: (String?, String?) -> Unit) {
-        try {
-            val image = InputImage.fromFilePath(ctx, uri)
-            BarcodeScanning.getClient().process(image)
-                .addOnSuccessListener { codes ->
-                    val raw = codes.firstOrNull { it.format == Barcode.FORMAT_QR_CODE }?.rawValue
-                    if (raw.isNullOrEmpty()) done(null, "No QR code found in that photo. Try again, closer.")
-                    else done(raw, null)
-                }
-                .addOnFailureListener { done(null, "Could not read that photo: ${it.message}") }
+        val bitmap = try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            } ?: throw IllegalStateException("the file could not be opened")
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
+                throw IllegalStateException("that file is not a readable image")
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            ctx.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: throw IllegalStateException("the file could not be opened")
         } catch (e: Exception) {
-            done(null, "Could not read that photo: ${e.message}")
+            DiagLog.log(ctx, "pair-image: unreadable ${e.javaClass.simpleName}: ${e.message}")
+            done(null, "Could not read that image (${e.message ?: "unknown error"}). " +
+                "Pick a PNG or JPG screenshot of the desktop pairing QR code.")
+            return
         }
+
+        val attempts = mutableListOf(bitmap)
+        if (bitmap.width > 1200 || bitmap.height > 1200) {
+            val cw = (bitmap.width * 0.62f).toInt().coerceAtLeast(1)
+            val ch = (bitmap.height * 0.62f).toInt().coerceAtLeast(1)
+            for (y in listOf(0, bitmap.height - ch)) for (x in listOf(0, bitmap.width - cw)) {
+                attempts += Bitmap.createBitmap(bitmap, x, y, cw, ch)
+            }
+        }
+        val scanner = BarcodeScanning.getClient(
+            BarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
+        var sawOtherQr = false
+        fun finish(raw: String?, error: String?) {
+            attempts.drop(1).forEach { if (!it.isRecycled) it.recycle() }
+            if (!bitmap.isRecycled) bitmap.recycle()
+            scanner.close()
+            DiagLog.log(ctx, if (raw != null) "pair-image: QR decoded"
+                else "pair-image: no Homestead QR (${error ?: "unknown"})")
+            done(raw, error)
+        }
+        fun attempt(index: Int) {
+            if (index >= attempts.size) {
+                finish(null, if (sawOtherQr)
+                    "That image contains a QR code, but it is not a Homestead pairing code. " +
+                        "Screenshot Settings → Accounts → Pair phone on the desktop and upload that."
+                else
+                    "No QR code found in that image. Upload a screenshot that shows the whole " +
+                        "pairing QR code, without cropping its edges.")
+                return
+            }
+            scanner.process(InputImage.fromBitmap(attempts[index], 0))
+                .addOnSuccessListener { codes ->
+                    val values = codes.mapNotNull { it.rawValue?.trim() }
+                        .filter { it.isNotEmpty() }
+                    val homestead = values.firstOrNull {
+                        it.startsWith("hsp1:") || it.contains("\"homestead-pair\"")
+                    }
+                    when {
+                        homestead != null -> finish(homestead, null)
+                        values.isNotEmpty() -> { sawOtherQr = true; attempt(index + 1) }
+                        else -> attempt(index + 1)
+                    }
+                }
+                .addOnFailureListener { attempt(index + 1) }
+        }
+        attempt(0)
     }
 
     /** Applies the pairing payload and returns a per-item report of

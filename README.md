@@ -100,6 +100,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Companion v0.3.1 (2026-12-19):** pairing can upload a
+  screenshot/image of the desktop QR code instead of scanning it
+  live; the image is decoded on the phone and follows the same
+  pairing flow, with a clear error if no Homestead QR is found.
+
 - **Patched 2026-12-19:** minimizing Homestead no longer drops
   the Picket widget camera frame rate (the widget snapshot and
   camera frames are served off the UI thread, whose repaints

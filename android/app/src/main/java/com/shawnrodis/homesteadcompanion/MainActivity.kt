@@ -923,7 +923,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     CardBox {
         Text("Pair with desktop (QR)", fontWeight = FontWeight.Bold, color = Txt)
         Text(
-            "On desktop: Settings → Accounts → Pair phone. Scan the QR code to bring " +
+            "On desktop: Settings → Accounts → Pair phone. Scan the QR code, or upload " +
+                "a screenshot of it, to bring " +
                 "over account emails and settings (no passwords or sessions — sign in " +
                 "to each account here). Same Wi-Fi network.",
             color = Dim, fontSize = 12.sp,
@@ -1008,6 +1009,22 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 },
             )
         }
+        val imagePicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) {
+                pairMsg = "Reading QR code from image…" to false
+                Pairing.scanPhoto(ctx, uri) { raw, error ->
+                    if (raw != null) doPair(raw)
+                    else {
+                        Pairing.vibrate(ctx, success = false)
+                        val msg = error ?: "No QR code found in that image."
+                        pairMsg = "✗ $msg" to true
+                        pairError = msg
+                    }
+                }
+            }
+        }
         if (scanning) {
             Box(Modifier.fillMaxWidth().height(480.dp)) {
                 QrScanner(
@@ -1016,10 +1033,15 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 )
             }
         } else {
-            Button(
-                onClick = { scanning = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Accent),
-            ) { Text("Scan QR code") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { scanning = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Scan QR code") }
+                OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
+                    Text("Upload screenshot", color = Txt)
+                }
+            }
         }
         OutlinedTextField(pasteQr, { pasteQr = it }, label = { Text("…or paste pairing code") },
             modifier = Modifier.fillMaxWidth())
