@@ -13,17 +13,26 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
     }
 
     lint { checkReleaseBuilds = false }
+    signingConfigs {
+        create("release") {
+            // One permanent key (CI secrets), never the per-runner
+            // debug key — debug-signed builds each had a different
+            // signer, so updates would not install over the top.
+            storeFile = file(System.getenv("ANDROID_KEYSTORE_FILE") ?: "missing.keystore")
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sideloaded like my other Android apps; signed with the
-            // debug key so updates install over the top.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
