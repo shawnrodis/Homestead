@@ -1767,6 +1767,13 @@ fn cam_feed_size(layout: &LayoutCfg, item_id: &str) -> CamSize {
 /// uses the card's own selected quality, like the big player.
 
 fn tile_feed(cam: &Camera, size: CamSize) -> (String, usize, usize) {
+    // Stream 1 HD selected: decode it at player size whatever the
+    // tile size — the Picket widget preview reads this pump, and
+    // an HD selection must show up there as HD, not as a
+    // downscaled SD mini frame.
+    if cam.template == "tapo1" {
+        return (build_rtsp_url(cam), PLAYER_W, PLAYER_H);
+    }
     match size {
         CamSize::Normal => (tile_rtsp_url(cam), TILE_W, TILE_H),
         CamSize::Large => (tile_rtsp_url(cam), PLAYER_W, PLAYER_H),
@@ -4484,8 +4491,6 @@ struct Pump {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
     texture: Option<egui::TextureHandle>,
-    /// Latest shown frame as a 320x180 RGBA thumbnail for widget hosts (Picket mini preview).
-    thumb: Option<Vec<u8>>,
     /// Consecutive failures — drives the backoff schedule.
     streak: u32,
     retry_at: Option<Instant>,
@@ -4616,6 +4621,12 @@ fn spawn_pump(
     native_fps: bool,
     source_key: String,
     ctx: &egui::Context,
+    // Widget frame sink: (camera id, shared widget state). The
+    // worker publishes every arrived frame at full pump
+    // resolution so the Picket preview keeps Native rate even
+    // while this window is minimized (UI passes throttle to
+    // 100 ms then; the worker never does).
+    widget_sink: Option<(String, bridge::SharedWidgets)>,
 ) -> Pump {
     let (tx, rx) = channel::<FrameMsg>();
     let (pts_tx, pts_rx) = channel::<(u64, f64)>();
@@ -4699,6 +4710,25 @@ fn spawn_pump(
                     }
                     match out.read_exact(&mut buf) {
                         Ok(()) => {
+                            if let Some((cam_id, shared)) = &widget_sink {
+                                if let Ok(mut g) = shared.lock() {
+                                    let seq = g
+                                        .frames
+                                        .get(cam_id)
+                                        .map(|f| f.seq + 1)
+                                        .unwrap_or(1);
+                                    g.frames.insert(
+                                        cam_id.clone(),
+                                        bridge::WidgetFrame {
+                                            w,
+                                            h,
+                                            rgba: buf.clone(),
+                                            seq,
+                                            encoded: None,
+                                        },
+                                    );
+                                }
+                            }
                             if tx.send(FrameMsg::Frame(buf.clone())).is_err() {
                                 break;
                             }
@@ -4746,7 +4776,6 @@ fn spawn_pump(
         stop,
         child: child_slot,
         texture: None,
-        thumb: None,
         streak: 0,
         retry_at: None,
         last_error: None,
@@ -7283,6 +7312,11 @@ struct App {
     /// spawns as the desktop tile — never a parallel session.
     bridge_rx: Receiver<bridge::BridgeJob>,
     bridge_pending: Option<BridgePending>,
+    /// Shared widget snapshot/frames for the bridge threads (see
+    /// bridge::WidgetShared): /widgets is answered off the UI
+    /// thread so minimizing never throttles the widget preview.
+    widget_shared: bridge::SharedWidgets,
+    widget_publish_at: Option<Instant>,
     // Weather widget (v2.0.11 patch): background fetch channel,
     // in-flight flag, last error (tile keeps the cached
     // reading and shows it as stale), last attempt time for
@@ -7606,6 +7640,8 @@ impl App {
             car_rx,
             tstat_slider_f: None,
             bridge_rx,
+            widget_shared: bridge::new_shared_widgets(),
+            widget_publish_at: None,
             bridge_pending: None,
             weather_tx,
             weather_rx,
@@ -7623,7 +7659,7 @@ impl App {
         // always running (discovery/pairing need it while unpaired),
         // never blocking this thread. A bind failure only disables
         // web-edition control; bridge.rs reports it on stderr.
-        bridge::start_bridge(bridge_tx);
+        bridge::start_bridge(bridge_tx, app.widget_shared.clone());
         // Prefill the login form from the saved login (like the web edition).
         if let Some(c) = &cfg.creds {
             app.li_user = c.user_name.clone();
@@ -8497,8 +8533,24 @@ impl App {
                     PumpAction::Keep => {}
                     action => {
                         if let Some((url, w, h, native)) = specs.get(k) {
-                            let mut np =
-                                spawn_pump(ffp, url, *w, *h, *native, want.clone(), ctx);
+                            let sink_id = if k == "player" {
+                                self.player_for
+                                    .as_deref()
+                                    .and_then(|i| i.strip_prefix("cam:"))
+                                    .map(|i| i.to_string())
+                            } else {
+                                k.strip_prefix("cam:").map(|i| i.to_string())
+                            };
+                            let mut np = spawn_pump(
+                                ffp,
+                                url,
+                                *w,
+                                *h,
+                                *native,
+                                want.clone(),
+                                ctx,
+                                sink_id.map(|id| (id, self.widget_shared.clone())),
+                            );
                             if let Some(mut old) = self.pumps.remove(k) {
                                 if action == PumpAction::RetryDue {
                                     np.streak = old.streak;
@@ -8708,16 +8760,6 @@ impl App {
                 }
             }
             if let Some(f) = show {
-                // 320x180 nearest-neighbour thumbnail for Picket.
-                if p.w > 0 && p.h > 0 && f.len() >= p.w * p.h * 4 {
-                    let mut t = vec![0u8; 320 * 180 * 4];
-                    for y in 0..180 { for x in 0..320 {
-                        let sx = x * p.w / 320; let sy = y * p.h / 180;
-                        let si = (sy * p.w + sx) * 4; let di = (y * 320 + x) * 4;
-                        t[di..di+4].copy_from_slice(&f[si..si+4]);
-                    } }
-                    p.thumb = Some(t);
-                }
                 if !self.window_hidden {
                 let img = egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &f);
                 match &mut p.texture {
@@ -11441,22 +11483,11 @@ impl App {
             "fan": t.fan_position, "operation": t.operation_mode,
         })).or_else(|| self.tstat_state.as_ref()
             .map(bridge::state_to_json));
+        // Frames are filled in by bridge::widgets_response from
+        // the pump workers' shared frames (full pump resolution);
+        // the UI thread never encodes camera frames.
         let cameras: Vec<Value> = self.cfg.cameras.iter().map(|c| {
-            let frame = self.pumps.get(&format!("cam:{}", c.id))
-                .and_then(|p| p.thumb.as_ref()).and_then(|t| {
-                    let mut png_bytes = Vec::new();
-                    {
-                        let mut enc = png::Encoder::new(&mut png_bytes, 320, 180);
-                        enc.set_color(png::ColorType::Rgba);
-                        enc.set_depth(png::BitDepth::Eight);
-                        enc.set_compression(png::Compression::Fast);
-                        let mut w = enc.write_header().ok()?;
-                        w.write_image_data(t).ok()?;
-                    }
-                    use base64::Engine as _;
-                    Some(base64::engine::general_purpose::STANDARD.encode(png_bytes))
-                });
-            json!({ "id": c.id, "name": c.name, "fps_mode": c.fps_mode, "template": c.template, "frame_png": frame })
+            json!({ "id": c.id, "name": c.name, "fps_mode": c.fps_mode, "template": c.template, "frame_png": Value::Null })
         }).collect();
         // Sensors, locks and other non-lighting devices. Lights,
         // smart plugs (switches) and scenes stay out by design.
@@ -11476,6 +11507,28 @@ impl App {
         })
     }
 
+    /// Publish the widget snapshot (sans frames) for the bridge
+    /// threads. Throttled: weather/car/thermostat change slowly,
+    /// and camera frames bypass this entirely via the pump
+    /// workers, so a minimized window's 100 ms UI throttle is
+    /// plenty for everything published here.
+    fn publish_widget_snapshot(&mut self, force: bool) {
+        let now = Instant::now();
+        if !force
+            && self
+                .widget_publish_at
+                .map(|t| now.duration_since(t) < Duration::from_millis(200))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        self.widget_publish_at = Some(now);
+        let snap = self.widgets_snapshot();
+        if let Ok(mut g) = self.widget_shared.lock() {
+            g.snapshot = snap;
+        }
+    }
+
     fn poll_bridge(&mut self) {
         while let Ok(job) = self.bridge_rx.try_recv() {
             self.dispatch_bridge(job);
@@ -11486,9 +11539,11 @@ impl App {
         let reply = job.reply;
         match job.request {
             bridge::BridgeRequest::Widgets => {
+                self.publish_widget_snapshot(true);
                 let _ = reply.send(bridge::BridgeResponse {
                     status: 200,
-                    body: self.widgets_snapshot(),
+                    body: bridge::widgets_response(&self.widget_shared)
+                        .unwrap_or_else(|| self.widgets_snapshot()),
                 });
             }
             bridge::BridgeRequest::CameraSet { id, fps_mode, template } => {
@@ -11513,9 +11568,11 @@ impl App {
                     }
                 }
                 self.save();
+                self.publish_widget_snapshot(true);
                 let _ = reply.send(bridge::BridgeResponse {
                     status: 200,
-                    body: self.widgets_snapshot(),
+                    body: bridge::widgets_response(&self.widget_shared)
+                        .unwrap_or_else(|| self.widgets_snapshot()),
                 });
             }
             bridge::BridgeRequest::Status => {
@@ -19802,6 +19859,7 @@ impl eframe::App for App {
         // latest frames as textures before anything renders.
         let drain_start = Instant::now();
         self.sync_pumps(ui.ctx());
+        self.publish_widget_snapshot(false);
         let drain_ms = drain_start.elapsed().as_millis() as u64;
         self.stat_max_drain_ms = self.stat_max_drain_ms.max(drain_ms);
         // Drag & drop bookkeeping runs BEFORE rendering, hit-testing
@@ -21015,8 +21073,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             texture: None,
-            thumb: None,
-            streak: 0,
+                streak: 0,
             retry_at: None,
             last_error: None,
             paced: false,
@@ -23468,13 +23525,13 @@ mod tests {
         assert_eq!(CamSize::parse(Some(&"huge".to_string())), CamSize::Normal);
         assert_eq!(CamSize::parse(None), CamSize::Normal);
 
-        // Normal: SD stream at 480×270. Large: same SD source, bigger
-        // pump. Wide: the card's selected quality at 960×540.
+        // Stream 1 HD selected: HD source at 960x540 at every tile
+        // size, so the widget preview reflects the HD selection.
         let (u, w, h) = tile_feed(&cam("tapo1", ""), CamSize::Normal);
-        assert!(u.ends_with("/stream2"));
-        assert_eq!((w, h), (480, 270));
+        assert!(u.ends_with("/stream1"));
+        assert_eq!((w, h), (960, 540));
         let (u, w, h) = tile_feed(&cam("tapo1", ""), CamSize::Large);
-        assert!(u.ends_with("/stream2"));
+        assert!(u.ends_with("/stream1"));
         assert_eq!((w, h), (960, 540));
         let (u, w, h) = tile_feed(&cam("tapo1", ""), CamSize::Wide);
         assert!(u.ends_with("/stream1"));
@@ -25388,6 +25445,8 @@ mod tests {
             car_rx,
             tstat_slider_f: None,
             bridge_rx,
+            widget_shared: bridge::new_shared_widgets(),
+            widget_publish_at: None,
             bridge_pending: None,
             weather_tx,
             weather_rx,

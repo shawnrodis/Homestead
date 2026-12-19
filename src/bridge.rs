@@ -80,6 +80,122 @@ pub struct BridgeResponse {
     pub body: Value,
 }
 
+/// Latest widget snapshot + camera frames, shared between the UI
+/// thread (publishes the snapshot), the camera pump workers
+/// (publish frames as they arrive) and the bridge threads (answer
+/// GET /widgets). This exists because eframe throttles repaints of
+/// a minimized/invisible window to 100 ms: when /widgets was
+/// answered on the UI thread, minimizing Homestead capped the
+/// Picket camera preview at ~10 fps even in Native mode. Frames
+/// now flow worker -> shared -> bridge with no UI pass involved,
+/// so Native stays native while minimized or in the tray.
+pub struct WidgetFrame {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+    pub seq: u64,
+    /// PNG (base64) cache for `seq`, filled by the first poll that
+    /// needs it so repeat polls of the same frame never re-encode.
+    pub encoded: Option<(u64, String)>,
+}
+
+#[derive(Default)]
+pub struct WidgetShared {
+    /// Snapshot JSON without camera frames (frame_png null);
+    /// `widgets_response` fills frames in from `frames`.
+    pub snapshot: Value,
+    pub frames: HashMap<String, WidgetFrame>,
+}
+
+pub type SharedWidgets = Arc<Mutex<WidgetShared>>;
+
+pub fn new_shared_widgets() -> SharedWidgets {
+    Arc::new(Mutex::new(WidgetShared::default()))
+}
+
+/// Build the GET /widgets body from shared state: the published
+/// snapshot with each camera's latest frame (full pump resolution
+/// — Stream 1 HD pumps are 960x540, never a downscaled mini
+/// frame) encoded as PNG. Returns None until the UI has published
+/// its first snapshot, so the caller can fall back to the UI job.
+pub fn widgets_response(shared: &SharedWidgets) -> Option<Value> {
+    let mut body = {
+        let g = shared.lock().ok()?;
+        if g.snapshot.is_null() {
+            return None;
+        }
+        g.snapshot.clone()
+    };
+    let Some(cams) = body.get_mut("cameras").and_then(|c| c.as_array_mut()) else {
+        return Some(body);
+    };
+    for cam in cams.iter_mut() {
+        let Some(id) = cam.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        // Fast path: cached encoding for the current frame.
+        let (w, h, seq, cached, rgba) = {
+            let g = shared.lock().ok()?;
+            match g.frames.get(&id) {
+                Some(f) => (
+                    f.w,
+                    f.h,
+                    f.seq,
+                    f.encoded
+                        .as_ref()
+                        .filter(|(s, _)| *s == f.seq)
+                        .map(|(_, e)| e.clone()),
+                    if f.encoded.as_ref().map(|(s, _)| *s) == Some(f.seq) {
+                        None
+                    } else {
+                        Some(f.rgba.clone())
+                    },
+                ),
+                None => continue,
+            }
+        };
+        let encoded = match (cached, rgba) {
+            (Some(e), _) => Some(e),
+            (None, Some(rgba)) => {
+                let e = encode_frame_png(w, h, &rgba);
+                if let (Some(enc), Ok(mut g)) = (&e, shared.lock()) {
+                    if let Some(f) = g.frames.get_mut(&id) {
+                        if f.seq == seq {
+                            f.encoded = Some((seq, enc.clone()));
+                        }
+                    }
+                }
+                e
+            }
+            (None, None) => None,
+        };
+        if let Some(obj) = cam.as_object_mut() {
+            obj.insert("frame_png".into(), json!(encoded));
+            obj.insert("frame_w".into(), json!(w));
+            obj.insert("frame_h".into(), json!(h));
+            obj.insert("frame_seq".into(), json!(seq));
+        }
+    }
+    Some(body)
+}
+
+fn encode_frame_png(w: usize, h: usize, rgba: &[u8]) -> Option<String> {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut wr = enc.write_header().ok()?;
+        wr.write_image_data(&rgba[..w * h * 4]).ok()?;
+    }
+    use base64::Engine as _;
+    Some(base64::engine::general_purpose::STANDARD.encode(png_bytes))
+}
+
 /// A validated set request. Temperatures are Fahrenheit here (the UI
 /// boundary); main.rs converts to Celsius for hap::ThermostatChanges,
 /// exactly like the desktop tile does.
@@ -558,17 +674,17 @@ pub fn is_loopback_peer(addr: &SocketAddr) -> bool {
 /// desktop tile keeps working — and is reported on stderr.
 /// Pairing sessions live in the map created here, shared by every
 /// connection thread (see PairSessions).
-pub fn start_bridge(tx: Sender<BridgeJob>) {
+pub fn start_bridge(tx: Sender<BridgeJob>, widgets: SharedWidgets) {
     let sessions = Arc::new(PairSessions::new());
     let spawn = thread::Builder::new()
         .name("tstat-bridge".to_string())
-        .spawn(move || serve(tx, sessions));
+        .spawn(move || serve(tx, sessions, widgets));
     if let Err(e) = spawn {
         eprintln!("thermostat bridge: could not start thread: {e}");
     }
 }
 
-fn serve(tx: Sender<BridgeJob>, sessions: Arc<PairSessions>) {
+fn serve(tx: Sender<BridgeJob>, sessions: Arc<PairSessions>, widgets: SharedWidgets) {
     let listener = match TcpListener::bind((BRIDGE_BIND_ADDR, BRIDGE_PORT)) {
         Ok(l) => l,
         Err(e) => {
@@ -584,16 +700,17 @@ fn serve(tx: Sender<BridgeJob>, sessions: Arc<PairSessions>) {
             Ok(s) => {
                 let tx = tx.clone();
                 let sessions = sessions.clone();
-                thread::spawn(move || handle_connection(s, tx, sessions));
+                let widgets = widgets.clone();
+                thread::spawn(move || handle_connection(s, tx, sessions, widgets));
             }
             Err(_) => continue,
         }
     }
 }
 
-fn handle_connection(stream: TcpStream, tx: Sender<BridgeJob>, sessions: Arc<PairSessions>) {
+fn handle_connection(stream: TcpStream, tx: Sender<BridgeJob>, sessions: Arc<PairSessions>, widgets: SharedWidgets) {
     let mut stream = stream;
-    let reply = process_connection(&mut stream, &tx, &sessions);
+    let reply = process_connection(&mut stream, &tx, &sessions, &widgets);
     let _ = write_response(&mut stream, &reply);
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -602,6 +719,7 @@ fn process_connection(
     stream: &mut TcpStream,
     tx: &Sender<BridgeJob>,
     sessions: &PairSessions,
+    widgets: &SharedWidgets,
 ) -> HttpReply {
     match stream.peer_addr() {
         Ok(a) if is_loopback_peer(&a) => {}
@@ -638,6 +756,17 @@ fn process_connection(
             },
         }
     };
+    // Widget snapshot: answered here from shared state, never via
+    // the UI thread — a minimized window's repaint throttle must
+    // not cap the widget camera frame rate (see WidgetShared).
+    if cfg!(windows) && method == "GET" && path.split('?').next() == Some("/widgets") {
+        if let Some(body) = widgets_response(widgets) {
+            return HttpReply {
+                status: 200,
+                body: body.to_string(),
+            };
+        }
+    }
     handle_http(&method, &path, &body, &backend, sessions)
 }
 
@@ -721,6 +850,39 @@ mod tests {
             status,
             body: body.clone(),
         }
+    }
+
+    #[test]
+    fn widgets_response_serves_full_res_frame_from_shared() {
+        // Minimized-window regression: /widgets is built from
+        // shared state (no UI thread), at full pump resolution.
+        let shared = new_shared_widgets();
+        assert!(widgets_response(&shared).is_none());
+        {
+            let mut g = shared.lock().unwrap();
+            g.snapshot = json!({"app":"Homestead","cameras":[
+                {"id":"c1","name":"Parking Lot","fps_mode":"native",
+                 "template":"tapo1","frame_png":null}]});
+            g.frames.insert(
+                "c1".to_string(),
+                WidgetFrame {
+                    w: 960,
+                    h: 540,
+                    rgba: vec![128; 960 * 540 * 4],
+                    seq: 7,
+                    encoded: None,
+                },
+            );
+        }
+        let body = widgets_response(&shared).unwrap();
+        let cam = &body["cameras"][0];
+        assert_eq!(cam["frame_w"], 960);
+        assert_eq!(cam["frame_h"], 540);
+        assert_eq!(cam["frame_seq"], 7);
+        assert!(cam["frame_png"].as_str().unwrap().len() > 100);
+        // Second poll reuses the cached encoding.
+        let body2 = widgets_response(&shared).unwrap();
+        assert_eq!(body2["cameras"][0]["frame_png"], cam["frame_png"]);
     }
 
     #[test]
@@ -986,7 +1148,7 @@ mod tests {
         let server = thread::spawn(move || {
             for stream in listener.incoming().take(2) {
                 if let Ok(s) = stream {
-                    handle_connection(s, tx.clone(), sessions.clone());
+                    handle_connection(s, tx.clone(), sessions.clone(), new_shared_widgets());
                 }
             }
         });
