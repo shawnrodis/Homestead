@@ -20436,7 +20436,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.14");
+        assert_eq!(APP_VERSION, "2.1.0");
     }
 
     #[test]
@@ -23170,7 +23170,7 @@ mod tests {
         let mut app = test_app(Vec::new());
         let ctx = egui::Context::default();
         install_fonts(&ctx);
-        let texts = render_settings(&mut app, &ctx, vec2(900.0, 4000.0), 3);
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 7000.0), 3);
         let drawn: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
         // Disclosure affordances + short summaries visible…
         assert!(drawn.contains(&"Details"), "{drawn:?}");
