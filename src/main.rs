@@ -11413,6 +11413,14 @@ impl App {
             "place": r.place, "temp_f": r.temp_f, "feels_f": r.feels_f,
             "humidity": r.humidity, "wind_mph": r.wind_mph,
             "high_f": r.high_f, "low_f": r.low_f, "is_day": r.is_day,
+            // Condition code/label + hourly strip so the Picket
+            // widget can draw the same weather icons as this tile.
+            "code": r.code,
+            "condition": crate::weather::condition_for_code(r.code).1,
+            "hourly": r.hourly.iter().take(6).map(|h| json!({
+                "time": h.time, "temp_f": h.temp_f, "code": h.code,
+                "is_day": h.is_day(),
+            })).collect::<Vec<Value>>(),
             "fetched_ms": r.fetched_ms,
         }));
         let car = self.selected_car_vehicle().map(|v| json!({

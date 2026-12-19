@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** the widget snapshot's weather now
+  carries the condition code/label and the hourly forecast, so
+  Picket's Homestead picket can draw the same weather icons and
+  hourly strip as this app's Weather tile (Windows feed; Mac and
+  web unchanged).
+
 - More brands in Settings → Accounts: Philips Hue, TP-Link Kasa,
   Belkin Wemo, and ecobee. * Untested — I don't own this hardware,
   so I can't officially support it; built from each brand's
