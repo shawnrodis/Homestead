@@ -41,6 +41,19 @@ impl PairingSession {
         let s = self.status();
         s.starts_with("Paired") || s.starts_with("Expired") || s.starts_with("Cancelled")
     }
+    /// Plain outcome for the success/failure indicator:
+    /// (Some(true) paired, Some(false) failed, None waiting).
+    pub fn outcome(&self) -> Option<bool> {
+        let s = self.status();
+        if s.starts_with("Paired") {
+            Some(true)
+        } else if s.starts_with("Expired") || s.starts_with("Cancelled")
+            || s.contains("stopped unexpectedly") {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 fn b64(raw: &[u8]) -> String {
@@ -109,13 +122,13 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
             loop {
                 if cancel.load(Ordering::SeqCst) {
                     if let Ok(mut s) = status.lock() {
-                        *s = "Cancelled.".to_string();
+                        *s = "Cancelled — pairing was stopped here, so the code no longer works. Start pairing again when ready.".to_string();
                     }
                     return;
                 }
                 if Instant::now() > deadline {
                     if let Ok(mut s) = status.lock() {
-                        *s = "Expired — start pairing again for a fresh code.".to_string();
+                        *s = "Expired — the code only lasts 5 minutes. Start pairing again for a fresh code, then scan it right away.".to_string();
                     }
                     return;
                 }
@@ -135,7 +148,7 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                             let _ = stream.write_all(resp.as_bytes());
                             let _ = stream.flush();
                             if let Ok(mut s) = status.lock() {
-                                *s = "Paired — settings sent to the phone. Sign in to each account there.".to_string();
+                                *s = "Paired ✓ — settings, Wake-on-LAN machine, PC stats and Find My Phone sent to the phone. Sign in to each account there.".to_string();
                             }
                             return; // one-shot: key dies here
                         } else {
@@ -149,7 +162,7 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                     }
                     Err(_) => {
                         if let Ok(mut s) = status.lock() {
-                            *s = "Pairing server stopped unexpectedly. Try again.".to_string();
+                            *s = "Failed — the pairing server stopped unexpectedly (network change?). Check Wi-Fi/Ethernet, then start pairing again.".to_string();
                         }
                         return;
                     }

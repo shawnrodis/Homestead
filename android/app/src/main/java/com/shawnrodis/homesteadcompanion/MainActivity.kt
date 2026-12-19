@@ -886,7 +886,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 pairMsg = try {
                     Pairing.pair(ctx, code) to false
                 } catch (e: Exception) {
-                    (e.message ?: "Pairing failed.") to true
+                    ("✗ " + (e.message ?: "Pairing failed for an unknown reason. Generate a fresh code on the desktop and try again.")) to true
                 }
             }
         }

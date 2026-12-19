@@ -680,10 +680,17 @@ fn companion_payload(cfg: &Config) -> Value {
             "drone_email": cfg.car.as_ref().map(|c| c.email.clone()),
         },
         "thermostat_name": cfg.resideo.as_ref().map(|c| c.device_name.clone()),
+        "thermostat_mac": cfg.resideo.as_ref().map(|c| c.device_mac.clone()),
+        "weather": {
+            "enabled": cfg.weather.enabled,
+            "location": cfg.weather.location_override,
+        },
         "prefs": { "accent": cfg.prefs.accent, "theme": cfg.prefs.theme },
         "intervals": {
             "car_poll_interval_min": cfg.car_poll_interval_min,
             "weather_refresh_interval_min": cfg.weather.refresh_interval_min,
+            "thermostat_interval_sec": cfg.prefs.interval,
+            "car_auto_wake_hours": cfg.car_auto_wake_hours,
         },
         // Power endpoint for the Wake-on-LAN widget: awake status +
         // sleep/hibernate, token-authorized. Inside the encrypted
@@ -694,6 +701,22 @@ fn companion_payload(cfg: &Config) -> Value {
             "token": cfg.companion_token,
             "hostname": crate::power::hostname(),
         },
+        // Wake-on-LAN machine for this computer, ready-made so
+        // pairing adds it to the phone's WoL widget targets
+        // (power-linked for awake status + sleep/hibernate).
+        "wol": [{
+            "name": crate::power::hostname(),
+            "mac": crate::power::mac_address(),
+            "host": crate::power::lan_ip(),
+            "port": 9,
+            "power": true,
+        }],
+        // Find My Phone: pairing turns phone listening on and
+        // registers it with this desktop.
+        "find_phone": { "enable": true },
+        // PC stats widget reads CPU/GPU/RAM from the same
+        // token-authorized power endpoint.
+        "pc_stats": { "enable": true },
     })
 }
 
@@ -16994,7 +17017,7 @@ impl App {
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
-                                "Pair the phone widgets app: it scans this QR code and receives account emails, settings, and this computer's power token (awake status + sleep/hibernate for the Wake-on-LAN widget) over your Wi-Fi — no account passwords, no sessions. Sign in to each account on the phone."
+                                "Pair the phone widgets app: it scans this QR code and receives account emails, settings, this computer as a Wake-on-LAN machine (wake + awake status + sleep/hibernate), PC stats (CPU/GPU/RAM), and Find My Phone setup over your Wi-Fi — no account passwords, no sessions. Sign in to each account on the phone."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(6.0);
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
@@ -17097,7 +17120,14 @@ impl App {
                                 ui.label(RichText::new(status.clone()).size(12.0).color(pal.dim));
                             }
                             if let Some(session) = &self.pairing {
-                                ui.label(RichText::new(session.status()).size(12.5));
+                                // Success/failure indicator, plain why.
+                                let (mark, color) = match session.outcome() {
+                                    Some(true) => ("✓ ", OK_GREEN),
+                                    Some(false) => ("✗ ", DANGER),
+                                    None => ("… ", pal.dim),
+                                };
+                                ui.label(RichText::new(format!("{mark}{}", session.status()))
+                                    .size(12.5).color(color));
                                 if !session.done() {
                                     if let Some(tex) = &self.pairing_qr {
                                         ui.add_space(6.0);

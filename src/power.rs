@@ -32,6 +32,86 @@ pub fn lan_ip() -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
+/// This computer's MAC address for the phone's Wake-on-LAN
+/// target, so QR pairing sets the machine up ready to wake.
+/// Best-effort: None just means the phone asks for it manually.
+pub fn mac_address() -> Option<String> {
+    fn norm(raw: &str) -> Option<String> {
+        let hex: String = raw.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() != 12 || hex.chars().all(|c| c == '0') {
+            return None;
+        }
+        Some((0..6).map(|i| hex[i * 2..i * 2 + 2].to_uppercase())
+            .collect::<Vec<_>>().join(":"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // getmac CSV: "Connection Name","Network Adapter",
+        // "Physical Address","Transport Name". Skip virtual /
+        // tunnel adapters; prefer a real Ethernet/Wi-Fi NIC.
+        let mut cmd = std::process::Command::new("getmac");
+        cmd.args(["/v", "/fo", "csv", "/nh"]);
+        crate::hide_console(&mut cmd);
+        let out = cmd.output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut fallback = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split("\",\"")
+                .map(|f| f.trim_matches('"')).collect();
+            if fields.len() < 3 {
+                continue;
+            }
+            let (conn, adapter, mac) = (fields[0], fields[1], fields[2]);
+            let Some(mac) = norm(mac) else { continue };
+            let hay = format!("{conn} {adapter}").to_lowercase();
+            if ["virtual", "vmware", "virtualbox", "hyper-v", "tailscale",
+                 "wireguard", "bluetooth", "vpn", "wsl"]
+                .iter().any(|k| hay.contains(k)) {
+                continue;
+            }
+            if hay.contains("ethernet") || hay.contains("wi-fi")
+                || hay.contains("wifi") || hay.contains("802.11") {
+                return Some(mac);
+            }
+            fallback = fallback.or(Some(mac));
+        }
+        return fallback;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for iface in ["en0", "en1"] {
+            if let Ok(out) = std::process::Command::new("ifconfig")
+                .arg(iface).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("ether ") {
+                        if let Some(mac) = norm(rest.trim()) {
+                            return Some(mac);
+                        }
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for e in entries.flatten() {
+                if e.file_name() == "lo" {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(e.path().join("address")) {
+                    if let Some(mac) = norm(text.trim()) {
+                        return Some(mac);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 pub fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
