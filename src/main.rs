@@ -5539,7 +5539,7 @@ enum NetResult {
     DiscFrequent { session: Session },
     DiscErr(String),
     ControlDone { id: String, ok: bool, backup: String, announce: bool },
-    UpdateChecked { manual: bool, reinstall: bool, result: Result<ReleaseInfo, String> },
+    UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, result: Result<ReleaseInfo, String> },
     UpdateProgress { got: u64, total: u64 },
     UpdateDownloaded { result: Result<std::path::PathBuf, String> },
     UpdatePrepared { result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
@@ -5734,10 +5734,11 @@ struct BridgePending {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-update (workstream C) — both editions check the project's GitHub
-// "latest release" at most once per 24 h (attempt-based) and compare
-// versions numerically. The native editions go further than the web
-// page, each with its own asset (v1.4.0 made the choice a platform
+// Auto-update (workstream C) — the desktop app checks the project's
+// GitHub "latest release" on open and every 10 minutes while running
+// (tray-resident included) and compares versions numerically.
+// The native editions go further than the web page, each with
+// its own asset (v1.4.0 made the choice a platform
 // function): Windows downloads the Setup .exe, verifies its name,
 // runs it, and exits so the per-user installer can replace the
 // running app; macOS downloads the .dmg in-app (no browser, so
@@ -5752,7 +5753,7 @@ const RELEASES_API: &str =
     "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 const RELEASES_PAGE: &str =
     "https://github.com/shawnrodis/Homestead/releases/latest";
-const UPDATE_PERIOD_MS: i64 = 24 * 60 * 60 * 1000;
+const UPDATE_PERIOD_MS: i64 = 10 * 60 * 1000;
 
 /// The release asset THIS platform installs from: the Windows
 /// Setup .exe, or the macOS disk image (v1.4.0). `os` is
@@ -5842,12 +5843,32 @@ impl ReleaseInfo {
         format!("{}|{}|{}|{}", self.asset_name, self.asset_size, self.asset_updated_at, self.asset_digest)
     }
 }
+
+/// The stored fingerprint belongs to another version's asset
+/// (or none was ever recorded): it says nothing about whether
+/// THIS version was patched, so the next same-version check
+/// re-baselines instead of reporting a phantom patch. This is
+/// the normal state right after updating to a new version —
+/// the fingerprint still names the previous version's asset.
+fn baseline_stale(installed: &str) -> bool {
+    installed.split('|').next().unwrap_or("")
+        != expected_update_asset_name(APP_VERSION)
+}
+
 fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -> bool {
     !version_newer(&info.version, APP_VERSION)
         && !version_newer(APP_VERSION, &info.version)
-        && !installed.is_empty()
+        && !baseline_stale(installed)
         && info.fingerprint() != installed
         && info.fingerprint() != dismissed_patch
+}
+
+/// Periodic recheck is due once UPDATE_PERIOD_MS has passed
+/// since the last attempt (attempt-based: last_check_ms is
+/// stamped when a check starts, so failures wait too — the
+/// 45 s auto-retry covers transient ones).
+fn update_check_due(now_ms: i64, last_check_ms: i64) -> bool {
+    now_ms - last_check_ms >= UPDATE_PERIOD_MS
 }
 
 /// Classify an update-check result for the diagnostics log and
@@ -5860,7 +5881,7 @@ fn update_outcome(info: &ReleaseInfo, installed: &str, dismissed_patch: &str, di
         if dismissed == info.version { "newer-dismissed" } else { "newer" }
     } else if version_newer(APP_VERSION, &info.version) {
         "older"
-    } else if installed.is_empty() {
+    } else if baseline_stale(installed) {
         "baseline"
     } else if patch_available(info, installed, dismissed_patch) {
         "patched"
@@ -5939,21 +5960,33 @@ Remove-Item $Installer -Force -ErrorAction SilentlyContinue
 exit 0
 "#;
 
-/// Verify a downloaded Windows installer (size + SHA-256 when
-/// provided) and write the helper script.
-fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
+/// Verify a downloaded update asset against the release's
+/// size and SHA-256 digest — fail-closed: a release that
+/// provides no size or no usable digest is refused, never
+/// waved through unverified.
+fn verify_downloaded_asset(path: &std::path::Path, info: &ReleaseInfo) -> Result<(), String> {
     use sha2::Digest;
-    let meta = std::fs::metadata(installer).map_err(|e| e.to_string())?;
-    if info.asset_size > 0 && meta.len() != info.asset_size {
-        return Err(format!("downloaded size {} does not match release size {}", meta.len(), info.asset_size));
+    if info.asset_size == 0 {
+        return Err("verification failed: the release provides no size for the update file".to_string());
     }
-    if let Some(want) = info.asset_digest.strip_prefix("sha256:") {
-        let bytes = std::fs::read(installer).map_err(|e| e.to_string())?;
-        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
-        if !got.eq_ignore_ascii_case(want) {
-            return Err("downloaded file failed SHA-256 verification".to_string());
-        }
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() != info.asset_size {
+        return Err(format!("verification failed: downloaded size {} does not match release size {}", meta.len(), info.asset_size));
     }
+    let want = info.asset_digest.strip_prefix("sha256:")
+        .filter(|d| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| "verification failed: the release provides no SHA-256 digest for the update file".to_string())?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let got = format!("{:x}", sha2::Sha256::digest(&bytes));
+    if !got.eq_ignore_ascii_case(want) {
+        return Err("verification failed: downloaded file failed SHA-256 verification".to_string());
+    }
+    Ok(())
+}
+
+/// Verify a downloaded Windows installer and write the helper script.
+fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
+    verify_downloaded_asset(installer, info)?;
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path.parent().map(|p| p.to_path_buf())
         .ok_or_else(|| "executable has no parent directory".to_string())?;
@@ -6050,24 +6083,13 @@ fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 }
 
 /// Verify + stage a downloaded .dmg (macOS): size and SHA-256
-/// digest (when GitHub provides one), mount read-only, copy
+/// digest (both required — see verify_downloaded_asset),
+/// mount read-only, copy
 /// Homestead.app out with ditto, validate bundle id, strip
 /// quarantine, write the helper script. Runs on a worker
 /// thread; the swap itself happens after quit via the helper.
 fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUpdatePlan, String> {
-    use sha2::Digest;
-    let meta = std::fs::metadata(dmg).map_err(|e| e.to_string())?;
-    if info.asset_size > 0 && meta.len() != info.asset_size {
-        return Err(format!("downloaded size {} does not match release size {}",
-            meta.len(), info.asset_size));
-    }
-    if let Some(want) = info.asset_digest.strip_prefix("sha256:") {
-        let bytes = std::fs::read(dmg).map_err(|e| e.to_string())?;
-        let got = format!("{:x}", sha2::Sha256::digest(&bytes));
-        if !got.eq_ignore_ascii_case(want) {
-            return Err("downloaded file failed SHA-256 verification".to_string());
-        }
-    }
+    verify_downloaded_asset(dmg, info)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target_app = mac_bundle_from_exe(&exe)
         .ok_or_else(|| "not running from an .app bundle".to_string())?;
@@ -7863,7 +7885,32 @@ impl App {
     // ---------------- auto-update ----------------
 
     fn spawn_update_check(&mut self, manual: bool) {
-        self.spawn_update_check_inner(manual, false);
+        self.spawn_update_check_inner(manual, false, if manual { "manual" } else { "on open" });
+    }
+
+    /// Periodic recheck while running — tray-resident included,
+    /// so a patch published after launch still surfaces in the
+    /// banner without a restart. The repaint timer wakes the UI
+    /// even while the window is hidden in the tray.
+    fn maybe_periodic_update_check(&mut self, ctx: &egui::Context) {
+        let elapsed = now_ms() - self.cfg.update.last_check_ms;
+        if update_check_due(now_ms(), self.cfg.update.last_check_ms) {
+            if !self.update_checking
+                && self.update_dl.is_none()
+                && self.update_stage.is_none()
+                && self.update_launch_plan.is_none()
+            {
+                self.spawn_update_check_inner(false, false, "periodic");
+                ctx.request_repaint_after(Duration::from_millis(UPDATE_PERIOD_MS as u64));
+            } else {
+                // Busy (checking/downloading/installing): look
+                // again shortly instead of dropping the recheck.
+                ctx.request_repaint_after(Duration::from_secs(30));
+            }
+        } else {
+            let remaining = (UPDATE_PERIOD_MS - elapsed.max(0)).max(1_000);
+            ctx.request_repaint_after(Duration::from_millis(remaining as u64));
+        }
     }
 
     /// Reinstall latest (v2.0.11): fetch the latest release
@@ -7876,18 +7923,15 @@ impl App {
         }
         crate::hap::tstat_log("Reinstall latest requested");
         self.toast("Fetching the latest build…", false);
-        self.spawn_update_check_inner(true, true);
+        self.spawn_update_check_inner(true, true, "reinstall");
     }
 
-    fn spawn_update_check_inner(&mut self, manual: bool, reinstall: bool) {
+    fn spawn_update_check_inner(&mut self, manual: bool, reinstall: bool, trigger: &'static str) {
         if self.update_checking {
             return;
         }
         self.update_checking = true;
-        crate::hap::tstat_log(&format!(
-            "Update check started ({})",
-            if reinstall { "reinstall" } else if manual { "manual" } else { "on open" }
-        ));
+        crate::hap::tstat_log(&format!("Update check started ({trigger})"));
         if manual {
             self.update_error = None;
         }
@@ -7909,7 +7953,7 @@ impl App {
                 let v: Value = resp.json().map_err(|e| e.to_string())?;
                 parse_release(&v).ok_or_else(|| "Unexpected response from GitHub".to_string())
             })();
-            let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, result });
+            let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, trigger, result });
         });
     }
 
@@ -11721,7 +11765,7 @@ impl App {
                         self.toast(format!("Command failed for {}", name), true);
                     }
                 }
-                NetResult::UpdateChecked { manual, reinstall, result } => {
+                NetResult::UpdateChecked { manual, reinstall, trigger, result } => {
                     self.update_checking = false;
                     match result {
                         Ok(info) => {
@@ -11730,23 +11774,32 @@ impl App {
                             // Classify BEFORE the baseline write below,
                             // or a first check logs as up-to-date.
                             let outcome = update_outcome(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch, &self.cfg.update.dismissed);
-                            if !newer && !older && self.cfg.update.installed_fingerprint.is_empty() {
-                                // First check with patch detection:
-                                // this build is the baseline.
+                            if !newer && !older && baseline_stale(&self.cfg.update.installed_fingerprint) {
+                                // First check with patch detection,
+                                // or the stored fingerprint still
+                                // names a previous version's asset
+                                // (just updated): this build is
+                                // the baseline, not a patch.
                                 self.cfg.update.installed_fingerprint = info.fingerprint();
                                 self.save();
                             }
                             let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
                             crate::hap::tstat_log(&format!(
-                                "Update check result: latest {} (installed {}), asset {} updated {} — {}",
+                                "Update check result ({trigger}): latest {} (installed {}), asset {} updated {} — {}",
                                 info.version, APP_VERSION, info.asset_name, info.asset_updated_at, outcome
                             ));
                             self.update_auto_retries = 0;
                             self.update_retry_at = None;
+                            // Periodic rechecks must not re-toast
+                            // the same build every 10 minutes; the
+                            // banner already carries it.
+                            let already_known = self.update_info.as_ref()
+                                .map(|prev| prev.fingerprint() == info.fingerprint())
+                                .unwrap_or(false);
                             self.update_info = Some(info.clone());
-                            if !manual && !reinstall && outcome == "patched" {
-                                self.toast("Patched build available — same version, newer build (banner at top of dashboard)", false);
-                            } else if !manual && !reinstall && outcome == "newer" {
+                            if !manual && !reinstall && !already_known && outcome == "patched" {
+                                self.toast("Patched build available — same version, newer build (see the banner above)", false);
+                            } else if !manual && !reinstall && !already_known && outcome == "newer" {
                                 self.toast(format!("Version {} is available — you're on {}", info.version, APP_VERSION), false);
                             }
                             if reinstall {
@@ -11782,8 +11835,7 @@ impl App {
                         }
                         Err(e) => {
                             crate::hap::tstat_log(&format!(
-                                "Update check failed ({}): {e}",
-                                if reinstall { "reinstall" } else if manual { "manual" } else { "on open" }
+                                "Update check failed ({trigger}): {e}"
                             ));
                             if !manual && !reinstall && self.update_auto_retries < 2 {
                                 self.update_auto_retries += 1;
@@ -11853,11 +11905,13 @@ impl App {
                                 .unwrap_or("")
                                 .to_string();
                             if !expected.is_empty() && actual == expected {
-                                if let Some(info) = &self.update_info {
-                                    self.cfg.update.installed_fingerprint = info.fingerprint();
-                                    self.cfg.update.dismissed_patch.clear();
-                                    self.save();
-                                }
+                                // The fingerprint is NOT promoted
+                                // here: download-complete is before
+                                // size/digest verification and
+                                // staging. Promotion happens on
+                                // the prepared-ok path below, so a
+                                // failed verify/install leaves the
+                                // patch banner up.
                                 {
                                     // Stage off-thread; helper installs
                                     // + relaunches after quit (Mac bundle
@@ -11897,6 +11951,15 @@ impl App {
                 NetResult::UpdatePrepared { result, dmg } => {
                     match result {
                         Ok(plan) => {
+                            // Verified + staged: now promote the
+                            // fingerprint, so the relaunched build
+                            // baselines against this asset and the
+                            // patch banner clears.
+                            if let Some(info) = &self.update_info {
+                                self.cfg.update.installed_fingerprint = info.fingerprint();
+                                self.cfg.update.dismissed_patch.clear();
+                                self.save();
+                            }
                             self.update_stage = Some(
                                 "Installing — Homestead will quit, update, and relaunch…"
                                     .to_string(),
@@ -11905,13 +11968,22 @@ impl App {
                         }
                         Err(e) => {
                             self.update_stage = None;
-                            self.update_manual_dmg = Some(dmg);
                             crate::hap::tstat_log(&format!(
                                 "self-update preparation failed: {e}"
                             ));
-                            self.update_error = Some(format!(
-                                "Automatic update failed ({e}). Use the manual install button below."
-                            ));
+                            if e.starts_with("verification failed") {
+                                // Never offer an unverified file
+                                // for manual install.
+                                self.update_manual_dmg = None;
+                                self.update_error = Some(format!(
+                                    "Automatic update failed ({e}). The downloaded file was not used — try again, or use the releases page."
+                                ));
+                            } else {
+                                self.update_manual_dmg = Some(dmg);
+                                self.update_error = Some(format!(
+                                    "Automatic update failed ({e}). Use the manual install button below."
+                                ));
+                            }
                         }
                     }
                 }
@@ -14704,6 +14776,120 @@ impl App {
         }
     }
 
+    /// Update banner (dismissible per version / per patch),
+    /// hoisted above the view match in ui() so it shows on
+    /// the dashboard, in Settings, and on the login screen —
+    /// not just the dashboard, where a tray-resident user
+    /// sitting in Settings would never see it. Renders
+    /// nothing (and reserves no space) when no update,
+    /// download, or install stage is pending.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.update_info.clone() else { return };
+        let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
+        if !((version_newer(&info.version, APP_VERSION)
+            && self.cfg.update.dismissed != info.version)
+            || patched
+            || self.update_dl.is_some()
+            || self.update_stage.is_some())
+        {
+            return;
+        }
+        let mut act: Option<&str> = None;
+        egui::Panel::top("update-banner")
+            .frame(Frame::new().fill(self.pal().bg).inner_margin(Margin::symmetric(18, 10)))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(self.accent_soft())
+                    .stroke(Stroke::new(1.0, self.accent()))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some((got, total)) = self.update_dl {
+                                let pct = if total > 0 { got * 100 / total } else { 0 };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Downloading version {}… {}%",
+                                        info.version, pct
+                                    ))
+                                    .size(13.5)
+                                    .strong(),
+                                );
+                            } else if let Some(stage) = &self.update_stage {
+                                ui.label(
+                                    RichText::new(stage.clone())
+                                        .size(13.5)
+                                        .strong(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(if patched {
+                                        format!("Patched build available — version {} was rebuilt since you installed it.", info.version)
+                                    } else {
+                                        format!("Version {} is available — you're on {}.", info.version, APP_VERSION)
+                                    })
+                                    .size(13.5)
+                                    .strong(),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(Button::new("Dismiss")).clicked() {
+                                    act = Some("dismiss");
+                                }
+                                if self.update_dl.is_none()
+                                    && self.update_stage.is_none()
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Update now")
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(self.accent()),
+                                        )
+                                        .clicked()
+                                {
+                                    act = Some("download");
+                                }
+                            });
+                    });
+                    if let Some(err) = &self.update_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
+                        ui.horizontal(|ui| {
+                            if self.update_manual_dmg.is_some()
+                                && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
+                            {
+                                act = Some("manual");
+                            }
+                            if ui.add(Button::new("Open releases page")).clicked() {
+                                act = Some("releases");
+                            }
+                        });
+                    }
+                });
+            });
+        match act {
+            Some("dismiss") => {
+                if patched {
+                    self.cfg.update.dismissed_patch = info.fingerprint();
+                } else {
+                    self.cfg.update.dismissed = info.version.clone();
+                }
+                self.save();
+            }
+            Some("download") => self.spawn_update_download(),
+            Some("manual") => {
+                if let Some(dmg) = self.update_manual_dmg.clone() {
+                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
+                }
+            }
+            Some("releases") => {
+                let _ = open_external(&info.page_url);
+            }
+            _ => {}
+        }
+    }
+
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
@@ -14724,108 +14910,6 @@ impl App {
         }
         let scroll_out = scroll_area.show(ui, |ui| {
                 ui.add_space(6.0);
-                // ---- update banner (dismissible per version) ----
-                if let Some(info) = self.update_info.clone() {
-                    let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
-                    if (version_newer(&info.version, APP_VERSION)
-                        && self.cfg.update.dismissed != info.version)
-                        || patched
-                        || self.update_dl.is_some()
-                        || self.update_stage.is_some()
-                    {
-                        let mut act: Option<&str> = None;
-                        Frame::new()
-                            .fill(self.accent_soft())
-                            .stroke(Stroke::new(1.0, self.accent()))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if let Some((got, total)) = self.update_dl {
-                                        let pct = if total > 0 { got * 100 / total } else { 0 };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Downloading version {}… {}%",
-                                                info.version, pct
-                                            ))
-                                            .size(13.5)
-                                            .strong(),
-                                        );
-                                    } else if let Some(stage) = &self.update_stage {
-                                        ui.label(
-                                            RichText::new(stage.clone())
-                                                .size(13.5)
-                                                .strong(),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(if patched {
-                                                format!("Patched build available — version {} was rebuilt since you installed it.", info.version)
-                                            } else {
-                                                format!("Version {} is available — you're on {}.", info.version, APP_VERSION)
-                                            })
-                                            .size(13.5)
-                                            .strong(),
-                                        );
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(Button::new("Dismiss")).clicked() {
-                                            act = Some("dismiss");
-                                        }
-                                        if self.update_dl.is_none()
-                                            && self.update_stage.is_none()
-                                            && ui
-                                                .add(
-                                                    Button::new(
-                                                        RichText::new("Update now")
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(self.accent()),
-                                                )
-                                                .clicked()
-                                        {
-                                            act = Some("download");
-                                        }
-                                    });
-                                });
-                                if let Some(err) = &self.update_error {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
-                                    ui.horizontal(|ui| {
-                                        if self.update_manual_dmg.is_some()
-                                            && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
-                                        {
-                                            act = Some("manual");
-                                        }
-                                        if ui.add(Button::new("Open releases page")).clicked() {
-                                            act = Some("releases");
-                                        }
-                                    });
-                                }
-                            });
-                        match act {
-                            Some("dismiss") => {
-                                if patched {
-                                    self.cfg.update.dismissed_patch = info.fingerprint();
-                                } else {
-                                    self.cfg.update.dismissed = info.version.clone();
-                                }
-                                self.save();
-                            }
-                            Some("download") => self.spawn_update_download(),
-                            Some("manual") => {
-                                if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
-                                }
-                            }
-                            Some("releases") => {
-                                let _ = open_external(&info.page_url);
-                            }
-                            _ => {}
-                        }
-                        ui.add_space(12.0);
-                    }
-                }
                 // The thermostat renders in sequence position via
                 // the sections loop below (it is a section like any
                 // other, not a fixed block above them) — but only
@@ -17265,7 +17349,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Version {}. Updates are checked on open.",
+                                    "Version {}. Updates are checked on open and every 10 minutes while running.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)
@@ -19169,6 +19253,7 @@ impl eframe::App for App {
             self.update_retry_at = None;
             self.spawn_update_check(false);
         }
+        self.maybe_periodic_update_check(ui.ctx());
         self.poll_net();
         self.poll_screenshot(ui.ctx());
         self.poll_recordings(ui.ctx());
@@ -19281,6 +19366,9 @@ impl eframe::App for App {
             }
         }
         let pal = self.pal();
+        // Above the view match, so the banner shows on the
+        // dashboard, in Settings, and on the login screen alike.
+        self.update_banner(ui);
         match self.view {
             View::Login => {
                 egui::CentralPanel::default()
@@ -22503,19 +22591,67 @@ mod tests {
     #[test]
     fn patch_detection_fingerprint() {
         let info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
-            asset_name: "Homestead-vX.dmg".into(), asset_url: String::new(), asset_size: 100,
+            asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(), asset_size: 100,
             asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into() };
+        // Same asset name, older build of it: a real patch.
+        let old = format!("{}|1|t|d", expected_update_asset_name(APP_VERSION));
         assert!(!patch_available(&info, "", ""));
         assert!(!patch_available(&info, &info.fingerprint(), ""));
-        assert!(patch_available(&info, "old|1|t|d", ""));
-        assert!(!patch_available(&info, "old|1|t|d", &info.fingerprint()));
+        assert!(patch_available(&info, &old, ""));
+        assert!(!patch_available(&info, &old, &info.fingerprint()));
         assert_eq!(update_outcome(&info, "", "", ""), "baseline");
         assert_eq!(update_outcome(&info, &info.fingerprint(), "", ""), "up-to-date");
-        assert_eq!(update_outcome(&info, "old|1|t|d", "", ""), "patched");
-        assert_eq!(update_outcome(&info, "old|1|t|d", &info.fingerprint(), ""), "patched-dismissed");
+        assert_eq!(update_outcome(&info, &old, "", ""), "patched");
+        assert_eq!(update_outcome(&info, &old, &info.fingerprint(), ""), "patched-dismissed");
+        // Stale baseline: fingerprint still names a previous
+        // version's asset (just updated) — re-baseline, never a
+        // phantom patch.
+        let stale = "Homestead-Setup-v0.0.1.exe|1|t|d";
+        assert!(baseline_stale(stale));
+        assert!(baseline_stale(""));
+        assert!(!baseline_stale(&info.fingerprint()));
+        assert!(!patch_available(&info, stale, ""));
+        assert_eq!(update_outcome(&info, stale, "", ""), "baseline");
         let newer = ReleaseInfo { version: "99.0.0".into(), ..info.clone() };
         assert_eq!(update_outcome(&newer, "", "", ""), "newer");
         assert_eq!(update_outcome(&newer, "", "", "99.0.0"), "newer-dismissed");
+    }
+
+    #[test]
+    fn update_recheck_due_after_period() {
+        assert_eq!(UPDATE_PERIOD_MS, 10 * 60 * 1000);
+        assert!(update_check_due(UPDATE_PERIOD_MS, 0));
+        assert!(!update_check_due(UPDATE_PERIOD_MS - 1, 0));
+        assert!(!update_check_due(1_000, 2_000)); // clock skew: not due
+        assert!(update_check_due(5_000 + UPDATE_PERIOD_MS, 5_000));
+    }
+
+    #[test]
+    fn verify_downloaded_asset_fails_closed() {
+        let path = std::env::temp_dir()
+            .join(format!("homestead-verify-test-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        // sha256("abc")
+        let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
+            asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(),
+            asset_size: 3, asset_updated_at: String::new(), asset_digest: digest.into() };
+        assert!(verify_downloaded_asset(&path, &info).is_ok());
+        // No size from the release: refuse, don't wave through.
+        info.asset_size = 0;
+        assert!(verify_downloaded_asset(&path, &info).unwrap_err().starts_with("verification failed"));
+        info.asset_size = 4;
+        assert!(verify_downloaded_asset(&path, &info).is_err());
+        info.asset_size = 3;
+        // No / malformed digest: refuse.
+        for bad in ["", "sha256:", "sha256:abc", "md5:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"] {
+            info.asset_digest = bad.into();
+            assert!(verify_downloaded_asset(&path, &info).unwrap_err().starts_with("verification failed"), "{bad}");
+        }
+        // Well-formed but wrong digest: refuse.
+        info.asset_digest = format!("sha256:{}", "0".repeat(64));
+        assert!(verify_downloaded_asset(&path, &info).is_err());
+        let _ = std::fs::remove_file(&path);
     }
     #[test]
     fn refresh_interval_defaults_and_persistence() {
