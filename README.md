@@ -14,7 +14,7 @@ There are three editions, and they share one version number:
 - **macOS:** the same app as a universal (Apple Silicon + Intel) `.dmg`. It is unsigned, so first launch needs the Gatekeeper step under [Download](#download).
 - **Web:** one self-contained file, `web/Homestead.html`. Open it from disk or any static host. It is also live at [shawnrodis.github.io/Homestead](https://shawnrodis.github.io/Homestead).
 
-There is no Android version. Smart Life, Tuya, and Tapo already cover phones well.
+On Android there is no full port — Smart Life, Tuya, and Tapo already cover phones well. **Homestead Companion** (`android/`) is a small widgets app for the gaps: thermostat and DroneMobile car home-screen widgets. It versions on its own; grab the `.apk` from the `companion-v…` releases.
 
 All editions sign in with the Smart Life or Tuya Smart account you already use, and control devices through Tuya's cloud API.
 
@@ -97,6 +97,23 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
+
+## What's new in 2.0.13
+
+- **Accounts section** (Settings, desktop + web): every sign-in in
+  one place — Smart Life/Tuya, Resideo Connect, DroneMobile,
+  HomeKit — with status and disconnect. Existing sessions are
+  preserved; nothing signs you out.
+- **Backup & restore** (Settings, desktop + web): export your
+  layout (widgets, positions, sizes), settings, cameras and account
+  details to a JSON file and restore after a logout or reset.
+  Backups never contain passwords or session tokens, restoring
+  never signs anyone out, and desktop/web backups restore in each
+  other.
+- **Companion pairing** (desktop): Settings → Accounts → Pair phone
+  shows a QR code; Homestead Companion scans it and receives account
+  emails and settings over your Wi-Fi (one-time key, encrypted, no
+  passwords or sessions — sign in on the phone).
 
 ## What's new in 2.0.12
 

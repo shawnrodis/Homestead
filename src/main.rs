@@ -33,6 +33,7 @@ mod bridge;
 mod drone;
 mod resideo;
 mod weather;
+mod pairing;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -527,6 +528,158 @@ fn car_auto_wake_hours(v: u64) -> u64 { if CAR_AUTO_WAKE_HOURS.contains(&v) { v 
 fn interval_label_min(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hour{}", if h==1 {""} else {"s"}) } else { format!("{v} minutes") } }
 fn interval_short_label(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hr{}", if h==1 {""} else {"s"}) } else { format!("{v} min") } }
 
+
+/// Layout/settings backup (v2.0.13): everything needed to restore
+/// the dashboard after a logout/reset — layout (widgets, positions,
+/// sizes), prefs, cameras, weather, intervals, and account
+/// *metadata* (who to sign back in as). No passwords, no session
+/// tokens, no HomeKit keys, ever. Import never touches existing
+/// credentials/sessions/pairings, so restoring cannot boot anyone out.
+fn backup_json(cfg: &Config) -> Value {
+    let cameras: Vec<Value> = cfg.cameras.iter().map(|c| {
+        json!({
+            "id": c.id, "name": c.name, "user": c.user, "password": "",
+            "host": c.host, "port": c.port, "template": c.template,
+            "path": c.path, "fps_mode": c.fps_mode,
+        })
+    }).collect();
+    json!({
+        "homestead_backup": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "layout": serde_json::to_value(&cfg.layout).unwrap_or(Value::Null),
+        "prefs": serde_json::to_value(&cfg.prefs).unwrap_or(Value::Null),
+        "cameras": cameras,
+        "weather": {
+            "enabled": cfg.weather.enabled,
+            "location_override": cfg.weather.location_override,
+            "refresh_interval_min": cfg.weather.refresh_interval_min,
+        },
+        "car_poll_interval_min": cfg.car_poll_interval_min,
+        "car_auto_wake_hours": cfg.car_auto_wake_hours,
+        "accounts": {
+            "tuya": cfg.creds.as_ref().map(|c| json!({
+                "user_name": c.user_name, "country_code": c.country_code,
+                "platform": c.platform,
+            })),
+            "resideo": cfg.resideo.as_ref().map(|c| json!({
+                "email": c.email, "device_name": c.device_name,
+            })),
+            "drone": cfg.car.as_ref().map(|c| json!({
+                "email": c.email, "vehicle_id": c.vehicle_id,
+            })),
+            "homekit_paired": cfg.thermostat.is_some(),
+        },
+    })
+}
+
+/// Apply a backup. Returns a human summary. Existing sessions,
+/// credentials, tokens and the HomeKit pairing are preserved
+/// exactly; camera passwords already on this machine are kept
+/// (matched by id, then host+user) since backups carry none.
+fn apply_backup(cfg: &mut Config, v: &Value) -> Result<String, String> {
+    if v.get("homestead_backup").and_then(|x| x.as_u64()) != Some(1) {
+        return Err("That file is not a Homestead backup.".to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(layout) = v.get("layout") {
+        // Web edition writes camelCase keys; translate so a web
+        // backup restores on desktop (and vice versa).
+        let mut layout = layout.clone();
+        if let Some(obj) = layout.as_object_mut() {
+            for (camel, snake) in [
+                ("sectionOrder", "section_order"), ("sectionSeq", "section_seq"),
+                ("camSizes", "cam_sizes"), ("widgetSizes", "widget_sizes"),
+                ("widgetHeights", "widget_heights"),
+                ("widgetHeightFrac", "widget_height_frac"),
+                ("hiddenWidgets", "hidden_widgets"),
+            ] {
+                if let Some(val) = obj.remove(camel) {
+                    obj.entry(snake.to_string()).or_insert(val);
+                }
+            }
+        }
+        cfg.layout = serde_json::from_value(layout)
+            .map_err(|_| "Backup layout is unreadable.".to_string())?;
+        parts.push("layout".to_string());
+    }
+    if let Some(prefs) = v.get("prefs") {
+        // Merge over defaults so missing fields keep sane values.
+        let mut merged = serde_json::to_value(Prefs::default()).unwrap_or(Value::Null);
+        if let (Some(dst), Some(src)) = (merged.as_object_mut(), prefs.as_object()) {
+            for (k, val) in src {
+                let key = match k.as_str() {
+                    "proxyPreset" => "proxy_preset", "proxyCustom" => "proxy_custom",
+                    "gatewayUrl" => "gateway_url", "gatewayType" => "gateway_type",
+                    other => other,
+                };
+                dst.insert(key.to_string(), val.clone());
+            }
+        }
+        cfg.prefs = serde_json::from_value(merged)
+            .map_err(|_| "Backup settings are unreadable.".to_string())?;
+        parts.push("settings".to_string());
+    }
+    if let Some(cams) = v.get("cameras").and_then(|x| x.as_array()) {
+        let existing = cfg.cameras.clone();
+        let mut restored: Vec<Camera> = Vec::new();
+        for c in cams {
+            let mut cam: Camera = match serde_json::from_value(c.clone()) {
+                Ok(cam) => cam,
+                Err(_) => continue,
+            };
+            if cam.password.is_empty() {
+                if let Some(old) = existing.iter().find(|o| o.id == cam.id)
+                    .or_else(|| existing.iter().find(|o| o.host == cam.host && o.user == cam.user))
+                {
+                    cam.password = old.password.clone();
+                }
+            }
+            restored.push(cam);
+        }
+        let n = restored.len();
+        cfg.cameras = restored;
+        parts.push(format!("{n} camera(s)"));
+    }
+    if let Some(w) = v.get("weather") {
+        cfg.weather.enabled = w.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+        cfg.weather.location_override = w.get("location_override")
+            .and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        cfg.weather.refresh_interval_min = weather_interval_min(
+            w.get("refresh_interval_min").and_then(|x| x.as_u64()).unwrap_or(30));
+        parts.push("weather".to_string());
+    }
+    if let Some(n) = v.get("car_poll_interval_min").and_then(|x| x.as_u64()) {
+        cfg.car_poll_interval_min = car_poll_interval_min(n);
+    }
+    if let Some(n) = v.get("car_auto_wake_hours").and_then(|x| x.as_u64()) {
+        cfg.car_auto_wake_hours = car_auto_wake_hours(n);
+    }
+    if parts.is_empty() {
+        return Err("Backup contained nothing to restore.".to_string());
+    }
+    Ok(format!("Restored {}. Accounts and sessions were left exactly as they were.",
+        parts.join(", ")))
+}
+
+/// Payload sent to the companion phone on QR pairing: account
+/// metadata + settings only (see pairing.rs).
+fn companion_payload(cfg: &Config) -> Value {
+    json!({
+        "v": 1,
+        "accounts": {
+            "tuya_email": cfg.creds.as_ref().map(|c| c.user_name.clone()),
+            "resideo_email": cfg.resideo.as_ref().map(|c| c.email.clone()),
+            "drone_email": cfg.car.as_ref().map(|c| c.email.clone()),
+        },
+        "thermostat_name": cfg.resideo.as_ref().map(|c| c.device_name.clone()),
+        "prefs": { "accent": cfg.prefs.accent, "theme": cfg.prefs.theme },
+        "intervals": {
+            "car_poll_interval_min": cfg.car_poll_interval_min,
+            "weather_refresh_interval_min": cfg.weather.refresh_interval_min,
+        },
+    })
+}
+
 /// Settings search catalog: (panel title, extra keywords for
 /// controls/synonyms inside it). Single source for filtering,
 /// match counts, and first-match jump.
@@ -536,7 +689,8 @@ const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Startup & background", "start login tray close minimize launch mode autostart background windows mac"),
     ("Connection", "tuya proxy cors autorefresh refresh interval region endpoint china direct"),
     ("Stream gateway & cameras", "rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream"),
-    ("Saved login", "forget password credentials keep logged in sign in"),
+    ("Accounts", "account sign in sign out login tuya smart life resideo dronemobile homekit pair phone companion qr forget password credentials"),
+    ("Backup & restore", "backup export import restore layout settings reset json file"),
     ("Thermostat", "homekit resideo connect cloud pairing pair setup code diagnostics log fan heat cool temperature"),
     ("Car (DroneMobile)", "dronemobile vehicle wake automatic stale allowance battery lock unlock remote start trunk sign in mfa"),
     ("Hidden devices", "unhide hidden camera device restore"),
@@ -6847,6 +7001,12 @@ struct App {
     /// Settings search box text + one-shot scroll-to-first-match.
     settings_search: String,
     settings_search_scroll: bool,
+    /// Backup & restore (v2.0.13): file path field + last result.
+    backup_path: String,
+    backup_status: Option<String>,
+    /// Companion QR pairing (v2.0.13): live one-shot session + QR texture.
+    pairing: Option<crate::pairing::PairingSession>,
+    pairing_qr: Option<egui::TextureHandle>,
     /// Dashboard screenshot (v2.0.11): when set, the app has
     /// returned to the dashboard and will request an egui
     /// screenshot once this instant passes (layout/camera
@@ -7166,6 +7326,12 @@ impl App {
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,
+            backup_path: dirs::download_dir()
+                .map(|d| d.join("Homestead-backup.json").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Homestead-backup.json".to_string()),
+            backup_status: None,
+            pairing: None,
+            pairing_qr: None,
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,
@@ -16585,6 +16751,174 @@ impl App {
                             );
                         }
                         ui.add_space(14.0);
+
+                        // ---- Accounts (v2.0.13) ----
+                        // One place for every sign-in. Restructuring only:
+                        // existing sessions are preserved exactly — nothing
+                        // here signs anyone out unless its button is pressed.
+                        Self::settings_panel(ui, &pal, "Accounts", &sq, accent, sq_first == Some("Accounts"), |ui| {
+                            // Smart Life / Tuya
+                            ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
+                            match &self.cfg.creds {
+                                Some(c) => {
+                                    ui.label(RichText::new(format!(
+                                        "Signed in as {} (saved login for silent re-login).", c.user_name
+                                    )).size(12.5).color(pal.dim));
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new(RichText::new("Forget saved login").color(DANGER))).clicked() {
+                                        self.cfg.creds = None;
+                                        self.cfg.session = None;
+                                        self.save();
+                                        self.toast("Saved login forgotten", false);
+                                    }
+                                }
+                                None => { ui.label(RichText::new("Not signed in.").size(12.5).color(pal.dim)); }
+                            }
+                            ui.add_space(12.0);
+                            // Resideo Connect
+                            ui.label(RichText::new("Resideo Connect (thermostat cloud)").size(14.0).strong());
+                            match &self.cfg.resideo {
+                                Some(c) => {
+                                    let state = if self.resideo_needs_sign_in {
+                                        "session expired — sign in again in the Thermostat section below"
+                                    } else { "connected" };
+                                    ui.label(RichText::new(format!(
+                                        "{} · {} · {}", c.email,
+                                        if c.device_name.is_empty() { "thermostat" } else { &c.device_name },
+                                        state)).size(12.5).color(pal.dim));
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                        self.disconnect_resideo();
+                                    }
+                                }
+                                None => { ui.label(RichText::new("Not connected — sign in in the Thermostat section below.").size(12.5).color(pal.dim)); }
+                            }
+                            ui.add_space(12.0);
+                            // DroneMobile
+                            ui.label(RichText::new("DroneMobile (car)").size(14.0).strong());
+                            match &self.cfg.car {
+                                Some(c) => {
+                                    let state = if self.car_needs_sign_in {
+                                        "session expired — sign in again in the Car section below"
+                                    } else { "connected" };
+                                    ui.label(RichText::new(format!("{} · {}", c.email, state))
+                                        .size(12.5).color(pal.dim));
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                        self.disconnect_car();
+                                    }
+                                }
+                                None => { ui.label(RichText::new("Not connected — sign in in the Car section below.").size(12.5).color(pal.dim)); }
+                            }
+                            ui.add_space(12.0);
+                            // HomeKit
+                            ui.label(RichText::new("HomeKit (thermostat, local)").size(14.0).strong());
+                            match &self.cfg.thermostat {
+                                Some(t) => { ui.label(RichText::new(format!(
+                                    "Paired with {}.", if t.accessory_name.is_empty() { "thermostat" } else { &t.accessory_name }
+                                )).size(12.5).color(pal.dim)); }
+                                None => { ui.label(RichText::new("Not paired — see the Thermostat section below.").size(12.5).color(pal.dim)); }
+                            }
+                            ui.add_space(14.0);
+                            // Companion pairing
+                            ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
+                            ui.label(RichText::new(
+                                "Pair the phone widgets app: it scans this QR code and receives account emails and settings over your Wi-Fi — no passwords, no sessions. Sign in to each account on the phone."
+                            ).size(12.5).color(pal.dim));
+                            ui.add_space(6.0);
+                            let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
+                            if !pairing_active {
+                                if ui.add(Button::new("Pair phone")).clicked() {
+                                    match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
+                                        Ok(session) => {
+                                            self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
+                                                .map(|m| {
+                                                    let size = m.len();
+                                                    let mut pixels = Vec::with_capacity(size * size);
+                                                    for row in &m {
+                                                        for dark in row {
+                                                            pixels.push(if *dark {
+                                                                Color32::from_rgb(10, 10, 16)
+                                                            } else {
+                                                                Color32::WHITE
+                                                            });
+                                                        }
+                                                    }
+                                                    ui.ctx().load_texture(
+                                                        "pairing-qr",
+                                                        egui::ColorImage { size: [size, size], pixels, source_size: vec2(size as f32, size as f32) },
+                                                        egui::TextureOptions::NEAREST,
+                                                    )
+                                                });
+                                            self.pairing = Some(session);
+                                        }
+                                        Err(e) => self.toast(e, true),
+                                    }
+                                }
+                            }
+                            if let Some(session) = &self.pairing {
+                                ui.label(RichText::new(session.status()).size(12.5));
+                                if !session.done() {
+                                    if let Some(tex) = &self.pairing_qr {
+                                        ui.add_space(6.0);
+                                        ui.image((tex.id(), vec2(220.0, 220.0)));
+                                    }
+                                    ui.label(RichText::new(format!(
+                                        "No camera? In the app, paste the pairing code from this computer at {}. The code works once and expires in 5 minutes.",
+                                        session.fallback)).size(11.5).color(pal.dim));
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new("Cancel pairing")).clicked() {
+                                        session.cancel();
+                                    }
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                                }
+                            }
+                        });
+                        // ---- Backup & restore (v2.0.13) ----
+                        Self::settings_panel(ui, &pal, "Backup & restore", &sq, accent, sq_first == Some("Backup & restore"), |ui| {
+                            ui.label(RichText::new(
+                                "Save your layout (widgets, positions, sizes), settings, cameras and account details to a file, and restore them after a logout or reset. Backups never contain passwords or session tokens, and restoring never signs anyone out."
+                            ).size(12.5).color(pal.dim));
+                            ui.add_space(8.0);
+                            Self::field_label(ui, &pal, "Backup file");
+                            ui.add(TextEdit::singleline(&mut self.backup_path).desired_width(ui.available_width()));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(Button::new("Export backup")).clicked() {
+                                    let text = serde_json::to_string_pretty(&backup_json(&self.cfg))
+                                        .unwrap_or_default();
+                                    match std::fs::write(&self.backup_path, text) {
+                                        Ok(()) => {
+                                            self.backup_status = Some(format!(
+                                                "Backup written to {}", self.backup_path));
+                                            self.toast("Backup exported", false);
+                                        }
+                                        Err(e) => {
+                                            self.backup_status = Some(format!("Export failed: {e}"));
+                                        }
+                                    }
+                                }
+                                if ui.add(Button::new("Import backup")).clicked() {
+                                    let result = std::fs::read_to_string(&self.backup_path)
+                                        .map_err(|e| format!("Could not read that file: {e}"))
+                                        .and_then(|text| serde_json::from_str::<Value>(&text)
+                                            .map_err(|_| "That file is not valid JSON.".to_string()))
+                                        .and_then(|v| apply_backup(&mut self.cfg, &v));
+                                    match result {
+                                        Ok(summary) => {
+                                            self.save();
+                                            self.backup_status = Some(summary);
+                                            self.toast("Backup restored", false);
+                                        }
+                                        Err(e) => { self.backup_status = Some(e); }
+                                    }
+                                }
+                            });
+                            if let Some(status) = &self.backup_status {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(status).size(12.5));
+                            }
+                        });
                         // ---- Appearance ----
                         Self::settings_panel(ui, &pal, "Appearance", &sq, accent, sq_first == Some("Appearance"), |ui| {
                             Self::field_label(ui, &pal, "Theme");
@@ -16956,26 +17290,6 @@ impl App {
                             self.settings_details(ui, &pal, "player_help", "The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.");
                         });
                         // ---- Saved login ----
-                        Self::settings_panel(ui, &pal, "Saved login", &sq, accent, sq_first == Some("Saved login"), |ui| {
-                            let info = match &self.cfg.creds {
-                                Some(c) => format!(
-                                    "A login is saved for {} in this device's config (used for silent re-login when the session expires).",
-                                    c.user_name
-                                ),
-                                None => "No login is saved on this device.".to_string(),
-                            };
-                            ui.label(RichText::new(info).size(12.5).color(pal.dim));
-                            ui.add_space(8.0);
-                            if ui
-                                .add(Button::new(RichText::new("Forget saved login").color(DANGER)))
-                                .clicked()
-                            {
-                                self.cfg.creds = None;
-                                self.cfg.session = None;
-                                self.save();
-                                self.toast("Saved login forgotten", false);
-                            }
-                        });
                         // ---- Thermostat (HomeKit) ----
                         let tstat_panel_top = ui.cursor().top();
                         Self::settings_panel(ui, &pal, "Thermostat", &sq, accent, sq_first == Some("Thermostat"), |ui| {
@@ -19358,7 +19672,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.12");
+        assert_eq!(APP_VERSION, "2.0.13");
     }
 
     #[test]
@@ -21937,6 +22251,42 @@ mod tests {
         assert_eq!(car_auto_wake_hours(3), 2);
     }
 
+
+    #[test]
+    fn backup_round_trip_preserves_sessions_and_strips_secrets() {
+        let mut cfg = Config::default();
+        cfg.creds = Some(Creds {
+            user_name: "a@example.com".into(), password: "obfuscated".into(),
+            country_code: "1".into(), platform: "smartlife".into(),
+        });
+        cfg.session = Some(Session {
+            access_token: "tok".to_string(), refresh_token: Some("ref".to_string()),
+            expires_at_ms: 1, region: "us".into(),
+        });
+        cfg.layout.pins = vec!["dev1".into()];
+        cfg.cameras = vec![Camera {
+            id: "c1".into(), name: "Porch".into(), user: "admin".into(),
+            password: "campass".into(), host: "192.168.1.9".into(), port: 554,
+            template: "tapo1".into(), path: String::new(), fps_mode: "low".into(),
+        }];
+        let backup = backup_json(&cfg);
+        let text = backup.to_string();
+        assert!(!text.contains("obfuscated"));
+        assert!(!text.contains("campass"));
+        assert!(!text.contains("\"tok\""));
+        // Simulate logout/reset: layout gone, camera password re-entered.
+        let mut fresh = Config::default();
+        fresh.creds = cfg.creds.clone();
+        fresh.session = cfg.session.clone();
+        fresh.cameras = vec![Camera { password: "newpass".into(), ..cfg.cameras[0].clone() }];
+        let summary = apply_backup(&mut fresh, &backup).expect("apply");
+        assert!(summary.contains("layout"));
+        assert_eq!(fresh.layout.pins, vec!["dev1".to_string()]);
+        assert_eq!(fresh.cameras[0].password, "newpass");
+        assert_eq!(fresh.session.as_ref().unwrap().access_token, "tok");
+        assert!(apply_backup(&mut fresh, &json!({"nope": 1})).is_err());
+    }
+
     #[test]
     fn settings_search_matching() {
         assert!(settings_matches("", "Appearance"));
@@ -24002,6 +24352,10 @@ mod tests {
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,
+            backup_path: "Homestead-backup.json".to_string(),
+            backup_status: None,
+            pairing: None,
+            pairing_qr: None,
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,

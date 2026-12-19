@@ -1,0 +1,132 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.util.concurrent.TimeUnit
+
+/** Single-flight operations (Resideo refresh rotation + DroneMobile
+ *  allowance both want serialization), cache + widget updates. */
+object Repo {
+    private val lock = Any()
+
+    fun droneSignedIn(ctx: Context) = Store(ctx).secret("drone_refresh") != null
+    fun resideoSignedIn(ctx: Context) = Store(ctx).secret("resideo_refresh") != null
+
+    fun refreshCar(ctx: Context, wake: Boolean = false): CarState = synchronized(lock) {
+        val store = Store(ctx)
+        val token = store.secret("drone_refresh")
+            ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
+        try {
+            val (car, rotated) = if (wake) Drone.wake(token) else Drone.fetch(token)
+            store.putSecret("drone_refresh", rotated)
+            store.car = car
+            store.put("car_error", null)
+            Widgets.updateAll(ctx)
+            car
+        } catch (e: ApiException) {
+            store.put("car_error", e.message)
+            Widgets.updateAll(ctx)
+            throw e
+        }
+    }
+
+    fun carCommand(ctx: Context, apiName: String): CarState = synchronized(lock) {
+        val store = Store(ctx)
+        val token = store.secret("drone_refresh")
+            ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
+        try {
+            val (car, rotated) = Drone.sendCommand(token, apiName)
+            store.putSecret("drone_refresh", rotated)
+            store.car = car
+            store.put("car_error", null)
+            Widgets.updateAll(ctx)
+            car
+        } catch (e: ApiException) {
+            store.put("car_error", e.message)
+            Widgets.updateAll(ctx)
+            throw e
+        }
+    }
+
+    fun refreshThermo(ctx: Context): ThermoState = synchronized(lock) {
+        val store = Store(ctx)
+        val token = store.secret("resideo_refresh")
+            ?: throw ApiException("Not signed in to Resideo Connect. Sign in in Accounts.", needsSignIn = true)
+        try {
+            val out = Resideo.fetch(token, store.get("resideo_mac") ?: "", store.get("resideo_name") ?: "")
+            store.putSecret("resideo_refresh", out.refreshToken)
+            store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
+            store.thermo = out.state
+            store.put("thermo_error", null)
+            Widgets.updateAll(ctx)
+            out.state
+        } catch (e: ApiException) {
+            store.put("thermo_error", e.message)
+            Widgets.updateAll(ctx)
+            throw e
+        }
+    }
+
+    fun applyThermo(
+        ctx: Context, mode: Int? = null, setpointF: Double? = null,
+        heatF: Double? = null, coolF: Double? = null, fanOn: Boolean? = null,
+    ): ThermoState = synchronized(lock) {
+        val store = Store(ctx)
+        val token = store.secret("resideo_refresh")
+            ?: throw ApiException("Not signed in to Resideo Connect. Sign in in Accounts.", needsSignIn = true)
+        val mac = store.get("resideo_mac") ?: ""
+        if (mac.isEmpty()) throw ApiException("No Resideo thermostat connected yet.", needsSignIn = true)
+        // Setpoint edits the active mode's setpoint, like desktop.
+        val current = store.thermo
+        val effectiveMode = mode ?: current?.mode ?: 0
+        var heat = heatF; var cool = coolF
+        if (setpointF != null) {
+            if (effectiveMode == 2) cool = setpointF else heat = setpointF
+        }
+        try {
+            val out = Resideo.apply(
+                token, mac, store.get("resideo_name") ?: "",
+                mode = mode, heatF = heat, coolF = cool, fanOn = fanOn,
+            )
+            store.putSecret("resideo_refresh", out.refreshToken)
+            store.thermo = out.state
+            store.put("thermo_error", null)
+            Widgets.updateAll(ctx)
+            out.state
+        } catch (e: ApiException) {
+            store.put("thermo_error", e.message)
+            Widgets.updateAll(ctx)
+            throw e
+        }
+    }
+
+    fun schedule(ctx: Context) {
+        val req = PeriodicWorkRequestBuilder<RefreshWorker>(30, TimeUnit.MINUTES)
+            .setConstraints(
+                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+            )
+            .build()
+        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
+            "companion-refresh", ExistingPeriodicWorkPolicy.KEEP, req,
+        )
+    }
+}
+
+/** Periodic cached refresh only — never wakes the car (allowance). */
+class RefreshWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        if (Repo.droneSignedIn(applicationContext)) {
+            try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
+        }
+        if (Repo.resideoSignedIn(applicationContext)) {
+            try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+        }
+        return Result.success()
+    }
+}

@@ -1,0 +1,320 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.widget.RemoteViews
+
+object Draw {
+    private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+
+    /** 14-segment gauge, same as desktop. litColors per segment. */
+    fun gauge(lit: Int, colorFor: (Int) -> Int, marker: Float? = null): Bitmap {
+        val w = 560; val h = 64
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val n = Gauges.SEGMENTS
+        val gap = 10f
+        val segW = (w - (n - 1) * gap) / n
+        for (i in 0 until n) {
+            val x = i * (segW + gap)
+            val p = paint(if (i < lit) colorFor(i) else Pal.TRACK)
+            c.drawRoundRect(RectF(x, 6f, x + segW, h - 6f), 6f, 6f, p)
+        }
+        if (marker != null) {
+            val x = marker.coerceIn(0f, 1f) * w
+            val p = paint(Pal.TEXT).apply { strokeWidth = 5f }
+            c.drawLine(x, 0f, x, h.toFloat(), p)
+        }
+        return bmp
+    }
+
+    fun voltageGauge(v: Double): Bitmap {
+        val color = Gauges.voltageColor(v)
+        return gauge(Gauges.voltageLit(v), { color })
+    }
+
+    fun tempGauge(lit: Int, marker: Float? = null): Bitmap =
+        gauge(lit, { i -> Gauges.gradient((i + 0.5) / Gauges.SEGMENTS) }, marker)
+
+    /** Top-down car diagram, ported from desktop car_diagram
+     *  (118x64 design space, trunk left / hood right, orange =
+     *  open panel, swing lines on open doors). */
+    fun carDiagram(car: CarState?): Bitmap {
+        val k = 4f
+        val bmp = Bitmap.createBitmap((118 * k).toInt(), (64 * k).toInt(), Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        fun r(x: Float, y: Float, w: Float, h: Float, radius: Float, color: Int) {
+            c.drawRoundRect(RectF(x * k, y * k, (x + w) * k, (y + h) * k), radius * k, radius * k, paint(color))
+        }
+        fun panel(open: Boolean?) = if (open == true) Pal.ORANGE else Pal.BORDER
+        for ((x, y) in listOf(18f to 3f, 84f to 3f, 18f to 55f, 84f to 55f)) r(x, y, 16f, 6f, 3f, Pal.FAINT)
+        r(2f, 8f, 114f, 48f, 14f, Pal.TRACK)
+        val stroke = paint(Pal.FAINT).apply { style = Paint.Style.STROKE; strokeWidth = 1.2f * k }
+        c.drawRoundRect(RectF(2 * k, 8 * k, 116 * k, 56 * k), 14 * k, 14 * k, stroke)
+        r(7f, 14f, 19f, 36f, 6f, panel(car?.trunkOpen))
+        r(92f, 14f, 19f, 36f, 6f, panel(car?.hoodOpen))
+        fun poly(points: List<Pair<Float, Float>>, color: Int) {
+            val path = Path()
+            points.forEachIndexed { i, (x, y) ->
+                if (i == 0) path.moveTo(x * k, y * k) else path.lineTo(x * k, y * k)
+            }
+            path.close()
+            c.drawPath(path, paint(color))
+        }
+        poly(listOf(30f to 21f, 42f to 17f, 42f to 47f, 30f to 43f), Pal.BORDER)
+        r(44f, 16f, 30f, 32f, 8f, Pal.CARD)
+        c.drawRoundRect(RectF(44 * k, 16 * k, 74 * k, 48 * k), 8 * k, 8 * k, stroke)
+        poly(listOf(76f to 17f, 88f to 21f, 88f to 43f, 76f to 47f), Pal.BORDER)
+        r(44f, 9f, 30f, 6f, 3f, panel(car?.doorOpen))
+        r(44f, 49f, 30f, 6f, 3f, panel(car?.doorOpen))
+        if (car?.doorOpen == true) {
+            val p = paint(Pal.ORANGE).apply { strokeWidth = 2.5f * k; strokeCap = Paint.Cap.ROUND }
+            c.drawLine(74 * k, 11 * k, 85 * k, 2 * k, p)
+            c.drawLine(74 * k, 53 * k, 85 * k, 62 * k, p)
+        }
+        // Lock badge bottom-right of the diagram.
+        val armed = car?.armed
+        if (armed != null) {
+            val cx = 108 * k; val cy = 54 * k; val rad = 9 * k
+            c.drawCircle(cx, cy, rad, paint(if (armed) Pal.GREEN else Pal.ORANGE))
+            val body = paint(0xFF0B0E14.toInt())
+            c.drawRoundRect(RectF(cx - 4 * k, cy - 1 * k, cx + 4 * k, cy + 5 * k), 1.5f * k, 1.5f * k, body)
+            val shackle = paint(0xFF0B0E14.toInt()).apply {
+                style = Paint.Style.STROKE; strokeWidth = 1.8f * k
+            }
+            if (armed) c.drawArc(RectF(cx - 3 * k, cy - 6 * k, cx + 3 * k, cy + 1 * k), 180f, 180f, false, shackle)
+            else c.drawArc(RectF(cx - 3 * k, cy - 7 * k, cx + 3 * k, cy), 180f, 140f, false, shackle)
+        }
+        return bmp
+    }
+}
+
+object Widgets {
+    private val providers = listOf(
+        VoltageWidget::class.java, ThermostatWidget::class.java,
+        CarStripWidget::class.java, ThermostatStripWidget::class.java,
+        CarCardWidget::class.java, ThermostatCardWidget::class.java,
+    )
+
+    fun updateAll(ctx: Context) {
+        val mgr = AppWidgetManager.getInstance(ctx)
+        for (cls in providers) {
+            val ids = mgr.getAppWidgetIds(ComponentName(ctx, cls))
+            if (ids.isEmpty()) continue
+            val intent = Intent(ctx, cls).apply {
+                action = AppWidgetManager.ACTION_APPWIDGET_UPDATE
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            ctx.sendBroadcast(intent)
+        }
+    }
+
+    fun openApp(ctx: Context, extra: Pair<String, String>? = null): PendingIntent {
+        val intent = Intent(ctx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            extra?.let { putExtra(it.first, it.second) }
+        }
+        return PendingIntent.getActivity(
+            ctx, (extra?.second?.hashCode() ?: 0) + 1000, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    fun action(ctx: Context, action: String): PendingIntent {
+        val intent = Intent(ctx, WidgetActionReceiver::class.java).setAction(action)
+        return PendingIntent.getBroadcast(
+            ctx, action.hashCode(), intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    fun carViews(ctx: Context, layout: Int): RemoteViews {
+        val store = Store(ctx)
+        val car = store.car
+        val v = RemoteViews(ctx.packageName, layout)
+        v.setOnClickPendingIntent(R.id.root, openApp(ctx))
+        val voltage = car?.voltage
+        v.setTextViewText(R.id.value, voltage?.let { "%.1f V".format(it) } ?: "--.- V")
+        if (voltage != null && car.lowBattery == true)
+            v.setTextColor(R.id.value, Pal.DANGER) else v.setTextColor(R.id.value, Pal.TEXT)
+        try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
+        try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
+        val updated = car?.updatedMs?.let { "updated ${Gauges.ago(it)}" } ?: ""
+        val error = store.get("car_error")
+        when (layout) {
+            R.layout.widget_voltage -> {
+                v.setTextViewText(
+                    R.id.sub,
+                    when {
+                        car == null -> "Sign in"
+                        car.lowBattery == true -> "⚠ Low battery"
+                        else -> updated.ifEmpty { car.name }
+                    },
+                )
+                if (car?.lowBattery == true) v.setTextColor(R.id.sub, Pal.DANGER)
+            }
+            R.layout.widget_car_strip -> {
+                v.setTextViewText(R.id.stat_lock, when (car?.armed) { true -> "Locked"; false -> "Unlocked"; null -> "—" })
+                v.setTextViewText(R.id.stat_engine, when (car?.engineOn) { true -> "On"; false -> "Off"; null -> "—" })
+                v.setTextViewText(R.id.stat_doors, when (car?.doorOpen) { true -> "Open"; false -> "Closed"; null -> "—" })
+                v.setTextViewText(R.id.stat_trunk, when (car?.trunkOpen) { true -> "Open"; false -> "Closed"; null -> "—" })
+                if (car?.armed == false) v.setTextColor(R.id.stat_lock, Pal.ORANGE)
+                if (car?.doorOpen == true) v.setTextColor(R.id.stat_doors, Pal.ORANGE)
+                if (car?.trunkOpen == true) v.setTextColor(R.id.stat_trunk, Pal.ORANGE)
+                if (car?.engineOn == true) v.setTextColor(R.id.stat_engine, Pal.GREEN)
+                v.setOnClickPendingIntent(R.id.btn_refresh, action(ctx, "refresh_car"))
+            }
+            R.layout.widget_car_card -> {
+                v.setTextViewText(R.id.title, car?.name ?: "Car")
+                v.setTextViewText(R.id.sub, error?.take(40) ?: updated)
+                v.setTextViewText(
+                    R.id.cabin,
+                    car?.cabinTempF?.let { "Cabin %.0f°F".format(it) } ?: "",
+                )
+                val facts = mutableListOf<String>()
+                car?.armed?.let { facts += if (it) "🔒 Locked · alarm armed" else "🔓 Unlocked · alarm disarmed" }
+                car?.engineOn?.let { facts += if (it) "Engine on" else "Engine off" }
+                car?.doorOpen?.let { facts += "Doors ${if (it) "open" else "closed"}" }
+                car?.trunkOpen?.let { facts += "Trunk ${if (it) "open" else "closed"}" }
+                car?.hoodOpen?.let { facts += "Hood ${if (it) "open" else "closed"}" }
+                if (car?.lowBattery == true) facts += "⚠ Low battery"
+                v.setTextViewText(R.id.facts, facts.joinToString("\n"))
+                v.setOnClickPendingIntent(R.id.btn_refresh, action(ctx, "refresh_car"))
+                // Commands open the app for the puzzle confirmation.
+                v.setOnClickPendingIntent(R.id.btn_lock, openApp(ctx, "car_command" to "ARM"))
+                v.setOnClickPendingIntent(R.id.btn_unlock, openApp(ctx, "car_command" to "DISARM"))
+                v.setOnClickPendingIntent(R.id.btn_start, openApp(ctx, "car_command" to "REMOTE_START"))
+                v.setOnClickPendingIntent(R.id.btn_stop, openApp(ctx, "car_command" to "REMOTE_STOP"))
+                v.setOnClickPendingIntent(R.id.btn_trunk, openApp(ctx, "car_command" to "TRUNK"))
+            }
+        }
+        return v
+    }
+
+    fun thermoViews(ctx: Context, layout: Int): RemoteViews {
+        val store = Store(ctx)
+        val t = store.thermo
+        val v = RemoteViews(ctx.packageName, layout)
+        v.setOnClickPendingIntent(R.id.root, openApp(ctx))
+        val current = t?.currentF
+        val setpoint = t?.activeSetpoint
+        v.setTextViewText(
+            R.id.value,
+            current?.let { if (layout == R.layout.widget_thermostat) "%.0f°".format(it) else "%.0f°F".format(it) } ?: "--°",
+        )
+        try {
+            v.setImageViewBitmap(
+                R.id.gauge,
+                Draw.tempGauge(
+                    current?.let { Gauges.thermoLit(it) } ?: 0,
+                    setpoint?.let { Gauges.thermoMarker(it) },
+                ),
+            )
+        } catch (e: Exception) {}
+        val status = when {
+            t == null -> "Sign in"
+            !t.online -> "Offline"
+            t.operation == "Heat" || t.operation == "EmergencyHeat" -> "Heating"
+            t.operation == "Cool" -> "Cooling"
+            t.mode == 0 -> "Off"
+            else -> t.modeLabel
+        }
+        when (layout) {
+            R.layout.widget_thermostat -> {
+                v.setTextViewText(
+                    R.id.sub,
+                    if (t == null) "Sign in" else "$status · ${setpoint?.let { "%.0f°".format(it) } ?: "--°"}",
+                )
+            }
+            R.layout.widget_thermostat_strip -> {
+                v.setTextViewText(R.id.sub, "Indoor" + (t?.humidity?.let { " · %.0f%%".format(it) } ?: ""))
+                v.setTextViewText(
+                    R.id.stat_mode,
+                    (t?.name ?: "Thermostat") + " · $status" +
+                        (t?.hold?.let { if (it.contains("Permanent")) " · permanent hold" else "" } ?: ""),
+                )
+                v.setTextViewText(R.id.setpoint, setpoint?.let { "%.0f°".format(it) } ?: "--°")
+            }
+            R.layout.widget_thermostat_card -> {
+                v.setTextViewText(R.id.title, t?.name ?: "Thermostat")
+                v.setTextViewText(
+                    R.id.sub,
+                    store.get("thermo_error")?.take(60)
+                        ?: "$status · via Resideo Connect" +
+                        (t?.humidity?.let { " · %.0f%% humidity".format(it) } ?: ""),
+                )
+                v.setTextViewText(R.id.setpoint, setpoint?.let { "%.0f°F".format(it) } ?: "--°F")
+                val buttons = listOf(R.id.btn_off, R.id.btn_heat, R.id.btn_cool, R.id.btn_auto)
+                buttons.forEachIndexed { mode, id ->
+                    v.setInt(id, "setBackgroundResource",
+                        if (t?.mode == mode) R.drawable.widget_btn_accent else R.drawable.widget_btn)
+                    v.setOnClickPendingIntent(id, action(ctx, "thermo_mode_$mode"))
+                }
+            }
+        }
+        try {
+            v.setOnClickPendingIntent(R.id.btn_minus, action(ctx, "thermo_minus"))
+            v.setOnClickPendingIntent(R.id.btn_plus, action(ctx, "thermo_plus"))
+        } catch (e: Exception) {}
+        return v
+    }
+}
+
+abstract class BaseWidget(private val layout: Int, private val car: Boolean) : AppWidgetProvider() {
+    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        Repo.schedule(ctx)
+        for (id in ids) {
+            mgr.updateAppWidget(id, if (car) Widgets.carViews(ctx, layout) else Widgets.thermoViews(ctx, layout))
+        }
+        // Opportunistic cached refresh when a widget is placed/updated.
+        Thread {
+            try {
+                if (car && Repo.droneSignedIn(ctx)) Repo.refreshCar(ctx)
+                if (!car && Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
+            } catch (e: Exception) { /* cache already shown */ }
+        }.start()
+    }
+}
+
+class VoltageWidget : BaseWidget(R.layout.widget_voltage, true)
+class ThermostatWidget : BaseWidget(R.layout.widget_thermostat, false)
+class CarStripWidget : BaseWidget(R.layout.widget_car_strip, true)
+class ThermostatStripWidget : BaseWidget(R.layout.widget_thermostat_strip, false)
+class CarCardWidget : BaseWidget(R.layout.widget_car_card, true)
+class ThermostatCardWidget : BaseWidget(R.layout.widget_thermostat_card, false)
+
+class WidgetActionReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val pending = goAsync()
+        Thread {
+            try {
+                when (val a = intent.action ?: "") {
+                    "refresh_car" -> Repo.refreshCar(ctx)
+                    "thermo_plus", "thermo_minus" -> {
+                        val delta = if (a == "thermo_plus") 1.0 else -1.0
+                        val current = Store(ctx).thermo?.activeSetpoint
+                        if (current != null)
+                            Repo.applyThermo(ctx, setpointF = (current + delta).coerceIn(50.0, 90.0))
+                    }
+                    else -> if (a.startsWith("thermo_mode_")) {
+                        Repo.applyThermo(ctx, mode = a.removePrefix("thermo_mode_").toInt())
+                    }
+                }
+            } catch (e: Exception) {
+                Widgets.updateAll(ctx)
+            } finally {
+                pending.finish()
+            }
+        }.start()
+    }
+}

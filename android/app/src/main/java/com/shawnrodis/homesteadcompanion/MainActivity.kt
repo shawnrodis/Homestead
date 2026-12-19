@@ -1,0 +1,706 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.random.Random
+
+val Bg = Color(0xFF0B0E14); val Card = Color(0xFF151A24); val Border = Color(0xFF232B3A)
+val Txt = Color(0xFFE7EBF2); val Dim = Color(0xFF8B94A7); val Accent = Color(0xFF6366F1)
+val Danger = Color(0xFFF43F5E); val Green = Color(0xFF22C55E); val Orange = Color(0xFFF97316)
+
+class MainActivity : ComponentActivity() {
+    private var pendingCommand by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        pendingCommand = intent?.getStringExtra("car_command")
+        Repo.schedule(this)
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Accent, background = Bg, surface = Card,
+                    onBackground = Txt, onSurface = Txt,
+                )
+            ) {
+                App(pendingCommand) { pendingCommand = null }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        pendingCommand = intent.getStringExtra("car_command")
+    }
+}
+
+fun async(block: () -> String?, done: (String?) -> Unit) {
+    Thread {
+        val err = try { block() } catch (e: Exception) { e.message ?: "Something failed." }
+        android.os.Handler(android.os.Looper.getMainLooper()).post { done(err) }
+    }.start()
+}
+
+@Composable
+fun App(pendingCommand: String?, clearPending: () -> Unit) {
+    val ctx = LocalContext.current
+    var tab by remember { mutableIntStateOf(0) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
+    var update by remember { mutableStateOf<Updater.Update?>(null) }
+
+    fun run(label: String, block: () -> Unit) {
+        busy = true; status = label
+        async({ block(); null }) { err ->
+            busy = false
+            status = err
+            refreshTick++
+        }
+    }
+
+    LaunchedEffect(pendingCommand) {
+        pendingCommand?.let { cmd ->
+            puzzleFor = cmd to commandLabel(cmd)
+            clearPending()
+        }
+    }
+    LaunchedEffect(Unit) {
+        // Cached refresh on open (never wakes the car).
+        async({
+            if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) {}
+            if (Repo.resideoSignedIn(ctx)) try { Repo.refreshThermo(ctx) } catch (e: Exception) {}
+            null
+        }) { refreshTick++ }
+        Thread {
+            val found = try { Updater.check(ctx, force = false) } catch (e: Exception) { null }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
+        }.start()
+    }
+
+    Scaffold(
+        containerColor = Bg,
+        bottomBar = {
+            NavigationBar(containerColor = Card) {
+                listOf("Home" to Icons.Filled.Home, "Accounts" to Icons.Filled.Person,
+                    "Widgets" to Icons.Filled.Widgets).forEachIndexed { i, (label, icon) ->
+                    NavigationBarItem(
+                        selected = tab == i, onClick = { tab = i },
+                        icon = { Icon(icon, label) }, label = { Text(label) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = Color.White, selectedTextColor = Txt,
+                            indicatorColor = Accent, unselectedIconColor = Dim,
+                            unselectedTextColor = Dim,
+                        ),
+                    )
+                }
+            }
+        },
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Homestead Companion", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Txt)
+                    Text("Thermostat + car widgets · v0.1.0", fontSize = 12.sp, color = Dim)
+                }
+                if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
+            }
+            status?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            update?.let { u ->
+                CardBox {
+                    Text(
+                        if (u.patched) "Patched build available (v${u.version})"
+                        else "Update available: v${u.version}",
+                        fontWeight = FontWeight.Bold, color = Txt,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { run("Downloading update…") { Updater.downloadAndInstall(ctx, u) } },
+                            colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                        ) { Text("Update now") }
+                        OutlinedButton(onClick = { Updater.dismiss(ctx, u); update = null }) {
+                            Text("Later", color = Txt)
+                        }
+                    }
+                }
+            }
+            key(refreshTick) {
+                when (tab) {
+                    0 -> HomeTab(
+                        run = { label, block -> run(label, block) },
+                        onCommand = { cmd -> puzzleFor = cmd to commandLabel(cmd) },
+                        goAccounts = { tab = 1 },
+                    )
+                    1 -> AccountsTab(run = { label, block -> run(label, block) })
+                    else -> WidgetsTab(run = { label, block -> run(label, block) })
+                }
+            }
+        }
+    }
+
+    puzzleFor?.let { (apiName, label) ->
+        PuzzleDialog(
+            label = label,
+            vehicle = Store(ctx).car?.name ?: "your car",
+            onCancel = { puzzleFor = null },
+            onConfirm = {
+                puzzleFor = null
+                run("Sending $label…") { Repo.carCommand(ctx, apiName) }
+            },
+        )
+    }
+}
+
+private var pairPhotoUri: Uri? = null
+
+fun commandLabel(apiName: String) = when (apiName) {
+    "ARM" -> "Lock"; "DISARM" -> "Unlock"; "REMOTE_START" -> "Remote start"
+    "REMOTE_STOP" -> "Stop engine"; "TRUNK" -> "Open trunk"; else -> apiName
+}
+
+@Composable
+fun CardBox(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
+            .border(1.dp, Border, RoundedCornerShape(14.dp)).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), content = content,
+    )
+}
+
+@Composable
+fun GaugeImage(bitmap: Bitmap, modifier: Modifier = Modifier) {
+    Image(bitmap.asImageBitmap(), null, modifier.height(26.dp).fillMaxWidth())
+}
+
+@Composable
+fun HomeTab(run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAccounts: () -> Unit) {
+    val ctx = LocalContext.current
+    val store = remember { Store(ctx) }
+    val thermo = store.thermo
+    val car = store.car
+    var controlsOpen by remember { mutableStateOf(false) }
+
+    // Thermostat card — same layout/data as the desktop tile.
+    Text("Thermostat", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    CardBox {
+        if (!Repo.resideoSignedIn(ctx)) {
+            Text("Not connected — sign in to Resideo Connect in Accounts.", color = Dim, fontSize = 13.sp)
+            Button(onClick = goAccounts, colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                Text("Open Accounts")
+            }
+        } else if (thermo == null) {
+            Text("No reading yet — press Refresh.", color = Dim, fontSize = 13.sp)
+        } else {
+            val statusLine = when {
+                !thermo.online -> "Offline"
+                thermo.operation == "Heat" || thermo.operation == "EmergencyHeat" ->
+                    "Heating to ${thermo.heatF?.let { "%.0f°F".format(it) } ?: "—"}"
+                thermo.operation == "Cool" ->
+                    "Cooling to ${thermo.coolF?.let { "%.0f°F".format(it) } ?: "—"}"
+                thermo.mode == 0 -> "Off · indoor ${thermo.currentF?.let { "%.0f°F".format(it) } ?: "—"}"
+                else -> "${thermo.modeLabel} · indoor ${thermo.currentF?.let { "%.0f°F".format(it) } ?: "—"}"
+            }
+            Text(statusLine, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
+            Text(
+                "via Resideo Connect (cloud)" + when (thermo.hold) {
+                    "PermanentHold" -> " · permanent hold"
+                    "TemporaryHold", "HoldUntil" -> " · temporary hold"
+                    else -> ""
+                } + (thermo.humidity?.let { " · %.0f%% humidity".format(it) } ?: ""),
+                fontSize = 11.sp, color = Dim,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Indoor ${thermo.currentF?.let { "%.0f°F".format(it) } ?: "—"}", color = Dim, fontSize = 14.sp)
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.weight(1f)) {
+                    GaugeImage(
+                        Draw.tempGauge(
+                            thermo.currentF?.let { Gauges.thermoLit(it) } ?: 0,
+                            thermo.activeSetpoint?.let { Gauges.thermoMarker(it) },
+                        )
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text("| setpoint", color = Dim, fontSize = 12.sp)
+            }
+            Text("Mode", color = Dim, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Off", "Heat", "Cool", "Auto").forEachIndexed { mode, label ->
+                    val selected = thermo.mode == mode
+                    Box(
+                        Modifier.weight(1f).height(48.dp).clip(RoundedCornerShape(9.dp))
+                            .background(if (selected) Accent else Card)
+                            .border(1.dp, Border, RoundedCornerShape(9.dp))
+                            .clickable { run("Setting mode…") { Repo.applyThermo(ctx, mode = mode) } },
+                        contentAlignment = Alignment.Center,
+                    ) { Text(label, color = if (selected) Color.White else Txt, fontSize = 14.sp) }
+                }
+            }
+            if (thermo.mode == 3) {
+                thermo.heatF?.let { heat ->
+                    SetpointRow("Heat to %.0f°F".format(heat)) { d ->
+                        run("Setting setpoint…") { Repo.applyThermo(ctx, heatF = heat + d) }
+                    }
+                }
+                thermo.coolF?.let { cool ->
+                    SetpointRow("Cool to %.0f°F".format(cool)) { d ->
+                        run("Setting setpoint…") { Repo.applyThermo(ctx, coolF = cool + d) }
+                    }
+                }
+            } else {
+                var slider by remember(thermo.activeSetpoint) {
+                    mutableFloatStateOf((thermo.activeSetpoint ?: 70.0).toFloat())
+                }
+                SetpointRow("Setpoint %.0f°F".format(slider)) { d ->
+                    run("Setting setpoint…") {
+                        Repo.applyThermo(ctx, setpointF = (thermo.activeSetpoint ?: 70.0) + d)
+                    }
+                }
+                Slider(
+                    value = slider, onValueChange = { slider = it },
+                    onValueChangeFinished = {
+                        val target = Math.round(slider).toDouble()
+                        if (kotlin.math.abs(target - (thermo.activeSetpoint ?: target)) >= 0.5)
+                            run("Setting setpoint…") { Repo.applyThermo(ctx, setpointF = target) }
+                    },
+                    valueRange = 50f..90f, steps = 39,
+                    colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
+                )
+                Row(Modifier.fillMaxWidth()) {
+                    Text("50°F", color = Dim, fontSize = 11.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("90°F", color = Dim, fontSize = 11.sp)
+                }
+            }
+            thermo.fan?.let { fan ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Fan", color = Txt, fontSize = 14.sp)
+                    Spacer(Modifier.width(12.dp))
+                    listOf("Auto" to false, "On" to true).forEach { (label, on) ->
+                        val selected = (fan == "On") == on
+                        Button(
+                            onClick = { run("Setting fan…") { Repo.applyThermo(ctx, fanOn = on) } },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (selected) Accent else Border,
+                            ),
+                        ) { Text(label) }
+                        Spacer(Modifier.width(8.dp))
+                    }
+                }
+            }
+        }
+        store.get("thermo_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
+        OutlinedButton(onClick = { run("Refreshing thermostat…") { Repo.refreshThermo(ctx) } }) {
+            Text("↻ Refresh", color = Txt)
+        }
+    }
+
+    // Car card — same layout/data as the desktop tile.
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Car", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
+        OutlinedButton(onClick = { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }) {
+            Text("↻ Refresh", color = Txt)
+        }
+    }
+    CardBox {
+        if (!Repo.droneSignedIn(ctx)) {
+            Text("Not connected — sign in to DroneMobile in Accounts.", color = Dim, fontSize = 13.sp)
+            Button(onClick = goAccounts, colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                Text("Open Accounts")
+            }
+        } else if (car == null) {
+            Text("No reading yet — press ↻ Refresh.", color = Dim, fontSize = 13.sp)
+        } else {
+            Row {
+                Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt,
+                    modifier = Modifier.weight(1f))
+                car.updatedMs?.let { Text("updated ${Gauges.ago(it)}", color = Dim, fontSize = 12.sp) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    car.voltage?.let { "%.1f V*".format(it) } ?: "Battery voltage unavailable",
+                    fontSize = 30.sp, fontWeight = FontWeight.Bold,
+                    color = if (car.lowBattery == true) Danger else Txt,
+                )
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.weight(1f)) {
+                    GaugeImage(Draw.voltageGauge(car.voltage ?: 11.0), Modifier.height(38.dp))
+                }
+            }
+            if (car.lowBattery == true)
+                Text("⚠ Low battery", color = Danger, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text(
+                "* DroneMobile measures voltage at the module's connection point, which reads " +
+                    "lower than true battery voltage — actual voltage is somewhat higher.",
+                color = Dim, fontSize = 11.sp,
+            )
+            car.cabinTempF?.let { tempF ->
+                Text("Cabin", color = Dim, fontSize = 12.sp)
+                Text("Cabin %.0f°F".format(tempF), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Txt)
+                GaugeImage(Draw.tempGauge(Gauges.cabinLit(tempF)), Modifier.height(38.dp))
+            }
+            Text("Status", color = Dim, fontSize = 12.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(Draw.carDiagram(car).asImageBitmap(), null, Modifier.width(118.dp).height(64.dp))
+                Spacer(Modifier.width(14.dp))
+                Column {
+                    car.armed?.let {
+                        Text(
+                            if (it) "🔒 Locked · alarm armed" else "🔓 Unlocked · alarm disarmed",
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = if (it) Green else Orange,
+                        )
+                    }
+                    val facts = mutableListOf<String>()
+                    car.engineOn?.let { facts += if (it) "Engine on" else "Engine off" }
+                    car.doorOpen?.let { facts += "Doors ${if (it) "open" else "closed"}" }
+                    car.trunkOpen?.let { facts += "Trunk ${if (it) "open" else "closed"}" }
+                    car.hoodOpen?.let { facts += "Hood ${if (it) "open" else "closed"}" }
+                    if (facts.isNotEmpty()) Text(facts.joinToString(" · "), fontSize = 13.sp, color = Txt)
+                }
+            }
+            HorizontalDivider(color = Border)
+            Text(
+                (if (controlsOpen) "▾ Controls" else "▸ Controls"),
+                color = Txt, fontSize = 13.sp,
+                modifier = Modifier.clickable { controlsOpen = !controlsOpen }.padding(vertical = 4.dp),
+            )
+            if (controlsOpen) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("ARM" to "Lock", "DISARM" to "Unlock", "REMOTE_START" to "Remote start").forEach { (api, label) ->
+                        OutlinedButton(onClick = { onCommand(api) }, modifier = Modifier.weight(1f)) {
+                            Text(label, color = Txt, fontSize = 12.sp)
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("REMOTE_STOP" to "Stop engine", "TRUNK" to "Open trunk").forEach { (api, label) ->
+                        OutlinedButton(onClick = { onCommand(api) }, modifier = Modifier.weight(1f)) {
+                            Text(label, color = Txt, fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+        store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
+    }
+}
+
+@Composable
+fun SetpointRow(label: String, onDelta: (Double) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Txt, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        OutlinedButton(onClick = { onDelta(-1.0) }) { Text("−", color = Txt) }
+        Spacer(Modifier.width(8.dp))
+        OutlinedButton(onClick = { onDelta(1.0) }) { Text("+", color = Txt) }
+    }
+}
+
+@Composable
+fun PuzzleDialog(label: String, vehicle: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    var puzzle by remember { mutableStateOf(newPuzzle()) }
+    var input by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val correct = input.trim().toIntOrNull() == puzzle.third
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = Card,
+        title = { Text("Are you sure?", color = Txt) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("$label the $vehicle?", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
+                Text(
+                    "This sends a cellular command to the car and counts against DroneMobile's " +
+                        "monthly command allowance (~500/month). Solve the puzzle to confirm — " +
+                        "deliberate friction against accidental presses.",
+                    fontSize = 12.sp, color = Dim,
+                )
+                Text(puzzle.first, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Txt)
+                OutlinedTextField(
+                    value = input, onValueChange = { input = it },
+                    label = { Text("Answer") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                error?.let { Text(it, color = Danger, fontSize = 12.sp) }
+                if (input.isNotEmpty() && !correct) {
+                    TextButton(onClick = {
+                        puzzle = newPuzzle(); input = ""
+                        error = "Wrong answer — new puzzle, nothing sent."
+                    }) { Text("Check answer", color = Accent) }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm, enabled = correct,
+                colors = ButtonDefaults.buttonColors(containerColor = Danger),
+            ) { Text(label) }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel", color = Txt) } },
+    )
+}
+
+fun newPuzzle(): Triple<String, Boolean, Int> {
+    var a = Random.nextInt(3, 15)
+    var b = Random.nextInt(2, 13)
+    val subtract = Random.nextBoolean()
+    if (subtract && b > a) { val t = a; a = b; b = t }
+    return Triple("What is $a ${if (subtract) "−" else "+"} $b?", subtract, if (subtract) a - b else a + b)
+}
+
+@Composable
+fun AccountsTab(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    val store = remember { Store(ctx) }
+    var droneEmail by remember { mutableStateOf(store.get("drone_email") ?: "") }
+    var dronePass by remember { mutableStateOf("") }
+    var mfa by remember { mutableStateOf<Drone.SignIn.Mfa?>(null) }
+    var mfaCode by remember { mutableStateOf("") }
+    var resEmail by remember { mutableStateOf(store.get("resideo_email") ?: "") }
+    var resPass by remember { mutableStateOf("") }
+    var browserReq by remember { mutableStateOf<Resideo.AuthorizeRequest?>(null) }
+    var pasted by remember { mutableStateOf("") }
+
+    Text("Accounts", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text(
+        "Passwords are never stored — only rotating refresh tokens, encrypted in the " +
+            "Android Keystore. Sign in separately here; don't share a session with desktop.",
+        color = Dim, fontSize = 12.sp,
+    )
+
+    CardBox {
+        Text("Car (DroneMobile)", fontWeight = FontWeight.Bold, color = Txt)
+        if (Repo.droneSignedIn(ctx)) {
+            Text("Signed in as ${store.get("drone_email") ?: ""}", color = Green, fontSize = 13.sp)
+            OutlinedButton(onClick = {
+                store.putSecret("drone_refresh", null); store.car = null
+                Widgets.updateAll(ctx); run("Signed out.") {}
+            }) { Text("Sign out", color = Txt) }
+        } else {
+            OutlinedTextField(droneEmail, { droneEmail = it }, label = { Text("Email") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(dronePass, { dronePass = it }, label = { Text("Password") },
+                singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+            Button(
+                onClick = {
+                    run("Signing in to DroneMobile…") {
+                        when (val r = Drone.signIn(droneEmail.trim(), dronePass)) {
+                            is Drone.SignIn.Done -> {
+                                store.put("drone_email", droneEmail.trim())
+                                store.putSecret("drone_refresh", r.refreshToken)
+                                Repo.refreshCar(ctx)
+                            }
+                            is Drone.SignIn.Mfa -> android.os.Handler(android.os.Looper.getMainLooper())
+                                .post { mfa = r }
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent),
+            ) { Text("Sign in") }
+            mfa?.let { challenge ->
+                Text(
+                    "Verification code sent" + (challenge.destination?.let { " to $it" } ?: "") + ".",
+                    color = Dim, fontSize = 12.sp,
+                )
+                OutlinedTextField(mfaCode, { mfaCode = it }, label = { Text("6-digit code") },
+                    singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth())
+                Button(
+                    onClick = {
+                        run("Verifying…") {
+                            val done = Drone.completeMfa(challenge, mfaCode)
+                            store.put("drone_email", droneEmail.trim())
+                            store.putSecret("drone_refresh", done.refreshToken)
+                            android.os.Handler(android.os.Looper.getMainLooper()).post { mfa = null }
+                            Repo.refreshCar(ctx)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Verify") }
+            }
+        }
+    }
+
+    CardBox {
+        Text("Thermostat (Resideo Connect)", fontWeight = FontWeight.Bold, color = Txt)
+        if (Repo.resideoSignedIn(ctx)) {
+            Text("Signed in as ${store.get("resideo_email") ?: ""}", color = Green, fontSize = 13.sp)
+            OutlinedButton(onClick = {
+                store.putSecret("resideo_refresh", null); store.thermo = null
+                store.put("resideo_mac", null)
+                Widgets.updateAll(ctx); run("Signed out.") {}
+            }) { Text("Sign out", color = Txt) }
+        } else {
+            OutlinedTextField(resEmail, { resEmail = it }, label = { Text("Email") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(resPass, { resPass = it }, label = { Text("Password") },
+                singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+            Button(
+                onClick = {
+                    run("Signing in to Resideo…") {
+                        val session = Resideo.signIn(resEmail.trim(), resPass)
+                        val out = Resideo.finishSignIn(session)
+                        store.put("resideo_email", resEmail.trim())
+                        store.putSecret("resideo_refresh", out.refreshToken)
+                        store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
+                        store.thermo = out.state
+                        Widgets.updateAll(ctx)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent),
+            ) { Text("Sign in") }
+            HorizontalDivider(color = Border)
+            Text(
+                "If direct sign-in is blocked (CAPTCHA/MFA), sign in with the browser, " +
+                    "then paste the callback address it lands on.",
+                color = Dim, fontSize = 12.sp,
+            )
+            OutlinedButton(onClick = {
+                val req = Resideo.buildAuthorize()
+                browserReq = req
+                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(req.url)))
+            }) { Text("Sign in with browser", color = Txt) }
+            if (browserReq != null) {
+                OutlinedTextField(pasted, { pasted = it }, label = { Text("Paste callback address") },
+                    modifier = Modifier.fillMaxWidth())
+                Button(
+                    onClick = {
+                        val req = browserReq!!
+                        run("Finishing browser sign-in…") {
+                            val session = Resideo.completeBrowser(pasted, req)
+                            val out = Resideo.finishSignIn(session)
+                            store.put("resideo_email", resEmail.trim())
+                            store.putSecret("resideo_refresh", out.refreshToken)
+                            store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
+                            store.thermo = out.state
+                            Widgets.updateAll(ctx)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Finish sign-in") }
+            }
+        }
+    }
+
+    CardBox {
+        Text("Pair with desktop (QR)", fontWeight = FontWeight.Bold, color = Txt)
+        Text(
+            "On desktop: Settings → Accounts → Pair phone. Scan the QR code to bring " +
+                "over account emails and settings (no passwords or sessions — sign in " +
+                "to each account here). Same Wi-Fi network.",
+            color = Dim, fontSize = 12.sp,
+        )
+        var pairMsg by remember { mutableStateOf<String?>(null) }
+        var pasteQr by remember { mutableStateOf("") }
+        val camera = rememberLauncherForActivityResult(
+            ActivityResultContracts.TakePicture()
+        ) { ok ->
+            val uri = pairPhotoUri
+            if (ok && uri != null) {
+                Pairing.scanPhoto(ctx, uri) { raw, err ->
+                    if (raw != null) {
+                        run("Pairing…") {
+                            pairMsg = Pairing.pair(ctx, raw)
+                        }
+                    } else pairMsg = err
+                }
+            }
+        }
+        Button(
+            onClick = {
+                val file = java.io.File(ctx.cacheDir, "pair-qr.jpg")
+                pairPhotoUri = FileProvider.getUriForFile(
+                    ctx, ctx.packageName + ".files", file,
+                )
+                pairPhotoUri?.let { camera.launch(it) }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Accent),
+        ) { Text("Scan QR code") }
+        OutlinedTextField(pasteQr, { pasteQr = it }, label = { Text("…or paste pairing code") },
+            modifier = Modifier.fillMaxWidth())
+        if (pasteQr.isNotBlank()) {
+            OutlinedButton(onClick = {
+                run("Pairing…") { pairMsg = Pairing.pair(ctx, pasteQr) }
+            }) { Text("Pair", color = Txt) }
+        }
+        pairMsg?.let { Text(it, color = Green, fontSize = 12.sp) }
+    }
+}
+
+@Composable
+fun WidgetsTab(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    Text("Widgets", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text(
+        "Long-press your home screen → Widgets → Homestead Companion. Widgets refresh " +
+            "from cached status about every 30 minutes and on tap — they never wake the " +
+            "car on their own, so they don't burn DroneMobile's monthly allowance. " +
+            "Car commands on the card widget open this app for the puzzle confirmation.",
+        color = Dim, fontSize = 12.sp,
+    )
+    CardBox {
+        Text("1×1 — Car voltage", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Voltage, segmented gauge, low-battery warning.", color = Dim, fontSize = 12.sp)
+        Text("1×1 — Thermostat", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Indoor temp, mode + setpoint, −/+ buttons.", color = Dim, fontSize = 12.sp)
+        Text("Full row — Car status", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Car diagram (open panels in orange, lock badge), voltage, locked, engine, doors, trunk.", color = Dim, fontSize = 12.sp)
+        Text("Full row — Thermostat", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Indoor temp, gauge with setpoint marker, −/+ setpoint.", color = Dim, fontSize = 12.sp)
+        Text("Cards — Car / Thermostat", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Bigger versions with cabin temp, facts, mode buttons and controls.", color = Dim, fontSize = 12.sp)
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = {
+            run("Refreshing…") {
+                if (Repo.droneSignedIn(ctx)) Repo.refreshCar(ctx)
+                if (Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
+            }
+        }) { Text("Refresh now (cached)", color = Txt) }
+        OutlinedButton(onClick = { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }) {
+            Text("Wake car", color = Txt)
+        }
+    }
+    Text(
+        "Wake sends one DEVICE_STATUS command and waits for the car to report — " +
+            "counts against the ~500/month cellular allowance, same as desktop Refresh.",
+        color = Dim, fontSize = 11.sp,
+    )
+}

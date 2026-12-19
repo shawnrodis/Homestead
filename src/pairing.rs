@@ -1,0 +1,237 @@
+//! Companion phone pairing (v2.0.13).
+//!
+//! Desktop shows a QR code carrying only a one-time key + LAN
+//! address — no secrets. The phone scans it, fetches the pairing
+//! payload over the LAN, and decrypts it with that key
+//! (AES-256-GCM, AAD "homestead-pair-v1"). The payload carries
+//! account metadata + settings only: no passwords, no session
+//! tokens. The phone signs in to each account itself, so desktop
+//! sessions are never shared or booted. The server serves exactly
+//! once, then stops; it also stops after 5 minutes or on cancel.
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::Engine;
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct PairingSession {
+    /// JSON the QR code encodes.
+    pub qr_text: String,
+    /// Human fallback: host:port + short code.
+    pub fallback: String,
+    pub status: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
+    pub started: Instant,
+}
+
+impl PairingSession {
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+    pub fn status(&self) -> String {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+    pub fn done(&self) -> bool {
+        let s = self.status();
+        s.starts_with("Paired") || s.starts_with("Expired") || s.starts_with("Cancelled")
+    }
+}
+
+fn b64(raw: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(raw)
+}
+
+/// LAN IP via the UDP-connect trick (no packets sent).
+fn lan_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+/// Start a one-shot pairing server serving `payload` (JSON) encrypted
+/// under a fresh one-time key.
+pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
+    let host = lan_ip().ok_or("Could not find this computer's LAN address. Connect to Wi-Fi/Ethernet and try again.")?;
+    let listener = TcpListener::bind("0.0.0.0:0")
+        .map_err(|e| format!("Could not start the pairing server: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Could not start the pairing server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Could not start the pairing server: {e}"))?
+        .port();
+
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: payload.to_string().as_bytes(),
+                aad: b"homestead-pair-v1",
+            },
+        )
+        .map_err(|_| "Could not encrypt the pairing payload.".to_string())?;
+    let body = json!({
+        "v": 1,
+        "nonce": b64(&nonce),
+        "ciphertext": b64(&ciphertext),
+    })
+    .to_string();
+
+    let qr_text = json!({
+        "v": 1,
+        "kind": "homestead-pair",
+        "host": host,
+        "port": port,
+        "key": b64(&key),
+        "name": "Homestead desktop",
+    })
+    .to_string();
+    let fallback = format!("{host}:{port}");
+
+    let status = Arc::new(Mutex::new(
+        "Waiting for the phone to scan… (same Wi-Fi network)".to_string(),
+    ));
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let status = status.clone();
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    if let Ok(mut s) = status.lock() {
+                        *s = "Cancelled.".to_string();
+                    }
+                    return;
+                }
+                if Instant::now() > deadline {
+                    if let Ok(mut s) = status.lock() {
+                        *s = "Expired — start pairing again for a fresh code.".to_string();
+                    }
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("GET /pair") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            if let Ok(mut s) = status.lock() {
+                                *s = "Paired — settings sent to the phone. Sign in to each account there.".to_string();
+                            }
+                            return; // one-shot: key dies here
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    Err(_) => {
+                        if let Ok(mut s) = status.lock() {
+                            *s = "Pairing server stopped unexpectedly. Try again.".to_string();
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(PairingSession {
+        qr_text,
+        fallback,
+        status,
+        cancel,
+        started: Instant::now(),
+    })
+}
+
+/// QR module matrix (true = dark) with a 2-module quiet zone, for
+/// painter rendering in egui.
+pub fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let quiet = 2usize;
+    let size = width + quiet * 2;
+    let mut out = vec![vec![false; size]; size];
+    for y in 0..width {
+        for x in 0..width {
+            out[y + quiet][x + quiet] = colors[y * width + x] == qrcode::Color::Dark;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_matrix_has_quiet_zone() {
+        let m = qr_matrix("{\"v\":1}").expect("qr");
+        assert!(m.len() > 20);
+        assert!(m[0].iter().all(|c| !c));
+        assert!(m.iter().any(|row| row.iter().any(|c| *c)));
+    }
+
+    #[test]
+    fn pairing_payload_round_trips_through_server() {
+        // Bind may fail in sandboxes without LAN; skip then.
+        let Ok(session) = start_pairing(json!({"hello": "phone"})) else {
+            return;
+        };
+        let qr: Value = serde_json::from_str(&session.qr_text).unwrap();
+        let host = qr["host"].as_str().unwrap();
+        let port = qr["port"].as_u64().unwrap();
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(qr["key"].as_str().unwrap())
+            .unwrap();
+        let _ = host;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
+        stream.write_all(b"GET /pair HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let body: Value =
+            serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let nonce = base64::engine::general_purpose::STANDARD
+            .decode(body["nonce"].as_str().unwrap())
+            .unwrap();
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(body["ciphertext"].as_str().unwrap())
+            .unwrap();
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload { msg: &ct, aad: b"homestead-pair-v1" },
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), "{\"hello\":\"phone\"}");
+        assert!(session.status().starts_with("Paired"));
+    }
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desc_voltage">Car battery voltage at a glance</string>
+    <string name="desc_thermostat">Indoor temperature and setpoint</string>
+    <string name="desc_car_strip">Car diagram and status in one row</string>
+    <string name="desc_thermostat_strip">Thermostat in one row with setpoint controls</string>
+    <string name="desc_car_card">Car voltage, cabin, status and controls</string>
+    <string name="desc_thermostat_card">Thermostat with mode and setpoint controls</string>
+</resources>

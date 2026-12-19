@@ -1,6 +1,6 @@
 [package]
 name = "homestead"
-version = "2.0.12"
+version = "2.0.13"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Homestead - a clean dashboard for Smart Life / Tuya devices (native desktop editions: Windows & macOS)"
@@ -33,6 +33,9 @@ cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
+# Companion QR pairing (v2.0.13): QR matrix + AES-256-GCM payload.
+qrcode = "0.14"
+aes-gcm = "0.10"
 
 # HomeKit (HAP) thermostat control — pure-Rust, cross-platform pieces
 # only (no OS-specific or Apple-specific dependency). The HAP controller
