@@ -98,6 +98,15 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.0.15
+
+- More brands in Settings → Accounts: Philips Hue, TP-Link Kasa,
+  Belkin Wemo, and ecobee. * Untested — I don't own this hardware,
+  so I can't officially support it; built from each brand's
+  documented/local protocol. Nest/Ring need developer credentials
+  a shipped app can't bundle, so they're not included. Accounts is
+  grouped now: Connected accounts, Phone & desktop, More brands.
+
 ## What's new in 2.0.14
 
 - **Patched 2026-12-19:** QR pairing now confirms itself on both

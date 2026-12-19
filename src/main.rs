@@ -36,6 +36,7 @@ mod weather;
 mod pairing;
 mod power;
 mod stats;
+mod brands;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -528,6 +529,9 @@ struct Config {
     /// opt-in, default OFF. While off nothing is sampled.
     #[serde(default)]
     pc_stats_enabled: bool,
+    /// Extra brands (v2.0.15): Hue/Kasa/Wemo/ecobee, untested*.
+    #[serde(default)]
+    brands: crate::brands::BrandsCfg,
 }
 fn default_car_poll_min() -> u64 { 60 }
 fn default_car_auto_wake_hours() -> u64 { 2 }
@@ -7197,6 +7201,13 @@ struct App {
     /// phone over the power endpoint.
     phone_addr: crate::power::PhoneAddr,
     find_phone_status: Option<String>,
+    /// Extra brands (v2.0.15) inputs + async results.
+    hue_host_input: String,
+    wemo_host_input: String,
+    ecobee_key_input: String,
+    ecobee_auth_code: String,
+    brands_status: Arc<Mutex<String>>,
+    brands_devices: Arc<Mutex<Vec<crate::brands::BrandDevice>>>,
     phone_location: Arc<Mutex<Option<Result<(f64, f64, f64, u64), String>>>>,
     /// Dashboard screenshot (v2.0.11): when set, the app has
     /// returned to the dashboard and will request an egui
@@ -7530,6 +7541,12 @@ impl App {
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: None,
+            hue_host_input: String::new(),
+            wemo_host_input: String::new(),
+            ecobee_key_input: String::new(),
+            ecobee_auth_code: String::new(),
+            brands_status: Arc::new(Mutex::new(String::new())),
+            brands_devices: Arc::new(Mutex::new(Vec::new())),
             phone_location: Arc::new(Mutex::new(None)),
             screenshot_job: None,
             screenshot_scroll_override: None,
@@ -17221,6 +17238,7 @@ impl App {
                             ui.label(RichText::new("Desktop widgets: Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.").size(12.5).color(pal.dim));
                             ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
                             ui.add_space(12.0);
+                            ui.label(RichText::new("Connected accounts").size(12.0).strong().color(accent));
                             // Smart Life / Tuya
                             ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
                             match &self.cfg.creds {
@@ -17284,6 +17302,7 @@ impl App {
                                 None => { ui.label(RichText::new("Not paired — see the Thermostat section below.").size(12.5).color(pal.dim)); }
                             }
                             ui.add_space(14.0);
+                            ui.label(RichText::new("Phone & desktop").size(12.0).strong().color(accent));
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
@@ -17423,6 +17442,183 @@ impl App {
                                     }
                                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                                 }
+                            }
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.label(RichText::new("More brands *").size(14.0).strong());
+                            ui.label(RichText::new("* Untested: I don't own this hardware, so I can't officially support it. Built from each brand's documented/local protocol — if something misbehaves, tell me what you see and I'll fix what I can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.").size(12.0).color(pal.dim));
+                            // Hue
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Philips Hue * (local bridge)").size(13.0).strong());
+                            ui.horizontal(|ui| {
+                                if self.hue_host_input.is_empty() && !self.cfg.brands.hue_host.is_empty() {
+                                    self.hue_host_input = self.cfg.brands.hue_host.clone();
+                                }
+                                ui.add(TextEdit::singleline(&mut self.hue_host_input).desired_width(170.0).hint_text("Bridge IP, e.g. 192.168.1.2"));
+                                if ui.add(Button::new(if self.cfg.brands.hue_username.is_empty() { "Pair (press bridge button first)" } else { "Re-pair" })).clicked() {
+                                    let host = self.hue_host_input.clone();
+                                    let status = self.brands_status.clone();
+                                    let devices = self.brands_devices.clone();
+                                    // Pair on a thread; username comes back via status marker.
+                                    std::thread::spawn(move || {
+                                        match crate::brands::hue_pair(&host) {
+                                            Ok(user) => {
+                                                if let Ok(mut d) = devices.lock() {
+                                                    *d = crate::brands::hue_lights(&host, &user).unwrap_or_default();
+                                                }
+                                                if let Ok(mut s) = status.lock() { *s = format!("hue-paired:{host}:{user}"); }
+                                            }
+                                            Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                        }
+                                    });
+                                }
+                                if !self.cfg.brands.hue_username.is_empty() && ui.add(Button::new("List lights")).clicked() {
+                                    let (host, user) = (self.cfg.brands.hue_host.clone(), self.cfg.brands.hue_username.clone());
+                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                                    std::thread::spawn(move || match crate::brands::hue_lights(&host, &user) {
+                                        Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
+                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                    });
+                                }
+                            });
+                            // Kasa
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("TP-Link Kasa * (local network)").size(13.0).strong());
+                            if ui.add(Button::new("Discover Kasa devices")).clicked() {
+                                let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                                std::thread::spawn(move || match crate::brands::kasa_discover() {
+                                    Ok(list) => {
+                                        let n = list.len();
+                                        if let Ok(mut d) = devices.lock() { *d = list; }
+                                        if let Ok(mut s) = status.lock() { *s = format!("Found {n} Kasa device(s)."); }
+                                    }
+                                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                });
+                            }
+                            // Wemo
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Belkin Wemo * (local network)").size(13.0).strong());
+                            ui.horizontal(|ui| {
+                                ui.add(TextEdit::singleline(&mut self.wemo_host_input).desired_width(170.0).hint_text("Device IP"));
+                                if ui.add(Button::new("Add Wemo device")).clicked() && !self.wemo_host_input.trim().is_empty() {
+                                    let host = self.wemo_host_input.trim().to_string();
+                                    if !self.cfg.brands.wemo_hosts.contains(&host) {
+                                        self.cfg.brands.wemo_hosts.push(host.clone());
+                                        self.save();
+                                    }
+                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                                    std::thread::spawn(move || match crate::brands::wemo_state(&host) {
+                                        Ok(dev) => { if let Ok(mut d) = devices.lock() { d.retain(|x| x.host != dev.host); d.push(dev); } }
+                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                    });
+                                }
+                            });
+                            // ecobee
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("ecobee * (cloud, your API key)").size(13.0).strong());
+                            ui.label(RichText::new("Create a free app at ecobee.com → Developer, paste its API key, get a PIN, enter it at ecobee.com → My Apps → Add Application, then finish here.").size(12.0).color(pal.dim));
+                            ui.horizontal(|ui| {
+                                if self.ecobee_key_input.is_empty() && !self.cfg.brands.ecobee_api_key.is_empty() {
+                                    self.ecobee_key_input = self.cfg.brands.ecobee_api_key.clone();
+                                }
+                                ui.add(TextEdit::singleline(&mut self.ecobee_key_input).desired_width(220.0).hint_text("ecobee API key"));
+                                if ui.add(Button::new("Get PIN")).clicked() {
+                                    self.cfg.brands.ecobee_api_key = self.ecobee_key_input.trim().to_string();
+                                    self.save();
+                                    let key = self.cfg.brands.ecobee_api_key.clone();
+                                    let status = self.brands_status.clone();
+                                    std::thread::spawn(move || match crate::brands::ecobee_pin(&key) {
+                                        Ok((pin, code)) => { if let Ok(mut s) = status.lock() { *s = format!("ecobee-pin:{pin}:{code}"); } }
+                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                    });
+                                }
+                                if !self.ecobee_auth_code.is_empty() && ui.add(Button::new("Finish pairing")).clicked() {
+                                    let (key, code) = (self.cfg.brands.ecobee_api_key.clone(), self.ecobee_auth_code.clone());
+                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                                    std::thread::spawn(move || match crate::brands::ecobee_exchange(&key, &code) {
+                                        Ok((access, refresh)) => {
+                                            if let Ok(list) = crate::brands::ecobee_thermostats(&access) {
+                                                if let Ok(mut d) = devices.lock() { *d = list; }
+                                            }
+                                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{refresh}"); }
+                                        }
+                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                    });
+                                }
+                                if !self.cfg.brands.ecobee_refresh_token.is_empty() && ui.add(Button::new("List thermostats")).clicked() {
+                                    let (key, refresh) = (self.cfg.brands.ecobee_api_key.clone(), self.cfg.brands.ecobee_refresh_token.clone());
+                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                                    std::thread::spawn(move || match crate::brands::ecobee_refresh(&key, &refresh) {
+                                        Ok((access, new_refresh)) => {
+                                            match crate::brands::ecobee_thermostats(&access) {
+                                                Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
+                                                Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                            }
+                                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{new_refresh}"); }
+                                        }
+                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                    });
+                                }
+                            });
+                            // Async result markers -> config.
+                            if let Ok(mut s) = self.brands_status.lock() {
+                                if let Some(rest) = s.strip_prefix("hue-paired:").map(|x| x.to_string()) {
+                                    if let Some((host, user)) = rest.split_once(':') {
+                                        self.cfg.brands.hue_host = host.to_string();
+                                        self.cfg.brands.hue_username = user.to_string();
+                                        self.save();
+                                    }
+                                    *s = "Hue bridge paired.".to_string();
+                                } else if let Some(rest) = s.strip_prefix("ecobee-pin:").map(|x| x.to_string()) {
+                                    if let Some((pin, code)) = rest.split_once(':') {
+                                        self.ecobee_auth_code = code.to_string();
+                                        *s = format!("ecobee PIN: {pin} — enter it at ecobee.com → My Apps, then Finish pairing.");
+                                    }
+                                } else if let Some(refresh) = s.strip_prefix("ecobee-paired:").map(|x| x.to_string()) {
+                                    self.cfg.brands.ecobee_refresh_token = refresh;
+                                    self.ecobee_auth_code.clear();
+                                    self.save();
+                                    *s = "ecobee connected.".to_string();
+                                }
+                                if !s.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.label(RichText::new(s.clone()).size(12.5).color(pal.dim));
+                                }
+                            }
+                            // Device list with toggles.
+                            let brand_devices: Vec<crate::brands::BrandDevice> =
+                                self.brands_devices.lock().map(|d| d.clone()).unwrap_or_default();
+                            for dev in &brand_devices {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{} · {}", dev.brand, dev.name)).size(13.0));
+                                    ui.label(RichText::new(dev.detail.clone()).size(12.0).color(pal.dim));
+                                    if let Some(on) = dev.on {
+                                        if ui.add(Button::new(if on { "Turn off" } else { "Turn on" }).small()).clicked() {
+                                            let (brand, host, id) = (dev.brand.clone(), dev.host.clone(), dev.id.clone());
+                                            let user = self.cfg.brands.hue_username.clone();
+                                            let status = self.brands_status.clone();
+                                            let devices = self.brands_devices.clone();
+                                            std::thread::spawn(move || {
+                                                let r = match brand.as_str() {
+                                                    "Hue" => crate::brands::hue_set(&host, &user, &id, !on),
+                                                    "Kasa" => crate::brands::kasa_set(&host, !on),
+                                                    "Wemo" => crate::brands::wemo_set(&host, !on),
+                                                    _ => Ok(()),
+                                                };
+                                                match r {
+                                                    Ok(()) => {
+                                                        if let Ok(mut d) = devices.lock() {
+                                                            for x in d.iter_mut() {
+                                                                if x.brand == brand && x.id == id { x.on = Some(!on); }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
                             }
                         });
                         // ---- Backup & restore (v2.0.13) ----
@@ -24992,6 +25188,12 @@ mod tests {
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: None,
+            hue_host_input: String::new(),
+            wemo_host_input: String::new(),
+            ecobee_key_input: String::new(),
+            ecobee_auth_code: String::new(),
+            brands_status: Arc::new(Mutex::new(String::new())),
+            brands_devices: Arc::new(Mutex::new(Vec::new())),
             phone_location: Arc::new(Mutex::new(None)),
             screenshot_job: None,
             screenshot_scroll_override: None,
