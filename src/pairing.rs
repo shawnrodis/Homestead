@@ -139,6 +139,7 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                         let mut buf = [0u8; 2048];
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
+                        crate::hap::tstat_log(&format!("pair: request {}", req.lines().next().unwrap_or("")));
                         if req.starts_with("GET /pair") {
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

@@ -86,9 +86,11 @@ object Pairing {
         }
         if (host.isEmpty() || port == 0 || key.size != 32)
             throw ApiException("That pairing code is incomplete — part of it was cut off. Generate a fresh code on the desktop and scan the whole thing.")
+        DiagLog.log(ctx, "pair: fetching payload from $host:$port")
         val r = try {
-            Http.request("GET", "http://$host:$port/pair")
+            Http.request("GET", "http://$host:$port/pair", timeoutMs = 10000)
         } catch (e: Exception) {
+            DiagLog.log(ctx, "pair: fetch failed ${e.javaClass.simpleName}: ${e.message}")
             throw ApiException("Could not reach the desktop. Make sure the phone and computer are on the same Wi-Fi network, Homestead is open on the computer, and the pairing code is still showing (codes expire after 5 minutes and work once). Then generate a fresh code and scan again.")
         }
         if (r.status != 200) throw ApiException("The desktop refused pairing (HTTP ${r.status}) — the code was probably already used or expired. Generate a fresh code on the desktop and scan that one.")
@@ -103,6 +105,7 @@ object Pairing {
         } catch (e: Exception) {
             throw ApiException("The pairing data could not be unlocked — the code and the desktop do not match (an old code scanned against a new session). Generate a fresh code on the desktop and scan that one.")
         }
+        DiagLog.log(ctx, "pair: payload fetched and decrypted")
         val payload = JSONObject(plain)
         val store = Store(ctx)
         val items = mutableListOf<Item>()
@@ -316,6 +319,7 @@ object Pairing {
         }
 
         Widgets.updateAll(ctx)
+        items.forEach { DiagLog.log(ctx, "pair: ${if (it.ok) "ok" else "MISS"} ${it.label} — ${it.detail}") }
         return Report(items)
     }
 }

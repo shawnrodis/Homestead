@@ -100,6 +100,20 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion QR pairing / Find My Phone
+  fixed — Android was blocking the plain-HTTP LAN calls
+  (cleartext), so pairing never reached the desktop. Companion
+  now allows LAN cleartext (cloud stays HTTPS), re-registers
+  Find My Phone on every open, and logs each pairing/registration
+  step; desktop persists the registered phone across restarts.
+
+- **Patched 2026-12-19:** minimizing Homestead no longer drops
+  the Picket widget camera frame rate (the widget snapshot and
+  camera frames are served off the UI thread, whose repaints
+  throttle while minimized), and Stream 1 HD is honoured by the
+  tile/widget pump at 960x540 instead of a downscaled SD mini
+  frame (Windows feed; Mac and web unchanged).
+
 - **Patched 2026-12-19:** the widget snapshot's weather now
   carries the condition code/label and the hourly forecast, so
   Picket's Homestead picket can draw the same weather icons and

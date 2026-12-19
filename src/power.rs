@@ -189,6 +189,30 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
 
 pub type PhoneAddr = Arc<RwLock<Option<(String, u16)>>>;
 
+/// Registered phone survives desktop restarts (it used to live
+/// only in memory, so Find My Phone silently died on relaunch).
+fn phone_file() -> std::path::PathBuf {
+    let base: std::path::PathBuf = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Library").join("Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+    }.unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("Homestead").join("phone.json")
+}
+fn load_phone() -> Option<(String, u16)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(phone_file()).ok()?).ok()?;
+    Some((v["host"].as_str()?.to_string(), v["port"].as_u64()? as u16))
+}
+fn save_phone(host: &str, port: u16) {
+    let f = phone_file();
+    if let Some(dir) = f.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(f, json!({"host": host, "port": port}).to_string());
+}
+
 fn handle(
     mut stream: TcpStream,
     token: Arc<RwLock<String>>,
@@ -218,6 +242,7 @@ fn handle(
     let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
     let expected = token.read().map(|t| t.clone()).unwrap_or_default();
     if !token_matches(&bearer, &expected) {
+        crate::hap::tstat_log(&format!("power: {method} {path} REFUSED (bad token)"));
         reply(&mut stream, 401, &json!({"error": "unauthorized — pair the phone again"}));
         return;
     }
@@ -264,6 +289,8 @@ fn handle(
                 if let Ok(mut slot) = phone.write() {
                     *slot = Some((host.clone(), port));
                 }
+                save_phone(&host, port);
+                crate::hap::tstat_log(&format!("find-phone: phone registered at {host}:{port}"));
                 reply(&mut stream, 200, &json!({"ok": true, "host": host, "port": port}));
             }
         }
@@ -275,6 +302,10 @@ fn handle(
 /// Start the LAN power server. `token` is shared so Settings can
 /// reset it live. A bind failure only disables phone power control.
 pub fn start_power_server(token: Arc<RwLock<String>>, stats: Arc<RwLock<crate::stats::PcStats>>, phone: PhoneAddr) {
+    if let Some(addr) = load_phone() {
+        crate::hap::tstat_log(&format!("find-phone: restored registered phone {}:{}", addr.0, addr.1));
+        if let Ok(mut slot) = phone.write() { *slot = Some(addr); }
+    }
     std::thread::spawn(move || {
         let listener = match TcpListener::bind(("0.0.0.0", POWER_PORT)) {
             Ok(l) => l,

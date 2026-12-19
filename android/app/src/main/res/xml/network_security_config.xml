@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LAN pairing/power/Find My Phone talk plain HTTP to the desktop
+     on the home network (token-authorized, payload AES-GCM). Android
+     blocks cleartext by default at targetSdk 28+, which silently
+     killed every LAN call. Cloud APIs remain HTTPS. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

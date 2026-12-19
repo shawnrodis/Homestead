@@ -65,9 +65,11 @@ object FindPhone {
                 body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
                 timeoutMs = 5000,
             )
+            DiagLog.log(ctx, "find-phone: register $host:$PORT -> desktop ${ep.host}:${ep.port} HTTP ${r.status}")
             if (r.status == 200) null
             else "Desktop refused registration (HTTP ${r.status}) — pair again."
         } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: register failed ${e.javaClass.simpleName}: ${e.message}")
             "Could not reach desktop to register — is Homestead running?"
         }
     }
@@ -132,7 +134,7 @@ class FindPhoneService : Service() {
                 thread { handle(client) }
             }
         } catch (e: Exception) {
-            // Port taken / service stopping: listener just ends.
+            DiagLog.log(this, "find-phone: listener ended ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -150,6 +152,7 @@ class FindPhoneService : Service() {
             }
             val expected = Store(this).secret("power_token") ?: ""
             val ok = expected.isNotEmpty() && auth == expected
+            DiagLog.log(this, "find-phone: request $first auth=${if (ok) "ok" else "REFUSED"}")
             val (status, body) = when {
                 !ok -> 401 to """{"error":"unauthorized"}"""
                 first.startsWith("POST /find/ring") -> { startRinging(); 200 to """{"ok":true,"ringing":true}""" }
