@@ -16840,6 +16840,9 @@ impl App {
                         // existing sessions are preserved exactly — nothing
                         // here signs anyone out unless its button is pressed.
                         Self::settings_panel(ui, &pal, "Accounts", &sq, accent, sq_first == Some("Accounts"), |ui| {
+                            ui.label(RichText::new("Desktop widgets: Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.").size(12.5).color(pal.dim));
+                            ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
+                            ui.add_space(12.0);
                             // Smart Life / Tuya
                             ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
                             match &self.cfg.creds {

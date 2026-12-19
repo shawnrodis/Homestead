@@ -124,6 +124,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   codes), shorter pairing QR payload and a bigger desktop QR
   (desktop v2.0.13 patched the same day), pairing errors in red.
 - **Patched 2026-12-19** (desktop v2.0.13, same version): widget snapshot now includes a mini camera frame + frame-rate mode for Picket's Homestead picket preview.
+- **Picket widgets:** [Picket](https://github.com/shawnrodis/Picket) can show a Homestead picket on your Windows desktop (weather, thermostat, car, mini camera preview). It reads a read-only snapshot from this app on the same PC (`http://127.0.0.1:18780/widgets`) — no passwords or stream URLs, nothing leaves the computer. Enable it in Picket Settings → Homestead widgets.
 - **Companion pairing** (desktop): Settings → Accounts → Pair phone
   shows a QR code; Homestead Companion scans it and receives account
   emails and settings over your Wi-Fi (one-time key, encrypted, no
