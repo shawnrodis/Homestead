@@ -4324,6 +4324,8 @@ struct Pump {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
     texture: Option<egui::TextureHandle>,
+    /// Latest shown frame as a 320x180 RGBA thumbnail for widget hosts (Picket mini preview).
+    thumb: Option<Vec<u8>>,
     /// Consecutive failures — drives the backoff schedule.
     streak: u32,
     retry_at: Option<Instant>,
@@ -4584,6 +4586,7 @@ fn spawn_pump(
         stop,
         child: child_slot,
         texture: None,
+        thumb: None,
         streak: 0,
         retry_at: None,
         last_error: None,
@@ -8402,6 +8405,16 @@ impl App {
                 }
             }
             if let Some(f) = show {
+                // 320x180 nearest-neighbour thumbnail for Picket.
+                if p.w > 0 && p.h > 0 && f.len() >= p.w * p.h * 4 {
+                    let mut t = vec![0u8; 320 * 180 * 4];
+                    for y in 0..180 { for x in 0..320 {
+                        let sx = x * p.w / 320; let sy = y * p.h / 180;
+                        let si = (sy * p.w + sx) * 4; let di = (y * 320 + x) * 4;
+                        t[di..di+4].copy_from_slice(&f[si..si+4]);
+                    } }
+                    p.thumb = Some(t);
+                }
                 let img = egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &f);
                 match &mut p.texture {
                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -11115,8 +11128,23 @@ impl App {
             "fan": t.fan_position, "operation": t.operation_mode,
         })).or_else(|| self.tstat_state.as_ref()
             .map(bridge::state_to_json));
-        let cameras: Vec<Value> = self.cfg.cameras.iter()
-            .map(|c| json!({ "name": c.name })).collect();
+        let cameras: Vec<Value> = self.cfg.cameras.iter().map(|c| {
+            let frame = self.pumps.get(&format!("cam:{}", c.id))
+                .and_then(|p| p.thumb.as_ref()).and_then(|t| {
+                    let mut png_bytes = Vec::new();
+                    {
+                        let mut enc = png::Encoder::new(&mut png_bytes, 320, 180);
+                        enc.set_color(png::ColorType::Rgba);
+                        enc.set_depth(png::BitDepth::Eight);
+                        enc.set_compression(png::Compression::Fast);
+                        let mut w = enc.write_header().ok()?;
+                        w.write_image_data(t).ok()?;
+                    }
+                    use base64::Engine as _;
+                    Some(base64::engine::general_purpose::STANDARD.encode(png_bytes))
+                });
+            json!({ "name": c.name, "fps_mode": c.fps_mode, "frame_png": frame })
+        }).collect();
         // Sensors, locks and other non-lighting devices. Lights,
         // smart plugs (switches) and scenes stay out by design.
         let devices: Vec<Value> = self.devices.iter()
@@ -20165,6 +20193,7 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             child: Arc::new(Mutex::new(None)),
             texture: None,
+            thumb: None,
             streak: 0,
             retry_at: None,
             last_error: None,

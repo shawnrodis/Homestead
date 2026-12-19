@@ -123,6 +123,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   viewfinder QR scanner in the app (photo scan failed on dense
   codes), shorter pairing QR payload and a bigger desktop QR
   (desktop v2.0.13 patched the same day), pairing errors in red.
+- **Patched 2026-12-19** (desktop v2.0.13, same version): widget snapshot now includes a mini camera frame + frame-rate mode for Picket's Homestead picket preview.
 - **Companion pairing** (desktop): Settings → Accounts → Pair phone
   shows a QR code; Homestead Companion scans it and receives account
   emails and settings over your Wi-Fi (one-time key, encrypted, no
