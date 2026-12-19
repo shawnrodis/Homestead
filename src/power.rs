@@ -80,9 +80,10 @@ pub fn power_command(action: &str, os: &str) -> Option<(&'static str, Vec<&'stat
 fn run_power_action(action: &str) -> Result<(), String> {
     let (program, args) = power_command(action, std::env::consts::OS)
         .ok_or_else(|| format!("Unknown power action: {action}"))?;
-    std::process::Command::new(program)
-        .args(&args)
-        .spawn()
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&args);
+    crate::hide_console(&mut cmd);
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not run {program}: {e}"))
 }

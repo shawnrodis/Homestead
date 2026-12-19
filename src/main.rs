@@ -1695,6 +1695,20 @@ fn camera_status_text(cam: &Camera) -> String {
 /// myid.resideo.com/auth-error invalid_request (field failure
 /// 2026-12-16, twice). rundll32's FileProtocolHandler receives
 /// the URL as one argv entry, ampersands intact.
+/// No console window for any child process, ever — a prompt
+/// flashing in/out next to the dashboard reads as a bug (the
+/// periodic nvidia-smi stats sample did exactly that).
+/// CREATE_NO_WINDOW on Windows; no-op elsewhere.
+pub(crate) fn hide_console(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cmd;
+}
+
 #[allow(dead_code)] // used on Windows; tested everywhere
 fn windows_open_args(url: &str) -> Vec<String> {
     vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
@@ -1704,6 +1718,7 @@ fn windows_open_args(url: &str) -> Vec<String> {
 fn open_command(url: &str) -> Command {
     let mut c = Command::new("rundll32");
     c.args(windows_open_args(url));
+    hide_console(&mut c);
     c
 }
 #[cfg(target_os = "macos")]
@@ -3633,10 +3648,10 @@ fn launch_player(player_cmd: &str, url: &str) -> Result<String, String> {
             return Err(format!("{}: program not found ({})", prog, searched))
         }
     };
-    Command::new(&spawn_path)
-        .args(parts)
-        .arg(url)
-        .spawn()
+    let mut cmd = Command::new(&spawn_path);
+    cmd.args(parts).arg(url);
+    hide_console(&mut cmd);
+    cmd.spawn()
         .map(|_| prog.clone())
         .map_err(|e| format!("{}: {}", prog, e))
 }
@@ -5994,7 +6009,10 @@ exit 0
 "#;
 
 fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    let out = Command::new(program).args(args).output()
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    hide_console(&mut cmd);
+    let out = cmd.output()
         .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -14738,7 +14756,7 @@ impl App {
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
+                                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
                                 }
                             }
                             Some("releases") => {
@@ -17294,7 +17312,7 @@ impl App {
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = if cfg!(target_os = "macos") { Command::new("open").arg(&dmg).spawn() } else { Command::new(&dmg).spawn() };
+                                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
                                 }
                             }
                             Some("releases") => {
@@ -19159,7 +19177,7 @@ impl eframe::App for App {
                     // running. An installer exit is a real exit —
                     // close-to-tray must not turn it into a hide.
                     self.quitting = true;
-                    match Command::new(&path).spawn() {
+                    match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
                         Ok(_) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(e) => {
                             self.update_error = Some(format!(

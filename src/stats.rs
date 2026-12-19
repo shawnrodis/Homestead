@@ -68,12 +68,13 @@ pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64)> {
 }
 
 fn sample_gpu(stats: &mut PcStats) {
-    let out = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+        "--format=csv,noheader,nounits",
+    ]);
+    crate::hide_console(&mut cmd);
+    let out = cmd.output();
     if let Ok(out) = out {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
