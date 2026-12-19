@@ -180,6 +180,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
 
     // Auto-refresh while open at the chosen intervals (desktop options).
     LaunchedEffect(carInterval) {
+        delay(17_000) // staggered phase vs thermostat/stats pollers
         while (true) {
             delay(carInterval * 60_000L)
             if (Repo.droneSignedIn(ctx)) async({
@@ -189,6 +190,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }
     }
     LaunchedEffect(thermoInterval) {
+        delay(41_000) // staggered phase vs car/stats pollers
         while (true) {
             delay(thermoInterval * 60_000L)
             if (Repo.resideoSignedIn(ctx)) async({
@@ -575,12 +577,21 @@ fun HomeTab(
 }
 
 /** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
- *  polled about once a second while Home is open — little delay.
+ *  polled every 3 seconds while Home is open — little delay.
  *  The home-screen widget refreshes far slower (Android-paced). */
 @Composable
 fun PcStatsCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
     val endpoint = remember { Power.endpoint(ctx) } ?: return
+    if (remember { Store(ctx).get("pc_stats_enabled") } != "1") {
+        Text("PC — ${endpoint.hostname}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+        CardBox {
+            Text("PC stats are off. Turn on \"Share PC stats\" in desktop Homestead " +
+                "Settings → Accounts, then pair again. Nothing is sampled while off.",
+                color = Dim, fontSize = 12.sp)
+        }
+        return
+    }
     var stats by remember { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx)?.first) }
     var awake by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(Unit) {
@@ -596,7 +607,7 @@ fun PcStatsCard(run: (String, () -> Unit) -> Unit) {
             }
             stats = result.first ?: stats
             awake = result.second
-            delay(1000)
+            delay(3000)
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -612,7 +623,7 @@ fun PcStatsCard(run: (String, () -> Unit) -> Unit) {
         if (st == null) {
             Text(
                 "No stats yet — desktop Homestead reports CPU/GPU/RAM here once a " +
-                    "second while this screen is open. The widget updates slower " +
+                    "3 seconds while this screen is open. The widget updates slower " +
                     "(Android-paced, about every 30 minutes).",
                 color = Dim, fontSize = 12.sp,
             )
@@ -944,7 +955,7 @@ fun WidgetsTab(
         Text("1×1 — Wake-on-LAN", fontWeight = FontWeight.Bold, color = Txt)
         Text("One-tap magic packet to a PC/server. Placing the widget asks which machine it wakes; add as many as you like below, one widget each. Linked to the paired desktop it also shows awake (green) vs asleep, and tapping while awake offers puzzle-gated hibernate/sleep.", color = Dim, fontSize = 12.sp)
         Text("Full row — PC stats", fontWeight = FontWeight.Bold, color = Txt)
-        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home card polls about once a second for the live view.", color = Dim, fontSize = 12.sp)
+        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home card polls every 3 seconds for the live view.", color = Dim, fontSize = 12.sp)
     }
     WolManager(run)
     FindPhoneCard(run)

@@ -167,7 +167,11 @@ object Pairing {
         }
         // PC stats widget: same power endpoint; fetch once now
         // so the widget shows CPU/GPU/RAM immediately.
-        if (payload.optJSONObject("pc_stats")?.optBoolean("enable") == true) {
+        // Explicit opt-in on desktop, default off: record it so
+        // the card/widget never poll stats unless enabled there.
+        val pcStatsOn = payload.optJSONObject("pc_stats")?.optBoolean("enable") == true
+        Store(ctx).put("pc_stats_enabled", if (pcStatsOn) "1" else null)
+        if (pcStatsOn) {
             try {
                 Power.cacheStats(ctx, Power.stats(ctx))
                 applied += "PC stats"

@@ -360,7 +360,7 @@ object Widgets {
         if (Power.endpoint(ctx) == null) return
         val awake = Power.isAwake(ctx)
         Wol.targets(ctx).filter { it.power }.forEach { Power.recordAwake(ctx, it.id, awake) }
-        if (awake) {
+        if (awake && Store(ctx).get("pc_stats_enabled") == "1") {
             try { Power.cacheStats(ctx, Power.stats(ctx)) } catch (e: Exception) {}
         }
         updateAll(ctx)
@@ -405,7 +405,7 @@ class PcStatsWidget : AppWidgetProvider() {
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
         for (id in ids) mgr.updateAppWidget(id, Widgets.pcStatsViews(ctx))
         // Widget refresh is Android-paced (30 min here); the in-app
-        // card polls ~1s for the live view.
+        // card polls every 3s for the live view.
         Thread { try { Widgets.refreshPower(ctx) } catch (e: Exception) {} }.start()
     }
 }

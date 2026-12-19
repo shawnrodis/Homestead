@@ -1,5 +1,5 @@
 //! PC stats for Companion (desktop v2.0.14): CPU / GPU / RAM usage,
-//! sampled about once a second on a background thread and served
+//! sampled every 3 seconds (GPU every 6) only when explicitly enabled on a background thread and served
 //! from cache at GET /power/stats (same token auth as power.rs), so
 //! the phone can poll ~1s in-app with little delay. The widget
 //! refreshes far slower (Android limits) — in-app is the live view.
@@ -10,6 +10,7 @@
 //! (null GPU fields when it isn't — e.g. macOS, integrated-only).
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ pub struct PcStats {
     pub gpu_mem_total_gb: Option<f64>,
     pub gpu_name: Option<String>,
     pub sampled_ms: u64,
+    pub enabled: bool,
 }
 
 impl PcStats {
@@ -41,6 +43,7 @@ impl PcStats {
             "gpu_mem_total_gb": self.gpu_mem_total_gb,
             "gpu_name": self.gpu_name,
             "sampled_ms": self.sampled_ms,
+            "enabled": self.enabled,
         })
     }
 }
@@ -305,14 +308,23 @@ mod os {
     }
 }
 
-/// Start the ~1s sampler; returns the shared cache the endpoint reads.
-pub fn start_sampler() -> Arc<RwLock<PcStats>> {
+/// Start the sampler; returns the shared cache the endpoint reads.
+/// Explicit opt-in: while `enabled` is false nothing is sampled at
+/// all (no nvidia-smi, no counters) — the thread just waits.
+pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     let cache = Arc::new(RwLock::new(PcStats::default()));
     let shared = cache.clone();
     std::thread::spawn(move || {
         let mut sampler = os::Sampler::new();
         let mut tick = 0u64;
         loop {
+            if !enabled.load(Ordering::Relaxed) {
+                if let Ok(mut slot) = shared.write() {
+                    if slot.enabled { *slot = PcStats::default(); }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
             sampler.sample(&mut stats);
             // GPU every other tick: nvidia-smi is the expensive one.
@@ -320,11 +332,12 @@ pub fn start_sampler() -> Arc<RwLock<PcStats>> {
                 sample_gpu(&mut stats);
             }
             stats.sampled_ms = now_ms();
+            stats.enabled = true;
             if let Ok(mut slot) = shared.write() {
                 *slot = stats;
             }
             tick += 1;
-            std::thread::sleep(Duration::from_millis(1000));
+            std::thread::sleep(Duration::from_millis(3000));
         }
     });
     cache

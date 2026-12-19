@@ -524,6 +524,10 @@ struct Config {
     /// inside the encrypted QR pairing payload. Never in backups.
     #[serde(default)]
     companion_token: String,
+    /// PC stats (CPU/GPU/RAM) for Companion/Picket: explicit
+    /// opt-in, default OFF. While off nothing is sampled.
+    #[serde(default)]
+    pc_stats_enabled: bool,
 }
 fn default_car_poll_min() -> u64 { 60 }
 fn default_car_auto_wake_hours() -> u64 { 2 }
@@ -716,7 +720,7 @@ fn companion_payload(cfg: &Config) -> Value {
         "find_phone": { "enable": true },
         // PC stats widget reads CPU/GPU/RAM from the same
         // token-authorized power endpoint.
-        "pc_stats": { "enable": true },
+        "pc_stats": { "enable": cfg.pc_stats_enabled },
     })
 }
 
@@ -7071,6 +7075,7 @@ struct App {
     /// Live companion power token, shared with the LAN server so a
     /// Settings reset takes effect immediately.
     power_token: Arc<std::sync::RwLock<String>>,
+    pc_stats_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Registered Companion phone (Find My Phone), filled by the
     /// phone over the power endpoint.
     phone_addr: crate::power::PhoneAddr,
@@ -7402,6 +7407,7 @@ impl App {
             pairing: None,
             pairing_qr: None,
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
+            pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: None,
             phone_location: Arc::new(Mutex::new(None)),
@@ -7459,7 +7465,8 @@ impl App {
         if let Ok(mut t) = app.power_token.write() {
             *t = app.cfg.companion_token.clone();
         }
-        crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(), app.phone_addr.clone());
+        app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
+        crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
         // create the tray icon when this session needs one — the
@@ -8496,6 +8503,7 @@ impl App {
                     } }
                     p.thumb = Some(t);
                 }
+                if !self.window_hidden {
                 let img = egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &f);
                 match &mut p.texture {
                     Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -8506,6 +8514,7 @@ impl App {
                             egui::TextureOptions::LINEAR,
                         ))
                     }
+                }
                 }
                 p.note_frame();
                 // A player connection that succeeds proves the
@@ -10926,7 +10935,7 @@ impl App {
                 return;
             }
         }
-        let interval = Duration::from_secs(self.car_poll_interval_secs);
+        let interval = Duration::from_secs(self.car_poll_interval_secs + 29); // staggered phase vs other pollers
         let due = self
             .car_last_attempt
             .map(|t| t.elapsed() >= interval)
@@ -17020,6 +17029,14 @@ impl App {
                                 "Pair the phone widgets app: it scans this QR code and receives account emails, settings, this computer as a Wake-on-LAN machine (wake + awake status + sleep/hibernate), PC stats (CPU/GPU/RAM), and Find My Phone setup over your Wi-Fi — no account passwords, no sessions. Sign in to each account on the phone."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(6.0);
+                            let mut pc_stats = self.cfg.pc_stats_enabled;
+                            if ui.checkbox(&mut pc_stats, "Share PC stats (CPU/GPU/RAM) with Companion and Picket").changed() {
+                                self.cfg.pc_stats_enabled = pc_stats;
+                                self.pc_stats_enabled.store(pc_stats, std::sync::atomic::Ordering::Relaxed);
+                                save_config(&self.cfg);
+                            }
+                            ui.label(RichText::new("Off by default. While off, nothing is sampled. While on, CPU/RAM sample every 3 seconds and GPU every 6. Pair again after turning it on so the phone picks it up.").size(11.5).color(pal.dim));
+                            ui.add_space(6.0);
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {
                                 if ui.add(Button::new("Pair phone")).clicked() {
@@ -19311,7 +19328,7 @@ impl eframe::App for App {
             };
             let due = self
                 .tstat_last_fetch
-                .map(|t| t.elapsed() >= Duration::from_secs(interval))
+                .map(|t| t.elapsed() >= Duration::from_secs(interval + 13))
                 .unwrap_or(true);
             if due {
                 self.spawn_tstat_fetch();
@@ -24628,6 +24645,7 @@ mod tests {
             pairing: None,
             pairing_qr: None,
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
+            pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: None,
             phone_location: Arc::new(Mutex::new(None)),
