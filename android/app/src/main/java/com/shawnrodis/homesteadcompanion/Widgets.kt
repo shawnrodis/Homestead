@@ -13,6 +13,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.widget.RemoteViews
+import android.widget.Toast
 
 object Draw {
     private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG).apply { this.color = color }
@@ -36,6 +37,18 @@ object Draw {
             c.drawLine(x, 0f, x, h.toFloat(), p)
         }
         return bmp
+    }
+
+    /** Usage gauge (CPU/GPU/RAM): green -> orange -> red by load. */
+    fun pctGauge(pct: Double?): Bitmap {
+        val p = (pct ?: 0.0).coerceIn(0.0, 100.0)
+        val color = when {
+            pct == null -> Pal.TRACK
+            p >= 90 -> Pal.DANGER
+            p >= 75 -> Pal.ORANGE
+            else -> Pal.GREEN
+        }
+        return gauge(((p / 100.0) * Gauges.SEGMENTS).toInt().coerceIn(0, Gauges.SEGMENTS), { color })
     }
 
     fun voltageGauge(v: Double): Bitmap {
@@ -104,6 +117,7 @@ object Widgets {
         VoltageWidget::class.java, ThermostatWidget::class.java,
         CarStripWidget::class.java, ThermostatStripWidget::class.java,
         CarCardWidget::class.java, ThermostatCardWidget::class.java,
+        WolWidget::class.java, PcStatsWidget::class.java,
     )
 
     fun updateAll(ctx: Context) {
@@ -268,6 +282,90 @@ object Widgets {
         } catch (e: Exception) {}
         return v
     }
+    fun wolViews(ctx: Context, widgetId: Int, transient: String? = null): RemoteViews {
+        val target = Wol.targetForWidget(ctx, widgetId)
+        val v = RemoteViews(ctx.packageName, R.layout.widget_wol)
+        if (target == null) {
+            v.setTextViewText(R.id.title, "Wake PC")
+            v.setTextViewText(R.id.sub, "Tap to set up")
+            v.setTextColor(R.id.icon, Pal.DIM)
+            v.setOnClickPendingIntent(R.id.root, openApp(ctx, "tab" to "widgets"))
+            return v
+        }
+        v.setTextViewText(R.id.title, target.name)
+        val awake = if (target.power) Power.lastAwake(ctx, target.id) else null
+        val last = Wol.lastResult(ctx, target.id)
+        val (sub, color) = when {
+            transient != null -> transient to Pal.DIM
+            awake == true -> "Awake · tap to hibernate" to Pal.GREEN
+            awake == false -> "Asleep · tap to wake" to Pal.DIM
+            last == null -> "Tap to wake" to Pal.DIM
+            last.first -> last.second to Pal.GREEN
+            else -> last.second.take(24) to Pal.DANGER
+        }
+        v.setTextViewText(R.id.sub, sub)
+        v.setTextColor(R.id.sub, color)
+        // Awake = green power icon, asleep/unknown = accent/dim.
+        v.setTextColor(R.id.icon, when (awake) { true -> Pal.GREEN; false -> Pal.DIM; null -> Pal.ACCENT })
+        if (awake == true && target.power) {
+            // Putting it back down is puzzle-gated in the app.
+            v.setOnClickPendingIntent(R.id.root, openApp(ctx, "power_target" to target.id))
+        } else {
+            val intent = Intent(ctx, WidgetActionReceiver::class.java)
+                .setAction("wol_wake")
+                .putExtra("widget_id", widgetId)
+            v.setOnClickPendingIntent(
+                R.id.root,
+                PendingIntent.getBroadcast(
+                    ctx, 5000 + widgetId, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        }
+        return v
+    }
+
+    fun pcStatsViews(ctx: Context): RemoteViews {
+        val v = RemoteViews(ctx.packageName, R.layout.widget_pc_stats)
+        v.setOnClickPendingIntent(R.id.root, openApp(ctx))
+        val cached = Power.cachedStats(ctx)
+        if (Power.endpoint(ctx) == null) {
+            v.setTextViewText(R.id.title, "PC stats")
+            v.setTextViewText(R.id.sub, "Pair with desktop in Accounts")
+            return v
+        }
+        if (cached == null) {
+            v.setTextViewText(R.id.title, Power.endpoint(ctx)?.hostname ?: "PC")
+            v.setTextViewText(R.id.sub, "Asleep or Homestead closed")
+            return v
+        }
+        val (stats, ms) = cached
+        v.setTextViewText(R.id.title, stats.hostname)
+        v.setTextViewText(R.id.sub, "updated ${Gauges.ago(ms)} · live in app")
+        fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
+        v.setTextViewText(R.id.cpu, "CPU ${pct(stats.cpuPct)}")
+        v.setTextViewText(R.id.gpu, "GPU ${pct(stats.gpuPct)}")
+        v.setTextViewText(R.id.ram, "RAM ${pct(stats.ramPct)}")
+        try {
+            v.setImageViewBitmap(R.id.cpu_gauge, Draw.pctGauge(stats.cpuPct))
+            v.setImageViewBitmap(R.id.gpu_gauge, Draw.pctGauge(stats.gpuPct))
+            v.setImageViewBitmap(R.id.ram_gauge, Draw.pctGauge(stats.ramPct))
+        } catch (e: Exception) {}
+        return v
+    }
+
+    /** Refresh awake state + PC stats from the paired desktop, then
+     *  redraw widgets. Blocking; call off-main. */
+    fun refreshPower(ctx: Context) {
+        if (Power.endpoint(ctx) == null) return
+        val awake = Power.isAwake(ctx)
+        Wol.targets(ctx).filter { it.power }.forEach { Power.recordAwake(ctx, it.id, awake) }
+        if (awake) {
+            try { Power.cacheStats(ctx, Power.stats(ctx)) } catch (e: Exception) {}
+        }
+        updateAll(ctx)
+    }
+
 }
 
 abstract class BaseWidget(private val layout: Int, private val car: Boolean) : AppWidgetProvider() {
@@ -293,6 +391,25 @@ class ThermostatStripWidget : BaseWidget(R.layout.widget_thermostat_strip, false
 class CarCardWidget : BaseWidget(R.layout.widget_car_card, true)
 class ThermostatCardWidget : BaseWidget(R.layout.widget_thermostat_card, false)
 
+class WolWidget : AppWidgetProvider() {
+    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        for (id in ids) mgr.updateAppWidget(id, Widgets.wolViews(ctx, id))
+        Thread { try { Widgets.refreshPower(ctx) } catch (e: Exception) {} }.start()
+    }
+    override fun onDeleted(ctx: Context, ids: IntArray) {
+        ids.forEach { Wol.unassignWidget(ctx, it) }
+    }
+}
+
+class PcStatsWidget : AppWidgetProvider() {
+    override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
+        for (id in ids) mgr.updateAppWidget(id, Widgets.pcStatsViews(ctx))
+        // Widget refresh is Android-paced (30 min here); the in-app
+        // card polls ~1s for the live view.
+        Thread { try { Widgets.refreshPower(ctx) } catch (e: Exception) {} }.start()
+    }
+}
+
 class WidgetActionReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val pending = goAsync()
@@ -300,6 +417,50 @@ class WidgetActionReceiver : BroadcastReceiver() {
             try {
                 when (val a = intent.action ?: "") {
                     "refresh_car" -> Repo.refreshCar(ctx)
+                    "wol_wake" -> {
+                        val widgetId = intent.getIntExtra("widget_id", -1)
+                        val target = Wol.targetForWidget(ctx, widgetId)
+                        if (target != null) {
+                            val mgr = AppWidgetManager.getInstance(ctx)
+                            mgr.updateAppWidget(widgetId, Widgets.wolViews(ctx, widgetId, "Sending…"))
+                            val error = Wol.wake(ctx, target)
+                            Wol.recordResult(ctx, target.id, error)
+                            // If a host is set, give it a few seconds and
+                            // report whether it came online.
+                            var note: String? = null
+                            if (error == null && target.power && Power.endpoint(ctx) != null) {
+                                // Desktop Homestead confirms the wake.
+                                for (attempt in 0 until 12) {
+                                    if (Power.refreshAwake(ctx, target)) { note = "Awake ✓"; break }
+                                    mgr.updateAppWidget(widgetId, Widgets.wolViews(ctx, widgetId, "Waking…"))
+                                    Thread.sleep(2500)
+                                }
+                                if (note == null) note = "Sent — desktop not answering yet"
+                            } else if (error == null && target.host.isNotBlank()) {
+                                for (attempt in 0 until 6) {
+                                    if (Wol.isOnline(target) == true) { note = "Online ✓"; break }
+                                    Thread.sleep(2000)
+                                }
+                                if (note == null) note = "Sent — no reply yet"
+                            }
+                            mgr.updateAppWidget(
+                                widgetId,
+                                Widgets.wolViews(ctx, widgetId, note),
+                            )
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                Toast.makeText(
+                                    ctx,
+                                    when {
+                                        error != null -> "Wake ${target.name} failed: $error"
+                                        note != null -> "Wake packet sent to ${target.name} — $note"
+                                        else -> "Wake packet sent to ${target.name}"
+                                    },
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                            Widgets.updateAll(ctx)
+                        }
+                    }
                     "thermo_plus", "thermo_minus" -> {
                         val delta = if (a == "thermo_plus") 1.0 else -1.0
                         val current = Store(ctx).thermo?.activeSetpoint

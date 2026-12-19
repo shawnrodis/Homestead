@@ -75,6 +75,8 @@ object Capture {
             Triple("widget-thermostat-strip", R.layout.preview_widget_thermostat_strip, 360 to 90),
             Triple("widget-car-card", R.layout.preview_widget_car_card, 360 to 200),
             Triple("widget-thermostat-card", R.layout.preview_widget_thermostat_card, 300 to 200),
+            Triple("widget-wol", R.layout.preview_widget_wol, 110 to 110),
+            Triple("widget-pc-stats", R.layout.preview_widget_pc_stats, 360 to 90),
         )
         val out = mutableListOf<Uri>()
         for ((name, layout, size) in specs) {

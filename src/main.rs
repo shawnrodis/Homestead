@@ -34,6 +34,8 @@ mod drone;
 mod resideo;
 mod weather;
 mod pairing;
+mod power;
+mod stats;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -516,6 +518,12 @@ struct Config {
     /// Car automatic wake interval, hours; 0 = off (default 2).
     #[serde(default = "default_car_auto_wake_hours")]
     car_auto_wake_hours: u64,
+    /// Companion power-endpoint token (v2.0.14): authorizes the
+    /// paired phone to ask awake status and sleep/hibernate this
+    /// computer. Generated on first run; handed to the phone only
+    /// inside the encrypted QR pairing payload. Never in backups.
+    #[serde(default)]
+    companion_token: String,
 }
 fn default_car_poll_min() -> u64 { 60 }
 fn default_car_auto_wake_hours() -> u64 { 2 }
@@ -676,6 +684,15 @@ fn companion_payload(cfg: &Config) -> Value {
         "intervals": {
             "car_poll_interval_min": cfg.car_poll_interval_min,
             "weather_refresh_interval_min": cfg.weather.refresh_interval_min,
+        },
+        // Power endpoint for the Wake-on-LAN widget: awake status +
+        // sleep/hibernate, token-authorized. Inside the encrypted
+        // one-time payload only.
+        "power": {
+            "host": crate::power::lan_ip(),
+            "port": crate::power::POWER_PORT,
+            "token": cfg.companion_token,
+            "hostname": crate::power::hostname(),
         },
     })
 }
@@ -7010,6 +7027,14 @@ struct App {
     /// Companion QR pairing (v2.0.13): live one-shot session + QR texture.
     pairing: Option<crate::pairing::PairingSession>,
     pairing_qr: Option<egui::TextureHandle>,
+    /// Live companion power token, shared with the LAN server so a
+    /// Settings reset takes effect immediately.
+    power_token: Arc<std::sync::RwLock<String>>,
+    /// Registered Companion phone (Find My Phone), filled by the
+    /// phone over the power endpoint.
+    phone_addr: crate::power::PhoneAddr,
+    find_phone_status: Option<String>,
+    phone_location: Arc<Mutex<Option<Result<(f64, f64, f64, u64), String>>>>,
     /// Dashboard screenshot (v2.0.11): when set, the app has
     /// returned to the dashboard and will request an egui
     /// screenshot once this instant passes (layout/camera
@@ -7335,6 +7360,10 @@ impl App {
             backup_status: None,
             pairing: None,
             pairing_qr: None,
+            power_token: Arc::new(std::sync::RwLock::new(String::new())),
+            phone_addr: Arc::new(std::sync::RwLock::new(None)),
+            find_phone_status: None,
+            phone_location: Arc::new(Mutex::new(None)),
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,
@@ -7379,6 +7408,17 @@ impl App {
         let saved_session = cfg.session.clone();
         app.car_poll_interval_secs = car_poll_interval_min(cfg.car_poll_interval_min) * 60;
         app.cfg = cfg;
+        // Companion power endpoint (v2.0.14): LAN server the paired
+        // phone uses for awake status + sleep/hibernate. Token is
+        // generated once and persisted; existing sessions untouched.
+        if app.cfg.companion_token.is_empty() {
+            app.cfg.companion_token = crate::power::fresh_token();
+            save_config(&app.cfg);
+        }
+        if let Ok(mut t) = app.power_token.write() {
+            *t = app.cfg.companion_token.clone();
+        }
+        crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(), app.phone_addr.clone());
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
         // create the tray icon when this session needs one — the
@@ -16909,7 +16949,7 @@ impl App {
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
-                                "Pair the phone widgets app: it scans this QR code and receives account emails and settings over your Wi-Fi — no passwords, no sessions. Sign in to each account on the phone."
+                                "Pair the phone widgets app: it scans this QR code and receives account emails, settings, and this computer's power token (awake status + sleep/hibernate for the Wake-on-LAN widget) over your Wi-Fi — no account passwords, no sessions. Sign in to each account on the phone."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(6.0);
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
@@ -16941,6 +16981,75 @@ impl App {
                                         Err(e) => self.toast(e, true),
                                     }
                                 }
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(
+                                "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again."
+                            ).size(11.5).color(pal.dim));
+                            if ui.add(Button::new("Reset phone power token")).clicked() {
+                                self.cfg.companion_token = crate::power::fresh_token();
+                                if let Ok(mut t) = self.power_token.write() {
+                                    *t = self.cfg.companion_token.clone();
+                                }
+                                save_config(&self.cfg);
+                                self.toast("Phone power token reset — pair the phone again", false);
+                            }
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Find My Phone").size(14.0).strong());
+                            ui.label(RichText::new(
+                                "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Widgets tab → Find My Phone listening on. Stop from the phone's notification, the app, or here."
+                            ).size(12.5).color(pal.dim));
+                            ui.horizontal(|ui| {
+                                if ui.add(Button::new("Ring my phone")).clicked() {
+                                    let phone = self.phone_addr.clone();
+                                    let token = self.cfg.companion_token.clone();
+                                    self.find_phone_status = Some("Ringing…".to_string());
+                                    std::thread::spawn(move || {
+                                        let _ = crate::power::find_phone(&phone, &token, "ring");
+                                    });
+                                }
+                                if ui.add(Button::new("Stop ringing")).clicked() {
+                                    let phone = self.phone_addr.clone();
+                                    let token = self.cfg.companion_token.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = crate::power::find_phone(&phone, &token, "stop");
+                                    });
+                                    self.find_phone_status = Some("Stop sent.".to_string());
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.add(Button::new("Show phone location")).clicked() {
+                                    let phone = self.phone_addr.clone();
+                                    let token = self.cfg.companion_token.clone();
+                                    let slot = self.phone_location.clone();
+                                    if let Ok(mut s) = slot.lock() { *s = None; }
+                                    self.find_phone_status = Some("Asking phone for location…".to_string());
+                                    std::thread::spawn(move || {
+                                        let result = crate::power::phone_location(&phone, &token);
+                                        if let Ok(mut s) = slot.lock() { *s = Some(result); }
+                                    });
+                                }
+                            });
+                            if let Ok(slot) = self.phone_location.lock() {
+                                if let Some(result) = &*slot {
+                                    match result {
+                                        Ok((lat, lon, acc, _time)) => {
+                                            ui.label(RichText::new(format!(
+                                                "Phone location: {lat:.6}, {lon:.6} (±{acc:.0} m)"
+                                            )).size(12.5));
+                                            ui.hyperlink_to(
+                                                "Open in maps",
+                                                format!("https://www.google.com/maps?q={lat},{lon}"),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            ui.label(RichText::new(e.clone()).size(12.0).color(DANGER));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(status) = &self.find_phone_status {
+                                ui.label(RichText::new(status.clone()).size(12.0).color(pal.dim));
                             }
                             if let Some(session) = &self.pairing {
                                 ui.label(RichText::new(session.status()).size(12.5));
@@ -19758,7 +19867,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.0.13");
+        assert_eq!(APP_VERSION, "2.0.14");
     }
 
     #[test]
@@ -24443,6 +24552,10 @@ mod tests {
             backup_status: None,
             pairing: None,
             pairing_qr: None,
+            power_token: Arc::new(std::sync::RwLock::new(String::new())),
+            phone_addr: Arc::new(std::sync::RwLock::new(None)),
+            find_phone_status: None,
+            phone_location: Arc::new(Mutex::new(None)),
             screenshot_job: None,
             screenshot_scroll_override: None,
             screenshot_img_tx,

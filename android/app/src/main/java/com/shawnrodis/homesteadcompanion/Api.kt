@@ -23,12 +23,13 @@ object Http {
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         followRedirects: Boolean = true,
+        timeoutMs: Int = 30000,
     ): HttpResult {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.instanceFollowRedirects = followRedirects
-        conn.connectTimeout = 30000
-        conn.readTimeout = 30000
+        conn.connectTimeout = timeoutMs
+        conn.readTimeout = timeoutMs
         headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
         if (body != null) {
             conn.doOutput = true
@@ -52,7 +53,7 @@ object Http {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 30000; readTimeout = 120000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "HomesteadCompanion/0.1.0")
+                setRequestProperty("User-Agent", "HomesteadCompanion/${Updater.VERSION}")
             }
             val code = conn.responseCode
             if (code in 300..399) {
@@ -93,7 +94,7 @@ object Drone {
                     "X-Amz-Target" to "AWSCognitoIdentityProviderService.$target",
                     "X-Amz-User-Agent" to "aws-amplify/5.0.4 js",
                     "Content-Type" to "application/x-amz-json-1.1",
-                    "User-Agent" to "HomesteadCompanion/0.1.0",
+                    "User-Agent" to "HomesteadCompanion/${Updater.VERSION}",
                 ),
                 payload.toString(),
             )

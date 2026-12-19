@@ -12,7 +12,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /** Desktop QR pairing: QR carries a one-time key + LAN address only.
- *  Payload (account metadata + settings, no passwords/tokens) is
+ *  Payload (account metadata + settings + PC power token, no account passwords) is
  *  fetched over the LAN and decrypted with that key. */
 object Pairing {
     fun scanPhoto(ctx: Context, uri: Uri, done: (String?, String?) -> Unit) {
@@ -89,6 +89,17 @@ object Pairing {
         payload.optJSONObject("prefs")?.let { prefs ->
             prefs.optString("accent").ifEmpty { null }?.let {
                 store.put("accent", it); applied += "accent colour"
+            }
+        }
+        payload.optJSONObject("power")?.let { power ->
+            val host = power.optString("host")
+            val token = power.optString("token")
+            if (host.isNotEmpty() && token.isNotEmpty()) {
+                store.put("power_host", host)
+                store.put("power_port", power.optInt("port", 18781).toString())
+                store.put("power_hostname", power.optString("hostname", "Desktop"))
+                store.putSecret("power_token", token)
+                applied += "PC power control"
             }
         }
         Widgets.updateAll(ctx)

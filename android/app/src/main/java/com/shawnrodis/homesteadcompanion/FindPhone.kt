@@ -1,0 +1,346 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.hardware.camera2.CameraManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
+
+/** Find My Phone: desktop Homestead (Settings → Accounts → Find my
+ *  phone) sends a token-authorized LAN request; the phone rings at
+ *  alarm volume (bypasses silent/DND where the OS permits alarm
+ *  stream), vibrates, and flashes the torch until stopped from the
+ *  notification, the app, or desktop.
+ *
+ *  Listening needs a foreground service (Android kills background
+ *  servers), toggled in the Widgets tab. The phone registers its
+ *  LAN address with the paired desktop so desktop knows where to
+ *  send the ring. Same token as the power endpoint. */
+object FindPhone {
+    const val PORT = 18782
+
+    fun isListening(ctx: Context) = Store(ctx).get("find_listening") == "1"
+
+    fun setListening(ctx: Context, on: Boolean) {
+        Store(ctx).put("find_listening", if (on) "1" else "0")
+        val intent = Intent(ctx, FindPhoneService::class.java)
+        if (on) {
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
+            else ctx.startService(intent)
+            thread { register(ctx) }
+        } else {
+            ctx.stopService(intent)
+        }
+    }
+
+    /** Tell the paired desktop where this phone listens. Blocking. */
+    fun register(ctx: Context): String? {
+        val ep = Power.endpoint(ctx) ?: return "Pair with desktop first (Accounts tab)."
+        val token = Store(ctx).secret("power_token") ?: return "Pair with desktop first (Accounts tab)."
+        val host = lanIp() ?: return "No LAN address — connect to Wi-Fi."
+        return try {
+            val r = Http.request(
+                "POST", "http://${ep.host}:${ep.port}/power/register-phone",
+                headers = mapOf(
+                    "Authorization" to "Bearer $token",
+                    "Content-Type" to "application/json",
+                ),
+                body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
+                timeoutMs = 5000,
+            )
+            if (r.status == 200) null
+            else "Desktop refused registration (HTTP ${r.status}) — pair again."
+        } catch (e: Exception) {
+            "Could not reach desktop to register — is Homestead running?"
+        }
+    }
+
+    /** DND bypass needs notification-policy access, granted by the
+     *  user in system settings (apps cannot grant it themselves). */
+    fun dndAccessGranted(ctx: Context): Boolean {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return nm.isNotificationPolicyAccessGranted
+    }
+
+    fun openDndSettings(ctx: Context) {
+        ctx.startActivity(
+            Intent(android.provider.Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
+    fun lanIp(): String? = try {
+        java.net.DatagramSocket().use { sock ->
+            sock.connect(java.net.InetAddress.getByName("8.8.8.8"), 80)
+            sock.localAddress.hostAddress
+        }
+    } catch (e: Exception) { null }
+}
+
+class FindPhoneService : Service() {
+    private var server: ServerSocket? = null
+    @Volatile private var ringing = false
+    private var ringtone: Ringtone? = null
+    private var savedAlarmVolume: Int? = null
+    private var savedInterruptionFilter: Int? = null
+    private var flashThread: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        startForeground(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+        thread(name = "find-phone-server") { serve() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_RING -> stopRinging()
+            ACTION_TEST_RING -> startRinging()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopRinging()
+        try { server?.close() } catch (e: Exception) {}
+        super.onDestroy()
+    }
+
+    private fun serve() {
+        try {
+            server = ServerSocket(FindPhone.PORT)
+            while (true) {
+                val client = server?.accept() ?: break
+                thread { handle(client) }
+            }
+        } catch (e: Exception) {
+            // Port taken / service stopping: listener just ends.
+        }
+    }
+
+    private fun handle(client: Socket) {
+        client.use { sock ->
+            sock.soTimeout = 5000
+            val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+            val first = reader.readLine() ?: return
+            var auth = ""
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.startsWith("Authorization:", ignoreCase = true))
+                    auth = line.substringAfter(':').trim().removePrefix("Bearer ").trim()
+            }
+            val expected = Store(this).secret("power_token") ?: ""
+            val ok = expected.isNotEmpty() && auth == expected
+            val (status, body) = when {
+                !ok -> 401 to """{"error":"unauthorized"}"""
+                first.startsWith("POST /find/ring") -> { startRinging(); 200 to """{"ok":true,"ringing":true}""" }
+                first.startsWith("POST /find/stop") -> { stopRinging(); 200 to """{"ok":true,"ringing":false}""" }
+                first.startsWith("GET /find/status") -> 200 to """{"ok":true,"ringing":$ringing}"""
+                first.startsWith("GET /find/location") -> {
+                    val loc = currentLocation()
+                    if (loc == null) 404 to """{"error":"location unavailable — grant location permission in Companion (Widgets tab) and enable device location"} """.trim()
+                    else 200 to org.json.JSONObject()
+                        .put("lat", loc.latitude).put("lon", loc.longitude)
+                        .put("accuracy_m", loc.accuracy.toDouble())
+                        .put("time_ms", loc.time).put("provider", loc.provider ?: "")
+                        .toString()
+                }
+                else -> 404 to """{"error":"not found"}"""
+            }
+            val resp = "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\n" +
+                "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+            sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+            sock.getOutputStream().flush()
+        }
+    }
+
+    /** Best available fix: freshest last-known across providers,
+     *  after nudging for a current update. LAN + token only; the
+     *  location never leaves the home network. */
+    private fun currentLocation(): android.location.Location? {
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return null
+        val lm = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
+        var best: android.location.Location? = null
+        for (provider in lm.getProviders(true)) {
+            try {
+                @Suppress("MissingPermission")
+                val loc = lm.getLastKnownLocation(provider) ?: continue
+                if (best == null || loc.time > best!!.time) best = loc
+                // Nudge a fresh fix for next time / a better one now.
+                @Suppress("MissingPermission")
+                lm.requestSingleUpdate(provider, { }, mainLooper)
+            } catch (e: Exception) {}
+        }
+        // Give a fresh fix a brief chance if the cached one is stale.
+        if (best == null || System.currentTimeMillis() - best!!.time > 120_000) {
+            val deadline = System.currentTimeMillis() + 4000
+            while (System.currentTimeMillis() < deadline) {
+                Thread.sleep(500)
+                for (provider in lm.getProviders(true)) {
+                    try {
+                        @Suppress("MissingPermission")
+                        val loc = lm.getLastKnownLocation(provider) ?: continue
+                        if (best == null || loc.time > best!!.time) best = loc
+                    } catch (e: Exception) {}
+                }
+                if (best != null && System.currentTimeMillis() - best!!.time <= 120_000) break
+            }
+        }
+        return best
+    }
+
+    private fun startRinging() {
+        if (ringing) return
+        ringing = true
+        // Bypass Do Not Disturb when the user granted policy access:
+        // lift DND for the ring, restore it on stop. Without the
+        // grant, the alarm stream still rings through silent mode
+        // and through DND if alarms are excepted.
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.isNotificationPolicyAccessGranted) {
+                savedInterruptionFilter = nm.currentInterruptionFilter
+                nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+            }
+        } catch (e: Exception) {}
+        // Alarm stream at max: rings through silent mode; DND depends
+        // on the user's alarm exceptions, which the OS controls.
+        try {
+            val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+            savedAlarmVolume = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+            audio.setStreamVolume(
+                AudioManager.STREAM_ALARM,
+                audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0,
+            )
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
+                audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= 28) isLooping = true
+                play()
+            }
+        } catch (e: Exception) {}
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31)
+                (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(VIBRATOR_SERVICE) as Vibrator
+            vibrator.vibrate(
+                VibrationEffect.createWaveform(longArrayOf(0, 600, 300, 600, 300), 0)
+            )
+        } catch (e: Exception) {}
+        flashThread = thread(name = "find-phone-flash") {
+            try {
+                val camera = getSystemService(CAMERA_SERVICE) as CameraManager
+                val id = camera.cameraIdList.firstOrNull {
+                    camera.getCameraCharacteristics(it)
+                        .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } ?: return@thread
+                var on = false
+                while (ringing) {
+                    on = !on
+                    try { camera.setTorchMode(id, on) } catch (e: Exception) {}
+                    Thread.sleep(350)
+                }
+                try { camera.setTorchMode(id, false) } catch (e: Exception) {}
+            } catch (e: Exception) {}
+        }
+        // Safety stop after 3 minutes if nobody finds it.
+        thread {
+            Thread.sleep(180_000)
+            if (ringing) stopRinging()
+        }
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, notification("Find My Phone — ringing!", stopAction = true, urgent = true))
+    }
+
+    private fun stopRinging() {
+        if (!ringing) return
+        ringing = false
+        try {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            savedInterruptionFilter?.let { nm.setInterruptionFilter(it) }
+        } catch (e: Exception) {}
+        savedInterruptionFilter = null
+        try { ringtone?.stop() } catch (e: Exception) {}
+        ringtone = null
+        try {
+            val audio = getSystemService(AUDIO_SERVICE) as AudioManager
+            savedAlarmVolume?.let { audio.setStreamVolume(AudioManager.STREAM_ALARM, it, 0) }
+        } catch (e: Exception) {}
+        savedAlarmVolume = null
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31)
+                (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(VIBRATOR_SERVICE) as Vibrator
+            vibrator.cancel()
+        } catch (e: Exception) {}
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+    }
+
+    private fun notification(text: String, stopAction: Boolean = false, urgent: Boolean = false): Notification {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Find My Phone", NotificationManager.IMPORTANCE_LOW)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(RING_CHANNEL, "Find My Phone ring", NotificationManager.IMPORTANCE_HIGH)
+                    .apply { setBypassDnd(true) }
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = Notification.Builder(this, if (urgent) RING_CHANNEL else CHANNEL)
+            .setContentTitle("Homestead Companion")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentIntent(open)
+            .setOngoing(true)
+        if (stopAction) {
+            val stop = PendingIntent.getService(
+                this, 1,
+                Intent(this, FindPhoneService::class.java).setAction(ACTION_STOP_RING),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(Notification.Action.Builder(null, "Stop ringing", stop).build())
+        }
+        return builder.build()
+    }
+
+    companion object {
+        private const val CHANNEL = "find_phone"
+        private const val RING_CHANNEL = "find_phone_ring"
+        private const val NOTIF_ID = 18782
+        const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
+        const val ACTION_TEST_RING = "com.shawnrodis.homesteadcompanion.TEST_RING"
+    }
+}

@@ -14,7 +14,7 @@ There are three editions, and they share one version number:
 - **macOS:** the same app as a universal (Apple Silicon + Intel) `.dmg`. It is unsigned, so first launch needs the Gatekeeper step under [Download](#download).
 - **Web:** one self-contained file, `web/Homestead.html`. Open it from disk or any static host. It is also live at [shawnrodis.github.io/Homestead](https://shawnrodis.github.io/Homestead).
 
-On Android there is no full port — Smart Life, Tuya, and Tapo already cover phones well. **Homestead Companion** (`android/`) is a small widgets app for the gaps: thermostat and DroneMobile car home-screen widgets. It versions on its own; grab the `.apk` from the `companion-v…` releases.
+On Android there is no full port — Smart Life, Tuya, and Tapo already cover phones well. **Homestead Companion** (`android/`) is a small widgets app for the gaps: thermostat, DroneMobile car, and Wake-on-LAN home-screen widgets. It versions on its own; grab the `.apk` from the `companion-v…` releases.
 
 All editions sign in with the Smart Life or Tuya Smart account you already use, and control devices through Tuya's cloud API.
 
@@ -97,6 +97,18 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
+
+## What's new in 2.0.14
+
+- **Companion v0.2.0 + desktop power endpoint:** Wake-on-LAN 1×1
+  widget (per-widget machine picker), awake/asleep state confirmed
+  by desktop Homestead over the LAN (green = awake), puzzle-gated
+  hibernate (primary) / sleep from the widget, PC CPU/GPU/RAM stats
+  (live ~1s in the app, slower widget), and Find My Phone — ring
+  loudly/vibrate/flash through silent (DND bypass with granted
+  access), stop controls, and GPS location on desktop. Pair the
+  phone again (Settings → Accounts) to hand it the power token.
+  Web edition: version bump only (no LAN endpoint from a browser).
 
 ## What's new in 2.0.13
 

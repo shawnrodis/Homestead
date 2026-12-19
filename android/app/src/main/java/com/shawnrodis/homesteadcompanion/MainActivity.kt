@@ -45,10 +45,14 @@ val Danger = Color(0xFFF43F5E); val Green = Color(0xFF22C55E); val Orange = Colo
 
 class MainActivity : ComponentActivity() {
     private var pendingCommand by mutableStateOf<String?>(null)
+    private var pendingTab by mutableStateOf<String?>(null)
+    private var pendingPower by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingCommand = intent?.getStringExtra("car_command")
+        pendingTab = intent?.getStringExtra("tab")
+        pendingPower = intent?.getStringExtra("power_target")
         Repo.schedule(this)
         setContent {
             MaterialTheme(
@@ -57,7 +61,7 @@ class MainActivity : ComponentActivity() {
                     onBackground = Txt, onSurface = Txt,
                 )
             ) {
-                App(pendingCommand) { pendingCommand = null }
+                App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
             }
         }
     }
@@ -65,6 +69,8 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         pendingCommand = intent.getStringExtra("car_command")
+        pendingTab = intent.getStringExtra("tab")
+        pendingPower = intent.getStringExtra("power_target")
     }
 }
 
@@ -77,13 +83,14 @@ fun async(block: () -> String?, done: (String?) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun App(pendingCommand: String?, clearPending: () -> Unit) {
+fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, clearPending: () -> Unit, clearTab: () -> Unit, clearPower: () -> Unit) {
     val ctx = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
+    var powerPuzzleFor by remember { mutableStateOf<WolTarget?>(null) }
     var update by remember { mutableStateOf<Updater.Update?>(null) }
     var carInterval by remember { mutableIntStateOf(Store(ctx).carIntervalMin) }
     var thermoInterval by remember { mutableIntStateOf(Store(ctx).thermoIntervalMin) }
@@ -143,6 +150,15 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
         }
     }
 
+    LaunchedEffect(pendingTab) {
+        if (pendingTab == "widgets") { tab = 2; clearTab() }
+    }
+    LaunchedEffect(pendingPower) {
+        pendingPower?.let { id ->
+            Wol.targets(ctx).firstOrNull { it.id == id }?.let { powerPuzzleFor = it }
+            clearPower()
+        }
+    }
     LaunchedEffect(pendingCommand) {
         pendingCommand?.let { cmd ->
             puzzleFor = cmd to commandLabel(cmd)
@@ -219,7 +235,7 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Homestead Companion", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Txt)
-                    Text("Thermostat + car widgets · v0.1.0", fontSize = 12.sp, color = Dim)
+                    Text("Thermostat + car + Wake-on-LAN widgets · v${Updater.VERSION}", fontSize = 12.sp, color = Dim)
                 }
                 if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
@@ -272,6 +288,33 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
         }
     }
 
+    powerPuzzleFor?.let { target ->
+        PuzzleDialog(
+            label = "Hibernate",
+            vehicle = target.name,
+            detail = "Hibernate ${target.name} via desktop Homestead? Unsaved work stays " +
+                "in the hibernation file; wake it again from the widget. Sleep is the " +
+                "lighter alternative.",
+            altLabel = "Sleep instead",
+            onCancel = { powerPuzzleFor = null },
+            onConfirm = {
+                powerPuzzleFor = null
+                run("Hibernating ${target.name}…") {
+                    Power.powerAction(ctx, "hibernate")
+                    Power.recordAwake(ctx, target.id, false)
+                    Widgets.updateAll(ctx)
+                }
+            },
+            onAlt = {
+                powerPuzzleFor = null
+                run("Sleeping ${target.name}…") {
+                    Power.powerAction(ctx, "sleep")
+                    Power.recordAwake(ctx, target.id, false)
+                    Widgets.updateAll(ctx)
+                }
+            },
+        )
+    }
     puzzleFor?.let { (apiName, label) ->
         PuzzleDialog(
             label = label,
@@ -528,6 +571,76 @@ fun HomeTab(
         }
         store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
     }
+    PcStatsCard(run)
+}
+
+/** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
+ *  polled about once a second while Home is open — little delay.
+ *  The home-screen widget refreshes far slower (Android-paced). */
+@Composable
+fun PcStatsCard(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    val endpoint = remember { Power.endpoint(ctx) } ?: return
+    var stats by remember { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx)?.first) }
+    var awake by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val st = Power.stats(ctx)
+                    Power.cacheStats(ctx, st)
+                    Wol.targets(ctx).filter { it.power }
+                        .forEach { Power.recordAwake(ctx, it.id, true) }
+                    st to true
+                } catch (e: Exception) { null to false }
+            }
+            stats = result.first ?: stats
+            awake = result.second
+            delay(1000)
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("PC — ${endpoint.hostname}", fontSize = 16.sp, fontWeight = FontWeight.Bold,
+            color = Txt, modifier = Modifier.weight(1f))
+        Text(
+            when (awake) { true -> "● Awake · live"; false -> "○ Asleep / unreachable"; null -> "…" },
+            color = if (awake == true) Green else Dim, fontSize = 12.sp,
+        )
+    }
+    CardBox {
+        val st = stats
+        if (st == null) {
+            Text(
+                "No stats yet — desktop Homestead reports CPU/GPU/RAM here once a " +
+                    "second while this screen is open. The widget updates slower " +
+                    "(Android-paced, about every 30 minutes).",
+                color = Dim, fontSize = 12.sp,
+            )
+        } else {
+            @Composable
+            fun statRow(label: String, pct: Double?, detail: String) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, color = Dim, fontSize = 13.sp, modifier = Modifier.width(44.dp))
+                    Box(Modifier.weight(1f)) { GaugeImage(Draw.pctGauge(pct), Modifier.height(20.dp)) }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        (pct?.let { "%.0f%%".format(it) } ?: "--%") + detail,
+                        color = Txt, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            statRow("CPU", st.cpuPct, "")
+            statRow("GPU", st.gpuPct,
+                if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null)
+                    " · %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb) else "")
+            statRow("RAM", st.ramPct,
+                if (st.ramUsedGb != null && st.ramTotalGb != null)
+                    " · %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "")
+            st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
+            if (awake == false) Text("Showing last reading — desktop not answering now.",
+                color = Orange, fontSize = 11.sp)
+        }
+    }
 }
 
 /** Desktop tile refresh-interval dropdown: 5/15/30/60/120 minutes. */
@@ -560,7 +673,10 @@ fun SetpointRow(label: String, onDelta: (Double) -> Unit) {
 }
 
 @Composable
-fun PuzzleDialog(label: String, vehicle: String, onCancel: () -> Unit, onConfirm: () -> Unit) {
+fun PuzzleDialog(
+    label: String, vehicle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
+    detail: String? = null, altLabel: String? = null, onAlt: (() -> Unit)? = null,
+) {
     var puzzle by remember { mutableStateOf(newPuzzle()) }
     var input by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -573,9 +689,9 @@ fun PuzzleDialog(label: String, vehicle: String, onCancel: () -> Unit, onConfirm
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("$label the $vehicle?", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
                 Text(
-                    "This sends a cellular command to the car and counts against DroneMobile's " +
+                    detail ?: ("This sends a cellular command to the car and counts against DroneMobile's " +
                         "monthly command allowance (~500/month). Solve the puzzle to confirm — " +
-                        "deliberate friction against accidental presses.",
+                        "deliberate friction against accidental presses."),
                     fontSize = 12.sp, color = Dim,
                 )
                 Text(puzzle.first, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Txt)
@@ -599,7 +715,14 @@ fun PuzzleDialog(label: String, vehicle: String, onCancel: () -> Unit, onConfirm
                 colors = ButtonDefaults.buttonColors(containerColor = Danger),
             ) { Text(label) }
         },
-        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel", color = Txt) } },
+        dismissButton = {
+            Row {
+                if (altLabel != null && onAlt != null) {
+                    TextButton(onClick = onAlt, enabled = correct) { Text(altLabel, color = Accent) }
+                }
+                TextButton(onClick = onCancel) { Text("Cancel", color = Txt) }
+            }
+        },
     )
 }
 
@@ -818,7 +941,13 @@ fun WidgetsTab(
         Text("Indoor temp, gauge with setpoint marker, −/+ setpoint.", color = Dim, fontSize = 12.sp)
         Text("Cards — Car / Thermostat", fontWeight = FontWeight.Bold, color = Txt)
         Text("Bigger versions with cabin temp, facts, mode buttons and controls.", color = Dim, fontSize = 12.sp)
+        Text("1×1 — Wake-on-LAN", fontWeight = FontWeight.Bold, color = Txt)
+        Text("One-tap magic packet to a PC/server. Placing the widget asks which machine it wakes; add as many as you like below, one widget each. Linked to the paired desktop it also shows awake (green) vs asleep, and tapping while awake offers puzzle-gated hibernate/sleep.", color = Dim, fontSize = 12.sp)
+        Text("Full row — PC stats", fontWeight = FontWeight.Bold, color = Txt)
+        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home card polls about once a second for the live view.", color = Dim, fontSize = 12.sp)
     }
+    WolManager(run)
+    FindPhoneCard(run)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = {
             run("Refreshing…") {
@@ -855,4 +984,205 @@ fun WidgetsTab(
             "counts against the ~500/month cellular allowance, same as desktop Refresh.",
         color = Dim, fontSize = 11.sp,
     )
+}
+
+/** Wake-on-LAN target manager (Widgets tab): add/edit/delete machines
+ *  and send a test wake with status feedback. Placed 1x1 widgets pick
+ *  from the same list. */
+@Composable
+fun WolManager(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    var targets by remember { mutableStateOf(Wol.targets(ctx)) }
+    var editing by remember { mutableStateOf<WolTarget?>(null) }
+    var adding by remember { mutableStateOf(false) }
+    var wakeMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    Text("Wake-on-LAN", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text(
+        "Wake a PC or server on your network with a magic packet. The target " +
+            "needs Wake-on-LAN enabled in BIOS/UEFI and its network adapter, " +
+            "and the phone must be on the same Wi-Fi/LAN. IP/host is optional — " +
+            "it adds a directed broadcast and an online check after sending.",
+        color = Dim, fontSize = 12.sp,
+    )
+    if (targets.isEmpty() && !adding) {
+        CardBox {
+            Text("No machines yet.", color = Dim, fontSize = 13.sp)
+            Button(onClick = { adding = true },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                Text("Add a machine")
+            }
+        }
+    }
+    targets.forEach { target ->
+        if (editing?.id == target.id) {
+            WolTargetForm(
+                initial = target,
+                onSave = { saved ->
+                    targets = Wol.upsert(ctx, saved); editing = null
+                    Widgets.updateAll(ctx)
+                },
+                onCancel = { editing = null },
+            )
+        } else {
+            CardBox {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(target.name, fontWeight = FontWeight.Bold, color = Txt)
+                        Text(
+                            target.mac +
+                                (if (target.host.isNotBlank()) " · ${target.host}" else "") +
+                                " · port ${target.port}",
+                            color = Dim, fontSize = 12.sp,
+                        )
+                        Wol.lastResult(ctx, target.id)?.let { (ok, msg) ->
+                            Text(msg, color = if (ok) Green else Danger, fontSize = 12.sp)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            run("Sending wake packet to ${target.name}…") {
+                                val error = Wol.wake(ctx, target)
+                                Wol.recordResult(ctx, target.id, error)
+                                var note: String? = null
+                                if (error == null && target.host.isNotBlank()) {
+                                    for (attempt in 0 until 6) {
+                                        if (Wol.isOnline(target) == true) { note = "Online ✓"; break }
+                                        Thread.sleep(2000)
+                                    }
+                                    if (note == null) note = "Sent — no reply yet (machine may still be booting)"
+                                }
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    wakeMsg = when {
+                                        error != null -> "Wake ${target.name} failed: $error" to true
+                                        note != null -> "Wake packet sent to ${target.name} — $note" to false
+                                        else -> "Wake packet sent to ${target.name}." to false
+                                    }
+                                    targets = Wol.targets(ctx)
+                                }
+                                Widgets.updateAll(ctx)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                    ) { Text("⏻ Wake") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { editing = target }) { Text("Edit", color = Txt) }
+                    OutlinedButton(onClick = {
+                        targets = Wol.remove(ctx, target.id)
+                        Widgets.updateAll(ctx)
+                    }) { Text("Delete", color = Danger) }
+                }
+            }
+        }
+    }
+    if (adding) {
+        WolTargetForm(
+            initial = null,
+            onSave = { saved ->
+                targets = Wol.upsert(ctx, saved); adding = false
+                Widgets.updateAll(ctx)
+            },
+            onCancel = { adding = false },
+        )
+    } else if (targets.isNotEmpty()) {
+        OutlinedButton(onClick = { adding = true }) { Text("Add a machine", color = Txt) }
+    }
+    wakeMsg?.let { (msg, isError) ->
+        Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
+    }
+}
+
+/** Find My Phone listener toggle + test/stop (Widgets tab). */
+@Composable
+fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    var listening by remember { mutableStateOf(FindPhone.isListening(ctx)) }
+    var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    Text("Find My Phone", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    CardBox {
+        Text(
+            "Desktop Homestead (Settings → Accounts → Find my phone) can make this " +
+                "phone ring at alarm volume, vibrate and flash — through silent mode " +
+                "where Android permits the alarm stream. Listening runs a small " +
+                "foreground service with a permanent notification; the phone " +
+                "registers its address with the paired desktop.",
+            color = Dim, fontSize = 12.sp,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = listening, onCheckedChange = { on ->
+                listening = on
+                FindPhone.setListening(ctx, on)
+                if (on) run("Registering with desktop…") {
+                    val err = FindPhone.register(ctx)
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        msg = if (err == null) "Listening — desktop can ring this phone." to false
+                              else err to true
+                    }
+                }
+            })
+            Spacer(Modifier.width(10.dp))
+            Text(if (listening) "Listening" else "Not listening", color = Txt, fontSize = 13.sp)
+        }
+        if (listening) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    ctx.startService(
+                        android.content.Intent(ctx, FindPhoneService::class.java)
+                            .setAction(FindPhoneService.ACTION_TEST_RING)
+                    )
+                }) { Text("Test ring", color = Txt) }
+                OutlinedButton(onClick = {
+                    ctx.startService(
+                        android.content.Intent(ctx, FindPhoneService::class.java)
+                            .setAction(FindPhoneService.ACTION_STOP_RING)
+                    )
+                }) { Text("Stop ringing", color = Danger) }
+            }
+        }
+        msg?.let { (text, isError) ->
+            Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
+        }
+        val dndGranted = FindPhone.dndAccessGranted(ctx)
+        Text(
+            if (dndGranted)
+                "Do Not Disturb bypass: granted — ringing lifts DND, then restores it."
+            else
+                "Do Not Disturb bypass: not granted. Ringing uses the alarm stream " +
+                    "(through silent mode; through DND only if alarms are excepted). " +
+                    "Grant notification-policy access to bypass DND fully: tap below, " +
+                    "find Homestead Companion, and allow it.",
+            color = if (dndGranted) Green else Orange, fontSize = 12.sp,
+        )
+        if (!dndGranted) {
+            OutlinedButton(onClick = { FindPhone.openDndSettings(ctx) }) {
+                Text("Grant Do Not Disturb access", color = Txt)
+            }
+        }
+        val locationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx, android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        var locationAsked by remember { mutableStateOf(false) }
+        val locationLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { locationAsked = true }
+        Text(
+            if (locationGranted || locationAsked)
+                "Phone location: desktop can ask for GPS coordinates over your LAN " +
+                    "(token-authorized, only while listening). Shown on desktop with a maps link."
+            else
+                "Phone location: not granted. Grant it so desktop Find My Phone can " +
+                    "show GPS coordinates (LAN only, token-authorized, only while listening).",
+            color = Dim, fontSize = 12.sp,
+        )
+        if (!locationGranted) {
+            OutlinedButton(onClick = {
+                locationLauncher.launch(
+                    arrayOf(
+                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                    )
+                )
+            }) { Text("Grant location permission", color = Txt) }
+        }
+    }
 }

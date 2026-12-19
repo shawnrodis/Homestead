@@ -1,0 +1,292 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Wake-on-LAN targets for the 1x1 widget. A target is a name, a MAC
+ *  address, and optionally a host/IP (used for a directed broadcast
+ *  and an online check) and UDP port (default 9). Each placed widget
+ *  is assigned one target, so several machines can each have their
+ *  own 1x1 button. */
+data class WolTarget(
+    val id: String,
+    val name: String,
+    val mac: String,
+    val host: String = "",
+    val port: Int = 9,
+    /** Use the paired desktop's power endpoint for awake status +
+     *  sleep/hibernate (this target is that computer). */
+    val power: Boolean = false,
+) {
+    fun toJson() = JSONObject().apply {
+        put("id", id); put("name", name); put("mac", mac)
+        put("host", host); put("port", port); put("power", power)
+    }
+
+    companion object {
+        fun fromJson(o: JSONObject) = WolTarget(
+            id = o.optString("id"),
+            name = o.optString("name", "PC"),
+            mac = o.optString("mac"),
+            host = o.optString("host"),
+            port = o.optInt("port", 9).takeIf { it in 1..65535 } ?: 9,
+            power = o.optBoolean("power"),
+        )
+    }
+}
+
+object Wol {
+    /** Parse "AA:BB:CC:DD:EE:FF" (also - or . separators, or bare hex). */
+    fun parseMac(raw: String): ByteArray? {
+        val hex = raw.trim().replace(Regex("[:\\-.]"), "")
+        if (hex.length != 12 || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' })
+            return null
+        return ByteArray(6) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+    }
+
+    fun normalizeMac(raw: String): String? =
+        parseMac(raw)?.joinToString(":") { "%02X".format(it) }
+
+    /** Standard magic packet: 6x 0xFF, then the MAC repeated 16 times. */
+    fun magicPacket(mac: ByteArray): ByteArray {
+        val packet = ByteArray(6 + 16 * 6) { 0xFF.toByte() }
+        for (i in 0 until 16) mac.copyInto(packet, 6 + i * 6)
+        return packet
+    }
+
+    fun targets(ctx: Context): List<WolTarget> {
+        val raw = Store(ctx).get("wol_targets") ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { WolTarget.fromJson(arr.getJSONObject(it)) }
+                .filter { it.id.isNotEmpty() }
+        } catch (e: Exception) { emptyList() }
+    }
+
+    fun saveTargets(ctx: Context, list: List<WolTarget>) {
+        val arr = JSONArray()
+        list.forEach { arr.put(it.toJson()) }
+        Store(ctx).put("wol_targets", arr.toString())
+    }
+
+    fun upsert(ctx: Context, target: WolTarget): List<WolTarget> {
+        val list = targets(ctx).toMutableList()
+        val i = list.indexOfFirst { it.id == target.id }
+        if (i >= 0) list[i] = target else list += target
+        saveTargets(ctx, list)
+        return list
+    }
+
+    fun remove(ctx: Context, id: String): List<WolTarget> {
+        val list = targets(ctx).filter { it.id != id }
+        saveTargets(ctx, list)
+        return list
+    }
+
+    fun targetForWidget(ctx: Context, widgetId: Int): WolTarget? {
+        val id = Store(ctx).get("wol_widget_$widgetId") ?: return null
+        return targets(ctx).firstOrNull { it.id == id }
+    }
+
+    fun assignWidget(ctx: Context, widgetId: Int, targetId: String) {
+        Store(ctx).put("wol_widget_$widgetId", targetId)
+    }
+
+    fun unassignWidget(ctx: Context, widgetId: Int) {
+        Store(ctx).put("wol_widget_$widgetId", null)
+        Store(ctx).put("wol_status_$widgetId", null)
+    }
+
+    /** Last wake result per target: "ok|<ms>" or "err|<message>". */
+    fun recordResult(ctx: Context, targetId: String, error: String?) {
+        Store(ctx).put(
+            "wol_last_$targetId",
+            if (error == null) "ok|${System.currentTimeMillis()}" else "err|$error",
+        )
+    }
+
+    fun lastResult(ctx: Context, targetId: String): Pair<Boolean, String>? {
+        val raw = Store(ctx).get("wol_last_$targetId") ?: return null
+        return when {
+            raw.startsWith("ok|") -> {
+                val ms = raw.removePrefix("ok|").toLongOrNull() ?: return null
+                val time = SimpleDateFormat("h:mm a", Locale.US).format(Date(ms))
+                true to "Sent $time"
+            }
+            raw.startsWith("err|") -> false to raw.removePrefix("err|")
+            else -> null
+        }
+    }
+
+    /** Send the magic packet. Blocking; call off-main. Returns an
+     *  error message, or null on success. Sends to the limited
+     *  broadcast, plus the directed subnet broadcast and the host
+     *  itself when a host/IP is configured — some routers/APs drop
+     *  one form but pass another. Repeated 3x; UDP is fire-and-forget. */
+    fun wake(ctx: Context, target: WolTarget): String? {
+        val mac = parseMac(target.mac) ?: return "Bad MAC address"
+        val payload = magicPacket(mac)
+        val destinations = mutableListOf("255.255.255.255")
+        val host = target.host.trim()
+        if (host.isNotEmpty()) {
+            destinations += host
+            // Directed broadcast for a plain IPv4 host: a.b.c.255.
+            val parts = host.split(".")
+            if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 })
+                destinations += "${parts[0]}.${parts[1]}.${parts[2]}.255"
+        }
+        // Broadcasts can be filtered without a multicast lock on Wi-Fi.
+        val lock = try {
+            val wifi = ctx.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifi.createMulticastLock("homestead-wol").apply {
+                setReferenceCounted(false); acquire()
+            }
+        } catch (e: Exception) { null }
+        return try {
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                var sent = 0
+                var lastError: String? = null
+                for (dest in destinations.distinct()) {
+                    try {
+                        val addr = InetAddress.getByName(dest)
+                        repeat(3) {
+                            socket.send(DatagramPacket(payload, payload.size, addr, target.port))
+                        }
+                        sent++
+                    } catch (e: Exception) {
+                        lastError = e.message ?: "Send failed"
+                    }
+                }
+                if (sent == 0) lastError ?: "Send failed" else null
+            }
+        } catch (e: Exception) {
+            e.message ?: "Send failed"
+        } finally {
+            try { if (lock?.isHeld == true) lock.release() } catch (e: Exception) {}
+        }
+    }
+
+    /** Best-effort online check for a configured host. Blocking. */
+    fun isOnline(target: WolTarget): Boolean? {
+        val host = target.host.trim()
+        if (host.isEmpty()) return null
+        return try {
+            InetAddress.getByName(host).isReachable(1200)
+        } catch (e: Exception) { false }
+    }
+}
+
+/** Paired desktop power endpoint (from QR pairing): awake status,
+ *  CPU/GPU/RAM stats, sleep/hibernate. Token-authorized; the token
+ *  lives in the Keystore-encrypted secret store. */
+object Power {
+    data class Endpoint(val host: String, val port: Int, val hostname: String)
+    data class Stats(
+        val hostname: String, val cpuPct: Double?, val ramPct: Double?,
+        val ramUsedGb: Double?, val ramTotalGb: Double?,
+        val gpuPct: Double?, val gpuMemUsedGb: Double?,
+        val gpuMemTotalGb: Double?, val gpuName: String?,
+    )
+
+    fun endpoint(ctx: Context): Endpoint? {
+        val store = Store(ctx)
+        val host = store.get("power_host") ?: return null
+        if (store.secret("power_token") == null) return null
+        return Endpoint(
+            host,
+            store.get("power_port")?.toIntOrNull() ?: 18781,
+            store.get("power_hostname") ?: "Desktop",
+        )
+    }
+
+    private fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000): org.json.JSONObject {
+        val ep = endpoint(ctx) ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+        val token = Store(ctx).secret("power_token") ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+        val r = try {
+            Http.request(method, "http://${ep.host}:${ep.port}$path",
+                headers = mapOf("Authorization" to "Bearer $token"), timeoutMs = timeoutMs)
+        } catch (e: Exception) {
+            throw ApiException("Desktop unreachable — asleep, off, or Homestead not running.")
+        }
+        if (r.status == 401) throw ApiException("Desktop refused the power token — pair with desktop again.")
+        if (r.status != 200) throw ApiException("Desktop power endpoint error (HTTP ${r.status}).")
+        return r.json()
+    }
+
+    /** True = desktop answered (awake), false = unreachable. Blocking. */
+    fun isAwake(ctx: Context): Boolean = try {
+        call(ctx, "GET", "/power/status", timeoutMs = 2500).optBoolean("awake")
+    } catch (e: Exception) { false }
+
+    fun recordAwake(ctx: Context, targetId: String, awake: Boolean) {
+        Store(ctx).put("wol_awake_$targetId", if (awake) "awake|${System.currentTimeMillis()}" else "asleep|${System.currentTimeMillis()}")
+    }
+
+    fun lastAwake(ctx: Context, targetId: String): Boolean? {
+        val raw = Store(ctx).get("wol_awake_$targetId") ?: return null
+        return when {
+            raw.startsWith("awake|") -> true
+            raw.startsWith("asleep|") -> false
+            else -> null
+        }
+    }
+
+    /** Refresh + record awake state for a power-linked target. Blocking. */
+    fun refreshAwake(ctx: Context, target: WolTarget): Boolean {
+        val awake = isAwake(ctx)
+        recordAwake(ctx, target.id, awake)
+        return awake
+    }
+
+    /** "hibernate" (primary) or "sleep". Blocking; throws on failure. */
+    fun powerAction(ctx: Context, action: String): String {
+        val body = call(ctx, "POST", "/power/$action", timeoutMs = 6000)
+        return body.optString("hostname", "Desktop")
+    }
+
+    fun stats(ctx: Context): Stats {
+        val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000)
+        fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
+        return Stats(
+            hostname = o.optString("hostname", "Desktop"),
+            cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
+            ramUsedGb = d("ram_used_gb"), ramTotalGb = d("ram_total_gb"),
+            gpuPct = d("gpu_pct"), gpuMemUsedGb = d("gpu_mem_used_gb"),
+            gpuMemTotalGb = d("gpu_mem_total_gb"),
+            gpuName = o.optString("gpu_name").ifEmpty { null },
+        )
+    }
+
+    fun cacheStats(ctx: Context, stats: Stats) {
+        val o = org.json.JSONObject()
+        o.put("hostname", stats.hostname)
+        stats.cpuPct?.let { o.put("cpu", it) }; stats.ramPct?.let { o.put("ram", it) }
+        stats.ramUsedGb?.let { o.put("ram_used", it) }; stats.ramTotalGb?.let { o.put("ram_total", it) }
+        stats.gpuPct?.let { o.put("gpu", it) }
+        stats.gpuMemUsedGb?.let { o.put("gpu_used", it) }; stats.gpuMemTotalGb?.let { o.put("gpu_total", it) }
+        stats.gpuName?.let { o.put("gpu_name", it) }
+        o.put("ms", System.currentTimeMillis())
+        Store(ctx).put("pc_stats_json", o.toString())
+    }
+
+    fun cachedStats(ctx: Context): Pair<Stats, Long>? {
+        val raw = Store(ctx).get("pc_stats_json") ?: return null
+        return try {
+            val o = org.json.JSONObject(raw)
+            fun d(k: String) = if (o.has(k)) o.getDouble(k) else null
+            Stats(o.optString("hostname", "Desktop"), d("cpu"), d("ram"), d("ram_used"),
+                d("ram_total"), d("gpu"), d("gpu_used"), d("gpu_total"),
+                o.optString("gpu_name").ifEmpty { null }) to o.optLong("ms")
+        } catch (e: Exception) { null }
+    }
+}

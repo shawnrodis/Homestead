@@ -1,8 +1,9 @@
 # Homestead Companion (Android)
 
 A small widgets app for the two things the official apps don't
-widget: my thermostat (Resideo Connect) and my car (DroneMobile —
-battery voltage especially). Smart Life/Tapo already cover lights
+widget: my thermostat (Resideo Connect), my car (DroneMobile —
+battery voltage especially), and my PC (Wake-on-LAN, stats,
+Find My Phone). Smart Life/Tapo already cover lights
 and cameras on mobile, so this deliberately doesn't.
 
 Widgets, styled like the desktop tiles:
@@ -14,6 +15,24 @@ Widgets, styled like the desktop tiles:
 - **Car card (4×2)** — voltage, cabin temp, status, and the
   puzzle-gated Lock/Unlock/Start/Stop/Trunk controls
 - **Thermostat card (3×2)** — mode buttons and setpoint
+- **Wake-on-LAN 1×1** — one-tap magic packet to a PC/server;
+  placing it asks which machine it wakes (name + MAC, optional
+  IP/host and UDP port). Add several machines in the Widgets
+  tab and give each its own button. Needs Wake-on-LAN enabled
+  on the target and the phone on the same network. Linked to
+  the paired desktop it shows awake (green) vs asleep, confirms
+  wakes via desktop Homestead, and tapping while awake offers
+  puzzle-gated hibernate (primary) / sleep.
+- **PC stats row (4×1)** — CPU/GPU/RAM gauges from desktop
+  Homestead. Widget refresh is Android-paced (~30 min); the
+  Home card polls about once a second for the live view.
+
+Find My Phone (Widgets tab): with listening on, desktop
+Homestead can ring this phone at alarm volume + vibrate +
+flash (through silent; DND bypass if you grant
+notification-policy access — the app guides you), stop it,
+and ask for GPS location over the LAN. Listening runs a
+foreground service with a permanent notification.
 
 The app itself is just sign-in and settings. Widgets refresh from
 cached cloud state about every 30 minutes; they never wake the car

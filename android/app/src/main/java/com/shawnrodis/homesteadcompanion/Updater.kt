@@ -13,7 +13,7 @@ import java.io.File
  *  detection: same version, different asset fingerprint
  *  (name|size|updated_at|digest) = patched build available. */
 object Updater {
-    const val VERSION = "0.1.0"
+    const val VERSION = "0.2.0"
     private const val RELEASES =
         "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20"
 

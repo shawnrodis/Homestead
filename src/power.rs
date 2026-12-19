@@ -1,0 +1,327 @@
+//! Companion power endpoint (desktop v2.0.14).
+//!
+//! Lets the paired Homestead Companion phone ask "is this PC awake?"
+//! and put it back to sleep/hibernate from the Wake-on-LAN widget.
+//! This is a LAN server (the phone is another device), unlike the
+//! loopback-only bridge, so every request must carry the pairing
+//! token as `Authorization: Bearer <token>`. The token is generated
+//! on first run, stored in config, handed to the phone only inside
+//! the encrypted one-time QR pairing payload, and can be reset in
+//! Settings → Accounts (which unpairs phone power control until the
+//! phone pairs again).
+//!
+//!   GET  /power/status    -> {"awake":true,"hostname":...,...}
+//!   POST /power/hibernate -> hibernate this computer (primary)
+//!   POST /power/sleep     -> sleep this computer
+//!
+//! Hibernate/sleep reply first, then act after a short delay so the
+//! phone sees the confirmation. macOS has no distinct hibernate, so
+//! both endpoints sleep there.
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+pub const POWER_PORT: u16 = 18781;
+
+pub fn lan_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+pub fn hostname() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "This computer".to_string())
+}
+
+/// Fresh 256-bit token, base64url without padding.
+pub fn fresh_token() -> String {
+    use base64::Engine;
+    use rand::RngCore;
+    let mut raw = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut raw);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn token_matches(given: &str, expected: &str) -> bool {
+    // Constant-time-ish compare; tokens are long and random.
+    if given.len() != expected.len() || expected.is_empty() {
+        return false;
+    }
+    given
+        .bytes()
+        .zip(expected.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// The OS command for a power action, as (program, args).
+/// Pure so it is unit-testable per platform string.
+pub fn power_command(action: &str, os: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match (action, os) {
+        ("hibernate", "windows") => Some(("shutdown", vec!["/h"])),
+        // SetSuspendState(hibernate=0, force=1, wakeup_events_disabled=0)
+        ("sleep", "windows") => Some((
+            "rundll32",
+            vec!["powrprof.dll,SetSuspendState", "0,1,0"],
+        )),
+        // macOS: no user-facing hibernate distinct from sleep.
+        ("hibernate" | "sleep", "macos") => Some(("pmset", vec!["sleepnow"])),
+        ("hibernate", _) => Some(("systemctl", vec!["hibernate"])),
+        ("sleep", _) => Some(("systemctl", vec!["suspend"])),
+        _ => None,
+    }
+}
+
+fn run_power_action(action: &str) -> Result<(), String> {
+    let (program, args) = power_command(action, std::env::consts::OS)
+        .ok_or_else(|| format!("Unknown power action: {action}"))?;
+    std::process::Command::new(program)
+        .args(&args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not run {program}: {e}"))
+}
+
+fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
+    let text = body.to_string();
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+            text.len()
+        )
+        .as_bytes(),
+    );
+    let _ = stream.flush();
+}
+
+pub type PhoneAddr = Arc<RwLock<Option<(String, u16)>>>;
+
+fn handle(
+    mut stream: TcpStream,
+    token: Arc<RwLock<String>>,
+    stats: Arc<RwLock<crate::stats::PcStats>>,
+    phone: PhoneAddr,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let mut lines = req.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let bearer = req
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("authorization") {
+                value.trim().strip_prefix("Bearer ").map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let expected = token.read().map(|t| t.clone()).unwrap_or_default();
+    if !token_matches(&bearer, &expected) {
+        reply(&mut stream, 401, &json!({"error": "unauthorized — pair the phone again"}));
+        return;
+    }
+    match (method, path) {
+        ("GET", "/power/status") => reply(
+            &mut stream,
+            200,
+            &json!({
+                "awake": true,
+                "hostname": hostname(),
+                "os": std::env::consts::OS,
+                "version": env!("CARGO_PKG_VERSION"),
+                "hibernate": std::env::consts::OS != "macos",
+            }),
+        ),
+        ("GET", "/power/stats") => {
+            let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
+            reply(&mut stream, 200, &body);
+        }
+        ("POST", "/power/hibernate") | ("POST", "/power/sleep") => {
+            let action = path.trim_start_matches("/power/").to_string();
+            reply(
+                &mut stream,
+                200,
+                &json!({"ok": true, "action": action, "hostname": hostname()}),
+            );
+            // Act after the reply is on its way so the phone can
+            // confirm before the machine goes down.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                if let Err(e) = run_power_action(&action) {
+                    eprintln!("power endpoint: {e}");
+                }
+            });
+        }
+        ("POST", "/power/register-phone") => {
+            // Companion tells us where its Find My Phone listener is.
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let host = parsed["host"].as_str().unwrap_or("").to_string();
+            let port = parsed["port"].as_u64().unwrap_or(18782) as u16;
+            if host.is_empty() {
+                reply(&mut stream, 404, &json!({"error": "host required"}));
+            } else {
+                if let Ok(mut slot) = phone.write() {
+                    *slot = Some((host.clone(), port));
+                }
+                reply(&mut stream, 200, &json!({"ok": true, "host": host, "port": port}));
+            }
+        }
+        ("GET" | "POST", _) => reply(&mut stream, 404, &json!({"error": "not found"})),
+        _ => reply(&mut stream, 405, &json!({"error": "method not allowed"})),
+    }
+}
+
+/// Start the LAN power server. `token` is shared so Settings can
+/// reset it live. A bind failure only disables phone power control.
+pub fn start_power_server(token: Arc<RwLock<String>>, stats: Arc<RwLock<crate::stats::PcStats>>, phone: PhoneAddr) {
+    std::thread::spawn(move || {
+        let listener = match TcpListener::bind(("0.0.0.0", POWER_PORT)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("power endpoint: could not bind port {POWER_PORT}: {e}");
+                return;
+            }
+        };
+        for stream in listener.incoming() {
+            match stream {
+                Ok(s) => {
+                    let token = token.clone();
+                    let stats = stats.clone();
+                    let phone = phone.clone();
+                    std::thread::spawn(move || handle(s, token, stats, phone));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_compare() {
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abd", "abc"));
+        assert!(!token_matches("ab", "abc"));
+        assert!(!token_matches("", ""));
+        assert_eq!(fresh_token().len(), 43);
+    }
+
+    #[test]
+    fn power_commands_per_os() {
+        assert_eq!(power_command("hibernate", "windows").unwrap().0, "shutdown");
+        assert_eq!(power_command("sleep", "windows").unwrap().0, "rundll32");
+        assert_eq!(power_command("hibernate", "macos").unwrap().1, vec!["sleepnow"]);
+        assert_eq!(power_command("sleep", "linux").unwrap().1, vec!["suspend"]);
+        assert!(power_command("reboot", "windows").is_none());
+    }
+
+    #[test]
+    fn status_requires_token_and_answers() {
+        let token = Arc::new(RwLock::new("test-token".to_string()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let t = token.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().take(2) {
+                handle(s.unwrap(), t.clone(), Arc::new(RwLock::new(crate::stats::PcStats::default())), Arc::new(RwLock::new(None)));
+            }
+        });
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /power/status HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("401"), "{resp}");
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(b"GET /power/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-token\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("200") && resp.contains("\"awake\":true"), "{resp}");
+    }
+}
+
+/// Send a Find My Phone ring/stop to the registered phone.
+/// Blocking; call off the UI thread. Returns a status line.
+pub fn find_phone(phone: &PhoneAddr, token: &str, action: &str) -> Result<String, String> {
+    let (host, port) = phone
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening (and pair with this desktop).")?;
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi? Listener on?"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "POST /find/{action} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Could not send to the phone: {e}"))?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    if resp.contains(" 200") {
+        Ok(if action == "ring" {
+            "Phone is ringing — stop it from its notification, the app, or here.".to_string()
+        } else {
+            "Ringing stopped.".to_string()
+        })
+    } else if resp.contains(" 401") {
+        Err("Phone refused the token — pair with desktop again in Companion.".to_string())
+    } else {
+        Err("Phone answered unexpectedly — is Companion up to date?".to_string())
+    }
+}
+
+/// Ask the registered phone for its GPS location (LAN + token only).
+/// Blocking; call off the UI thread. Returns (lat, lon, accuracy_m, time_ms).
+pub fn phone_location(phone: &PhoneAddr, token: &str) -> Result<(f64, f64, f64, u64), String> {
+    let (host, port) = phone
+        .read()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening.")?;
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("Could not reach the phone at {host}:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let req = format!(
+        "GET /find/location HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    if resp.contains(" 200") {
+        Ok((
+            v["lat"].as_f64().unwrap_or(0.0),
+            v["lon"].as_f64().unwrap_or(0.0),
+            v["accuracy_m"].as_f64().unwrap_or(0.0),
+            v["time_ms"].as_u64().unwrap_or(0),
+        ))
+    } else {
+        Err(v["error"].as_str().unwrap_or("Location unavailable.").to_string())
+    }
+}
