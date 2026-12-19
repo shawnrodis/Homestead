@@ -305,7 +305,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             Repo.schedule(ctx, replace = true)
                         },
                     )
-                    1 -> PcTab(run = { label, block -> run(label, block) }, goAccounts = { tab = 2 })
+                    1 -> PcTab(run = { label, block -> run(label, block) }, goAccounts = { tab = 2 },
+                        onPower = { target -> powerPuzzleFor = target })
                     2 -> AccountsTab(run = { label, block -> run(label, block) })
                     else -> WidgetsTab(
                         run = { label, block -> run(label, block) },
@@ -609,7 +610,8 @@ fun HomeTab(
  *  drives the Home card and widget; tap Select on any PC to switch.
  *  Selected polls every second, the rest every 5 seconds. */
 @Composable
-fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit) {
+fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
+          onPower: (WolTarget) -> Unit = {}) {
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
@@ -652,6 +654,89 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit) {
                     Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
                 },
             )
+            PcControls(run, pc, onPower)
+        }
+    }
+    // Wake-on-LAN machines that are not paired PCs still get
+    // in-app wake buttons here (same as their 1x1 widgets).
+    val unpaired = Wol.targets(ctx).filter { t ->
+        pcs.none { it.id == t.pcId || (t.host.isNotEmpty() && it.host == t.host) }
+    }
+    if (unpaired.isNotEmpty()) {
+        Text("Other Wake-on-LAN machines", fontSize = 16.sp,
+            fontWeight = FontWeight.Bold, color = Txt)
+        unpaired.forEach { target ->
+            CardBox {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(target.name, color = Txt, fontWeight = FontWeight.Bold)
+                        Text("${target.mac}" +
+                            if (target.host.isNotEmpty()) " · ${target.host}" else "",
+                            color = Dim, fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = { run("Waking ${target.name}…") {
+                            val err = Wol.wake(ctx, target)
+                            Wol.recordResult(ctx, target.id, err)
+                            Widgets.updateAll(ctx)
+                            if (err != null) throw Exception(err)
+                        } },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                    ) { Text("Wake") }
+                }
+            }
+        }
+    }
+}
+
+/** In-app equivalent of the Wake-on-LAN widget for one paired PC:
+ *  Wake (magic packet to its WoL target), and puzzle-gated
+ *  Hibernate/Sleep through that PC's own power endpoint. */
+@Composable
+fun PcControls(
+    run: (String, () -> Unit) -> Unit, pc: PairedPc,
+    onPower: (WolTarget) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val target = Wol.targets(ctx).firstOrNull {
+        it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = {
+                if (target == null) {
+                    run("No Wake-on-LAN target for ${pc.name} — pair again so " +
+                        "the desktop sends its MAC address.") {}
+                } else run("Waking ${pc.name}…") {
+                    val err = Wol.wake(ctx, target)
+                    Wol.recordResult(ctx, target.id, err)
+                    Widgets.updateAll(ctx)
+                    if (err != null) throw Exception(err)
+                    // Confirm awake like the widget does.
+                    repeat(6) {
+                        Thread.sleep(5000)
+                        if (Power.refreshAwake(ctx, target)) {
+                            Widgets.updateAll(ctx); return@run
+                        }
+                    }
+                    Widgets.updateAll(ctx)
+                }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Accent),
+            modifier = Modifier.weight(1f),
+        ) { Text("Wake") }
+        OutlinedButton(
+            onClick = {
+                onPower(target ?: WolTarget(
+                    id = "pc-${pc.id}", name = pc.name, mac = "",
+                    host = pc.host, power = true, pcId = pc.id))
+            },
+            modifier = Modifier.weight(1f),
+        ) { Text("Hibernate / Sleep", color = Txt) }
+    }
+    target?.let {
+        Wol.lastResult(ctx, it.id)?.let { (ok, label) ->
+            Text("Last wake: $label", color = if (ok) Dim else Danger, fontSize = 11.sp)
         }
     }
 }
@@ -1262,7 +1347,7 @@ fun WidgetsTab(
         Text("1×1 — Wake-on-LAN", fontWeight = FontWeight.Bold, color = Txt)
         Text("One-tap magic packet to a PC/server. Placing the widget asks which machine it wakes; add as many as you like below, one widget each. Linked to the paired desktop it also shows awake (green) vs asleep, and tapping while awake offers puzzle-gated hibernate/sleep.", color = Dim, fontSize = 12.sp)
         Text("Full row — PC stats", fontWeight = FontWeight.Bold, color = Txt)
-        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the PC tab and the Home/Widgets cards poll every second for the live view.", color = Dim, fontSize = 12.sp)
+        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the PCs tab and the Home card poll every second for the live view.", color = Dim, fontSize = 12.sp)
     }
     PcStatsCard(run, alwaysShow = true)
     WolManager(run)

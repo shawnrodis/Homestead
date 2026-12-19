@@ -109,7 +109,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   goes to that target's own PC, and Find My Phone registers with
   (and can be rung by) every paired PC. Pairing an additional PC
   keeps the account emails/settings already on the phone. Existing
-  single pairing migrates automatically.
+  single pairing migrates automatically. All widget functionality
+  is in the app too, organized by tab: Home has thermostat and car
+  controls, the PCs tab has per-PC Wake and puzzle-gated
+  Hibernate/Sleep (plus wake buttons for unpaired Wake-on-LAN
+  machines), Accounts has pairing/sign-ins, Widgets has widget
+  setup and Find My Phone.
 
 - **Patched 2026-12-19:** PC-stats GPU is labelled **GPU core**
   in Companion (app, PC tab and widget). It was already
