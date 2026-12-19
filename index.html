@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.13">
+<meta name="version" content="2.0.14">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -657,7 +657,7 @@
 
       <div class="panel" data-search="version check reinstall download patch patched github release update">
         <h3>App updates</h3>
-        <p class="hint">Version <b id="upd-current">2.0.13</b>. Updates are checked on open.</p>
+        <p class="hint">Version <b id="upd-current">2.0.14</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
@@ -1192,7 +1192,7 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.13";
+var APP_VERSION = "2.0.14";
 var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
