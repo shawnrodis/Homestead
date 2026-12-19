@@ -518,7 +518,7 @@
     <form class="login-card" id="login-form" autocomplete="on">
       <div class="login-logo">🏠</div>
       <h1>Homestead</h1>
-      <div class="sub">Your Smart Life / Tuya devices, in one clean dashboard</div>
+      <div class="sub">Sign in for your Smart Life / Tuya devices — optional. The rest of Homestead works without it.</div>
       <div class="login-error hidden" id="login-error"></div>
       <div class="field">
         <label for="li-user">Smart Life / Tuya username</label>
@@ -547,6 +547,7 @@
         <input type="checkbox" id="li-keep" checked> Keep me logged in on this browser
       </label>
       <button type="submit" class="btn primary" id="li-submit">Log in</button>
+      <button type="button" class="btn" id="li-skip" style="width:100%;margin-top:10px">Continue without signing in</button>
       <div class="spinner hidden" id="login-spinner"></div>
       <details class="conn">
         <summary>Connection / proxy settings</summary>
@@ -1614,6 +1615,13 @@ function groupPlan(members, kind, value) {
 /* ---------------- API client (fetch injectable for tests) ---------------- */
 function pickFetch(fetchImpl) { return fetchImpl || (typeof fetch !== "undefined" ? fetch : null); }
 
+function plainAuthError(msg) {
+  var m = String(msg).toLowerCase();
+  if (m.indexOf("auth exceed") >= 0 || m.indexOf("180 seconds") >= 0) {
+    return "Smart Life only allows one sign-in every 3 minutes, and one was just tried. Wait a few minutes and try again — everything else in Homestead works without signing in.";
+  }
+  return String(msg);
+}
 async function apiAuth(creds, proxyCfg, fetchImpl) {
   var doFetch = pickFetch(fetchImpl);
   var regionKey = regionKeyFromCode(creds.countryCode);
@@ -1635,7 +1643,7 @@ async function apiAuth(creds, proxyCfg, fetchImpl) {
     };
   }
   var msg = (json && (json.msg || json.errorCode || json.errorMsg)) || "Login failed — check username, password and region.";
-  return { ok: false, error: String(msg) };
+  return { ok: false, error: plainAuthError(String(msg)) };
 }
 
 async function apiRefresh(session, proxyCfg, fetchImpl) {
@@ -2005,8 +2013,29 @@ function loadCreds() {
 }
 function clearSavedLogin() { slcSet("creds", null); slcSet("session", null); }
 
+function loginCooldownSecs() {
+  var last = 0;
+  try { last = parseInt(localStorage.getItem("homestead_last_auth_ms") || "0", 10) || 0; } catch (e) {}
+  if (!last) return 0;
+  return Math.max(0, Math.ceil((last + 180000 - Date.now()) / 1000));
+}
+function stampAuthAttempt() {
+  try { localStorage.setItem("homestead_last_auth_ms", String(Date.now())); } catch (e) {}
+}
+function fmtCountdown(secs) { return Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0"); }
+function refreshLoginCooldown() {
+  var btn = $("li-submit"); if (!btn) return;
+  var secs = loginCooldownSecs();
+  btn.disabled = secs > 0;
+  btn.textContent = secs > 0 ? "Log in (wait " + fmtCountdown(secs) + ")" : "Log in";
+}
 async function doAuth(creds) {
+  if (loginCooldownSecs() > 0) {
+    return { ok: false, error: "Smart Life allows one sign-in every 3 minutes. Wait " + fmtCountdown(loginCooldownSecs()) + " and try again." };
+  }
+  stampAuthAttempt();
   var r = await apiAuth(creds, proxyCfg());
+  if (!r.ok && /auth exceed|180 seconds/i.test(r.error || "")) stampAuthAttempt();
   if (r.ok) {
     S.session = { accessToken: r.accessToken, refreshToken: r.refreshToken, expiresAt: r.expiresAt, region: r.region };
     persistSession();
@@ -4439,7 +4468,7 @@ async function submitLogin(ev) {
   catch (e) { r = { ok: false, error: "Network error — could not reach Tuya. Check your connection / proxy setting." }; }
   $("li-submit").disabled = false;
   $("login-spinner").classList.add("hidden");
-  if (!r.ok) { showLogin(r.error || "Login failed"); return; }
+  if (!r.ok) { showLogin(r.error || "Login failed"); refreshLoginCooldown(); return; }
   if (keep) saveCreds(creds); else clearSavedLogin();
   persistSession();
   toast("Welcome back 👋");
@@ -4449,8 +4478,8 @@ function doLogout() {
   S.session = null;
   S.devices = [];
   clearSavedLogin();
-  showLogin();
-  toast("Logged out");
+  showApp(); renderAll();
+  toast("Logged out of Smart Life / Tuya — the rest of Homestead still works");
 }
 
 /* ---------------- Proxy selects (login + settings) ---------------- */
@@ -4575,6 +4604,8 @@ function init() {
   $("inp-search").addEventListener("input", function (ev) { S.query = ev.target.value; renderAll(); });
   $("login-form").addEventListener("submit", submitLogin);
   $("btn-logout").addEventListener("click", doLogout);
+  var skip = $("li-skip"); if (skip) skip.addEventListener("click", function () { enterApp(); });
+  refreshLoginCooldown(); setInterval(refreshLoginCooldown, 500);
   $("btn-edit").addEventListener("click", function () { setEditing(!isEditing()); });
   $("btn-doneedit").addEventListener("click", function () { setEditing(false); });
   $("btn-addgroup").addEventListener("click", addGroup);
@@ -4695,20 +4726,22 @@ function init() {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
   });
 
-  /* Restore session: saved token → saved credentials → login form. */
+  /* Dashboard first: Tuya sign-in is optional. Restore a saved
+     session / silent-login in the background; failure just leaves
+     the dashboard up without Tuya devices. */
+  enterApp();
   var savedSession = slcGet("session", null);
   if (savedSession && savedSession.accessToken) {
     S.session = savedSession;
-    if (Date.now() < (savedSession.expiresAt || 0) - 60000) { enterApp(); return; }
-    ensureSession(true).then(function (ok) { if (ok) enterApp(); else showLogin("Your session expired — please log in again."); });
+    if (Date.now() >= (savedSession.expiresAt || 0) - 60000) {
+      ensureSession(true).then(function (ok) { if (ok) enterApp(); });
+    }
     return;
   }
   var creds = loadCreds();
   if (creds) {
-    doAuth(creds).then(function (r) { if (r.ok) enterApp(); else showLogin(); });
-    return;
+    doAuth(creds).then(function (r) { if (r.ok) enterApp(); else toast(plainAuthError(r.error || "Smart Life sign-in failed"), true); });
   }
-  showLogin();
 }
 if (typeof document !== "undefined" && document.getElementById) {
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);

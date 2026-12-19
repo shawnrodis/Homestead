@@ -532,6 +532,10 @@ struct Config {
     /// Extra brands (v2.0.15): Hue/Kasa/Wemo/ecobee, untested*.
     #[serde(default)]
     brands: crate::brands::BrandsCfg,
+    /// Last Tuya sign-in attempt (ms). Tuya allows one auth per
+    /// 180 s; persisting this stops restart/spam resetting it.
+    #[serde(default)]
+    last_tuya_auth_ms: i64,
 }
 fn default_car_poll_min() -> u64 { 60 }
 fn default_car_auto_wake_hours() -> u64 { 2 }
@@ -6269,6 +6273,25 @@ fn http_client() -> reqwest::blocking::Client {
         .unwrap_or_else(|_| reqwest::blocking::Client::new())
 }
 
+/// Plain-English version of Tuya's auth errors. The rate-limit
+/// one ("you cannot auth exceed once in 180 seconds") is the
+/// common case: it is not a wrong password, it just means wait.
+fn plain_auth_error(msg: &str) -> String {
+    let m = msg.to_lowercase();
+    if m.contains("auth exceed") || m.contains("180 seconds") {
+        "Smart Life only allows one sign-in every 3 minutes, and one was just tried. Wait a few minutes and try again — everything else in Homestead works without signing in.".to_string()
+    } else {
+        msg.to_string()
+    }
+}
+
+const TUYA_AUTH_COOLDOWN_MS: i64 = 180_000;
+fn login_cooldown_remaining_secs(now: i64, last_attempt_ms: i64) -> i64 {
+    if last_attempt_ms <= 0 { return 0; }
+    ((last_attempt_ms + TUYA_AUTH_COOLDOWN_MS - now).max(0) + 999) / 1000
+}
+fn fmt_countdown(secs: i64) -> String { format!("{}:{:02}", secs / 60, secs % 60) }
+
 fn parse_auth_response(json: &Value, fallback_region: &str) -> Result<Session, String> {
     if let Some(token) = json.get("access_token").and_then(|v| v.as_str()) {
         let expires_in = json.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -6288,7 +6311,7 @@ fn parse_auth_response(json: &Value, fallback_region: &str) -> Result<Session, S
             other => other.to_string(),
         })
         .unwrap_or_else(|| "Login failed — check username, password and region.".to_string());
-    Err(msg)
+    Err(plain_auth_error(&msg))
 }
 
 fn net_auth(client: &reqwest::blocking::Client, creds: &Creds, plain_password: &str, prefs: &Prefs) -> Result<Session, String> {
@@ -7470,7 +7493,7 @@ impl App {
             player_for: None,
             ffmpeg_cache: None,
             applied_style: None,
-            view: View::Login,
+            view: View::Dashboard,
             cfg: Config::default(),
             tstat_setup_code: String::new(),
             tstat_busy: false,
@@ -7635,7 +7658,9 @@ impl App {
         // non-blocking; toast only when newer exists.
         app.spawn_update_check(false);
         crate::hap::tstat_log("Update check on open started");
-        // Restore: fresh saved session → dashboard; else saved creds → silent login.
+        // Restore: fresh saved session → dashboard; else saved creds → silent login
+        // in the background. The dashboard is the entry point either way —
+        // Tuya sign-in is optional (weather/car/thermostat/brands work without it).
         if let Some(s) = saved_session {
             if now_ms() < s.expires_at_ms - 60_000 {
                 app.session = Some(s);
@@ -7766,7 +7791,17 @@ impl App {
 
     // ---------------- network spawns ----------------
 
+    fn login_cooldown_secs(&self) -> i64 {
+        login_cooldown_remaining_secs(now_ms(), self.cfg.last_tuya_auth_ms)
+    }
     fn spawn_login(&mut self, creds: Creds, plain_pw: String) {
+        if self.login_busy || self.login_cooldown_secs() > 0 {
+            return;
+        }
+        // Stamp BEFORE the attempt: every try consumes Tuya's
+        // one-per-180s slot, and spamming must not reset it.
+        self.cfg.last_tuya_auth_ms = now_ms();
+        self.save();
         self.login_busy = true;
         let tx = self.tx.clone();
         let prefs = self.cfg.prefs.clone();
@@ -11810,10 +11845,14 @@ impl App {
                 NetResult::LoginErr(e) => {
                     self.login_busy = false;
                     self.pending_login = None;
+                    if e.to_lowercase().contains("auth exceed") || e.contains("180 seconds") {
+                        self.cfg.last_tuya_auth_ms = now_ms();
+                        self.save();
+                    }
+                    let e = plain_auth_error(&e);
                     crate::hap::tstat_log(&format!("login failed: {e}"));
-                    if self.view == View::Login {
-                        self.login_error = Some(e);
-                    } else {
+                    self.login_error = Some(e.clone());
+                    if self.view != View::Login {
                         self.toast(e, true);
                     }
                 }
@@ -12180,7 +12219,7 @@ impl App {
                         ui.label(RichText::new("🏠").size(40.0));
                         ui.label(RichText::new("Homestead").size(23.0).strong());
                         ui.label(
-                            RichText::new("Your Smart Life / Tuya devices, in one clean dashboard")
+                            RichText::new("Sign in for your Smart Life / Tuya devices — optional. Weather, car, thermostat and other brands work without it.")
                                 .size(13.5)
                                 .color(pal.dim),
                         );
@@ -12243,18 +12282,39 @@ impl App {
                     ui.add_space(8.0);
                     ui.checkbox(&mut self.li_keep, "Keep me logged in on this device");
                     ui.add_space(12.0);
-                    let btn = Button::new(RichText::new("Log in").size(15.0).color(Color32::WHITE)).fill(accent);
+                    let cooldown = self.login_cooldown_secs();
+                    if cooldown > 0 {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    let label = if cooldown > 0 {
+                        format!("Log in (wait {})", fmt_countdown(cooldown))
+                    } else { "Log in".to_string() };
+                    let btn = Button::new(RichText::new(label).size(15.0).color(Color32::WHITE)).fill(accent);
                     let clicked = ui
-                        .add_enabled(!self.login_busy, btn)
+                        .add_enabled(!self.login_busy && cooldown == 0, btn)
                         .on_hover_text("Sign in to Tuya")
                         .clicked();
                     if self.login_busy {
                         ui.add_space(8.0);
                         ui.vertical_centered(|ui| ui.spinner());
+                    } else if cooldown > 0 {
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(format!(
+                                "Smart Life allows one sign-in every 3 minutes. Trying again in {} — clicking sooner would restart the wait.",
+                                fmt_countdown(cooldown)
+                            )).size(12.5).color(pal.dim));
+                        });
                     }
                     if clicked {
                         self.submit_login();
                     }
+                    ui.add_space(10.0);
+                    ui.vertical_centered(|ui| {
+                        if ui.add(Button::new("Continue without signing in")).clicked() {
+                            self.view = View::Dashboard;
+                        }
+                    });
                     ui.add_space(14.0);
                     ui.separator();
                     egui::CollapsingHeader::new("Connection / proxy settings").show(ui, |ui| {
@@ -12278,6 +12338,14 @@ impl App {
     }
 
     fn submit_login(&mut self) {
+        let cooldown = self.login_cooldown_secs();
+        if cooldown > 0 {
+            self.login_error = Some(format!(
+                "Smart Life allows one sign-in every 3 minutes. Wait {} and try again.",
+                fmt_countdown(cooldown)
+            ));
+            return;
+        }
         let creds = Creds {
             user_name: self.li_user.trim().to_string(),
             password: obfuscate(&self.li_pass),
@@ -12297,8 +12365,8 @@ impl App {
         self.cfg.session = None;
         self.editing = false;
         self.save();
-        self.view = View::Login;
-        self.toast("Logged out", false);
+        self.view = View::Dashboard;
+        self.toast("Logged out of Smart Life / Tuya — the rest of Homestead still works", false);
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -12315,8 +12383,13 @@ impl App {
                     ui.label(RichText::new("🏠").size(22.0));
                     ui.label(RichText::new("Homestead").size(18.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(Button::new("Log out")).clicked() {
-                            self.do_logout();
+                        if self.session.is_some() || self.cfg.creds.is_some() {
+                            if ui.add(Button::new("Log out")).clicked() {
+                                self.do_logout();
+                                return;
+                            }
+                        } else if ui.add(Button::new("Sign in")).clicked() {
+                            self.view = View::Login;
                             return;
                         }
                         if ui.add(Button::new("⚙ Settings")).clicked() {
@@ -15128,11 +15201,23 @@ impl App {
                     self.render_sections(ui, &wide_secs, avail);
                     ui.add_space(40.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("No devices to show. Press ↻ Refresh, or unhide devices in Settings.")
-                                .size(14.0)
-                                .color(pal.dim),
-                        );
+                        if self.session.is_none() {
+                            ui.label(
+                                RichText::new("Not signed in to Smart Life / Tuya. Weather, car, thermostat and other brands still work — sign in only for Tuya devices.")
+                                    .size(14.0)
+                                    .color(pal.dim),
+                            );
+                            ui.add_space(10.0);
+                            if ui.add(Button::new("Sign in to Smart Life / Tuya")).clicked() {
+                                self.view = View::Login;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("No devices to show. Press ↻ Refresh, or unhide devices in Settings.")
+                                    .size(14.0)
+                                    .color(pal.dim),
+                            );
+                        }
                     });
                     return;
                 }
@@ -17254,7 +17339,14 @@ impl App {
                                         self.toast("Saved login forgotten", false);
                                     }
                                 }
-                                None => { ui.label(RichText::new("Not signed in.").size(12.5).color(pal.dim)); }
+                                None => {
+                                    ui.label(RichText::new("Not signed in.").size(12.5).color(pal.dim));
+                                    ui.label(RichText::new("Optional — everything except Tuya devices works without it.").size(12.5).color(pal.dim));
+                                    ui.add_space(4.0);
+                                    if ui.add(Button::new("Sign in")).clicked() {
+                                        self.view = View::Login;
+                                    }
+                                }
                             }
                             ui.add_space(12.0);
                             // Resideo Connect
@@ -22656,6 +22748,23 @@ mod tests {
     }
 
     #[test]
+    fn auth_rate_limit_message_is_plain() {
+        let m = plain_auth_error("you cannot auth exceed once in 180 seconds");
+        assert!(m.contains("one sign-in every 3 minutes"), "{m}");
+        assert!(!m.contains("auth exceed"), "{m}");
+        assert_eq!(plain_auth_error("wrong password"), "wrong password");
+    }
+
+    #[test]
+    fn login_cooldown_counts_down() {
+        assert_eq!(login_cooldown_remaining_secs(1_000_000, 0), 0);
+        assert_eq!(login_cooldown_remaining_secs(1_000_000, 1_000_000), 180);
+        assert_eq!(login_cooldown_remaining_secs(1_060_000, 1_000_000), 120);
+        assert_eq!(login_cooldown_remaining_secs(1_180_000, 1_000_000), 0);
+        assert_eq!(fmt_countdown(125), "2:05");
+    }
+
+    #[test]
     fn throttle_error_classifier() {
         // Throttle spellings: skill rate-limit codes plus generic
         // throttle/429 wording, since net_auth surfaces API
@@ -23161,7 +23270,7 @@ mod tests {
         let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
         assert!(texts.iter().any(|t| t.0.contains("No settings match")), "{texts:?}");
         app.settings_search.clear();
-        let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
+        let texts = render_settings(&mut app, &ctx, vec2(900.0, 2000.0), 3);
         assert!(texts.iter().any(|t| t.0 == "Appearance"), "{texts:?}");
     }
 
