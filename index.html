@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.12">
+<meta name="version" content="2.0.13">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -657,7 +657,7 @@
 
       <div class="panel" data-search="version check reinstall download patch patched github release update">
         <h3>App updates</h3>
-        <p class="hint">Version <b id="upd-current">2.0.12</b>. Updates are checked on open.</p>
+        <p class="hint">Version <b id="upd-current">2.0.13</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
@@ -717,10 +717,23 @@
         </div>
       </div>
 
-      <div class="panel" data-search="forget password credentials keep logged in sign in">
-        <h3>Saved login</h3>
+      <div class="panel" data-search="account sign in sign out login tuya smart life forget password credentials keep logged in">
+        <h3>Accounts</h3>
+        <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile and HomeKit accounts live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets.</p>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
+      </div>
+
+
+      <div class="panel" data-search="backup export import restore layout settings reset json file">
+        <h3>Backup &amp; restore</h3>
+        <p class="hint">Save your layout (widgets, positions, sizes), settings, cameras and account details to a file, and restore them after a logout or reset. Backups never contain passwords or session tokens, and restoring never signs you out. Desktop backups restore here too.</p>
+        <div>
+          <button class="btn" id="btn-backup-export">Export backup</button>
+          <button class="btn" id="btn-backup-import">Import backup</button>
+          <input type="file" id="backup-file" accept="application/json,.json" class="hidden">
+        </div>
+        <p class="hint" id="backup-status"></p>
       </div>
 
       <div class="panel" data-search="location city zip coordinates ip tile show forecast">
@@ -1179,7 +1192,7 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.12";
+var APP_VERSION = "2.0.13";
 var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
@@ -1791,6 +1804,80 @@ function loadCameras() {
   if (repairCameraIds(S.cameras)) saveCameras();
 }
 function saveCameras() { slcSet("cameras", S.cameras); }
+
+/* Backup & restore (v2.0.13): layout/settings/cameras + account
+   metadata, never passwords or tokens. Same envelope as desktop;
+   key styles are translated both ways. */
+function buildBackup() {
+  var creds = slcGet("creds", null);
+  return {
+    homestead_backup: 1,
+    app_version: APP_VERSION,
+    layout: S.layout,
+    prefs: S.prefs,
+    cameras: (S.cameras || []).map(function (c) {
+      var copy = Object.assign({}, c); copy.password = ""; return copy;
+    }),
+    weather: (function () {
+      var w = slcGet("weather", {}) || {};
+      return { enabled: w.enabled !== false, location_override: w.loc || "",
+               refresh_interval_min: w.intervalMin || 30 };
+    })(),
+    accounts: {
+      tuya: creds ? { user_name: creds.userName || creds.user_name || "",
+                      country_code: creds.countryCode || creds.country_code || "",
+                      platform: creds.platform || "" } : null
+    }
+  };
+}
+function applyBackup(v) {
+  if (!v || v.homestead_backup !== 1) throw new Error("That file is not a Homestead backup.");
+  var parts = [];
+  if (v.layout) {
+    var L = Object.assign({}, v.layout);
+    [["section_order","sectionOrder"],["section_seq","sectionSeq"],["cam_sizes","camSizes"],
+     ["widget_sizes","widgetSizes"],["widget_heights","widgetHeights"],
+     ["widget_height_frac","widgetHeightFrac"],["hidden_widgets","hiddenWidgets"]
+    ].forEach(function (pair) {
+      if (L[pair[0]] !== undefined && L[pair[1]] === undefined) L[pair[1]] = L[pair[0]];
+      delete L[pair[0]];
+    });
+    S.layout = migrateLayout(L); saveLayout(); parts.push("layout");
+  }
+  if (v.prefs) {
+    var P = Object.assign({}, v.prefs);
+    [["proxy_preset","proxyPreset"],["proxy_custom","proxyCustom"],
+     ["gateway_url","gatewayUrl"],["gateway_type","gatewayType"]
+    ].forEach(function (pair) {
+      if (P[pair[0]] !== undefined && P[pair[1]] === undefined) P[pair[1]] = P[pair[0]];
+      delete P[pair[0]];
+    });
+    S.prefs = Object.assign(defaultPrefs(), P); savePrefs(); applyPrefs(); parts.push("settings");
+  }
+  if (Array.isArray(v.cameras)) {
+    var existing = S.cameras || [];
+    S.cameras = v.cameras.map(function (c) {
+      var copy = Object.assign({}, c);
+      if (!copy.password) {
+        var old = existing.filter(function (o) { return o.id === copy.id; })[0] ||
+                  existing.filter(function (o) { return o.host === copy.host && o.user === copy.user; })[0];
+        if (old) copy.password = old.password;
+      }
+      return copy;
+    });
+    saveCameras(); parts.push(S.cameras.length + " camera(s)");
+  }
+  if (v.weather) {
+    WEATHER.enabled = v.weather.enabled !== false;
+    WEATHER.loc = v.weather.location_override || "";
+    if ([5,15,30,60,120].indexOf(v.weather.refresh_interval_min) >= 0)
+      WEATHER.intervalMin = v.weather.refresh_interval_min;
+    saveWeather(); parts.push("weather");
+  }
+  if (!parts.length) throw new Error("Backup contained nothing to restore.");
+  return "Restored " + parts.join(", ") + ". Your account and session were left exactly as they were.";
+}
+
 /* Camera ids (v1.2.1): unique generated ids — time (base36) + a
    per-page counter + a random suffix — so two cameras created in
    the same millisecond, or with identical names, never share one.
@@ -4579,6 +4666,31 @@ function init() {
   var updSt = loadUpdateStore();
   checkForUpdate(false); /* every page load (v2.0.11 patch) */
   $("set-density").addEventListener("change", function (ev) { S.prefs.density = ev.target.value; savePrefs(); applyPrefs(); });
+
+  $("btn-backup-export").addEventListener("click", function () {
+    var blob = new Blob([JSON.stringify(buildBackup(), null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "Homestead-backup.json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+    $("backup-status").textContent = "Backup downloaded.";
+  });
+  $("btn-backup-import").addEventListener("click", function () { $("backup-file").click(); });
+  $("backup-file").addEventListener("change", function (ev) {
+    var file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    file.text().then(function (text) {
+      try {
+        $("backup-status").textContent = applyBackup(JSON.parse(text));
+        renderSettings(); renderAll();
+        toast("Backup restored");
+      } catch (e) {
+        $("backup-status").textContent = e.message || "Import failed.";
+      }
+      ev.target.value = "";
+    });
+  });
   $("btn-forget").addEventListener("click", function () {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
   });
