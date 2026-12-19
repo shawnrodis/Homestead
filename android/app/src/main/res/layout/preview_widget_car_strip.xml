@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_bg" android:orientation="horizontal"
+    android:gravity="center_vertical" android:padding="8dp">
+    <ImageView android:id="@+id/diagram" android:layout_width="92dp" android:layout_height="50dp"
+        android:scaleType="fitCenter"  android:src="@drawable/preview_car" />
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+        android:orientation="vertical" android:layout_marginStart="8dp">
+        <TextView android:id="@+id/value" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="12.4 V" android:textColor="#E7EBF2" android:textSize="16sp" android:textStyle="bold" />
+        <TextView android:id="@+id/label1" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Battery" android:textColor="#8B94A7" android:textSize="9sp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView android:id="@+id/stat_lock" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Locked" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Security" android:textColor="#8B94A7" android:textSize="9sp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView android:id="@+id/stat_engine" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Off" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Engine" android:textColor="#8B94A7" android:textSize="9sp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView android:id="@+id/stat_doors" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Closed" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Doors" android:textColor="#8B94A7" android:textSize="9sp" />
+    </LinearLayout>
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+        <TextView android:id="@+id/stat_trunk" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Closed" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Trunk" android:textColor="#8B94A7" android:textSize="9sp" />
+    </LinearLayout>
+    <TextView android:id="@+id/btn_refresh" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:padding="6dp" android:text="↻" android:textColor="#8B94A7" android:textSize="16sp" />
+</LinearLayout>

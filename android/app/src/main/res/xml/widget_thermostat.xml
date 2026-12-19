@@ -4,6 +4,8 @@
     android:targetCellWidth="1" android:targetCellHeight="1"
     android:minResizeWidth="40dp" android:minResizeHeight="40dp"
     android:updatePeriodMillis="1800000"
+    android:previewLayout="@layout/preview_widget_thermostat"
+    android:previewImage="@drawable/preview_widget_thermostat"
     android:initialLayout="@layout/widget_thermostat"
     android:resizeMode="horizontal|vertical"
     android:widgetCategory="home_screen"

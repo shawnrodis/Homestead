@@ -7,6 +7,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
+import androidx.work.workDataOf
 import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
 
@@ -106,26 +107,48 @@ object Repo {
         }
     }
 
-    fun schedule(ctx: Context) {
-        val req = PeriodicWorkRequestBuilder<RefreshWorker>(30, TimeUnit.MINUTES)
-            .setConstraints(
+    /** Background refresh at the chosen desktop-style intervals.
+     *  Android periodic work has a 15-minute floor, so a 5-minute
+     *  choice applies while the app is open and widgets refresh
+     *  every 15 minutes in the background. Never wakes the car. */
+    fun schedule(ctx: Context, replace: Boolean = false) {
+        val store = Store(ctx)
+        val wm = WorkManager.getInstance(ctx)
+        wm.cancelUniqueWork("companion-refresh") // pre-interval schedule
+        val policy = if (replace) ExistingPeriodicWorkPolicy.UPDATE
+            else ExistingPeriodicWorkPolicy.KEEP
+        for ((name, kind, mins) in listOf(
+            Triple("companion-refresh-car", "car", store.carIntervalMin),
+            Triple("companion-refresh-thermo", "thermo", store.thermoIntervalMin),
+        )) {
+            val req = PeriodicWorkRequestBuilder<RefreshWorker>(
+                mins.coerceAtLeast(15).toLong(), TimeUnit.MINUTES,
+            ).setConstraints(
                 Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-            )
-            .build()
-        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
-            "companion-refresh", ExistingPeriodicWorkPolicy.KEEP, req,
-        )
+            ).setInputData(workDataOf("kind" to kind)).build()
+            wm.enqueueUniquePeriodicWork(name, policy, req)
+        }
     }
 }
 
 /** Periodic cached refresh only — never wakes the car (allowance). */
 class RefreshWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
-        if (Repo.droneSignedIn(applicationContext)) {
-            try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
-        }
-        if (Repo.resideoSignedIn(applicationContext)) {
-            try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+        when (inputData.getString("kind")) {
+            "car" -> if (Repo.droneSignedIn(applicationContext)) {
+                try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
+            }
+            "thermo" -> if (Repo.resideoSignedIn(applicationContext)) {
+                try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+            }
+            else -> { // legacy combined work, if any survives
+                if (Repo.droneSignedIn(applicationContext)) {
+                    try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                }
+                if (Repo.resideoSignedIn(applicationContext)) {
+                    try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                }
+            }
         }
         return Result.success()
     }

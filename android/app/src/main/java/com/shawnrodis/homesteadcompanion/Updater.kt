@@ -48,7 +48,7 @@ object Updater {
                 ).joinToString("|")
                 val installed = store.get("update_installed_fingerprint")
                 val dismissed = store.get("update_dismissed")
-                if (fp == dismissed) return null
+                if (fp == dismissed && !force) return null // manual check re-offers
                 val cmp = compareVersions(version, VERSION)
                 return when {
                     cmp > 0 -> Update(version, a.optString("browser_download_url"), fp, false)

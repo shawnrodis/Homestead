@@ -171,6 +171,17 @@ object Gauges {
     }
 }
 
+/** Refresh intervals: same options as desktop tiles
+ *  (WEATHER_INTERVALS_MIN / CAR_POLL_INTERVALS_MIN in src/main.rs).
+ *  Defaults match desktop: car 60 min, thermostat 30 min. */
+object RefreshRates {
+    val OPTIONS_MIN = listOf(5, 15, 30, 60, 120)
+    const val CAR_DEFAULT_MIN = 60
+    const val THERMO_DEFAULT_MIN = 30
+    fun valid(v: Int, default: Int) = if (v in OPTIONS_MIN) v else default
+    fun label(min: Int) = if (min >= 60) "${min / 60} hr${if (min == 60) "" else "s"}" else "$min min"
+}
+
 /** Secrets (refresh tokens) encrypted with an Android Keystore key;
  *  passwords are never stored, same rule as desktop. */
 class Store(context: Context) {
@@ -217,6 +228,13 @@ class Store(context: Context) {
         prefs.edit().apply { if (value == null) remove(name) else putString(name, value) }.apply()
 
     fun get(name: String): String? = prefs.getString(name, null)
+
+    var carIntervalMin: Int
+        get() = RefreshRates.valid(prefs.getInt("car_interval_min", RefreshRates.CAR_DEFAULT_MIN), RefreshRates.CAR_DEFAULT_MIN)
+        set(v) = prefs.edit().putInt("car_interval_min", RefreshRates.valid(v, RefreshRates.CAR_DEFAULT_MIN)).apply()
+    var thermoIntervalMin: Int
+        get() = RefreshRates.valid(prefs.getInt("thermo_interval_min", RefreshRates.THERMO_DEFAULT_MIN), RefreshRates.THERMO_DEFAULT_MIN)
+        set(v) = prefs.edit().putInt("thermo_interval_min", RefreshRates.valid(v, RefreshRates.THERMO_DEFAULT_MIN)).apply()
 
     var car: CarState?
         get() = CarState.fromJson(get("car_json"))

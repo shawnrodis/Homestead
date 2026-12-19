@@ -110,6 +110,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Backups never contain passwords or session tokens, restoring
   never signs anyone out, and desktop/web backups restore in each
   other.
+- **Companion patched 2026-12-19** (same v0.1.0; in-app update
+  picks it up): swipe-down pull-to-refresh, desktop refresh
+  intervals on the thermostat/car cards (5/15/30/60/120 minutes,
+  defaults 30/60; widgets follow, Android background floor is
+  15 minutes), proper widget-picker previews for every widget,
+  a manual Check for updates button, and Capture all screens
+  (app tabs + widgets to Pictures/HomesteadCompanion).
 - **Companion pairing** (desktop): Settings → Accounts → Pair phone
   shows a QR code; Homestead Companion scans it and receives account
   emails and settings over your Wi-Fi (one-time key, encrypted, no

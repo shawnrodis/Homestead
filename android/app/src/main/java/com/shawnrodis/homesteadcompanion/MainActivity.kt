@@ -21,6 +21,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +74,7 @@ fun async(block: () -> String?, done: (String?) -> Unit) {
     }.start()
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(pendingCommand: String?, clearPending: () -> Unit) {
     val ctx = LocalContext.current
@@ -80,6 +84,54 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var update by remember { mutableStateOf<Updater.Update?>(null) }
+    var carInterval by remember { mutableIntStateOf(Store(ctx).carIntervalMin) }
+    var thermoInterval by remember { mutableIntStateOf(Store(ctx).thermoIntervalMin) }
+    var updateMsg by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun checkUpdates() {
+        busy = true; updateMsg = "Checking for updates…"
+        Thread {
+            try {
+                val found = Updater.check(ctx, force = true)
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    busy = false; update = found
+                    updateMsg = when {
+                        found == null -> "You're up to date (v${Updater.VERSION})."
+                        found.patched -> "Patched build available (v${found.version}) — see banner above."
+                        else -> "Update available: v${found.version} — see banner above."
+                    }
+                }
+            } catch (e: Exception) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    busy = false; updateMsg = e.message ?: "Update check failed."
+                }
+            }
+        }.start()
+    }
+
+    fun captureAll() {
+        val activity = ctx as? android.app.Activity ?: return
+        val startTab = tab
+        busy = true; status = "Capturing screens…"
+        scope.launch {
+            val uris = mutableListOf<android.net.Uri>()
+            try {
+                for ((i, name) in listOf("home", "accounts", "widgets").withIndex()) {
+                    tab = i; refreshTick++
+                    delay(700)
+                    Capture.window(activity, name)?.let { uris += it }
+                }
+                uris += Capture.widgets(ctx)
+                status = "Saved ${uris.size} screenshots to Pictures/HomesteadCompanion."
+                Capture.share(ctx, uris)
+            } catch (e: Exception) {
+                status = e.message ?: "Capture failed."
+            } finally {
+                tab = startTab; busy = false; refreshTick++
+            }
+        }
+    }
 
     fun run(label: String, block: () -> Unit) {
         busy = true; status = label
@@ -109,6 +161,26 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
         }.start()
     }
 
+    // Auto-refresh while open at the chosen intervals (desktop options).
+    LaunchedEffect(carInterval) {
+        while (true) {
+            delay(carInterval * 60_000L)
+            if (Repo.droneSignedIn(ctx)) async({
+                try { Repo.refreshCar(ctx) } catch (e: Exception) {}
+                null
+            }) { refreshTick++ }
+        }
+    }
+    LaunchedEffect(thermoInterval) {
+        while (true) {
+            delay(thermoInterval * 60_000L)
+            if (Repo.resideoSignedIn(ctx)) async({
+                try { Repo.refreshThermo(ctx) } catch (e: Exception) {}
+                null
+            }) { refreshTick++ }
+        }
+    }
+
     Scaffold(
         containerColor = Bg,
         bottomBar = {
@@ -128,8 +200,19 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
             }
         },
     ) { pad ->
+        PullToRefreshBox(
+            isRefreshing = busy,
+            onRefresh = {
+                // Cached car status only — pull never wakes the car.
+                run("Refreshing…") {
+                    if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) { throw e }
+                    if (Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
+                }
+            },
+            modifier = Modifier.fillMaxSize().padding(pad),
+        ) {
         Column(
-            Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -164,11 +247,27 @@ fun App(pendingCommand: String?, clearPending: () -> Unit) {
                         run = { label, block -> run(label, block) },
                         onCommand = { cmd -> puzzleFor = cmd to commandLabel(cmd) },
                         goAccounts = { tab = 1 },
+                        carInterval = carInterval,
+                        thermoInterval = thermoInterval,
+                        onCarInterval = { v ->
+                            carInterval = v; Store(ctx).carIntervalMin = v
+                            Repo.schedule(ctx, replace = true)
+                        },
+                        onThermoInterval = { v ->
+                            thermoInterval = v; Store(ctx).thermoIntervalMin = v
+                            Repo.schedule(ctx, replace = true)
+                        },
                     )
                     1 -> AccountsTab(run = { label, block -> run(label, block) })
-                    else -> WidgetsTab(run = { label, block -> run(label, block) })
+                    else -> WidgetsTab(
+                        run = { label, block -> run(label, block) },
+                        onCheckUpdates = { checkUpdates() },
+                        updateMsg = updateMsg,
+                        onCaptureAll = { captureAll() },
+                    )
                 }
             }
+        }
         }
     }
 
@@ -207,7 +306,11 @@ fun GaugeImage(bitmap: Bitmap, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun HomeTab(run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAccounts: () -> Unit) {
+fun HomeTab(
+    run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAccounts: () -> Unit,
+    carInterval: Int, thermoInterval: Int,
+    onCarInterval: (Int) -> Unit, onThermoInterval: (Int) -> Unit,
+) {
     val ctx = LocalContext.current
     val store = remember { Store(ctx) }
     val thermo = store.thermo
@@ -215,7 +318,11 @@ fun HomeTab(run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAc
     var controlsOpen by remember { mutableStateOf(false) }
 
     // Thermostat card — same layout/data as the desktop tile.
-    Text("Thermostat", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Thermostat", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt,
+            modifier = Modifier.weight(1f))
+        IntervalDropdown(thermoInterval, onThermoInterval)
+    }
     CardBox {
         if (!Repo.resideoSignedIn(ctx)) {
             Text("Not connected — sign in to Resideo Connect in Accounts.", color = Dim, fontSize = 13.sp)
@@ -332,6 +439,8 @@ fun HomeTab(run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAc
     // Car card — same layout/data as the desktop tile.
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Car", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
+        IntervalDropdown(carInterval, onCarInterval)
+        Spacer(Modifier.width(8.dp))
         OutlinedButton(onClick = { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }) {
             Text("↻ Refresh", color = Txt)
         }
@@ -418,6 +527,25 @@ fun HomeTab(run: (String, () -> Unit) -> Unit, onCommand: (String) -> Unit, goAc
             }
         }
         store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
+    }
+}
+
+/** Desktop tile refresh-interval dropdown: 5/15/30/60/120 minutes. */
+@Composable
+fun IntervalDropdown(currentMin: Int, onPick: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }) {
+            Text("Every ${RefreshRates.label(currentMin)} ▾", color = Txt, fontSize = 12.sp)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            RefreshRates.OPTIONS_MIN.forEach { mins ->
+                DropdownMenuItem(
+                    text = { Text("Every ${RefreshRates.label(mins)}") },
+                    onClick = { open = false; onPick(mins) },
+                )
+            }
+        }
     }
 }
 
@@ -665,12 +793,17 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
 }
 
 @Composable
-fun WidgetsTab(run: (String, () -> Unit) -> Unit) {
+fun WidgetsTab(
+    run: (String, () -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit, updateMsg: String?, onCaptureAll: () -> Unit,
+) {
     val ctx = LocalContext.current
     Text("Widgets", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
     Text(
         "Long-press your home screen → Widgets → Homestead Companion. Widgets refresh " +
-            "from cached status about every 30 minutes and on tap — they never wake the " +
+            "from cached status at the refresh interval picked on each Home card " +
+            "(5/15/30/60/120 minutes, same options as desktop; Android background " +
+            "work floors at 15 minutes) and on tap — they never wake the " +
             "car on their own, so they don't burn DroneMobile's monthly allowance. " +
             "Car commands on the card widget open this app for the puzzle confirmation.",
         color = Dim, fontSize = 12.sp,
@@ -697,6 +830,26 @@ fun WidgetsTab(run: (String, () -> Unit) -> Unit) {
         OutlinedButton(onClick = { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }) {
             Text("Wake car", color = Txt)
         }
+    }
+    CardBox {
+        Text("Updates", fontWeight = FontWeight.Bold, color = Txt)
+        Text(
+            "Companion v${Updater.VERSION}. Checks GitHub now, bypassing the " +
+                "once-a-day automatic check; patched builds count too.",
+            color = Dim, fontSize = 12.sp,
+        )
+        OutlinedButton(onClick = onCheckUpdates) { Text("Check for updates", color = Txt) }
+        updateMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
+    }
+    CardBox {
+        Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
+        Text(
+            "Capture every app screen plus each widget as PNGs in " +
+                "Pictures/HomesteadCompanion, then share them — same workflow " +
+                "as desktop Capture all sections. Review/redact before posting.",
+            color = Dim, fontSize = 12.sp,
+        )
+        OutlinedButton(onClick = onCaptureAll) { Text("Capture all screens", color = Txt) }
     }
     Text(
         "Wake sends one DEVICE_STATUS command and waits for the car to report — " +
