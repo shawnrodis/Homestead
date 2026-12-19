@@ -150,7 +150,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
-                for ((i, name) in listOf("home", "accounts", "widgets").withIndex()) {
+                for ((i, name) in listOf("home", "pc", "accounts", "widgets").withIndex()) {
                     tab = i; refreshTick++
                     delay(700)
                     Capture.window(activity, name)?.let { uris += it }
@@ -177,7 +177,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     }
 
     LaunchedEffect(pendingTab) {
-        if (pendingTab == "widgets") { tab = 2; clearTab() }
+        if (pendingTab == "widgets") { tab = 3; clearTab() }
+        if (pendingTab == "pc") { tab = 1; clearTab() }
     }
     LaunchedEffect(pendingPower) {
         pendingPower?.let { id ->
@@ -230,7 +231,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         containerColor = Bg,
         bottomBar = {
             NavigationBar(containerColor = Card) {
-                listOf("Home" to Icons.Filled.Home, "Accounts" to Icons.Filled.Person,
+                listOf("Home" to Icons.Filled.Home, "PC" to Icons.Filled.Computer,
+                    "Accounts" to Icons.Filled.Person,
                     "Widgets" to Icons.Filled.Widgets).forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
@@ -263,7 +265,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Homestead Companion", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Txt)
-                    Text("Thermostat + car + Wake-on-LAN widgets · v${Updater.VERSION}", fontSize = 12.sp, color = Dim)
+                    Text("Thermostat + car + PC stats + Wake-on-LAN widgets · v${Updater.VERSION}", fontSize = 12.sp, color = Dim)
                 }
                 if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
@@ -291,7 +293,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     0 -> HomeTab(
                         run = { label, block -> run(label, block) },
                         onCommand = { cmd -> puzzleFor = cmd to commandLabel(cmd) },
-                        goAccounts = { tab = 1 },
+                        goAccounts = { tab = 2 },
                         carInterval = carInterval,
                         thermoInterval = thermoInterval,
                         onCarInterval = { v ->
@@ -303,7 +305,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             Repo.schedule(ctx, replace = true)
                         },
                     )
-                    1 -> AccountsTab(run = { label, block -> run(label, block) })
+                    1 -> PcTab(run = { label, block -> run(label, block) }, goAccounts = { tab = 2 })
+                    2 -> AccountsTab(run = { label, block -> run(label, block) })
                     else -> WidgetsTab(
                         run = { label, block -> run(label, block) },
                         onCheckUpdates = { checkUpdates() },
@@ -602,93 +605,147 @@ fun HomeTab(
     PcStatsCard(run)
 }
 
-/** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
- *  polled every 3 seconds while Home is open — little delay.
- *  The home-screen widget refreshes far slower (Android-paced). */
+/** Dedicated in-app PC screen: live CPU/GPU/RAM from the paired
+ *  desktop, not just the home-screen widget. */
 @Composable
-fun PcStatsCard(run: (String, () -> Unit) -> Unit, alwaysShow: Boolean = false) {
+fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit) {
+    Text("PC stats", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text(
+        "Live CPU, GPU and RAM from desktop Homestead over your Wi-Fi. " +
+            "This screen polls every second while open; the home-screen " +
+            "widget refreshes far slower (Android-paced).",
+        color = Dim, fontSize = 12.sp,
+    )
+    PcStatsCard(run, alwaysShow = true, detailed = true, goAccounts = goAccounts)
+}
+
+/** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
+ *  polled every second while the screen is open (desktop serves a
+ *  3-second sample from cache). The home-screen widget refreshes
+ *  far slower (Android-paced). The desktop's own enabled flag is
+ *  authoritative, so turning "Share PC stats" on after pairing is
+ *  picked up here without pairing again. */
+@Composable
+fun PcStatsCard(
+    run: (String, () -> Unit) -> Unit,
+    alwaysShow: Boolean = false,
+    detailed: Boolean = false,
+    goAccounts: (() -> Unit)? = null,
+) {
     val ctx = LocalContext.current
-    val endpoint = remember { Power.endpoint(ctx) }
+    val endpoint = Power.endpoint(ctx)
     if (endpoint == null) {
         if (alwaysShow) {
             Text("PC stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
             CardBox {
-                Text("Not paired with a desktop yet. Pair in Accounts → Pair with " +
+                Text("Not paired with a desktop yet. Pair in Accounts \u2192 Pair with " +
                     "desktop (QR); PC stats also need \"Share PC stats\" turned " +
-                    "on in desktop Homestead Settings → Accounts (off by default — " +
+                    "on in desktop Homestead Settings \u2192 Accounts (off by default \u2014 " +
                     "nothing is sampled while off).",
                     color = Dim, fontSize = 12.sp)
+                goAccounts?.let {
+                    Button(onClick = it, colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                        Text("Open Accounts")
+                    }
+                }
             }
-        }
-        return
-    }
-    if (remember { Store(ctx).get("pc_stats_enabled") } != "1") {
-        Text("PC — ${endpoint.hostname}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
-        CardBox {
-            Text("PC stats are off. Turn on \"Share PC stats\" in desktop Homestead " +
-                "Settings → Accounts, then pair again. Nothing is sampled while off.",
-                color = Dim, fontSize = 12.sp)
         }
         return
     }
     var stats by remember { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx)?.first) }
     var awake by remember { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(Unit) {
+    var lastOkMs by remember { mutableLongStateOf(Power.cachedStats(ctx)?.second ?: 0L) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(endpoint.host, endpoint.port) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
                     val st = Power.stats(ctx)
                     Power.cacheStats(ctx, st)
+                    st.enabled?.let { on ->
+                        Store(ctx).put("pc_stats_enabled", if (on) "1" else null)
+                    }
                     Wol.targets(ctx).filter { it.power }
                         .forEach { Power.recordAwake(ctx, it.id, true) }
-                    st to true
-                } catch (e: Exception) { null to false }
+                    Triple(st, true, null as String?)
+                } catch (e: Exception) {
+                    Triple(null as Power.Stats?, false, e.message)
+                }
             }
-            stats = result.first ?: stats
+            if (result.first != null) {
+                stats = result.first
+                lastOkMs = System.currentTimeMillis()
+                error = null
+            } else {
+                error = result.third
+            }
             awake = result.second
-            delay(3000)
+            delay(1000)
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("PC — ${endpoint.hostname}", fontSize = 16.sp, fontWeight = FontWeight.Bold,
-            color = Txt, modifier = Modifier.weight(1f))
+        Text("PC \u2014 ${stats?.hostname ?: endpoint.hostname}",
+            fontSize = if (detailed) 18.sp else 16.sp,
+            fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
         Text(
-            when (awake) { true -> "● Awake · live"; false -> "○ Asleep / unreachable"; null -> "…" },
+            when (awake) { true -> "\u25cf Awake \u00b7 live"; false -> "\u25cb Asleep / unreachable"; null -> "\u2026" },
             color = if (awake == true) Green else Dim, fontSize = 12.sp,
         )
     }
     CardBox {
         val st = stats
-        if (st == null) {
-            Text(
-                "No stats yet — desktop Homestead reports CPU/GPU/RAM here once a " +
-                    "3 seconds while this screen is open. The widget updates slower " +
-                    "(Android-paced, about every 30 minutes).",
-                color = Dim, fontSize = 12.sp,
-            )
-        } else {
-            @Composable
-            fun statRow(label: String, pct: Double?, detail: String) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(label, color = Dim, fontSize = 13.sp, modifier = Modifier.width(44.dp))
-                    Box(Modifier.weight(1f)) { GaugeImage(Draw.pctGauge(pct), Modifier.height(20.dp)) }
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        (pct?.let { "%.0f%%".format(it) } ?: "--%") + detail,
-                        color = Txt, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                    )
+        when {
+            st?.enabled == false -> {
+                Text("PC stats are off on the desktop. Turn on \"Share PC stats\" in " +
+                    "desktop Homestead Settings \u2192 Accounts \u2014 this screen picks it " +
+                    "up live, no need to pair again. Nothing is sampled while off.",
+                    color = Dim, fontSize = 12.sp)
+            }
+            st == null -> {
+                Text(
+                    error ?: ("No stats yet \u2014 desktop Homestead reports CPU/GPU/RAM " +
+                        "here once it answers. Same Wi-Fi network, Homestead running."),
+                    color = Dim, fontSize = 12.sp,
+                )
+                goAccounts?.let {
+                    OutlinedButton(onClick = it) { Text("Pairing / Accounts", color = Txt) }
                 }
             }
-            statRow("CPU", st.cpuPct, "")
-            statRow("GPU", st.gpuPct,
-                if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null)
-                    " · %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb) else "")
-            statRow("RAM", st.ramPct,
-                if (st.ramUsedGb != null && st.ramTotalGb != null)
-                    " · %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "")
-            st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
-            if (awake == false) Text("Showing last reading — desktop not answering now.",
-                color = Orange, fontSize = 11.sp)
+            else -> {
+                @Composable
+                fun statRow(label: String, pct: Double?, detail: String) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
+                            modifier = Modifier.width(if (detailed) 52.dp else 44.dp))
+                        Box(Modifier.weight(1f)) {
+                            GaugeImage(Draw.pctGauge(pct), Modifier.height(if (detailed) 30.dp else 20.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            (pct?.let { "%.0f%%".format(it) } ?: "--%") + detail,
+                            color = Txt, fontSize = if (detailed) 16.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                statRow("CPU", st.cpuPct, "")
+                statRow("GPU", st.gpuPct,
+                    if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null)
+                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb) else "")
+                statRow("RAM", st.ramPct,
+                    if (st.ramUsedGb != null && st.ramTotalGb != null)
+                        " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "")
+                st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
+                if (awake == false) {
+                    Text("Showing last reading" +
+                        (if (lastOkMs > 0) " from ${Gauges.ago(lastOkMs)}" else "") +
+                        " \u2014 desktop not answering now.",
+                        color = Orange, fontSize = 11.sp)
+                } else if (detailed) {
+                    Text("Updating every second \u00b7 desktop samples CPU/RAM every 3s, GPU every 6s.",
+                        color = Dim, fontSize = 11.sp)
+                }
+            }
         }
     }
 }
@@ -1111,7 +1168,7 @@ fun WidgetsTab(
         Text("1×1 — Wake-on-LAN", fontWeight = FontWeight.Bold, color = Txt)
         Text("One-tap magic packet to a PC/server. Placing the widget asks which machine it wakes; add as many as you like below, one widget each. Linked to the paired desktop it also shows awake (green) vs asleep, and tapping while awake offers puzzle-gated hibernate/sleep.", color = Dim, fontSize = 12.sp)
         Text("Full row — PC stats", fontWeight = FontWeight.Bold, color = Txt)
-        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the Home and Widgets cards below poll every 3 seconds for the live view.", color = Dim, fontSize = 12.sp)
+        Text("CPU/GPU/RAM gauges from desktop Homestead. Widget refresh is Android-paced (~30 min); the PC tab and the Home/Widgets cards poll every second for the live view.", color = Dim, fontSize = 12.sp)
     }
     PcStatsCard(run, alwaysShow = true)
     WolManager(run)

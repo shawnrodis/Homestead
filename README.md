@@ -100,6 +100,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Companion v0.3.2 (2026-12-19):** PC stats get their own **PC**
+  tab in the app — live CPU/GPU/RAM gauges from the paired desktop,
+  polling every second while open, instead of only the home-screen
+  widget (and a card buried at the bottom of Home). The screen
+  reads the desktop's own "Share PC stats" state live, so turning
+  it on after pairing no longer needs a re-pair; not-paired,
+  stats-off and desktop-unreachable states say so plainly.
+
 - **Patched 2026-12-19:** desktop pairing now shows the actual
   pairing code under the QR with a **Copy pairing code** button
   (previously only host:port was shown, so Companion's paste field

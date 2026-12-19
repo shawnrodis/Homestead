@@ -196,6 +196,7 @@ object Power {
         val ramUsedGb: Double?, val ramTotalGb: Double?,
         val gpuPct: Double?, val gpuMemUsedGb: Double?,
         val gpuMemTotalGb: Double?, val gpuName: String?,
+        val enabled: Boolean? = null, val sampledMs: Long? = null,
     )
 
     fun endpoint(ctx: Context): Endpoint? {
@@ -264,6 +265,8 @@ object Power {
             gpuPct = d("gpu_pct"), gpuMemUsedGb = d("gpu_mem_used_gb"),
             gpuMemTotalGb = d("gpu_mem_total_gb"),
             gpuName = o.optString("gpu_name").ifEmpty { null },
+            enabled = if (o.has("enabled") && !o.isNull("enabled")) o.optBoolean("enabled") else null,
+            sampledMs = o.optLong("sampled_ms").takeIf { it > 0 },
         )
     }
 
@@ -275,6 +278,8 @@ object Power {
         stats.gpuPct?.let { o.put("gpu", it) }
         stats.gpuMemUsedGb?.let { o.put("gpu_used", it) }; stats.gpuMemTotalGb?.let { o.put("gpu_total", it) }
         stats.gpuName?.let { o.put("gpu_name", it) }
+        stats.enabled?.let { o.put("enabled", it) }
+        stats.sampledMs?.let { o.put("sampled_ms", it) }
         o.put("ms", System.currentTimeMillis())
         Store(ctx).put("pc_stats_json", o.toString())
     }
@@ -286,7 +291,9 @@ object Power {
             fun d(k: String) = if (o.has(k)) o.getDouble(k) else null
             Stats(o.optString("hostname", "Desktop"), d("cpu"), d("ram"), d("ram_used"),
                 d("ram_total"), d("gpu"), d("gpu_used"), d("gpu_total"),
-                o.optString("gpu_name").ifEmpty { null }) to o.optLong("ms")
+                o.optString("gpu_name").ifEmpty { null },
+                if (o.has("enabled")) o.optBoolean("enabled") else null,
+                o.optLong("sampled_ms").takeIf { it > 0 }) to o.optLong("ms")
         } catch (e: Exception) { null }
     }
 }
