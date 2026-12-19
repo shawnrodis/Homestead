@@ -47,7 +47,21 @@ fn http() -> Result<reqwest::blocking::Client, String> {
 /// Diagnostic log for brand/API issues: brands.log beside
 /// config.json. Brand + operation + outcome only — never keys,
 /// tokens, usernames, or PINs. Rotates at 256 KB.
+pub fn log_path() -> Option<std::path::PathBuf> {
+    let base = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+    }?;
+    Some(base.join("Homestead").join("brands.log"))
+}
+pub fn log_text() -> String {
+    log_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+}
 pub fn diag(brand: &str, op: &str, result: &str) {
+    if !crate::hap::DIAG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { return; }
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(std::path::PathBuf::from)
     } else if cfg!(target_os = "macos") {

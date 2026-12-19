@@ -167,6 +167,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         busy = true; status = label
         async({ block(); null }) { err ->
             busy = false
+            if (err != null) DiagLog.log(ctx, "$label failed: $err")
             status = err
             refreshTick++
         }
@@ -1024,6 +1025,33 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         }
         pairMsg?.let { (msg, isError) ->
             Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
+        }
+    }
+
+    CardBox {
+        Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
+        Text(
+            "Records pairing, update and account errors (never passwords or tokens) " +
+                "so problems can be diagnosed from the log instead of screenshots.",
+            color = Dim, fontSize = 12.sp,
+        )
+        var logOn by remember { mutableStateOf(DiagLog.enabled(ctx)) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Switch(checked = logOn, onCheckedChange = { on ->
+                logOn = on; DiagLog.setEnabled(ctx, on)
+            })
+            Text("Enable diagnostics log", color = Txt, fontSize = 13.sp)
+        }
+        Row {
+            OutlinedButton(onClick = { DiagLog.copy(ctx); run("Diagnostics log copied.") {} }) {
+                Text("Copy log", color = Txt)
+            }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(onClick = { DiagLog.share(ctx) }) { Text("Share log", color = Txt) }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(onClick = { DiagLog.clear(ctx); run("Diagnostics log cleared.") {} }) {
+                Text("Clear", color = Txt)
+            }
         }
     }
 }

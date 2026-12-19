@@ -208,7 +208,10 @@ pub fn sanitize_log_line(line: &str) -> String {
 /// Push one timestamped line, evicting the oldest past the cap.
 /// The line is sanitized first, so no call site can leak a token
 /// into the diagnostics buffer by accident.
+pub static DIAG_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 pub fn tstat_log(line: &str) {
+    if !DIAG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { return; }
     let line = sanitize_log_line(line);
     let stamp = chrono::Local::now().format("%H:%M:%S");
     let mut buf = match tstat_log_buf().lock() {

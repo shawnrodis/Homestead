@@ -380,7 +380,7 @@ struct Prefs {
     #[serde(default = "default_player_cmd")]
     player_cmd: String,
     /// Live in-tile camera previews (v1.2.0, ffmpeg frame pump).
-    #[serde(default = "default_true")]
+    #[serde(default = "default_diag_on")]
     previews: bool,
     /// ffmpeg path override ("" = bundled copy beside the app exe,
     /// then PATH). A full path or a bare program name both work.
@@ -536,7 +536,11 @@ struct Config {
     /// 180 s; persisting this stops restart/spam resetting it.
     #[serde(default)]
     last_tuya_auth_ms: i64,
+    /// Diagnostics logging toggle, default ON.
+    #[serde(default = "default_diag_on")]
+    diag_log_enabled: bool,
 }
+fn default_diag_on() -> bool { true }
 fn default_car_poll_min() -> u64 { 60 }
 fn default_car_auto_wake_hours() -> u64 { 2 }
 const WEATHER_INTERVALS_MIN: [u64; 5] = [5, 15, 30, 60, 120];
@@ -856,7 +860,7 @@ fn settings_first_match(query: &str) -> Option<&'static str> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct WeatherCfg {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_diag_on")]
     enabled: bool,
     /// Manual location override: city, ZIP, or "lat, lon".
     /// Empty = locate by IP address.
@@ -7626,6 +7630,7 @@ impl App {
             *t = app.cfg.companion_token.clone();
         }
         app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
+        crate::hap::DIAG_ENABLED.store(app.cfg.diag_log_enabled, std::sync::atomic::Ordering::Relaxed);
         crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -18468,10 +18473,30 @@ impl App {
                                     .size(12.5)
                                     .color(pal.dim),
                             );
+                            let mut diag_on = self.cfg.diag_log_enabled;
+                            if ui.checkbox(&mut diag_on, "Enable diagnostics log").changed() {
+                                self.cfg.diag_log_enabled = diag_on;
+                                crate::hap::DIAG_ENABLED.store(diag_on, std::sync::atomic::Ordering::Relaxed);
+                                self.save();
+                            }
                             let mut log_text = crate::hap::tstat_log_text();
+                            let full_log = format!("Homestead diagnostics\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text());
                             ui.horizontal(|ui| {
                                 if ui.add(Button::new("Copy log").small()).clicked() {
-                                    ui.ctx().copy_text(log_text.clone());
+                                    ui.ctx().copy_text(full_log.clone());
+                                    self.toast("Diagnostics log copied", false);
+                                }
+                                if ui.add(Button::new("Save log").small()).clicked() {
+                                    match downloads_dir() {
+                                        Some(dir) => {
+                                            let path = dir.join("Homestead-diagnostics.log");
+                                            match std::fs::write(&path, &full_log) {
+                                                Ok(()) => self.toast("Saved Homestead-diagnostics.log to Downloads", false),
+                                                Err(e) => self.toast(format!("Could not save log: {e}"), true),
+                                            }
+                                        }
+                                        None => self.toast("Could not find your Downloads folder", true),
+                                    }
                                 }
                                 if ui.add(Button::new("Clear").small()).clicked() {
                                     crate::hap::tstat_log_clear();

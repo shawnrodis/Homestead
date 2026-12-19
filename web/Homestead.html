@@ -725,6 +725,17 @@
         <button class="btn danger" id="btn-forget">Forget saved login</button>
       </div>
 
+      <div class="panel" data-search="diagnostics log copy share debug">
+        <h3>Diagnostics log</h3>
+        <p class="hint">Records sign-in and sync errors (never passwords or tokens) so problems can be diagnosed from the log instead of screenshots.</p>
+        <label class="checkline"><input type="checkbox" id="diag-enabled" checked> Enable diagnostics log</label>
+        <div style="margin-top:8px">
+          <button class="btn" id="btn-diag-copy">Copy log</button>
+          <button class="btn" id="btn-diag-share">Share log</button>
+          <button class="btn" id="btn-diag-clear">Clear</button>
+        </div>
+      </div>
+
 
       <div class="panel" data-search="backup export import restore layout settings reset json file">
         <h3>Backup &amp; restore</h3>
@@ -1987,6 +1998,21 @@ function el(tag, cls, text) {
   if (cls) e.className = cls;
   if (text !== undefined) e.textContent = text;
   return e;
+}
+function diagEnabled() { try { return localStorage.getItem("homestead_diag_enabled") !== "0"; } catch (e) { return true; } }
+function diagLog(msg) {
+  if (!diagEnabled()) return;
+  try {
+    var lines = JSON.parse(localStorage.getItem("homestead_diag_log") || "[]");
+    lines.push(new Date().toISOString() + " " + String(msg).replace(/(password|token|secret)[^\s]*/gi, "$1=<redacted>"));
+    if (lines.length > 500) lines = lines.slice(-500);
+    localStorage.setItem("homestead_diag_log", JSON.stringify(lines));
+  } catch (e) {}
+}
+function diagText() {
+  var lines = [];
+  try { lines = JSON.parse(localStorage.getItem("homestead_diag_log") || "[]"); } catch (e) {}
+  return "Homestead (web) diagnostics\n" + (lines.join("\n") || "(log is empty)");
 }
 function toast(msg, isErr) {
   var t = el("div", "toast" + (isErr ? " err" : ""), msg);
@@ -4468,7 +4494,7 @@ async function submitLogin(ev) {
   catch (e) { r = { ok: false, error: "Network error — could not reach Tuya. Check your connection / proxy setting." }; }
   $("li-submit").disabled = false;
   $("login-spinner").classList.add("hidden");
-  if (!r.ok) { showLogin(r.error || "Login failed"); refreshLoginCooldown(); return; }
+  if (!r.ok) { diagLog("login failed: " + (r.error || "unknown")); showLogin(r.error || "Login failed"); refreshLoginCooldown(); return; }
   if (keep) saveCreds(creds); else clearSavedLogin();
   persistSession();
   toast("Welcome back 👋");
@@ -4721,6 +4747,29 @@ function init() {
       }
       ev.target.value = "";
     });
+  });
+  var diagBox = $("diag-enabled");
+  if (diagBox) {
+    diagBox.checked = diagEnabled();
+    diagBox.addEventListener("change", function () {
+      try { localStorage.setItem("homestead_diag_enabled", diagBox.checked ? "1" : "0"); } catch (e) {}
+      if (diagBox.checked) diagLog("diagnostics log enabled");
+    });
+  }
+  var dc = $("btn-diag-copy");
+  if (dc) dc.addEventListener("click", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(diagText());
+    toast("Diagnostics log copied");
+  });
+  var ds = $("btn-diag-share");
+  if (ds) ds.addEventListener("click", function () {
+    if (navigator.share) { navigator.share({ title: "Homestead diagnostics", text: diagText() }); }
+    else if (navigator.clipboard) { navigator.clipboard.writeText(diagText()); toast("Diagnostics log copied"); }
+  });
+  var dcl = $("btn-diag-clear");
+  if (dcl) dcl.addEventListener("click", function () {
+    try { localStorage.removeItem("homestead_diag_log"); } catch (e) {}
+    toast("Diagnostics log cleared");
   });
   $("btn-forget").addEventListener("click", function () {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
