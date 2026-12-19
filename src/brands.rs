@@ -44,6 +44,39 @@ fn http() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Diagnostic log for brand/API issues: brands.log beside
+/// config.json. Brand + operation + outcome only — never keys,
+/// tokens, usernames, or PINs. Rotates at 256 KB.
+pub fn diag(brand: &str, op: &str, result: &str) {
+    let base = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+    };
+    let Some(base) = base else { return };
+    let dir = base.join("Homestead");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("brands.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 256_000).unwrap_or(false) {
+        let _ = std::fs::rename(&path, dir.join("brands.log.old"));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{secs} {brand} {op}: {result}");
+    }
+}
+fn logged<T>(brand: &str, op: &str, r: Result<T, String>) -> Result<T, String> {
+    match &r {
+        Ok(_) => diag(brand, op, "ok"),
+        Err(e) => diag(brand, op, &format!("error: {e}")),
+    }
+    r
+}
+
 fn clean_host(h: &str) -> String {
     h.trim()
         .trim_start_matches("http://")
@@ -55,7 +88,7 @@ fn clean_host(h: &str) -> String {
 // ---- Philips Hue (local bridge API v1) ----
 
 /// Press-the-link-button pairing. Returns the bridge username.
-pub fn hue_pair(host: &str) -> Result<String, String> {
+fn hue_pair_inner(host: &str) -> Result<String, String> {
     let host = clean_host(host);
     if host.is_empty() {
         return Err("Enter the Hue bridge IP address first.".into());
@@ -76,7 +109,7 @@ pub fn hue_pair(host: &str) -> Result<String, String> {
     Err(format!("Hue pairing failed: {v}"))
 }
 
-pub fn hue_lights(host: &str, user: &str) -> Result<Vec<BrandDevice>, String> {
+fn hue_lights_inner(host: &str, user: &str) -> Result<Vec<BrandDevice>, String> {
     let host = clean_host(host);
     let v: Value = http()?
         .get(format!("http://{host}/api/{user}/lights"))
@@ -103,7 +136,7 @@ pub fn hue_lights(host: &str, user: &str) -> Result<Vec<BrandDevice>, String> {
     Ok(out)
 }
 
-pub fn hue_set(host: &str, user: &str, id: &str, on: bool) -> Result<(), String> {
+fn hue_set_inner(host: &str, user: &str, id: &str, on: bool) -> Result<(), String> {
     let host = clean_host(host);
     http()?
         .put(format!("http://{host}/api/{user}/lights/{id}/state"))
@@ -145,7 +178,7 @@ fn kasa_sysinfo(v: &Value) -> Option<(String, bool)> {
 }
 
 /// UDP broadcast discovery on the LAN.
-pub fn kasa_discover() -> Result<Vec<BrandDevice>, String> {
+fn kasa_discover_inner() -> Result<Vec<BrandDevice>, String> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.set_broadcast(true).map_err(|e| e.to_string())?;
     sock.set_read_timeout(Some(Duration::from_millis(700)))
@@ -174,7 +207,7 @@ pub fn kasa_discover() -> Result<Vec<BrandDevice>, String> {
     Ok(out)
 }
 
-pub fn kasa_set(host: &str, on: bool) -> Result<(), String> {
+fn kasa_set_inner(host: &str, on: bool) -> Result<(), String> {
     let payload = format!(
         r#"{{"system":{{"set_relay_state":{{"state":{}}}}}}}"#,
         if on { 1 } else { 0 }
@@ -214,7 +247,7 @@ fn wemo_soap(host: &str, action: &str, body: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn wemo_state(host: &str) -> Result<BrandDevice, String> {
+fn wemo_state_inner(host: &str) -> Result<BrandDevice, String> {
     let host = clean_host(host);
     let text = wemo_soap(&host, "GetBinaryState", "")?;
     let on = text.contains("<BinaryState>1</BinaryState>");
@@ -228,7 +261,7 @@ pub fn wemo_state(host: &str) -> Result<BrandDevice, String> {
     })
 }
 
-pub fn wemo_set(host: &str, on: bool) -> Result<(), String> {
+fn wemo_set_inner(host: &str, on: bool) -> Result<(), String> {
     wemo_soap(
         host,
         "SetBinaryState",
@@ -241,7 +274,7 @@ pub fn wemo_set(host: &str, on: bool) -> Result<(), String> {
 
 /// Step 1: returns (pin, auth_code) — user enters the PIN at
 /// ecobee.com → My Apps, then we exchange the code.
-pub fn ecobee_pin(api_key: &str) -> Result<(String, String), String> {
+fn ecobee_pin_inner(api_key: &str) -> Result<(String, String), String> {
     let v: Value = http()?
         .get("https://api.ecobee.com/authorize")
         .query(&[
@@ -260,7 +293,7 @@ pub fn ecobee_pin(api_key: &str) -> Result<(String, String), String> {
 }
 
 /// Step 2: exchange the auth code; returns (access, refresh).
-pub fn ecobee_exchange(api_key: &str, code: &str) -> Result<(String, String), String> {
+fn ecobee_exchange_inner(api_key: &str, code: &str) -> Result<(String, String), String> {
     let v: Value = http()?
         .post("https://api.ecobee.com/token")
         .query(&[
@@ -278,7 +311,7 @@ pub fn ecobee_exchange(api_key: &str, code: &str) -> Result<(String, String), St
     }
 }
 
-pub fn ecobee_refresh(api_key: &str, refresh: &str) -> Result<(String, String), String> {
+fn ecobee_refresh_inner(api_key: &str, refresh: &str) -> Result<(String, String), String> {
     let v: Value = http()?
         .post("https://api.ecobee.com/token")
         .query(&[
@@ -292,11 +325,11 @@ pub fn ecobee_refresh(api_key: &str, refresh: &str) -> Result<(String, String), 
         .map_err(|e| e.to_string())?;
     match (v["access_token"].as_str(), v["refresh_token"].as_str()) {
         (Some(a), Some(r)) => Ok((a.to_string(), r.to_string())),
-        _ => Err(format!("ecobee session expired — pair again. ({v})")),
+        _ => Err("ecobee session expired — pair again.".into()),
     }
 }
 
-pub fn ecobee_thermostats(access: &str) -> Result<Vec<BrandDevice>, String> {
+fn ecobee_thermostats_inner(access: &str) -> Result<Vec<BrandDevice>, String> {
     let v: Value = http()?
         .get("https://api.ecobee.com/1/thermostat")
         .bearer_auth(access)
@@ -326,6 +359,19 @@ pub fn ecobee_thermostats(access: &str) -> Result<Vec<BrandDevice>, String> {
         })
         .collect())
 }
+
+
+pub fn hue_pair(host: &str) -> Result<String, String> { logged("Hue", "pair", hue_pair_inner(host)) }
+pub fn hue_lights(host: &str, user: &str) -> Result<Vec<BrandDevice>, String> { logged("Hue", "list", hue_lights_inner(host, user)) }
+pub fn hue_set(host: &str, user: &str, id: &str, on: bool) -> Result<(), String> { logged("Hue", "set", hue_set_inner(host, user, id, on)) }
+pub fn kasa_discover() -> Result<Vec<BrandDevice>, String> { logged("Kasa", "discover", kasa_discover_inner()) }
+pub fn kasa_set(host: &str, on: bool) -> Result<(), String> { logged("Kasa", "set", kasa_set_inner(host, on)) }
+pub fn wemo_state(host: &str) -> Result<BrandDevice, String> { logged("Wemo", "state", wemo_state_inner(host)) }
+pub fn wemo_set(host: &str, on: bool) -> Result<(), String> { logged("Wemo", "set", wemo_set_inner(host, on)) }
+pub fn ecobee_pin(k: &str) -> Result<(String, String), String> { logged("ecobee", "pin", ecobee_pin_inner(k)) }
+pub fn ecobee_exchange(k: &str, c: &str) -> Result<(String, String), String> { logged("ecobee", "exchange", ecobee_exchange_inner(k, c)) }
+pub fn ecobee_refresh(k: &str, r: &str) -> Result<(String, String), String> { logged("ecobee", "refresh", ecobee_refresh_inner(k, r)) }
+pub fn ecobee_thermostats(a: &str) -> Result<Vec<BrandDevice>, String> { logged("ecobee", "list", ecobee_thermostats_inner(a)) }
 
 #[cfg(test)]
 mod tests {

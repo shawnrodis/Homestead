@@ -17446,10 +17446,12 @@ impl App {
                             ui.add_space(16.0);
                             ui.separator();
                             ui.label(RichText::new("More brands *").size(14.0).strong());
-                            ui.label(RichText::new("* Untested: I don't own this hardware, so I can't officially support it. Built from each brand's documented/local protocol — if something misbehaves, tell me what you see and I'll fix what I can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.").size(12.0).color(pal.dim));
+                            ui.label(RichText::new("* Untested: I don't own this hardware, so I can't officially support it. Built from each brand's documented/local protocol — if something misbehaves, use the per-brand feedback link and attach brands.log lines if you can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.").size(12.0).color(pal.dim));
                             // Hue
                             ui.add_space(10.0);
+                            ui.group(|ui| {
                             ui.label(RichText::new("Philips Hue * (local bridge)").size(13.0).strong());
+                            ui.hyperlink_to("Report Hue feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BHue%5D+");
                             ui.horizontal(|ui| {
                                 if self.hue_host_input.is_empty() && !self.cfg.brands.hue_host.is_empty() {
                                     self.hue_host_input = self.cfg.brands.hue_host.clone();
@@ -17481,9 +17483,12 @@ impl App {
                                     });
                                 }
                             });
+                            });
                             // Kasa
                             ui.add_space(10.0);
+                            ui.group(|ui| {
                             ui.label(RichText::new("TP-Link Kasa * (local network)").size(13.0).strong());
+                            ui.hyperlink_to("Report Kasa feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BKasa%5D+");
                             if ui.add(Button::new("Discover Kasa devices")).clicked() {
                                 let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
                                 std::thread::spawn(move || match crate::brands::kasa_discover() {
@@ -17495,9 +17500,12 @@ impl App {
                                     Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
                                 });
                             }
+                            });
                             // Wemo
                             ui.add_space(10.0);
+                            ui.group(|ui| {
                             ui.label(RichText::new("Belkin Wemo * (local network)").size(13.0).strong());
+                            ui.hyperlink_to("Report Wemo feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BWemo%5D+");
                             ui.horizontal(|ui| {
                                 ui.add(TextEdit::singleline(&mut self.wemo_host_input).desired_width(170.0).hint_text("Device IP"));
                                 if ui.add(Button::new("Add Wemo device")).clicked() && !self.wemo_host_input.trim().is_empty() {
@@ -17513,9 +17521,12 @@ impl App {
                                     });
                                 }
                             });
+                            });
                             // ecobee
                             ui.add_space(10.0);
+                            ui.group(|ui| {
                             ui.label(RichText::new("ecobee * (cloud, your API key)").size(13.0).strong());
+                            ui.hyperlink_to("Report ecobee feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5Becobee%5D+");
                             ui.label(RichText::new("Create a free app at ecobee.com → Developer, paste its API key, get a PIN, enter it at ecobee.com → My Apps → Add Application, then finish here.").size(12.0).color(pal.dim));
                             ui.horizontal(|ui| {
                                 if self.ecobee_key_input.is_empty() && !self.cfg.brands.ecobee_api_key.is_empty() {
@@ -17559,6 +17570,7 @@ impl App {
                                         Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
                                     });
                                 }
+                            });
                             });
                             // Async result markers -> config.
                             if let Ok(mut s) = self.brands_status.lock() {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.14">
+<meta name="version" content="2.1.0">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -657,7 +657,7 @@
 
       <div class="panel" data-search="version check reinstall download patch patched github release update">
         <h3>App updates</h3>
-        <p class="hint">Version <b id="upd-current">2.0.14</b>. Updates are checked on open.</p>
+        <p class="hint">Version <b id="upd-current">2.1.0</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
@@ -719,7 +719,7 @@
 
       <div class="panel" data-search="account sign in sign out login tuya smart life forget password credentials keep logged in">
         <h3>Accounts</h3>
-        <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile and HomeKit accounts live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets.</p>
+        <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile, HomeKit, and the extra brands (Hue*, Kasa*, Wemo*, ecobee* — *untested, not hardware I own) live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets. Brand feedback: <a href="https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml" target="_blank" rel="noopener">GitHub issue template</a>.</p>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
       </div>
@@ -1192,7 +1192,7 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.14";
+var APP_VERSION = "2.1.0";
 var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 

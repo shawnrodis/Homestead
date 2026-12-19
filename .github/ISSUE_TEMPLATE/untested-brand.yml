@@ -1,0 +1,29 @@
+name: Untested brand feedback
+description: Hue, Kasa, Wemo, or ecobee not working as expected
+title: "[Brand] "
+labels: ["untested-brand"]
+body:
+  - type: dropdown
+    id: brand
+    attributes:
+      label: Brand
+      options: [Philips Hue, TP-Link Kasa, Belkin Wemo, ecobee, Other]
+    validations: { required: true }
+  - type: input
+    id: model
+    attributes:
+      label: Device model
+      placeholder: e.g. Hue Bridge v2 + White bulb, Kasa HS103
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you tapped, what you expected, what actually happened.
+    validations: { required: true }
+  - type: textarea
+    id: log
+    attributes:
+      label: Diagnostic log (optional)
+      description: Paste the relevant lines from brands.log next to Homestead's config.json. Remove anything private first — never paste passwords, API keys, or tokens.
+    attributes:
+      render: text
