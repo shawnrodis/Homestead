@@ -17611,9 +17611,14 @@ impl App {
                                         ui.add_space(6.0);
                                         ui.image((tex.id(), vec2(360.0, 360.0))); // big modules scan off a monitor
                                     }
-                                    ui.label(RichText::new(format!(
-                                        "No camera? In the app, paste the pairing code from this computer at {}. The code works once and expires in 5 minutes.",
-                                        session.fallback)).size(11.5).color(pal.dim));
+                                    ui.label(RichText::new(
+                                        "No camera? Copy this pairing code and paste it into Companion (Accounts → Pair with desktop → …or paste pairing code). It works once and expires in 5 minutes."
+                                    ).size(11.5).color(pal.dim));
+                                    let mut code = session.qr_text.clone();
+                                    ui.add(TextEdit::singleline(&mut code).desired_width(520.0).font(egui::TextStyle::Monospace));
+                                    if ui.add(Button::new("Copy pairing code")).clicked() {
+                                        ui.ctx().copy_text(session.qr_text.clone());
+                                    }
                                     ui.add_space(4.0);
                                     if ui.add(Button::new("Cancel pairing")).clicked() {
                                         session.cancel();

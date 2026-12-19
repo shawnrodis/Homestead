@@ -53,18 +53,24 @@ object Pairing {
      *  code is preferred if the image contains other QR codes. */
     fun scanPhoto(ctx: Context, uri: Uri, done: (String?, String?) -> Unit) {
         val bitmap = try {
+            // Read the picked file exactly once, into memory. Some
+            // providers (cloud/virtual files, Downloads) refuse a
+            // second openInputStream on the same Uri, which made
+            // upload fail with "the file could not be opened" even
+            // though the picker had just handed us the image.
+            val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("the file could not be opened")
+            DiagLog.log(ctx, "pair-image: read ${bytes.size} bytes " +
+                "type=${ctx.contentResolver.getType(uri) ?: "?"}")
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            ctx.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: throw IllegalStateException("the file could not be opened")
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
                 throw IllegalStateException("that file is not a readable image")
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            ctx.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, opts)
-            } ?: throw IllegalStateException("the file could not be opened")
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                ?: throw IllegalStateException("that file is not a readable image")
         } catch (e: Exception) {
             DiagLog.log(ctx, "pair-image: unreadable ${e.javaClass.simpleName}: ${e.message}")
             done(null, "Could not read that image (${e.message ?: "unknown error"}). " +

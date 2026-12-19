@@ -1010,7 +1010,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
             )
         }
         val imagePicker = rememberLauncherForActivityResult(
-            ActivityResultContracts.GetContent()
+            ActivityResultContracts.OpenDocument()
         ) { uri ->
             if (uri != null) {
                 pairMsg = "Reading QR code from image…" to false
@@ -1038,7 +1038,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                     onClick = { scanning = true },
                     colors = ButtonDefaults.buttonColors(containerColor = Accent),
                 ) { Text("Scan QR code") }
-                OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
+                OutlinedButton(onClick = { imagePicker.launch(arrayOf("image/*")) }) {
                     Text("Upload screenshot", color = Txt)
                 }
             }

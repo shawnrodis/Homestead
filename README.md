@@ -100,6 +100,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** desktop pairing now shows the actual
+  pairing code under the QR with a **Copy pairing code** button
+  (previously only host:port was shown, so Companion's paste field
+  had nothing to paste), and Companion's screenshot upload reads
+  the picked image once into memory via the document picker —
+  some providers refuse a second open of the same file, which
+  failed with "the file could not be opened".
+
 - **Companion v0.3.1 (2026-12-19):** pairing can upload a
   screenshot/image of the desktop QR code instead of scanning it
   live; the image is decoded on the phone and follows the same
