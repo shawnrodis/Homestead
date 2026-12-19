@@ -5851,7 +5851,7 @@ struct BridgePending {
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str =
-    "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
+    "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20";
 const RELEASES_PAGE: &str =
     "https://github.com/shawnrodis/Homestead/releases/latest";
 const UPDATE_PERIOD_MS: i64 = 10 * 60 * 1000;
@@ -6253,7 +6253,23 @@ fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUp
 /// Pull THIS platform's update asset out of a GitHub "latest
 /// release" response (the Setup .exe on Windows, the .dmg on
 /// macOS — select_update_asset).
+fn is_desktop_release(v: &Value) -> bool {
+    // Companion releases share this repo (companion-vX.Y.Z) and
+    // can be GitHub's "latest" — desktop must skip them.
+    let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("");
+    let Some(rest) = tag.strip_prefix('v') else { return false };
+    !v.get("draft").and_then(|d| d.as_bool()).unwrap_or(false)
+        && !v.get("prerelease").and_then(|d| d.as_bool()).unwrap_or(false)
+        && rest.split('.').count() == 3
+        && rest.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn parse_release(v: &Value) -> Option<ReleaseInfo> {
+    // Accept the releases list (current) or a single release.
+    if let Some(list) = v.as_array() {
+        return list.iter().filter(|r| is_desktop_release(r)).find_map(parse_release);
+    }
+    if !is_desktop_release(v) { return None; }
     let tag = v.get("tag_name")?.as_str()?;
     let version = tag.trim_start_matches('v').to_string();
     let page_url = v.get("html_url")?.as_str()?.to_string();
@@ -8106,7 +8122,7 @@ impl App {
                     .send()
                     .map_err(|e| e.to_string())?;
                 let v: Value = resp.json().map_err(|e| e.to_string())?;
-                parse_release(&v).ok_or_else(|| "Unexpected response from GitHub".to_string())
+                parse_release(&v).ok_or_else(|| "Couldn't read the update info from GitHub — try again in a bit.".to_string())
             })();
             let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, trigger, result });
         });
@@ -21432,6 +21448,14 @@ mod tests {
             expected_update_asset_name(&info.version)
         );
         assert!(parse_release(&json!({ "tag_name": "v1.2.0", "html_url": "x", "assets": [] })).is_none());
+        // Companion release listed first (it can be GitHub
+        // "latest") must be skipped for the desktop one.
+        let list = json!([
+            { "tag_name": "companion-v0.3.0", "html_url": "x", "assets": [
+                { "name": "Homestead-Companion-v0.3.0.apk", "browser_download_url": "https://dl/apk", "size": 1 } ] },
+            v.clone()
+        ]);
+        assert_eq!(parse_release(&list).expect("desktop in list").version, "1.2.0");
     }
 
     #[test]

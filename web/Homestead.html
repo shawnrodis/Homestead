@@ -1205,7 +1205,7 @@ function mergeDeviceData(fresh, previous) {
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
 var APP_VERSION = "2.1.0";
-var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
+var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
 function parseVersionParts(s) {
@@ -1225,6 +1225,12 @@ function isNewerVersion(latest, current) {
 }
 /* Extract what's needed from a GitHub "latest release" response. */
 function pickReleaseAssets(json) {
+  if (Array.isArray(json)) {
+    // Skip companion-v* releases sharing this repo.
+    json = json.filter(function (r) {
+      return r && /^v\d+\.\d+\.\d+$/.test(r.tag_name || "") && !r.draft && !r.prerelease;
+    })[0];
+  }
   if (!json || !json.tag_name) return null;
   var html = null, exe = null;
   (json.assets || []).forEach(function (a) {
