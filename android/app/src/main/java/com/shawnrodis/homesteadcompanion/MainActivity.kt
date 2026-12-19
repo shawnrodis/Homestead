@@ -973,11 +973,22 @@ fun WidgetsTab(
     CardBox {
         Text("Updates", fontWeight = FontWeight.Bold, color = Txt)
         Text(
-            "Companion v${Updater.VERSION}. Checks GitHub now, bypassing the " +
-                "once-a-day automatic check; patched builds count too.",
+            "Companion v${Updater.VERSION}. Automatic updates check GitHub " +
+                "every time the app opens; patched builds count too. " +
+                "Reinstall / patch installs the latest build over this copy, " +
+                "even the same version.",
             color = Dim, fontSize = 12.sp,
         )
-        OutlinedButton(onClick = onCheckUpdates) { Text("Check for updates", color = Txt) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onCheckUpdates) { Text("Check for updates", color = Txt) }
+            OutlinedButton(onClick = {
+                run("Downloading latest build…") {
+                    val latest = Updater.latest(ctx)
+                        ?: throw ApiException("No companion build found (or it would be a downgrade).")
+                    Updater.downloadAndInstall(ctx, latest)
+                }
+            }) { Text("Reinstall / patch", color = Txt) }
+        }
         updateMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
     }
     CardBox {
