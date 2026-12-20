@@ -1117,7 +1117,8 @@ fun phoneCandidates(ctx: Context): Candidates {
 // ---- the route ladder ----
 
 enum class Rung(val label: String) {
-    LAN("LAN"), IPV6("IPv6"), MAPPED("Mapped"), PUNCH("Punch"), MANUAL("Manual")
+    LAN("LAN"), VPN("VPN"), IPV6("IPv6"), MAPPED("Mapped"),
+    PUNCH("Punch"), MANUAL("Manual")
 }
 
 class RouteFailure(val rung: Rung, message: String) : Exception(message)
@@ -1211,7 +1212,7 @@ object Routes {
     private fun attempt(
         ctx: Context, pc: PairedPc, token: String, rung: Rung,
         method: String, path: String, body: JSONObject?,
-        requestId: String, timeoutMs: Int,
+        requestId: String, timeoutMs: Int, explicitTest: Boolean = false,
     ): JSONObject {
         when (rung) {
             Rung.LAN -> {
@@ -1230,6 +1231,34 @@ object Routes {
                 } catch (e: Exception) {
                     throw RouteFailure(rung,
                         "LAN unreachable (${e.javaClass.simpleName})")
+                }
+                return httpResult(pc, r)
+            }
+            Rung.VPN -> {
+                // The tunnel makes the paired LAN address routable
+                // from anywhere, so this rung is the LAN request
+                // again once the tunnel is up. Only Companion's own
+                // traffic enters the tunnel (per-app allow-list).
+                OpenVpn.ensureConnected(
+                    ctx,
+                    waitMs = if (explicitTest) 25_000 else timeoutMs.toLong(),
+                    explicitTest = explicitTest,
+                )?.let { throw RouteFailure(rung, it) }
+                if (!isPrivateHost(pc.host))
+                    throw RouteFailure(rung, "paired address is not a LAN address")
+                val urlHost = if (pc.host.contains(':')) "[${pc.host}]" else pc.host
+                val r = try {
+                    Http.request(method, "http://$urlHost:${pc.port}$path",
+                        headers = mapOf(
+                            "Authorization" to "Bearer $token",
+                            "X-Homestead-Request-Id" to requestId,
+                            "Content-Type" to "application/json",
+                        ),
+                        body = body?.toString(),
+                        timeoutMs = minOf(timeoutMs, 5000))
+                } catch (e: Exception) {
+                    throw RouteFailure(rung,
+                        "tunnel is up but ${pc.name} did not answer at its LAN address (${e.javaClass.simpleName})")
                 }
                 return httpResult(pc, r)
             }
@@ -1365,7 +1394,7 @@ object Routes {
     private fun hs1Tcp(
         ctx: Context, pc: PairedPc, token: String, host: String, port: Int,
         method: String, path: String, body: JSONObject?,
-        requestId: String, timeoutMs: Int,
+        requestId: String, timeoutMs: Int, explicitTest: Boolean = false,
     ): JSONObject {
         val cacheKey = "${pc.id}|$host|$port"
         tcpSessions[cacheKey]?.takeIf { !it.isClosed() }?.let { session ->
@@ -1385,7 +1414,7 @@ object Routes {
     }
 
     /**
-     * The ladder: LAN -> IPv6 -> Mapped -> Punch -> Manual.
+     * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch -> Manual.
      * Outside rungs are skipped entirely when the per-PC
      * refusal toggle is off. One request id across rungs, so a
      * retry after a timeout never fires a reboot twice.
@@ -1400,7 +1429,7 @@ object Routes {
         synchronized(lock) {
             val requestId = UUID.randomUUID().toString()
             val rungs = if (pc.outsideEnabled)
-                listOf(Rung.LAN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
             else listOf(Rung.LAN)
             val now = System.currentTimeMillis()
             val failures = mutableListOf<String>()
@@ -1413,6 +1442,9 @@ object Routes {
                 val failedAt = rungFailedAt["${pc.id}|$rung"] ?: 0
                 val cooldown = when (rung) {
                     Rung.LAN, Rung.PUNCH -> 60_000L
+                    // A failed tunnel must not make 1-second stats
+                    // polling pay a connect wait every tick.
+                    Rung.VPN -> 60_000L
                     else -> 20_000L
                 }
                 if (rung != lastRoute[pc.id] && now - failedAt < cooldown &&
@@ -1421,6 +1453,9 @@ object Routes {
                 }
                 val budget = when (rung) {
                     Rung.LAN -> minOf(timeoutMs, 1500)
+                    // Room for a tunnel that is already connecting
+                    // (auto-connect on open) to finish.
+                    Rung.VPN -> maxOf(timeoutMs, 10_000)
                     Rung.PUNCH -> maxOf(timeoutMs, 4000)
                     else -> maxOf(timeoutMs, 3000)
                 }
@@ -1458,7 +1493,7 @@ object Routes {
             } catch (e: Exception) {
                 RouteRow(Rung.LAN, false, e.message ?: "unreachable")
             }
-            return listOf(lan) + listOf(Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
                 .map { RouteRow(it, null,
                     "outside-network access is off for this PC (Advanced)") }
         }
@@ -1471,7 +1506,11 @@ object Routes {
             try {
                 val identity = attempt(ctx, pc, token, rung, "GET",
                     "/power/identity", null, UUID.randomUUID().toString(),
-                    if (rung == Rung.PUNCH) 12_000 else 5000)
+                    when (rung) {
+                        Rung.PUNCH -> 12_000
+                        Rung.VPN -> 30_000
+                        else -> 5000
+                    }, explicitTest = true)
                 val mid = identity.optString("machine_id")
                 when {
                     pc.machineId.isNotEmpty() && mid.isNotEmpty() &&
@@ -1482,6 +1521,7 @@ object Routes {
                         noteRoute(ctx, pc, rung)
                         RouteRow(rung, true, when (rung) {
                             Rung.LAN -> "reached ${pc.name} on the home network"
+                            Rung.VPN -> "reached ${pc.name} over the OpenVPN tunnel (Companion only)"
                             Rung.IPV6 -> "reached ${pc.name} over IPv6 (encrypted HS1)"
                             Rung.MAPPED -> "reached ${pc.name} through the router mapping (encrypted HS1)"
                             Rung.PUNCH -> "reached ${pc.name} by hole-punch (encrypted HS1)"
@@ -1492,7 +1532,7 @@ object Routes {
             } catch (e: RouteFailure) {
                 var detail = e.message ?: "failed"
                 if (presenceAgeMin != null && presenceAgeMin > 150 &&
-                    rung != Rung.LAN && rung != Rung.MANUAL) {
+                    rung != Rung.LAN && rung != Rung.VPN && rung != Rung.MANUAL) {
                     detail += " (desktop presence is ${presenceAgeMin / 60}h old — " +
                         "it may be asleep or off)"
                 }

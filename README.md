@@ -97,7 +97,7 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - Tuya credentials go only to Tuya's servers over HTTPS. If you choose "Keep me logged in", they are stored only on your device (browser local storage on web, a JSON config in your user profile on desktop) so the app can sign back in when the session expires.
 - DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
-- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. PC stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-PC token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path.
+- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. PC stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-PC token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
 - Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
@@ -107,7 +107,8 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 - **Outside-network access, built in.** Companion can reach a
   paired PC away from home with nothing extra to install — no
   VPN, no manual port forwarding. It tries routes in order:
-  LAN, IPv6 direct, automatic router port mapping
+  LAN, OpenVPN (if you imported a profile into Companion),
+  IPv6 direct, automatic router port mapping
   (PCP/NAT-PMP/UPnP, TCP+UDP 18781 to this machine only,
   removed when you turn it off), NAT hole-punching arranged
   through an encrypted rendezvous mailbox, then the manual
@@ -125,7 +126,21 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   connection can't be established — there's no relay. The
   manual address stays (now encrypted, under Advanced) until
   the automatic routes are proven on cellular.
-- Companion is **v0.4.0** alongside this.
+- Companion is **v0.5.0** alongside this. It can import your
+  `.ovpn` profile (Accounts → OpenVPN, inline certs/keys,
+  username/password prompt if the profile needs one) and use it
+  as the second route in the ladder. The tunnel is
+  Companion-only — no other app's traffic enters it — it
+  auto-connects when Companion opens, and it disconnects
+  shortly after Companion leaves the foreground to save battery
+  and free Android's single VPN slot. The profile and
+  credentials are stored encrypted on the phone, never in
+  backups or logs. Test routes shows the VPN rung with a plain
+  reason (no profile, permission needed, connecting, connected,
+  authentication failed, server unreachable, another VPN
+  active). OpenVPN route uses the OpenVPN3 core (AGPLv3) via
+  the tim06 OpenVPN library for Android; source is this repo
+  and github.com/OpenVPN/openvpn3.
 - **Patched 2026-12-20 (Companion v0.4.0):** the car status row
   widget renders again — its rebuilt layout used a plain `View`
   divider, which Android widget hosts refuse to inflate, so the

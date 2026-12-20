@@ -8,7 +8,7 @@ lights and cameras on mobile, so this deliberately doesn't.
 
 Tabs: **Home** (thermostat + car + selected PC), **PCs** (every
 paired PC, Wake-on-LAN machines), **Accounts** (pairing,
-sign-ins, Find My Phone), **Widgets** (widget catalog),
+sign-ins, OpenVPN, Find My Phone), **Widgets** (widget catalog),
 **Settings** (updates, screenshots, diagnostics). Pull down on
 any tab to refresh everything on it.
 
@@ -31,6 +31,30 @@ duplicates merge on refresh, keeping tokens, fallback address,
 and Wake-on-LAN targets. GPU/VRAM meters hide on PCs that don't
 report them (Mac) instead of showing --%. That endpoint is plain HTTP, so a forwarded port
 is exposed and unencrypted — a VPN is safer where possible.
+
+Routes to a paired PC, in order: LAN, OpenVPN, IPv6 direct,
+automatic router port mapping, NAT hole-punching, then the
+manual address if you set one. The PCs tab shows the route in
+use and Test routes reports each rung with the reason it
+failed.
+
+OpenVPN (Accounts tab): import your `.ovpn` file — inline
+certificates/keys supported, username/password prompt if the
+profile needs one — or paste a profile. Show/replace/remove
+the profile and update or clear its credentials there. The
+tunnel carries only Companion's own traffic; no other app is
+affected. It auto-connects when Companion opens (toggle in
+Accounts) and disconnects shortly after Companion leaves the
+foreground, which saves battery and frees Android's single
+VPN slot — Android allows one VPN at a time, so this can
+replace another VPN and another VPN can replace this, and
+Companion says so plainly instead of failing silently. The
+profile and credentials are stored encrypted on the phone,
+never in backups or logs. Find My Phone's listener and
+mailbox keep working with the tunnel down; over the VPN rung
+it needs the tunnel up, normally while Companion is open.
+Uses the OpenVPN3 core (AGPLv3) via the tim06 OpenVPN library
+for Android.
 
 Widgets, styled like the desktop tiles:
 

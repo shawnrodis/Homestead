@@ -64,6 +64,18 @@ fun applySystemTheme(dark: Boolean) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var vpnConsentAttempted = false
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            OpenVpn.start(this, "VPN permission granted")
+        } else {
+            // Record the plain permission-needed state; Accounts
+            // has the manual grant action. No repeat prompting.
+            OpenVpn.start(this, "VPN permission declined")
+        }
+    }
     private var pendingCommand by mutableStateOf<String?>(null)
     private var pendingTab by mutableStateOf<String?>(null)
     private var pendingPower by mutableStateOf<String?>(null)
@@ -93,6 +105,25 @@ class MainActivity : ComponentActivity() {
                 App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val snap = OpenVpn.snapshot(this)
+        val consent = if (snap.hasProfile && snap.autoConnect)
+            OpenVpn.permissionIntent(this) else null
+        if (consent != null && !vpnConsentAttempted &&
+            !OpenVpn.otherVpnActive(this)) {
+            vpnConsentAttempted = true
+            vpnConsentLauncher.launch(consent)
+        } else {
+            OpenVpn.appForeground(this)
+        }
+    }
+
+    override fun onStop() {
+        OpenVpn.appBackground(this)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -995,7 +1026,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     onFallback = { showFallback = !showFallback },
                 )
                 // Route-in-use chip + per-rung test. The ladder:
-                // LAN -> IPv6 -> Mapped -> Punch -> Manual.
+                // LAN -> VPN -> IPv6 -> Mapped -> Punch -> Manual.
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val route = Power.lastRouteLabel(pc)
@@ -1146,8 +1177,8 @@ fun PcFallbackEditor(
         Text("Manual address", color = Txt,
             fontSize = 13.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Last resort in the route ladder (LAN → IPv6 → router " +
-                "mapping → hole-punch → manual). Needs the power port " +
+            "Last resort in the route ladder (LAN → VPN → IPv6 → " +
+                "router mapping → hole-punch → manual). Needs the power port " +
                 "reachable at that address (port forward / DDNS); " +
                 "traffic is encrypted HS1, never plain HTTP. " +
                 "Kept until outside routes are proven on cellular.",
@@ -2035,6 +2066,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         }
     }
 
+    OpenVpnCard(run)
     FindPhoneCard(run)
 }
 
@@ -2099,6 +2131,11 @@ fun SettingsTab(
             "the things the official apps don't widget, paired " +
             "with desktop Homestead.",
             color = Dim, fontSize = 12.sp)
+        Text("OpenVPN route uses the OpenVPN3 core (AGPLv3) via " +
+            "the tim06 OpenVPN library for Android. Source: " +
+            "github.com/shawnrodis/Homestead and " +
+            "github.com/OpenVPN/openvpn3.",
+            color = Dim, fontSize = 11.sp)
     }
     CardBox {
         Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
@@ -2211,6 +2248,418 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
     }
     wakeMsg?.let { (msg, isError) ->
         Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
+    }
+}
+
+
+/** Embedded OpenVPN card (Accounts): import an .ovpn profile,
+ *  auto-connect while Companion is in use, Companion-only tunnel. */
+@Composable
+fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    var tick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) { delay(1000); tick++ }
+    }
+    val snap = remember(tick) { OpenVpn.snapshot(ctx) }
+    var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var pendingAuth by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingCreds by remember { mutableStateOf(false) }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPaste by remember { mutableStateOf(false) }
+    var pasteName by remember { mutableStateOf("Pasted profile") }
+    var pasteText by remember { mutableStateOf("") }
+    var showRemove by remember { mutableStateOf(false) }
+
+    fun connectOrConsent() {
+        when {
+            OpenVpn.otherVpnActive(ctx) ->
+                msg = "Another VPN is active — Android allows only one at a time. Disconnect it first." to true
+            OpenVpn.permissionIntent(ctx) != null -> {
+                // Launched below through the consent launcher.
+                msg = "Grant Android VPN permission to connect." to false
+                tick++
+            }
+            else -> {
+                val reason = OpenVpn.start(ctx, "Accounts connect")
+                msg = if (reason == null) "Connecting…" to false
+                      else reason to true
+                tick++
+            }
+        }
+    }
+
+    val consentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val reason = OpenVpn.start(ctx, "VPN permission granted")
+            msg = if (reason == null) "Connecting…" to false else reason to true
+        } else {
+            OpenVpn.start(ctx, "VPN permission declined")
+            msg = "VPN permission was not granted — the tunnel stays off." to true
+        }
+        tick++
+    }
+
+    fun connect() {
+        val consent = OpenVpn.permissionIntent(ctx)
+        if (consent != null && !OpenVpn.otherVpnActive(ctx))
+            consentLauncher.launch(consent)
+        else connectOrConsent()
+    }
+
+    fun finishImport(name: String, text: String, user: String?, pass: String?) {
+        try {
+            val parsed = OpenVpn.importProfile(ctx, name, text, user, pass)
+            msg = "Imported ${parsed.name} (${parsed.server})." to false
+            tick++
+            if (OpenVpn.snapshot(ctx).autoConnect) connect()
+        } catch (e: Exception) {
+            msg = (e.message ?: "That profile could not be imported.") to true
+            tick++
+        }
+    }
+
+    fun processImport(name: String, text: String) {
+        Thread {
+            val outcome = try {
+                OpenVpnProfile.parse(name, text) to null
+            } catch (e: Exception) {
+                null to (e.message ?: "That profile could not be imported.")
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                val (parsed, error) = outcome
+                when {
+                    error != null -> msg = error to true
+                    parsed != null && parsed.needsAuth -> {
+                        username = OpenVpn.storedUsername(ctx)
+                        password = ""
+                        pendingAuth = name to text
+                    }
+                    parsed != null -> finishImport(name, text, "", "")
+                }
+                tick++
+            }
+        }.start()
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            msg = "Reading profile…" to false
+            Thread {
+                var name = "OpenVPN profile"
+                var text: String? = null
+                var error: String? = null
+                try {
+                    ctx.contentResolver.query(
+                        uri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                        null, null, null,
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            cursor.getString(0)?.takeIf { it.isNotBlank() }
+                                ?.let { name = it }
+                        }
+                    }
+                    val bytes = ctx.contentResolver.openInputStream(uri)
+                        ?.use { input ->
+                            // Bounded read: a wrong huge file must
+                            // not be loaded whole just to refuse it.
+                            val buffer = ByteArray(OpenVpnProfile.MAX_BYTES + 1)
+                            var total = 0
+                            while (total < buffer.size) {
+                                val read = input.read(buffer, total,
+                                    buffer.size - total)
+                                if (read < 0) break
+                                total += read
+                            }
+                            buffer.copyOf(total)
+                        }
+                        ?: throw IllegalArgumentException("That file could not be opened.")
+                    if (bytes.size > OpenVpnProfile.MAX_BYTES)
+                        throw IllegalArgumentException(
+                            "That file is larger than 1 MB — it does not look like an .ovpn profile.")
+                    text = String(bytes, Charsets.UTF_8)
+                } catch (e: Exception) {
+                    error = e.message ?: "That file could not be read."
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (error != null) msg = error to true
+                    else if (text != null) processImport(name, text)
+                    tick++
+                }
+            }.start()
+        }
+    }
+
+    Text("OpenVPN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
+    CardBox {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (snap.hasProfile) snap.profileName
+                    else "No profile imported",
+                    color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                )
+                if (snap.hasProfile)
+                    Text(snap.server, color = Dim, fontSize = 12.sp)
+            }
+            Text(
+                when (snap.state) {
+                    VpnState.CONNECTED -> "● Connected"
+                    VpnState.CONNECTING -> "● Connecting"
+                    VpnState.AUTH_FAILED -> "● Sign-in failed"
+                    VpnState.PERMISSION_NEEDED -> "● Permission needed"
+                    VpnState.REVOKED -> "● Replaced"
+                    VpnState.FAILED -> "● Failed"
+                    else -> "○ Off"
+                },
+                color = when (snap.state) {
+                    VpnState.CONNECTED -> Green
+                    VpnState.CONNECTING -> Orange
+                    VpnState.AUTH_FAILED, VpnState.FAILED,
+                    VpnState.PERMISSION_NEEDED, VpnState.REVOKED -> Danger
+                    else -> Dim
+                },
+                fontSize = 12.sp,
+            )
+        }
+        Text(snap.detail, color = Dim, fontSize = 12.sp)
+        if (snap.hasProfile) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = snap.autoConnect, onCheckedChange = { on ->
+                    OpenVpn.setAutoConnect(ctx, on)
+                    tick++
+                    if (on) connect()
+                })
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-connect when Companion opens",
+                        color = Txt, fontSize = 13.sp)
+                    Text("Disconnects shortly after Companion leaves " +
+                        "the foreground, to save battery and free " +
+                        "Android's single VPN slot.",
+                        color = Dim, fontSize = 11.sp)
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ActionChip(
+                if (snap.hasProfile) "Replace .ovpn" else "Import .ovpn",
+                filled = true,
+            ) { filePicker.launch(arrayOf("*/*")) }
+            ActionChip("Paste profile") { showPaste = true }
+        }
+        if (snap.hasProfile) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                when (snap.state) {
+                    VpnState.CONNECTED, VpnState.CONNECTING ->
+                        ActionChip("Disconnect") {
+                            OpenVpn.stop(ctx, "Accounts disconnect")
+                            msg = "Disconnecting…" to false
+                            tick++
+                        }
+                    VpnState.PERMISSION_NEEDED ->
+                        ActionChip("Grant VPN permission", filled = true) { connect() }
+                    else ->
+                        ActionChip("Connect", filled = true) { connect() }
+                }
+                if (snap.needsAuth || snap.hasCredentials)
+                    ActionChip("Credentials") {
+                        username = OpenVpn.storedUsername(ctx)
+                        password = ""
+                        editingCreds = true
+                    }
+                ActionChip("Remove", color = Danger) { showRemove = true }
+            }
+        }
+        Text(
+            "Only Companion's own traffic uses this tunnel — other " +
+                "apps are unaffected. Android allows one VPN at a " +
+                "time, so this can replace another VPN and another " +
+                "VPN can replace this. The profile and credentials " +
+                "are stored encrypted on this phone, never in " +
+                "backups or logs. Find My Phone's listener and " +
+                "mailbox keep working with the tunnel down; over " +
+                "the VPN rung it needs the tunnel up, normally " +
+                "while Companion is open. Battery use is mainly " +
+                "while connected.",
+            color = Dim, fontSize = 11.sp,
+        )
+        msg?.let { (text, isError) ->
+            Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
+        }
+    }
+
+    pendingAuth?.let { (name, text) ->
+        AlertDialog(
+            onDismissRequest = { pendingAuth = null },
+            containerColor = Card,
+            title = { Text("OpenVPN sign-in", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("This profile needs a username and password. " +
+                        "They are stored encrypted on this phone only.",
+                        color = Dim, fontSize = 12.sp)
+                    OutlinedTextField(username, { username = it },
+                        label = { Text("Username") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(password, { password = it },
+                        label = { Text(
+                            if (snap.hasCredentials)
+                                "Password (blank keeps saved)"
+                            else "Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when {
+                            username.isBlank() ->
+                                msg = "Enter the OpenVPN username." to true
+                            password.isEmpty() && !snap.hasCredentials ->
+                                msg = "Enter the OpenVPN password." to true
+                            else -> {
+                                pendingAuth = null
+                                finishImport(name, text, username.trim(),
+                                    password.ifEmpty { null })
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAuth = null }) {
+                    Text("Cancel", color = Dim)
+                }
+            },
+        )
+    }
+
+    if (editingCreds) {
+        AlertDialog(
+            onDismissRequest = { editingCreds = false },
+            containerColor = Card,
+            title = { Text("OpenVPN credentials", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(username, { username = it },
+                        label = { Text("Username") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(password, { password = it },
+                        label = { Text(
+                            if (snap.hasCredentials)
+                                "Password (blank keeps saved)"
+                            else "Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth())
+                    ActionChip("Clear saved credentials", color = Danger) {
+                        OpenVpn.clearCredentials(ctx)
+                        editingCreds = false
+                        msg = "OpenVPN credentials cleared." to false
+                        tick++
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when {
+                            username.isBlank() ->
+                                msg = "Enter the OpenVPN username." to true
+                            password.isEmpty() && !snap.hasCredentials ->
+                                msg = "Enter the OpenVPN password." to true
+                            else -> {
+                                OpenVpn.updateCredentials(ctx, username.trim(),
+                                    password.ifEmpty { null })
+                                editingCreds = false
+                                msg = "OpenVPN credentials saved." to false
+                                tick++
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingCreds = false }) {
+                    Text("Cancel", color = Dim)
+                }
+            },
+        )
+    }
+
+    if (showPaste) {
+        AlertDialog(
+            onDismissRequest = { showPaste = false },
+            containerColor = Card,
+            title = { Text("Paste OpenVPN profile", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(pasteName, { pasteName = it },
+                        label = { Text("Profile name") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(pasteText, { pasteText = it },
+                        label = { Text("Profile text") },
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val name = pasteName
+                        val text = pasteText
+                        showPaste = false
+                        pasteText = ""
+                        processImport(name, text)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPaste = false }) {
+                    Text("Cancel", color = Dim)
+                }
+            },
+        )
+    }
+
+    if (showRemove) {
+        AlertDialog(
+            onDismissRequest = { showRemove = false },
+            containerColor = Card,
+            title = { Text("Remove OpenVPN profile?", color = Txt) },
+            text = {
+                Text("The tunnel disconnects and the saved profile " +
+                    "and credentials are deleted from this phone.",
+                    color = Dim, fontSize = 13.sp)
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        OpenVpn.removeProfile(ctx)
+                        showRemove = false
+                        msg = "OpenVPN profile removed." to false
+                        tick++
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Danger),
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemove = false }) {
+                    Text("Cancel", color = Dim)
+                }
+            },
+        )
     }
 }
 

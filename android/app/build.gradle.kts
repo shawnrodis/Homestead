@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 10
-        versionName = "0.4.0"
+        versionCode = 11
+        versionName = "0.5.0"
     }
 
     lint { checkReleaseBuilds = false }
@@ -56,6 +56,12 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
+    // Embedded OpenVPN3 engine for the Companion-only VPN rung.
+    // The library's own VpnService is removed in the manifest;
+    // Companion declares its own so the tunnel can be allow-listed
+    // to this package only. See Settings -> About for attribution.
+    implementation("io.github.tim06:openvpn:1.1.3")
+    implementation("io.github.tim06:basevpnprotocols:1.1.1")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
