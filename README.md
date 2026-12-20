@@ -100,6 +100,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion Find My Phone listener is
+  persistent now — on by default once paired (explicit off
+  stays off), foreground service survives Companion being
+  closed or swiped away, watchdog restarts it after an OS
+  kill, Wi-Fi lock keeps it reachable with the screen off,
+  and Accounts → Find My Phone shows battery status with a
+  one-tap unrestricted-battery request (Samsung: Settings →
+  Apps → Homestead Companion → Battery → Unrestricted).
+  Force stop is the one exception: Android will not restart
+  any app after that until it is opened again.
+
 - **Patched 2026-12-19:** Companion's **Test both routes**
   now answers where you tapped it — the button switches to
   "Testing…" with a spinner and "Testing LAN route, then

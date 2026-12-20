@@ -36,7 +36,58 @@ import kotlin.concurrent.thread
 object FindPhone {
     const val PORT = 18782
 
-    fun isListening(ctx: Context) = Store(ctx).get("find_listening") == "1"
+    /** Default ON once paired (explicit off is preserved): ring
+     *  should work with the app closed, not only after a toggle. */
+    fun isListening(ctx: Context): Boolean {
+        val stored = Store(ctx).get("find_listening")
+        return if (stored != null) stored == "1" else Pcs.list(ctx).isNotEmpty()
+    }
+
+    fun batteryExempt(ctx: Context): Boolean {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        return pm.isIgnoringBatteryOptimizations(ctx.packageName)
+    }
+
+    /** One-tap system dialog for unrestricted battery. Without it
+     *  Samsung/Android may defer or kill the listener in Doze. */
+    fun openBatterySettings(ctx: Context) {
+        try {
+            ctx.startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:${ctx.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            ctx.startActivity(
+                Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    /** Watchdog restart after swipe-away / OS kill. Force-stop is
+     *  the one case Android will not let any app recover from
+     *  until the user opens it again. */
+    fun scheduleRestart(ctx: Context, delayMs: Long = 1_000) {
+        if (!isListening(ctx)) return
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+            val pi = PendingIntent.getBroadcast(
+                ctx, 18783,
+                Intent(ctx, FindPhoneBootReceiver::class.java)
+                    .setAction("com.shawnrodis.homesteadcompanion.RESTART_FIND_PHONE"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            am.setAndAllowWhileIdle(
+                android.app.AlarmManager.RTC_WAKEUP,
+                System.currentTimeMillis() + delayMs, pi,
+            )
+            DiagLog.log(ctx, "find-phone: watchdog restart scheduled in ${delayMs}ms")
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: watchdog schedule FAILED ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
 
     fun setListening(ctx: Context, on: Boolean) {
         Store(ctx).put("find_listening", if (on) "1" else "0")
@@ -168,6 +219,8 @@ class FindPhoneService : Service() {
     private var savedAlarmVolume: Int? = null
     private var savedInterruptionFilter: Int? = null
     private var flashThread: Thread? = null
+    @Volatile private var destroyed = false
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -188,6 +241,20 @@ class FindPhoneService : Service() {
         } catch (e: Exception) {
             DiagLog.log(this, "find-phone: startForeground FAILED ${e.javaClass.simpleName}: ${e.message}")
             throw e
+        }
+        // Keep Wi-Fi reachable with screen off so the LAN ring
+        // packet is not delayed by radio power-save.
+        try {
+            val wm = applicationContext.getSystemService(WIFI_SERVICE)
+                as android.net.wifi.WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= 29)
+                android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            else @Suppress("DEPRECATION") android.net.wifi.WifiManager.WIFI_MODE_FULL
+            wifiLock = wm.createWifiLock(mode, "homestead:find-phone").apply {
+                setReferenceCounted(false); acquire()
+            }
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: wifi lock failed ${e.javaClass.simpleName}: ${e.message}")
         }
         thread(name = "find-phone-server") { serve() }
         // Re-register when the network changes (Wi-Fi join, VPN up/down,
@@ -222,8 +289,21 @@ class FindPhoneService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swiping Companion away must not stop ringing: FGS keeps
+        // running (stopWithTask=false); watchdog covers OEM kills.
+        DiagLog.log(this, "find-phone: task removed (swiped away) — listener stays up")
+        FindPhone.scheduleRestart(this)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        DiagLog.log(this, "find-phone: service destroyed (listener down until next app open/boot)")
+        destroyed = true
+        DiagLog.log(this, "find-phone: service destroyed")
+        try { wifiLock?.release() } catch (e: Exception) {}
+        // User toggle-off clears the flag before stopping, so this
+        // only fires for OS kills — bring the listener back.
+        FindPhone.scheduleRestart(this, 2_000)
         try {
             val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
             netCallback?.let { cm.unregisterNetworkCallback(it) }
@@ -234,16 +314,22 @@ class FindPhoneService : Service() {
     }
 
     private fun serve() {
-        try {
-            server = ServerSocket(FindPhone.PORT)
-            DiagLog.log(this, "find-phone: listening on port ${FindPhone.PORT} at ${FindPhone.lanIp()}")
-            while (true) {
-                val client = server?.accept() ?: break
-                thread { handle(client) }
+        while (!destroyed && FindPhone.isListening(this)) {
+            try {
+                server = ServerSocket(FindPhone.PORT).apply { reuseAddress = true }
+                DiagLog.log(this, "find-phone: listening on port ${FindPhone.PORT} at ${FindPhone.lanIp()}")
+                while (!destroyed) {
+                    val client = server?.accept() ?: break
+                    thread { handle(client) }
+                }
+            } catch (e: Exception) {
+                if (destroyed) break
+                DiagLog.log(this, "find-phone: listener error ${e.javaClass.simpleName}: ${e.message} — rebinding in 2s")
+                try { server?.close() } catch (ignored: Exception) {}
+                Thread.sleep(2_000)
             }
-        } catch (e: Exception) {
-            DiagLog.log(this, "find-phone: listener ended ${e.javaClass.simpleName}: ${e.message}")
         }
+        DiagLog.log(this, "find-phone: listener loop ended destroyed=$destroyed")
     }
 
     private fun handle(client: Socket) {

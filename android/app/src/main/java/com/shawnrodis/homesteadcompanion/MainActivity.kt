@@ -2091,6 +2091,24 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
         msg?.let { (text, isError) ->
             Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
         }
+        Text(
+            "Runs in the background — desktop can ring this phone with Companion closed or swiped away. " +
+                "Only Force stop (system Settings) stops it, until Companion is opened again.",
+            color = Dim, fontSize = 12.sp,
+        )
+        val batteryExempt = FindPhone.batteryExempt(ctx)
+        Text(
+            if (batteryExempt) "● Battery unrestricted — listener stays alive"
+            else "○ Battery restricted — Android may kill the listener",
+            color = if (batteryExempt) Green else Orange, fontSize = 12.sp,
+        )
+        if (!batteryExempt) {
+            ActionChip("Allow unrestricted battery") { FindPhone.openBatterySettings(ctx) }
+            Text(
+                "Or: system Settings → Apps → Homestead Companion → Battery → Unrestricted.",
+                color = Dim, fontSize = 12.sp,
+            )
+        }
         val dndGranted = FindPhone.dndAccessGranted(ctx)
         Text(
             if (dndGranted) "● DND bypass granted"
