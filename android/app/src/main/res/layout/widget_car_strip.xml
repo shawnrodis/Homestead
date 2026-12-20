@@ -2,7 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent"
     android:background="@drawable/widget_bg" android:orientation="horizontal"
-    android:gravity="center_vertical" android:padding="8dp">
+    android:gravity="center_vertical" android:padding="10dp">
     <ImageView android:id="@+id/diagram" android:layout_width="92dp" android:layout_height="50dp"
         android:scaleType="fitCenter" />
     <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"

@@ -119,6 +119,15 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   (Select/Wake/Hibernate/Address/remove), the fallback-address
   editor collapsed behind its chip, tighter aligned meters, and
   the explanatory paragraphs removed.
+- **Patched 2026-12-19:** the PCs-tab cleanup extends across
+  Companion: Home (pill mode/fan selectors, chip refresh and car
+  controls, tighter cabin/voltage rows, footnote trimmed),
+  Accounts (signed-in dot + muted email, chip sign-in/out/pair/
+  diagnostics actions, counts in card headers), Widgets (compact
+  catalog rows with size labels, chip actions, one-line status for
+  Find My Phone DND/location), and the home-screen widgets
+  (16dp corners, pill buttons, consistent padding/title size).
+  Explanatory paragraphs are gone or one line throughout.
 - **Patched 2026-12-19:** Companion error banners stay on their
   own tab. DroneMobile/Resideo errors show on Home and Accounts
   only (not PCs or Widgets), PC power errors on PCs, capture
