@@ -432,7 +432,7 @@ object Resideo {
     private const val WEB_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"
     private const val APP_UA = "First Alert/2440 CFNetwork/3860.600.12 Darwin/25.5.0"
 
-    data class Session(val accessToken: String, val refreshToken: String)
+    data class Session(val accessToken: String, val refreshToken: String, val email: String = "")
 
     private fun b64url(bytes: ByteArray): String =
         Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -468,16 +468,25 @@ object Resideo {
 
     private fun classify(code: String?, fallback: String): ApiException = when (code) {
         "invalid_user_password", "invalid_grant", "invalid_credentials" ->
-            ApiException("Resideo rejected that email or password. Check both and try again — or use browser sign-in.")
+            ApiException("Resideo rejected that sign-in. Check your email and password on Resideo's page and try again.")
         "invalid_captcha" ->
-            ApiException("Resideo's bot detection blocked the direct sign-in (CAPTCHA). Use browser sign-in instead.")
+            ApiException("Resideo's bot detection blocked the sign-in (CAPTCHA). Complete the challenge on Resideo's page, then paste the callback again.")
         "mfa_required" ->
-            ApiException("This account requires multi-factor authentication. Use browser sign-in to complete it on Resideo's page.")
+            ApiException("This account requires multi-factor authentication. Complete it on Resideo's page, then paste the callback again.")
         "too_many_attempts", "blocked_user" ->
-            ApiException("Resideo has temporarily locked sign-in for this account. Wait a while, then try browser sign-in.")
+            ApiException("Resideo has temporarily locked sign-in for this account. Wait a while, then try again.")
         null -> ApiException(fallback)
         else -> ApiException("Resideo sign-in failed ($code). $fallback")
     }
+
+    // Account email from the ID token's claims, for the signed-in
+    // label only — never an auth decision.
+    private fun emailFromIdToken(idToken: String): String = try {
+        val payload = idToken.split('.').getOrNull(1) ?: ""
+        if (payload.isEmpty()) "" else
+            JSONObject(String(Base64.decode(payload, Base64.URL_SAFE), Charsets.UTF_8))
+                .optString("email")
+    } catch (e: Exception) { "" }
 
     private fun tokenPost(body: JSONObject, what: String): Session {
         val r = try {
@@ -499,7 +508,7 @@ object Resideo {
         val o = r.json()
         val access = o.optString("access_token")
         if (access.isEmpty()) throw ApiException("Resideo sign-in returned no access token.")
-        return Session(access, o.optString("refresh_token"))
+        return Session(access, o.optString("refresh_token"), emailFromIdToken(o.optString("id_token")))
     }
 
     private fun exchange(code: String, verifier: String): Session = tokenPost(
@@ -521,138 +530,6 @@ object Resideo {
         val state = queryParam(piece, "state")
         if (state != null && state != req.state)
             throw ApiException("That redirect belongs to a different sign-in attempt. Start browser sign-in again.")
-        return exchange(code, req.verifier)
-    }
-
-    private class Jar {
-        val cookies = mutableMapOf<String, String>()
-        fun absorb(r: HttpResult) {
-            r.headers.entries.firstOrNull { it.key.equals("Set-Cookie", true) }?.value?.forEach { v ->
-                val pair = v.substringBefore(';')
-                val kv = pair.split('=', limit = 2)
-                if (kv.size == 2) cookies[kv[0].trim()] = kv[1].trim()
-            }
-        }
-        fun header(): String? =
-            if (cookies.isEmpty()) null else cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-    }
-
-    private fun formValue(html: String, field: String): String? {
-        val needle = "name=\"$field\""
-        val start = html.indexOf(needle); if (start < 0) return null
-        val rest = html.substring(start + needle.length)
-        val vs = rest.indexOf("value=\""); if (vs < 0) return null
-        val from = vs + 7
-        val ve = rest.indexOf('"', from); if (ve < 0) return null
-        return rest.substring(from, ve)
-            .replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
-            .replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-    }
-
-    private fun absolute(loc: String) = if (loc.startsWith("http")) loc else AUTH0 + loc
-
-    private fun codeFromLocation(loc: String, state: String): String? {
-        if (!loc.startsWith(REDIRECT) && !loc.contains("/ios/com.resideo.firstalert/callback")) return null
-        queryParam(loc, "error")?.let { throw classify(it, queryParam(loc, "error_description") ?: "") }
-        val code = queryParam(loc, "code")
-            ?: throw ApiException("Resideo sign-in finished without a code. Try browser sign-in.")
-        if (queryParam(loc, "state") != state)
-            throw ApiException("Resideo sign-in state mismatch. Try again.")
-        return code
-    }
-
-    private fun pageError(body: String, step: String): ApiException {
-        val lower = body.lowercase()
-        return when {
-            lower.contains("security challenge") || lower.contains("captcha") ->
-                ApiException("Resideo's bot detection blocked the direct sign-in. Use browser sign-in instead.")
-            lower.contains("wrong email or password") || lower.contains("password is incorrect") ||
-                lower.contains("incorrect password") -> classify("invalid_user_password", "")
-            lower.contains("multi-factor") || lower.contains("verification code") ||
-                lower.contains("authenticator") || lower.contains("/u/mfa") ->
-                ApiException("This account requires multi-factor authentication. Use browser sign-in.")
-            lower.contains("too many") || lower.contains("blocked") -> classify("too_many_attempts", "")
-            else -> ApiException("Resideo sign-in stalled at the $step step. Try browser sign-in.")
-        }
-    }
-
-    private fun ulGet(jar: Jar, url: String): HttpResult {
-        val headers = mutableMapOf("User-Agent" to WEB_UA)
-        jar.header()?.let { headers["Cookie"] = it }
-        val r = try { Http.request("GET", url, headers, followRedirects = false) }
-        catch (e: Exception) { throw ApiException("Could not reach Resideo during sign-in — check your internet connection.") }
-        jar.absorb(r); return r
-    }
-
-    private fun ulPost(jar: Jar, url: String, fields: List<Pair<String, String>>): HttpResult {
-        val headers = mutableMapOf(
-            "Origin" to AUTH0, "Referer" to url, "User-Agent" to WEB_UA,
-            "Content-Type" to "application/x-www-form-urlencoded",
-        )
-        jar.header()?.let { headers["Cookie"] = it }
-        val r = try { Http.request("POST", url, headers, Http.form(fields), followRedirects = false) }
-        catch (e: Exception) { throw ApiException("Could not reach Resideo during sign-in — check your internet connection.") }
-        jar.absorb(r); return r
-    }
-
-    private fun followToCode(jar: Jar, startLoc: String, state: String): String {
-        var loc = startLoc
-        repeat(12) {
-            if (loc.isEmpty()) throw ApiException("Resideo sign-in did not finish. Try browser sign-in.")
-            codeFromLocation(loc, state)?.let { return it }
-            if (loc.contains("/u/mfa") || loc.contains("auth-error")) throw pageError(loc, "verification")
-            val r = ulGet(jar, absolute(loc))
-            if (r.status in 300..399) { loc = r.header("Location") ?: ""; return@repeat }
-            throw pageError(r.body, "verification")
-        }
-        throw ApiException("Resideo sign-in did not finish (redirect loop). Try browser sign-in.")
-    }
-
-    /** Email/password via New Universal Login (tenant shape since Dec 2026). */
-    fun signIn(email: String, password: String): Session {
-        val req = buildAuthorize()
-        val jar = Jar()
-        val first = ulGet(jar, req.url)
-        if (first.status != 302)
-            throw ApiException("Resideo sign-in could not start (HTTP ${first.status}). Try browser sign-in.")
-        val loc = first.header("Location") ?: ""
-        if (!loc.contains("/u/login/"))
-            throw ApiException("Resideo's sign-in page changed shape. Use browser sign-in.")
-        // Identifier step.
-        val idUrl = absolute(loc)
-        val idPage = ulGet(jar, idUrl)
-        if (idPage.status !in 200..299) throw ApiException("Resideo sign-in page returned HTTP ${idPage.status}. Try browser sign-in.")
-        val ulState = formValue(idPage.body, "state") ?: queryParam(idUrl, "state")
-            ?: throw ApiException("Resideo's sign-in page changed shape (no state). Use browser sign-in.")
-        val idPost = ulPost(
-            jar, "$AUTH0/u/login/identifier?state=${Http.enc(ulState)}",
-            listOf(
-                "state" to ulState, "username" to email, "allow-passkeys" to "true",
-                "js-available" to "true", "webauthn-available" to "false", "is-brave" to "false",
-                "webauthn-platform-available" to "false", "action" to "default",
-            ),
-        )
-        if (idPost.status !in 300..399) throw pageError(idPost.body, "email")
-        val pwLoc = idPost.header("Location") ?: ""
-        codeFromLocation(pwLoc, req.state)?.let { return exchange(it, req.verifier) }
-        // Password step.
-        val pwUrl = absolute(pwLoc)
-        val pwPage = ulGet(jar, pwUrl)
-        if (pwPage.status in 300..399)
-            return exchange(followToCode(jar, pwPage.header("Location") ?: "", req.state), req.verifier)
-        if (pwPage.status !in 200..299) throw ApiException("Resideo sign-in page returned HTTP ${pwPage.status}. Try browser sign-in.")
-        val ulState2 = formValue(pwPage.body, "state") ?: queryParam(pwUrl, "state")
-            ?: throw ApiException("Resideo's sign-in page changed shape (no state). Use browser sign-in.")
-        val pwPost = ulPost(
-            jar, "$AUTH0/u/login/password?state=${Http.enc(ulState2)}",
-            listOf(
-                "state" to ulState2, "username" to email, "password" to password,
-                "js-available" to "true", "webauthn-available" to "false", "is-brave" to "false",
-                "webauthn-platform-available" to "false", "action" to "default",
-            ),
-        )
-        if (pwPost.status !in 300..399) throw pageError(pwPost.body, "password")
-        val code = followToCode(jar, pwPost.header("Location") ?: "", req.state)
         return exchange(code, req.verifier)
     }
 

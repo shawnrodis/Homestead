@@ -61,7 +61,7 @@ The desktop installers are around 47 MB because they bundle FFmpeg for live came
 **Thermostat.** Mode (Off/Heat/Cool/Auto), indoor temperature, setpoint, and fan from one tile. Two ways to connect:
 
 - **HomeKit, local.** Pair a HomeKit thermostat such as a Resideo T6 Pro and control it over your home network, with no cloud involved. Run HomeKit Reset on the unit first (Menu → Reset → HomeKit Reset → Yes), because it only advertises for pairing after a reset. HomeKit pairing is single-controller: only one computer can hold it.
-- **Resideo Connect, cloud (Windows and Mac).** Sign in under Settings → Thermostat with the same email and password as the Resideo Connect phone app. A browser sign-in fallback covers CAPTCHA and multi-factor accounts. This is the path for a second computer that cannot pair over HomeKit. Sign in separately on each computer; do not copy the app config between machines.
+- **Resideo Connect, cloud (Windows and Mac).** Sign in under Settings → Thermostat on Resideo's own page in your browser (the same account as the Resideo Connect phone app), then paste the redirect address back into Homestead. Your password never enters the app. This is the path for a second computer that cannot pair over HomeKit. Sign in separately on each computer; do not copy the app config between machines.
 
 The tile prefers HomeKit when this computer is paired, uses the cloud otherwise, and says which. Your Resideo app and Alexa control keep working either way.
 
@@ -92,7 +92,7 @@ Desktop-only features say so in the web edition instead of showing dead controls
 ## Privacy and security notes
 
 - Tuya credentials go only to Tuya's servers over HTTPS. If you choose "Keep me logged in", they are stored only on your device (browser local storage on web, a JSON config in your user profile on desktop) so the app can sign back in when the session expires.
-- DroneMobile and Resideo passwords are never stored. Only a sign-in token is kept. The HomeKit setup code is not stored either.
+- DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
 - Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
 
@@ -106,6 +106,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   folded shut (as does the diagnostics log), and the long
   explanations are trimmed to one line each. Weather/Car refresh
   intervals already live on their tiles.
+
+- **Patched 2026-12-19:** Resideo sign-in is browser-only now, on
+  desktop and in Companion. The email/password fields (and the
+  headless sign-in behind them) are gone — they no longer worked
+  against Resideo's sign-in page. "Sign in with browser" opens
+  Resideo's own page; paste the redirect address back to finish.
+  Existing sign-ins keep working, and the account email shown
+  comes from the sign-in token.
 
 - **Patched 2026-12-19:** Companion pull-to-refresh now refreshes
   everything on the tab you're on. Home: thermostat, car (cached

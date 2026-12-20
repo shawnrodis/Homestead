@@ -16,24 +16,24 @@
 //! fix (they retired a host in Sep 2026; expect to chase this).
 //!
 //! Safety rules carried over from the research:
-//! - The account password is never persisted; only the rotating
-//!   refresh token is stored, per machine. Sign in separately on
-//!   each computer — sharing one refresh-token family between two
-//!   machines can trip Auth0 reuse detection and revoke the grant.
+//! - Sign-in happens only on Resideo's own web page (browser
+//!   flow); the account password never enters this app. Only the
+//!   rotating refresh token is stored, per machine. Sign in
+//!   separately on each computer — sharing one refresh-token
+//!   family between two machines can trip Auth0 reuse detection
+//!   and revoke the grant.
 //! - Refresh is single-flight: main.rs serializes every cloud
 //!   operation behind the thermostat busy flags, and the rotated
 //!   token is returned to the caller for immediate persistence.
 //! - Writes always send complete bodies. A bare {"ChannelId"}
 //!   probe is accepted by the cloud and applies defaults (it once
 //!   switched a live thermostat Off) — never send one.
-//! - A refused password is never retried automatically.
 
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // --- Constants (the one place to chase a Resideo-side move) ------------------
@@ -51,11 +51,8 @@ const OAUTH_CLIENT_ID: &str = "SRmiA7CaYi1JgivDZdzzoZu4X5VBogGt";
 const REDIRECT_URI: &str = "https://login.resideo.com/ios/com.resideo.firstalert/callback";
 const AUDIENCE: &str = "https://resideo-prod.auth0.com/api/v2/";
 const SCOPE: &str = "openid profile email offline_access";
-const TENANT: &str = "resideo-prod";
-const CONNECTION: &str = "Username-Password-Authentication";
 const SIGN_UP_URL: &str = "https://myid.resideo.com/sign-up?userType=consumer";
-// Auth0 client identifiers (base64 JSON) the app sends.
-const AUTH0_CLIENT_BROWSER: &str = "eyJuYW1lIjoiYXV0aDAuanMtdWxwIiwidmVyc2lvbiI6IjkuMTMuMiJ9";
+// Auth0 client identifier (base64 JSON) the app sends.
 const AUTH0_CLIENT_APP: &str = "eyJ2ZXJzaW9uIjoiMS4xNC4wIiwibmFtZSI6ImF1dGgwLWZsdXR0ZXIiLCJlbnYiOnsiY29yZSI6IjIuMTAuMCIsImlPUyI6IjI2LjEiLCJzd2lmdCI6IjUueCJ9fQ";
 
 const API_BASE: &str = "https://api.ha.resideo.com";
@@ -98,6 +95,9 @@ pub struct AuthSession {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_ms: i64,
+    /// Account email from the ID token, for the "Connected as"
+    /// label only. Empty when Resideo omits it.
+    pub email: String,
 }
 
 impl AuthSession {
@@ -111,11 +111,11 @@ impl AuthSession {
 pub enum ResideoErrorKind {
     /// Refresh token dead/revoked — user must sign in again.
     NeedsSignIn,
-    /// Auth0 bot detection wants a CAPTCHA — browser sign-in path.
+    /// Auth0 bot detection wants a CAPTCHA.
     Captcha,
-    /// Account requires MFA — browser sign-in path.
+    /// Account requires MFA.
     Mfa,
-    /// Wrong email/password (never auto-retried).
+    /// Resideo rejected the sign-in credentials.
     InvalidCredentials,
     /// Network / 5xx / cloud refusing — keep last values, back off.
     Transient,
@@ -344,26 +344,6 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// HTML-unescape the few entities Auth0 puts in form values.
-fn html_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-/// Extract `name="<field>" value="…"` from the WS-Fed form HTML.
-fn form_value(html: &str, field: &str) -> Option<String> {
-    let needle = format!("name=\"{field}\"");
-    let start = html.find(&needle)? + needle.len();
-    let rest = &html[start..];
-    let vstart = rest.find("value=\"")? + "value=\"".len();
-    let vend = rest[vstart..].find('"')? + vstart;
-    Some(html_unescape(&rest[vstart..vend]))
-}
-
 /// Normalize an Auth0 error body to (code, description). A CAPTCHA
 /// block must never read as a bad password — bot detection rejects
 /// before credentials are evaluated.
@@ -390,20 +370,20 @@ fn classify_auth_error(code: Option<&str>, fallback: String) -> ResideoError {
         Some("invalid_user_password") | Some("invalid_grant") | Some("invalid_credentials") => {
             ResideoError::new(
                 ResideoErrorKind::InvalidCredentials,
-                "Resideo rejected that email or password. Check both and try again — or use browser sign-in.",
+                "Resideo rejected that sign-in. Check your email and password on Resideo's page and try again.",
             )
         }
         Some("invalid_captcha") => ResideoError::new(
             ResideoErrorKind::Captcha,
-            "Resideo's bot detection blocked the direct sign-in (CAPTCHA). Use “Sign in with browser” below instead.",
+            "Resideo's bot detection blocked the sign-in (CAPTCHA). Complete the challenge on Resideo's page, then paste the redirect again.",
         ),
         Some("mfa_required") => ResideoError::new(
             ResideoErrorKind::Mfa,
-            "This account requires multi-factor authentication. Use “Sign in with browser” below so you can complete it on Resideo's page.",
+            "This account requires multi-factor authentication. Complete it on Resideo's page, then paste the redirect again.",
         ),
         Some("too_many_attempts") | Some("blocked_user") => ResideoError::new(
             ResideoErrorKind::Rejected,
-            "Resideo has temporarily locked sign-in for this account after repeated attempts. Wait a while, then try browser sign-in.",
+            "Resideo has temporarily locked sign-in for this account after repeated attempts. Wait a while, then try again.",
         ),
         Some(other) => ResideoError::rejected(format!("Resideo sign-in failed ({other}). {fallback}")),
         None => ResideoError::rejected(fallback),
@@ -514,42 +494,28 @@ fn no_redirect_client() -> ResideoResult<reqwest::blocking::Client> {
         .map_err(|e| ResideoError::transient(format!("Could not start the Resideo connection: {e}")))
 }
 
-/// Minimal cookie jar for the Auth0 dance (reqwest is built
-/// without its cookie store; only a handful of cookies matter).
-#[derive(Default)]
-struct CookieJar {
-    cookies: HashMap<String, String>,
-}
-
-impl CookieJar {
-    fn absorb(&mut self, resp: &reqwest::blocking::Response) {
-        for value in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-            if let Ok(text) = value.to_str() {
-                if let Some((pair, _)) = text.split_once(';') {
-                    if let Some((name, val)) = pair.split_once('=') {
-                        self.cookies
-                            .insert(name.trim().to_string(), val.trim().to_string());
-                    }
-                }
-            }
-        }
-    }
-    fn header(&self) -> Option<String> {
-        if self.cookies.is_empty() {
-            None
-        } else {
-            Some(
-                self.cookies
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        }
-    }
-    fn get(&self, name: &str) -> Option<&str> {
-        self.cookies.get(name).map(String::as_str)
-    }
+/// Account email from the ID token's claims. Display label only —
+/// never an auth decision, so the signature is not checked here
+/// (the token arrived over TLS straight from Resideo's token
+/// endpoint, and the access token is what authorizes API calls).
+fn email_from_id_token(v: &Value) -> String {
+    let Some(id_token) = v.get("id_token").and_then(|x| x.as_str()) else {
+        return String::new();
+    };
+    let Some(payload) = id_token.split('.').nth(1) else {
+        return String::new();
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
+        return String::new();
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else {
+        return String::new();
+    };
+    claims
+        .get("email")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn session_from_token_response(v: &Value) -> ResideoResult<AuthSession> {
@@ -566,6 +532,7 @@ fn session_from_token_response(v: &Value) -> ResideoResult<AuthSession> {
         access_token: access.to_string(),
         refresh_token: refresh.to_string(),
         expires_at_ms: now_ms() + expires_in * 1000,
+        email: email_from_id_token(v),
     })
 }
 
@@ -653,462 +620,6 @@ fn refresh_session(
         session.refresh_token = refresh_token.to_string();
     }
     log("resideo sign-in refreshed");
-    Ok(session)
-}
-
-/// Headless email/password sign-in: the 6-step Auth0 classic
-/// Universal Login dance. The password goes only to Resideo's
-/// sign-in endpoint and is never stored or logged.
-fn login(
-    client: &reqwest::blocking::Client,
-    email: &str,
-    password: &str,
-) -> ResideoResult<AuthSession> {
-    let verifier = random_b64url(32);
-    let state = random_b64url(32);
-    let mut jar = CookieJar::default();
-    let transport = |what: &str, e: reqwest::Error| {
-        ResideoError::transient(format!(
-            "Could not reach Resideo during sign-in ({what}) — check your internet connection. ({e})"
-        ))
-    };
-
-    // 1. /authorize -> redirect carrying Auth0's state.
-    let resp = client
-        .get(authorize_url(&verifier, &state))
-        .header("User-Agent", WEB_UA)
-        .send()
-        .map_err(|e| transport("authorize", e))?;
-    jar.absorb(&resp);
-    if resp.status().as_u16() != 302 {
-        return Err(ResideoError::rejected(format!(
-            "Resideo sign-in could not start (HTTP {}). Try browser sign-in below.",
-            resp.status().as_u16()
-        )));
-    }
-    let location = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let auth0_state = query_param(&location, "state").ok_or_else(|| {
-        ResideoError::rejected("Resideo sign-in could not start (no state). Try browser sign-in below.")
-    })?;
-
-    // Tenant migrated to New Universal Login (Dec 2026):
-    // /authorize redirects to /u/login/identifier instead of the
-    // classic /login page. Branch on where we were sent.
-    if location.contains("/u/login/") {
-        return login_new_universal(client, &mut jar, &location, email, password, &state, &verifier);
-    }
-
-    // 2. /login page sets the _csrf cookie.
-    let mut req = client
-        .get(format!("{AUTH0_BASE}/login"))
-        .query(&[("state", auth0_state.as_str())])
-        .header("User-Agent", WEB_UA);
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| transport("login page", e))?;
-    jar.absorb(&resp);
-    if !resp.status().is_success() {
-        return Err(ResideoError::rejected(format!(
-            "Resideo sign-in page returned HTTP {}. Try browser sign-in below.",
-            resp.status().as_u16()
-        )));
-    }
-    let csrf = jar.get("_csrf").map(str::to_string).ok_or_else(|| {
-        ResideoError::rejected(
-            "Resideo's sign-in page changed shape (no CSRF cookie). Use browser sign-in below.",
-        )
-    })?;
-
-    // 3. Submit credentials -> WS-Fed form (wresult/wctx), or an
-    //    Auth0 error (bad password / CAPTCHA / MFA / lockout).
-    let mut req = client
-        .post(format!("{AUTH0_BASE}/usernamepassword/login"))
-        .header("Auth0-Client", AUTH0_CLIENT_BROWSER)
-        .header("Origin", AUTH0_BASE)
-        .header("User-Agent", WEB_UA)
-        .json(&json!({
-            "client_id": OAUTH_CLIENT_ID,
-            "redirect_uri": REDIRECT_URI,
-            "tenant": TENANT,
-            "response_type": "code",
-            "scope": SCOPE,
-            "audience": AUDIENCE,
-            "_csrf": csrf,
-            "state": auth0_state,
-            "_intstate": "deprecated",
-            "username": email,
-            "password": password,
-            "connection": CONNECTION,
-        }));
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| transport("credentials", e))?;
-    jar.absorb(&resp);
-    let status = resp.status();
-    let body = resp.text().unwrap_or_default();
-    let (code, desc) = auth0_error(&body);
-    let credential_failure = matches!(
-        code.as_deref(),
-        Some("invalid_user_password") | Some("invalid_grant") | Some("invalid_credentials")
-    );
-    if !status.is_success() || credential_failure {
-        log(&format!(
-            "resideo credentials rejected: HTTP {}{}",
-            status.as_u16(),
-            code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default()
-        ));
-        return Err(classify_auth_error(
-            code.as_deref(),
-            desc.unwrap_or_else(|| {
-                format!("Resideo sign-in returned HTTP {}. Try browser sign-in below.", status.as_u16())
-            }),
-        ));
-    }
-    let wresult = form_value(&body, "wresult").ok_or_else(|| {
-        ResideoError::rejected(
-            "Resideo's sign-in response changed shape. Use browser sign-in below.",
-        )
-    })?;
-    let wctx = form_value(&body, "wctx").unwrap_or_default();
-
-    // 4. Post the WS-Fed form -> redirect to a resume URL.
-    let mut form: Vec<(&str, &str)> = vec![("wa", "wsignin1.0"), ("wresult", &wresult)];
-    if !wctx.is_empty() {
-        form.push(("wctx", &wctx));
-    }
-    let mut req = client
-        .post(format!("{AUTH0_BASE}/login/callback"))
-        .header("Origin", AUTH0_BASE)
-        .header("User-Agent", WEB_UA)
-        .form(&form);
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| transport("callback", e))?;
-    jar.absorb(&resp);
-    if resp.status().as_u16() != 302 {
-        return Err(ResideoError::rejected(format!(
-            "Resideo sign-in stalled at the callback (HTTP {}). Try browser sign-in below.",
-            resp.status().as_u16()
-        )));
-    }
-    let resume = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    if resume.is_empty() {
-        return Err(ResideoError::rejected("Resideo sign-in stalled (no resume address). Try browser sign-in below."));
-    }
-    let resume_url = if resume.starts_with("http") {
-        resume
-    } else {
-        format!("{AUTH0_BASE}{resume}")
-    };
-
-    // 5. Resume -> redirect to the app scheme with ?code=…
-    let mut req = client.get(&resume_url).header("User-Agent", WEB_UA);
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| transport("resume", e))?;
-    if resp.status().as_u16() != 302 {
-        // MFA enrolment/challenge pages land here as HTML.
-        return Err(ResideoError::new(
-            ResideoErrorKind::Mfa,
-            "Resideo wants an extra sign-in step (likely multi-factor authentication). Use “Sign in with browser” below to complete it on Resideo's page.",
-        ));
-    }
-    let location = resp
-        .headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    if let Some(error) = query_param(&location, "error") {
-        let desc = query_param(&location, "error_description").unwrap_or_default();
-        return Err(classify_auth_error(Some(&error), desc));
-    }
-    let auth_code = query_param(&location, "code").ok_or_else(|| {
-        ResideoError::rejected("Resideo sign-in finished without a code. Try browser sign-in below.")
-    })?;
-    if query_param(&location, "state").as_deref() != Some(state.as_str()) {
-        return Err(ResideoError::rejected("Resideo sign-in state mismatch. Try again."));
-    }
-
-    // 6. Exchange code + PKCE verifier for tokens.
-    let session = exchange_code(client, &auth_code, &verifier)?;
-    log("resideo sign-in ok (email/password)");
-    Ok(session)
-}
-
-
-// --- New Universal Login (tenant migrated Dec 2026) ----------------------------
-//
-// Field failure 2026-12-16: /authorize now redirects to
-// /u/login/identifier?state=… (Auth0 New Universal Login,
-// identifier-first) instead of the classic /login?state=… page.
-// The classic step 2 then answers 302 and the old dance died with
-// "sign-in page returned HTTP 302". The new flow is plain form
-// posts: identifier -> password -> redirect chain to the
-// callback with ?code=. Bot detection may still demand a
-// security challenge a headless client cannot solve; that is
-// classified Captcha and routed to browser sign-in. The classic
-// dance below remains as fallback if the tenant flips back.
-
-fn absolute_url(location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        location.to_string()
-    } else {
-        format!("{AUTH0_BASE}{location}")
-    }
-}
-
-/// If a redirect location is the final callback, pull the code
-/// (verifying state) or surface its error. None = keep following.
-fn code_from_location(location: &str, expected_state: &str) -> Option<ResideoResult<String>> {
-    let is_callback = location.starts_with(REDIRECT_URI)
-        || location.contains("/ios/com.resideo.firstalert/callback");
-    if !is_callback {
-        return None;
-    }
-    if let Some(error) = query_param(location, "error") {
-        let desc = query_param(location, "error_description").unwrap_or_default();
-        return Some(Err(classify_auth_error(Some(&error), desc)));
-    }
-    let Some(code) = query_param(location, "code") else {
-        return Some(Err(ResideoError::rejected(
-            "Resideo sign-in finished without a code. Try browser sign-in below.",
-        )));
-    };
-    if query_param(location, "state").as_deref() != Some(expected_state) {
-        return Some(Err(ResideoError::rejected(
-            "Resideo sign-in state mismatch. Try again.",
-        )));
-    }
-    Some(Ok(code))
-}
-
-/// Classify a New Universal Login error page (identifier/password
-/// POST answering 400/200 with the form re-rendered).
-fn ul_page_error(body: &str, step: &str) -> ResideoError {
-    let lower = body.to_lowercase();
-    if lower.contains("security challenge") || lower.contains("captcha") {
-        return ResideoError::new(
-            ResideoErrorKind::Captcha,
-            "Resideo's bot detection blocked the direct sign-in (security challenge). Use “Sign in with browser” below instead — if the challenge fails there too, disable Brave Shields / ad-blocking for login.resideo.com or use another browser.",
-        );
-    }
-    if lower.contains("wrong email or password")
-        || lower.contains("password is incorrect")
-        || lower.contains("incorrect password")
-        || lower.contains("invalid_user_password")
-    {
-        return classify_auth_error(Some("invalid_user_password"), String::new());
-    }
-    if lower.contains("multi-factor")
-        || lower.contains("verification code")
-        || lower.contains("authenticator")
-        || lower.contains("/u/mfa")
-    {
-        return ResideoError::new(
-            ResideoErrorKind::Mfa,
-            "This account requires multi-factor authentication. Use “Sign in with browser” below so you can complete it on Resideo's page.",
-        );
-    }
-    if lower.contains("too many") || lower.contains("blocked") {
-        return classify_auth_error(Some("too_many_attempts"), String::new());
-    }
-    log(&format!("resideo new-login {step} page error (unclassified)"));
-    ResideoError::rejected(format!(
-        "Resideo sign-in stalled at the {step} step. Try browser sign-in below."
-    ))
-}
-
-fn ul_get(
-    client: &reqwest::blocking::Client,
-    jar: &mut CookieJar,
-    url: &str,
-) -> ResideoResult<reqwest::blocking::Response> {
-    let mut req = client.get(url).header("User-Agent", WEB_UA);
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| {
-        ResideoError::transient(format!(
-            "Could not reach Resideo during sign-in — check your internet connection. ({e})"
-        ))
-    })?;
-    jar.absorb(&resp);
-    Ok(resp)
-}
-
-fn ul_post_form(
-    client: &reqwest::blocking::Client,
-    jar: &mut CookieJar,
-    url: &str,
-    form: &[(&str, &str)],
-) -> ResideoResult<reqwest::blocking::Response> {
-    let mut req = client
-        .post(url)
-        .header("Origin", AUTH0_BASE)
-        .header("Referer", url)
-        .header("User-Agent", WEB_UA)
-        .form(form);
-    if let Some(cookie) = jar.header() {
-        req = req.header(reqwest::header::COOKIE, cookie);
-    }
-    let resp = req.send().map_err(|e| {
-        ResideoError::transient(format!(
-            "Could not reach Resideo during sign-in — check your internet connection. ({e})"
-        ))
-    })?;
-    jar.absorb(&resp);
-    Ok(resp)
-}
-
-fn location_of(resp: &reqwest::blocking::Response) -> String {
-    resp.headers()
-        .get(reqwest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string()
-}
-
-/// Follow a redirect chain (resume/MFA hops) until the callback
-/// carries the code. A 200 page mid-chain is an MFA/challenge
-/// interstitial a headless client cannot complete.
-fn follow_to_code(
-    client: &reqwest::blocking::Client,
-    jar: &mut CookieJar,
-    mut location: String,
-    expected_state: &str,
-) -> ResideoResult<String> {
-    for _ in 0..12 {
-        if location.is_empty() {
-            break;
-        }
-        if let Some(result) = code_from_location(&location, expected_state) {
-            return result;
-        }
-        if location.contains("/u/mfa") || location.contains("auth-error") {
-            return Err(ul_page_error(&location, "verification"));
-        }
-        let resp = ul_get(client, jar, &absolute_url(&location))?;
-        if resp.status().is_redirection() {
-            location = location_of(&resp);
-            continue;
-        }
-        let body = resp.text().unwrap_or_default();
-        return Err(ul_page_error(&body, "verification"));
-    }
-    Err(ResideoError::rejected(
-        "Resideo sign-in did not finish (redirect loop). Try browser sign-in below.",
-    ))
-}
-
-fn login_new_universal(
-    client: &reqwest::blocking::Client,
-    jar: &mut CookieJar,
-    identifier_location: &str,
-    email: &str,
-    password: &str,
-    state: &str,
-    verifier: &str,
-) -> ResideoResult<AuthSession> {
-    // Identifier page -> hidden state -> POST username.
-    let identifier_url = absolute_url(identifier_location);
-    let resp = ul_get(client, jar, &identifier_url)?;
-    if !resp.status().is_success() {
-        return Err(ResideoError::rejected(format!(
-            "Resideo sign-in page returned HTTP {}. Try browser sign-in below.",
-            resp.status().as_u16()
-        )));
-    }
-    let body = resp.text().unwrap_or_default();
-    let ul_state = form_value(&body, "state")
-        .or_else(|| query_param(&identifier_url, "state"))
-        .ok_or_else(|| {
-            ResideoError::rejected(
-                "Resideo's sign-in page changed shape (no state). Use browser sign-in below.",
-            )
-        })?;
-    let resp = ul_post_form(
-        client,
-        jar,
-        &format!("{AUTH0_BASE}/u/login/identifier?state={}", url_encode(&ul_state)),
-        &[
-            ("state", &ul_state),
-            ("username", email),
-            ("allow-passkeys", "true"),
-            ("js-available", "true"),
-            ("webauthn-available", "false"),
-            ("is-brave", "false"),
-            ("webauthn-platform-available", "false"),
-            ("action", "default"),
-        ],
-    )?;
-    if !resp.status().is_redirection() {
-        let body = resp.text().unwrap_or_default();
-        return Err(ul_page_error(&body, "email"));
-    }
-    let password_location = location_of(&resp);
-    if let Some(result) = code_from_location(&password_location, state) {
-        let code = result?;
-        return exchange_code(client, &code, verifier);
-    }
-
-    // Password page -> POST password -> redirect chain to callback.
-    let password_url = absolute_url(&password_location);
-    let resp = ul_get(client, jar, &password_url)?;
-    if resp.status().is_redirection() {
-        let code = follow_to_code(client, jar, location_of(&resp), state)?;
-        return exchange_code(client, &code, verifier);
-    }
-    if !resp.status().is_success() {
-        return Err(ResideoError::rejected(format!(
-            "Resideo sign-in page returned HTTP {}. Try browser sign-in below.",
-            resp.status().as_u16()
-        )));
-    }
-    let body = resp.text().unwrap_or_default();
-    let ul_state = form_value(&body, "state")
-        .or_else(|| query_param(&password_url, "state"))
-        .ok_or_else(|| {
-            ResideoError::rejected(
-                "Resideo's sign-in page changed shape (no state). Use browser sign-in below.",
-            )
-        })?;
-    let resp = ul_post_form(
-        client,
-        jar,
-        &format!("{AUTH0_BASE}/u/login/password?state={}", url_encode(&ul_state)),
-        &[
-            ("state", &ul_state),
-            ("username", email),
-            ("password", password),
-            ("js-available", "true"),
-            ("webauthn-available", "false"),
-            ("is-brave", "false"),
-            ("webauthn-platform-available", "false"),
-            ("action", "default"),
-        ],
-    )?;
-    if !resp.status().is_redirection() {
-        let body = resp.text().unwrap_or_default();
-        return Err(ul_page_error(&body, "password"));
-    }
-    let code = follow_to_code(client, jar, location_of(&resp), state)?;
-    let session = exchange_code(client, &code, verifier)?;
-    log("resideo sign-in ok (email/password, new universal login)");
     Ok(session)
 }
 
@@ -1381,21 +892,10 @@ fn api_for(config: &ResideoConfig, session: Option<AuthSession>) -> ResideoResul
             access_token: String::new(),
             refresh_token: config.refresh_token.clone(),
             expires_at_ms: 0, // forces the refresh in Api::request
+            email: config.email.clone(),
         },
     };
     Ok(Api { client, session })
-}
-
-/// Email/password sign-in, then discover + first reading.
-pub fn sign_in(email: &str, password: &str) -> ResideoResult<CloudOutcome> {
-    let client = no_redirect_client()?;
-    let session = login(&client, email.trim(), password)?;
-    let config = ResideoConfig {
-        email: email.trim().to_string(),
-        refresh_token: session.refresh_token.clone(),
-        ..Default::default()
-    };
-    finish(Api { client, session }, config, true)
 }
 
 /// Browser sign-in completion: exchange the pasted redirect's code.
@@ -1408,8 +908,15 @@ pub fn complete_browser_sign_in(
     let client = no_redirect_client()?;
     let session = exchange_code(&client, &code, &request.code_verifier)?;
     log("resideo sign-in ok (browser)");
+    // The ID token names the account; the caller's email is only a
+    // fallback label (e.g. re-sign-in keeping the known address).
+    let email = if session.email.is_empty() {
+        email.trim().to_string()
+    } else {
+        session.email.clone()
+    };
     let config = ResideoConfig {
-        email: email.trim().to_string(),
+        email,
         refresh_token: session.refresh_token.clone(),
         ..Default::default()
     };
@@ -1558,33 +1065,6 @@ mod tests {
     }
 
     #[test]
-    fn new_universal_login_helpers() {
-        // Hidden state extraction from identifier/password pages.
-        let page = r#"<input type="hidden" name="state" value="hKFo2Sabc"/>"#;
-        assert_eq!(form_value(page, "state").as_deref(), Some("hKFo2Sabc"));
-        // Final callback in a redirect chain yields the code.
-        let cb = "https://login.resideo.com/ios/com.resideo.firstalert/callback?code=c1&state=st";
-        assert_eq!(code_from_location(cb, "st").unwrap().unwrap(), "c1");
-        assert!(code_from_location(cb, "other").unwrap().is_err());
-        // Intermediate hops are not callbacks.
-        assert!(code_from_location("/authorize/resume?state=st", "st").is_none());
-        assert!(code_from_location("/u/login/password?state=st", "st").is_none());
-        // Error-page classification: challenge != wrong password.
-        assert_eq!(
-            ul_page_error("We couldn't load the security challenge.", "email").kind,
-            ResideoErrorKind::Captcha
-        );
-        assert_eq!(
-            ul_page_error("Wrong email or password.", "password").kind,
-            ResideoErrorKind::InvalidCredentials
-        );
-        assert_eq!(
-            ul_page_error("Enter the verification code", "password").kind,
-            ResideoErrorKind::Mfa
-        );
-    }
-
-    #[test]
     fn auth0_error_classification() {
         let (code, _) = auth0_error(r#"{"code":"invalid_captcha","description":"Invalid captcha value"}"#);
         assert_eq!(code.as_deref(), Some("invalid_captcha"));
@@ -1603,11 +1083,13 @@ mod tests {
     }
 
     #[test]
-    fn form_value_extraction_unescapes() {
-        let html = r#"<form><input type="hidden" name="wresult" value="a&amp;b&quot;c"><input name="wctx" value="ctx123"></form>"#;
-        assert_eq!(form_value(html, "wresult").as_deref(), Some("a&b\"c"));
-        assert_eq!(form_value(html, "wctx").as_deref(), Some("ctx123"));
-        assert_eq!(form_value(html, "missing"), None);
+    fn email_claim_from_id_token() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"email":"you@example.com","sub":"auth0|1"}"#);
+        let v = json!({ "id_token": format!("header.{payload}.sig") });
+        assert_eq!(email_from_id_token(&v), "you@example.com");
+        assert_eq!(email_from_id_token(&json!({})), "");
+        assert_eq!(email_from_id_token(&json!({ "id_token": "junk" })), "");
     }
 
     fn accounts_fixture() -> Value {

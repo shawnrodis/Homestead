@@ -1411,8 +1411,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     var dronePass by remember { mutableStateOf("") }
     var mfa by remember { mutableStateOf<Drone.SignIn.Mfa?>(null) }
     var mfaCode by remember { mutableStateOf("") }
-    var resEmail by remember { mutableStateOf(store.get("resideo_email") ?: "") }
-    var resPass by remember { mutableStateOf("") }
     var browserReq by remember { mutableStateOf<Resideo.AuthorizeRequest?>(null) }
     var pasted by remember { mutableStateOf("") }
 
@@ -1494,26 +1492,10 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 Widgets.updateAll(ctx); run("Signed out.") {}
             }
         } else {
-            OutlinedTextField(resEmail, { resEmail = it }, label = { Text("Email") },
-                singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(resPass, { resPass = it }, label = { Text("Password") },
-                singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth())
-            ActionChip("Sign in", filled = true) {
-                    run("Signing in to Resideo…") {
-                        val session = Resideo.signIn(resEmail.trim(), resPass)
-                        val out = Resideo.finishSignIn(session)
-                        store.put("resideo_email", resEmail.trim())
-                        store.putSecret("resideo_refresh", out.refreshToken)
-                        store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
-                        store.thermo = out.state
-                        Widgets.updateAll(ctx)
-                    }
-                }
-            HorizontalDivider(color = Border)
-            Text("Blocked by CAPTCHA/MFA? Use the browser, then paste " +
-                "the callback address.", color = Dim, fontSize = 12.sp)
-            ActionChip("Sign in with browser") {
+            Text("Sign in on Resideo's own page in your browser, then paste " +
+                "the callback address it lands on. Your password never " +
+                "enters this app.", color = Dim, fontSize = 12.sp)
+            ActionChip("Sign in with browser", filled = true) {
                 val req = Resideo.buildAuthorize()
                 browserReq = req
                 ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(req.url)))
@@ -1526,7 +1508,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                         run("Finishing browser sign-in…") {
                             val session = Resideo.completeBrowser(pasted, req)
                             val out = Resideo.finishSignIn(session)
-                            store.put("resideo_email", resEmail.trim())
+                            if (session.email.isNotEmpty()) store.put("resideo_email", session.email)
                             store.putSecret("resideo_refresh", out.refreshToken)
                             store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
                             store.thermo = out.state

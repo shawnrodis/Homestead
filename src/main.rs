@@ -7198,12 +7198,7 @@ struct App {
     /// view_settings, which scrolls the Thermostat (HomeKit)
     /// panel into view once, then clears it.
     settings_jump_thermostat: bool,
-    /// Resideo Connect cloud thermostat (v2.0.12): sign-in form
-    /// fields live at runtime only; the password is cleared as
-    /// soon as it is handed to a worker and is never persisted.
-    resideo_email: String,
-    resideo_password: String,
-    /// Sign-in (headless or browser completion) in flight.
+    /// Browser sign-in completion in flight.
     resideo_busy: bool,
     resideo_session: Option<crate::resideo::AuthSession>,
     resideo_state: Option<crate::resideo::CloudThermostat>,
@@ -7564,12 +7559,6 @@ impl App {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
-            resideo_email: cfg
-                .resideo
-                .as_ref()
-                .map(|c| c.email.clone())
-                .unwrap_or_default(),
-            resideo_password: String::new(),
             resideo_busy: false,
             resideo_session: None,
             resideo_state: None,
@@ -10060,28 +10049,6 @@ impl App {
         self.tstat_source() != TstatSource::None
     }
 
-    fn spawn_resideo_sign_in(&mut self) {
-        if self.resideo_busy {
-            return;
-        }
-        let email = self.resideo_email.trim().to_string();
-        let password = std::mem::take(&mut self.resideo_password);
-        if email.is_empty() || password.is_empty() {
-            self.resideo_error =
-                Some("Enter your Resideo Connect email and password.".to_string());
-            return;
-        }
-        self.resideo_busy = true;
-        self.resideo_error = None;
-        let tx = self.resideo_tx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(match crate::resideo::sign_in(&email, &password) {
-                Ok(outcome) => ResideoResult::SignedIn(outcome),
-                Err(e) => ResideoResult::SignInFailed(e),
-            });
-        });
-    }
-
     /// Open Resideo's sign-in page in the default browser; the user
     /// pastes the redirect back into Settings to finish. This is
     /// the CAPTCHA/MFA-proof path.
@@ -10106,7 +10073,14 @@ impl App {
         let Some(request) = self.resideo_browser.clone() else {
             return;
         };
-        let email = self.resideo_email.trim().to_string();
+        // Re-sign-in keeps the known address as a fallback label;
+        // a fresh sign-in takes it from the ID token.
+        let email = self
+            .cfg
+            .resideo
+            .as_ref()
+            .map(|c| c.email.clone())
+            .unwrap_or_default();
         let pasted = self.resideo_paste.clone();
         if pasted.trim().is_empty() {
             self.resideo_error =
@@ -18496,8 +18470,8 @@ impl App {
                             ui.separator();
                             ui.add_space(8.0);
                             ui.label(RichText::new("Resideo Connect (cloud)").size(14.0).strong());
-                            ui.label(RichText::new("Cloud control from anywhere — no HomeKit pairing needed. HomeKit wins when paired; cloud is the fallback. Password is never stored.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "resideo_help", "Sign in with the same email and password as the Resideo Connect phone app, and this computer controls the thermostat through Resideo's cloud. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Only a sign-in token is stored. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.");
+                            ui.label(RichText::new("Cloud control from anywhere — no HomeKit pairing needed. HomeKit wins when paired; cloud is the fallback. Sign-in happens on Resideo's own page; your password never enters Homestead.").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "resideo_help", "Sign in on Resideo's own page in your browser (the same account as the Resideo Connect phone app), paste the redirect address back here, and this computer controls the thermostat through Resideo's cloud. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Only a sign-in token is stored. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.");
                             ui.add_space(8.0);
                             let cloud_connected = self.cfg.resideo.clone();
                             if let Some(cfg) = &cloud_connected {
@@ -18510,8 +18484,12 @@ impl App {
                                     ui.add_space(6.0);
                                 } else {
                                     ui.label(
-                                        RichText::new(format!("Connected as {}", cfg.email))
-                                            .size(13.5),
+                                        RichText::new(if cfg.email.is_empty() {
+                                            "Connected to Resideo Connect".to_string()
+                                        } else {
+                                            format!("Connected as {}", cfg.email)
+                                        })
+                                        .size(13.5),
                                     );
                                     if !cfg.device_name.is_empty() {
                                         ui.label(
@@ -18557,30 +18535,10 @@ impl App {
                                 }
                             }
                             if cloud_connected.is_none() || self.resideo_needs_sign_in {
-                                Self::field_label(ui, &pal, "Resideo Connect email");
-                                ui.add(
-                                    TextEdit::singleline(&mut self.resideo_email)
-                                        .hint_text("you@example.com")
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.add_space(6.0);
-                                Self::field_label(ui, &pal, "Password");
-                                ui.add(
-                                    TextEdit::singleline(&mut self.resideo_password)
-                                        .password(true)
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(!self.resideo_busy, Button::new("Sign in"))
-                                        .clicked()
-                                    {
-                                        self.spawn_resideo_sign_in();
-                                    }
-                                    if ui
                                         .add_enabled(!self.resideo_busy, Button::new("Sign in with browser"))
-                                        .on_hover_text("Opens Resideo's own sign-in page — use this if direct sign-in is blocked by a CAPTCHA or your account uses multi-factor authentication")
+                                        .on_hover_text("Opens Resideo's own sign-in page in your browser")
                                         .clicked()
                                     {
                                         self.begin_resideo_browser_sign_in();
@@ -25471,8 +25429,6 @@ mod tests {
             tstat_rx,
             tstat_last_fetch: None,
             settings_jump_thermostat: false,
-            resideo_email: String::new(),
-            resideo_password: String::new(),
             resideo_busy: false,
             resideo_session: None,
             resideo_state: None,
