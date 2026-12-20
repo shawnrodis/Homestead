@@ -126,7 +126,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   connection can't be established — there's no relay. The
   manual address stays (now encrypted, under Advanced) until
   the automatic routes are proven on cellular.
-- Companion is **v0.5.0** alongside this. It can import your
+- Companion is **v0.6.0** alongside this. It can import your
   `.ovpn` profile (Accounts → OpenVPN, inline certs/keys,
   username/password prompt if the profile needs one) and use it
   as the second route in the ladder. The tunnel is
@@ -141,6 +141,35 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   active). OpenVPN route uses the OpenVPN3 core (AGPLv3) via
   the tim06 OpenVPN library for Android; source is this repo
   and github.com/OpenVPN/openvpn3.
+- **Companion v0.6.0 (2026-12-20):** paired PCs can be
+  reordered — drag the ⠿ handle on a PC card in the PCs tab;
+  the order persists and shows the same in Accounts, and
+  selection/tokens are untouched. Route fixes from the first
+  cellular field test: the VPN rung field-verified over 5G,
+  but stats stayed stale behind it — a VPN failure recorded
+  while the tunnel was still connecting cooled the rung down
+  for a minute, and polling paid the dead LAN timeout first.
+  The last working rung now leads while fresh, a connected
+  tunnel clears VPN cooldowns, and Test routes re-polls stats
+  immediately. Mapped/Punch attempts made while Companion's
+  own tunnel was up were egressing from inside the home LAN
+  and hitting the router as a hairpin (refused/timed out);
+  public route sockets now bind to the underlying
+  Wi-Fi/cellular network so those rungs are tested and used
+  from truly outside. Mapped failures read in plain words
+  instead of a raw socket dump. Punch names which side's
+  symmetric NAT blocks it, and background punch no longer
+  blocks polling for the full test window.
+- **Patched 2026-12-20 (desktop v2.2.0):** UPnP mappings are
+  verified against the entry the router actually holds
+  (internal client/port/enabled) before being published in
+  presence — a stale neighbour-port entry pointing at the
+  wrong host no longer advertises as working; NAT-PMP
+  internal port is checked too. Find My Phone registration
+  keeps a fresh home-LAN address instead of flapping to
+  tunnel/carrier addresses reported while away. The service
+  bind-retry log is throttled (first failure, then every
+  ~5 minutes) with backoff instead of a line every 5 seconds.
 - **Patched 2026-12-20 (Companion v0.4.0):** the car status row
   widget renders again — its rebuilt layout used a plain `View`
   divider, which Android widget hosts refuse to inflate, so the

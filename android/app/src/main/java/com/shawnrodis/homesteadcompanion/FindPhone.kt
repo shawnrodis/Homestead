@@ -125,7 +125,14 @@ object FindPhone {
     fun register(ctx: Context): String? {
         val pcs = Pcs.list(ctx)
         if (pcs.isEmpty()) return "Pair with desktop first (Accounts tab)."
-        val host = lanIp() ?: return "No LAN address — connect to Wi-Fi."
+        // Stable registration address: the current Wi-Fi LAN
+        // address, else the last one seen. Away from home the
+        // only addresses on offer are the VPN tunnel, carrier
+        // 464XLAT and the like — registering those flapped the
+        // desktop's record between networks and stranded Ring.
+        val host = lanIp()?.also { Store(ctx).put("find_phone_lan_host", it) }
+            ?: Store(ctx).get("find_phone_lan_host")
+            ?: return "No LAN address — connect to Wi-Fi."
         var ok = 0
         var lastError: String? = null
         for (pc in pcs) {
@@ -173,22 +180,18 @@ object FindPhone {
                 for (addr in iface.inetAddresses) {
                     if (addr !is java.net.Inet4Address || addr.isLoopbackAddress) continue
                     val host = addr.hostAddress ?: continue
-                    val score = when {
-                        name.startsWith("wlan") -> 0
-                        addr.isSiteLocalAddress -> 1
-                        else -> 2
-                    }
+                    if (!addr.isSiteLocalAddress) continue
+                    val score = if (name.startsWith("wlan")) 0 else 1
                     candidates += score to host
                 }
             }
             candidates.minByOrNull { it.first }?.let { return it.second }
         } catch (e: Exception) {}
-        return try {
-            java.net.DatagramSocket().use { sock ->
-                sock.connect(java.net.InetAddress.getByName("8.8.8.8"), 80)
-                sock.localAddress.hostAddress
-            }
-        } catch (e: Exception) { null }
+        // No default-route fallback: with the tunnel up it
+        // returns the VPN address, on cellular the 464XLAT
+        // address — neither is a LAN address the desktop can
+        // ring. Null is honest; callers reuse the last LAN IP.
+        return null
     }
 }
 

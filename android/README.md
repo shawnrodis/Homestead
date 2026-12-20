@@ -18,6 +18,8 @@ polls every second, the rest every 5. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.
+Drag the ⠿ handle on a PC card to reorder PCs; the order
+persists and Accounts lists them the same way.
 Wake/Hibernate/Sleep/Reboot and removing a PC are puzzle-gated.
 A PC can carry a public fallback address for when the LAN one is
 unreachable, with **Test both routes** to confirm both reach the
@@ -36,7 +38,10 @@ Routes to a paired PC, in order: LAN, OpenVPN, IPv6 direct,
 automatic router port mapping, NAT hole-punching, then the
 manual address if you set one. The PCs tab shows the route in
 use and Test routes reports each rung with the reason it
-failed.
+failed. The last working route leads while fresh, and the
+public rungs (IPv6/mapped/punch/manual) bind to the underlying
+Wi-Fi/cellular network so Companion's own tunnel doesn't turn
+them into hairpin attempts from inside the house.
 
 OpenVPN (Accounts tab): import your `.ovpn` file — inline
 certificates/keys supported, username/password prompt if the

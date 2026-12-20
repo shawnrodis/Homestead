@@ -349,6 +349,26 @@ object Pcs {
             (if (Store(ctx).get("pc_stats_json_${pc.id}") != null) 1 else 0) +
             (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
 
+    /** Move one PC [delta] places in the list (drag reorder
+     *  on the PCs tab). Order is the stored list order, so it
+     *  persists across restarts/updates and every screen that
+     *  lists PCs (PCs, Accounts) shows the same order.
+     *  Selection, tokens and per-PC data are untouched; new
+     *  pairings append at the end and merge/self-heal keeps
+     *  the surviving record's place. Returns the new list. */
+    fun move(ctx: Context, id: String, delta: Int): List<PairedPc> {
+        val list = list(ctx).toMutableList()
+        val from = list.indexOfFirst { it.id == id }
+        if (from < 0 || delta == 0) return list
+        val to = (from + delta).coerceIn(0, list.size - 1)
+        if (to == from) return list
+        val pc = list.removeAt(from)
+        list.add(to, pc)
+        save(ctx, list)
+        DiagLog.log(ctx, "pcs: moved ${pc.name} to position ${to + 1} of ${list.size}")
+        return list
+    }
+
     fun remove(ctx: Context, id: String) {
         val list = list(ctx).filter { it.id != id }
         Store(ctx).putSecret("power_token_$id", null)

@@ -1,6 +1,9 @@
 package com.shawnrodis.homesteadcompanion
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -451,6 +454,67 @@ private fun beInt32(b: ByteArray, off: Int): Int =
 private fun beInt16(b: ByteArray, off: Int): Int =
     ((b[off].toInt() and 0xff) shl 8) or (b[off + 1].toInt() and 0xff)
 
+/**
+ * The physical network under any VPN tunnel. Companion's own
+ * OpenVPN tunnel captures all of Companion's traffic, so a
+ * Mapped/Punch/Manual attempt made while the tunnel is up
+ * egresses from inside the home LAN and hits the router's WAN
+ * address as a hairpin — most routers refuse that, which made
+ * Test routes report Mapped "refused" and Punch "timed out"
+ * even though neither had been tried from outside. Public
+ * HS1 sockets therefore bind to the underlying Wi-Fi/cellular
+ * network, bypassing the tunnel. LAN and VPN-rung traffic is
+ * private-addressed and never bound here, so the working VPN
+ * path is untouched.
+ */
+object UnderlyingNetwork {
+    fun network(ctx: Context): Network? {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            ?: return null
+        var best: Network? = null
+        var bestScore = -1
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            var score = 0
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 4
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) score += 2
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) score += 1
+            if (score > bestScore) { bestScore = score; best = net }
+        }
+        return best
+    }
+
+    private fun isPrivate(addr: InetAddress): Boolean =
+        addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
+
+    /** Bind a TCP socket to the underlying network when the
+     *  target is a public address. Best-effort: on any failure
+     *  the socket keeps default routing. */
+    fun bindTcp(ctx: Context, socket: Socket, addr: InetAddress) {
+        if (isPrivate(addr)) return
+        try {
+            network(ctx)?.bindSocket(socket)
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "outside: underlying-network bind failed " +
+                "(${e.javaClass.simpleName}); using default routing")
+        }
+    }
+
+    fun bindUdp(ctx: Context, socket: DatagramSocket): Network? {
+        val net = network(ctx) ?: return null
+        return try {
+            net.bindSocket(socket)
+            net
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "outside: underlying-network UDP bind failed " +
+                "(${e.javaClass.simpleName}); using default routing")
+            null
+        }
+    }
+}
+
 class TcpHs1Session(
     private val ctx: Context,
     private val socket: Socket,
@@ -567,7 +631,9 @@ class TcpHs1Session(
         ): TcpHs1Session {
             val keys = Hs1Keys(token)
             val socket = Socket()
-            socket.connect(InetSocketAddress(InetAddress.getByName(host), port), timeoutMs)
+            val addr = InetAddress.getByName(host)
+            UnderlyingNetwork.bindTcp(ctx, socket, addr)
+            socket.connect(InetSocketAddress(addr, port), timeoutMs)
             socket.soTimeout = timeoutMs
             socket.tcpNoDelay = true
             val clientNonce = randomBytes(16)
@@ -611,7 +677,7 @@ class TcpHs1Session(
             writeFrame(Hs1.T_CONFIRM, Hs1.makeConfirm(sk, serverNonce, nowSecs()))
             socket.soTimeout = 0
             return TcpHs1Session(ctx, socket, sk, weInitiated = true,
-                peerLabel = if (host.contains(':')) "[$host]" else host)
+                peerLabel = "a desktop candidate")
         }
     }
 }
@@ -686,6 +752,7 @@ class UdpHs1Session(
 
 object UdpEndpoint {
     private var socket: DatagramSocket? = null
+    private var boundNetwork: Network? = null
     private val sessions = ConcurrentHashMap<InetSocketAddress, UdpHs1Session>()
     private data class PendingInit(
         val clientNonce: ByteArray, val expectMachineId: String,
@@ -705,14 +772,31 @@ object UdpEndpoint {
     // transaction id instead of a second receiver racing it.
     val stunWaiters = ConcurrentHashMap<String, Pair<CountDownLatch, Array<InetSocketAddress?>>>()
 
+    /** The punch socket lives on the underlying network, not
+     *  inside Companion's own VPN tunnel (see
+     *  [UnderlyingNetwork]). With [rebind], a socket bound to a
+     *  network that is no longer the underlying one (Wi-Fi ->
+     *  cellular, tunnel came up after the socket was created)
+     *  is recreated on the current underlying network. */
     @Synchronized
-    fun ensure(ctx: Context): DatagramSocket {
+    fun ensure(ctx: Context, rebind: Boolean = false): DatagramSocket {
         appCtx = ctx.applicationContext
-        socket?.let { if (!it.isClosed) return it }
+        val underlying = UnderlyingNetwork.network(ctx)
+        socket?.let { existing ->
+            if (!existing.isClosed) {
+                if (!rebind || underlying == boundNetwork) return existing
+                DiagLog.log(ctx, "outside: HS1/UDP endpoint rebinding " +
+                    "to the current underlying network")
+                existing.close()
+                sessions.clear()
+            }
+        }
         val s = DatagramSocket()
+        boundNetwork = UnderlyingNetwork.bindUdp(ctx, s)
         socket = s
         thread(name = "hs1-udp-recv") { recvLoop(s) }
-        DiagLog.log(ctx, "outside: HS1/UDP endpoint up (ephemeral port)")
+        DiagLog.log(ctx, "outside: HS1/UDP endpoint up (ephemeral port" +
+            if (boundNetwork != null) ", underlying network)" else ")")
         return s
     }
 
@@ -753,7 +837,7 @@ object UdpEndpoint {
         ctx: Context, pc: PairedPc, token: String,
         targets: List<InetSocketAddress>, budgetMs: Long,
     ): UdpHs1Session? {
-        ensure(ctx)
+        ensure(ctx, rebind = true)
         val keys = Hs1Keys(token)
         val clientNonce = randomBytes(16)
         val hello = Hs1.makeHello(keys, clientNonce, randomBytes(12),
@@ -1021,7 +1105,7 @@ object Stun {
      *  traffic will use. Two servers: same mapped port = cone,
      *  different = symmetric (punch unlikely; say so). */
     fun srflx(ctx: Context): Pair<InetSocketAddress?, String> {
-        val socket = UdpEndpoint.ensure(ctx)
+        val socket = UdpEndpoint.ensure(ctx, rebind = true)
         val a = query(socket, "stun.l.google.com", 19302)
         val b = query(socket, "stun.cloudflare.com", 3478)
         return when {
@@ -1093,9 +1177,17 @@ fun phoneCandidates(ctx: Context): Candidates {
     try {
         for (iface in NetworkInterface.getNetworkInterfaces()) {
             if (!iface.isUp || iface.isLoopback) continue
+            // Never offer tunnel-interface addresses as punch
+            // candidates: a session to one rides Companion's
+            // own VPN, not carrier NAT, and proves nothing
+            // about punch. Cellular IPv6 stays — that is real.
+            val iname = iface.name.lowercase()
+            if (iname.startsWith("tun") || iname.startsWith("ppp") ||
+                iname.startsWith("wg")) continue
             for (addr in iface.inetAddresses) {
                 if (addr is Inet6Address && !addr.isLinkLocalAddress &&
-                    !addr.isLoopbackAddress && !addr.isSiteLocalAddress) {
+                    !addr.isLoopbackAddress && !addr.isSiteLocalAddress &&
+                    !addr.isAnyLocalAddress) {
                     addr.hostAddress?.substringBefore('%')?.let {
                         if (it !in ipv6) ipv6 += it
                     }
@@ -1133,6 +1225,39 @@ object Routes {
     private val callLocks = ConcurrentHashMap<String, Any>()
 
     fun lastRouteLabel(pcId: String): String? = lastRoute[pcId]?.label
+
+    /** Plain-words failure reason for the UI. Raw socket
+     *  messages carry public IPs and ports and mean nothing to
+     *  read; diagnostics keep the exception class only. */
+    private fun plainReason(e: Exception): String {
+        val msg = (e.message ?: "").lowercase()
+        return when {
+            e is java.net.ConnectException || "econnrefused" in msg ||
+                "connection refused" in msg -> "connection refused"
+            e is java.net.SocketTimeoutException || "timed out" in msg ||
+                "timeout" in msg -> "timed out"
+            e is java.net.UnknownHostException -> "address did not resolve"
+            e is java.net.NoRouteToHostException -> "no route to that address"
+            else -> e.javaClass.simpleName
+        }
+    }
+
+    private fun clearCooldown(pcId: String, rung: Rung) {
+        rungFailedAt.remove("$pcId|$rung")
+    }
+
+    /** The tunnel being up invalidates every earlier VPN-rung
+     *  failure (they were recorded while it was still
+     *  connecting). Without this, 1-second polling skipped the
+     *  working VPN rung for the 60 s cooldown and stats stayed
+     *  stale behind a successful Test routes. */
+    private fun clearVpnCooldownsIfTunnelUp(ctx: Context) {
+        if (OpenVpn.snapshot(ctx).connected) {
+            rungFailedAt.keys
+                .filter { it.endsWith("|${Rung.VPN}") }
+                .forEach { rungFailedAt.remove(it) }
+        }
+    }
 
     private fun noteRoute(ctx: Context, pc: PairedPc, rung: Rung) {
         val previous = lastRoute.put(pc.id, rung)
@@ -1280,7 +1405,7 @@ object Routes {
                     }
                 }
                 throw RouteFailure(rung,
-                    "IPv6 did not answer (${last?.message ?: "unreachable"})")
+                    "IPv6 did not answer (${last?.let { plainReason(it) } ?: "unreachable"})")
             }
             Rung.MAPPED -> {
                 val presence = presence(ctx, pc)
@@ -1299,6 +1424,8 @@ object Routes {
                 } catch (e: Exception) {
                     if (e is ApiException && e.message?.contains("refused the") == true)
                         throw e
+                    DiagLog.log(ctx, "routes: ${pc.name} mapped TCP " +
+                        "failed (${e.javaClass.simpleName}); trying mapped UDP")
                     // TCP mapped failed; try mapped UDP.
                     val udpPort = if (cand.mappedUdpPort != 0)
                         cand.mappedUdpPort else cand.mappedPort
@@ -1307,7 +1434,9 @@ object Routes {
                     val session = UdpEndpoint.punch(ctx, pc, token,
                         listOf(target), timeoutMs.toLong().coerceAtLeast(3000))
                         ?: throw RouteFailure(rung,
-                            "mapped port did not answer (${e.message})")
+                            "mapped port ${plainReason(e)} — the router " +
+                                "mapping exists but nothing answered; check " +
+                                "outside access on the desktop")
                     return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
                 }
             }
@@ -1321,12 +1450,13 @@ object Routes {
                         "desktop published no punch candidate (STUN and mapping both failed there)")
                 // Offer first (desktop knocks back), then knock.
                 val keys = Hs1Keys(token)
+                val phoneCand = phoneCandidates(ctx)
                 val offer = JSONObject()
                     .put("kind", "offer").put("v", 1).put("ts", nowSecs())
                     .put("id", UUID.randomUUID().toString())
                     .put("purpose", "punch")
                     .put("machine_id", pc.machineId)
-                    .put("candidates", phoneCandidates(ctx).toJson())
+                    .put("candidates", phoneCand.toJson())
                 if (!Mailbox.publish(keys.topic(toDesktop = true),
                         Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD)))
                     throw RouteFailure(rung, "could not reach the rendezvous mailbox")
@@ -1339,10 +1469,16 @@ object Routes {
                     "(presence age ${(nowSecs() - presence.second) / 60}m, " +
                     "srflx=${cand.srflxHost.isNotEmpty()} mapped=${cand.mappedHost.isNotEmpty()} " +
                     "lan=${cand.lanHost.isNotEmpty()} nat=${cand.nat})")
-                val session = UdpEndpoint.punch(ctx, pc, token, targets, 12_000)
+                // Explicit tests get the full window; background
+                // polling must not block stats for 12 s a tick.
+                val budget = if (explicitTest) 12_000L
+                    else timeoutMs.toLong().coerceIn(4_000, 8_000)
+                val session = UdpEndpoint.punch(ctx, pc, token, targets, budget)
                     ?: throw RouteFailure(rung, when {
                         cand.nat == "symmetric" ->
                             "hole-punch failed — the desktop network uses symmetric NAT, which punch cannot cross"
+                        phoneCand.nat == "symmetric" ->
+                            "hole-punch failed — this phone's network uses symmetric NAT (carrier-grade), which punch cannot cross"
                         else ->
                             "hole-punch failed — NAT on one side would not open (symmetric NAT?)"
                     })
@@ -1359,7 +1495,7 @@ object Routes {
                     if (e is ApiException && e.message?.contains("refused the") == true)
                         throw e
                     throw RouteFailure(rung,
-                        "manual address did not answer HS1 (${e.message}) — " +
+                        "manual address did not answer HS1 (${plainReason(e)}) — " +
                             "check the address/port forward and that desktop Homestead is updated")
                 }
             }
@@ -1428,9 +1564,25 @@ object Routes {
         val lock = callLocks.getOrPut(pc.id) { Any() }
         synchronized(lock) {
             val requestId = UUID.randomUUID().toString()
-            val rungs = if (pc.outsideEnabled)
+            clearVpnCooldownsIfTunnelUp(ctx)
+            val ladder = if (pc.outsideEnabled)
                 listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
             else listOf(Rung.LAN)
+            // The rung that last worked goes first while it is
+            // fresh: away from home that skips the LAN timeout
+            // every poll, and a just-proven VPN rung refreshes
+            // stats immediately instead of after dead rungs.
+            // A VPN preference only leads while the tunnel is
+            // actually up, so coming home never pays a tunnel
+            // connect wait before LAN.
+            val preferred = lastRoute[pc.id]?.takeIf { rung ->
+                rung in ladder &&
+                    System.currentTimeMillis() - (lastRouteAt[pc.id] ?: 0) < 15 * 60_000 &&
+                    (rung != Rung.VPN || OpenVpn.snapshot(ctx).connected)
+            }
+            val rungs = if (preferred != null && preferred != Rung.LAN)
+                listOf(preferred) + ladder.filter { it != preferred }
+            else ladder
             val now = System.currentTimeMillis()
             val failures = mutableListOf<String>()
             for (rung in rungs) {
@@ -1447,8 +1599,8 @@ object Routes {
                     Rung.VPN -> 60_000L
                     else -> 20_000L
                 }
-                if (rung != lastRoute[pc.id] && now - failedAt < cooldown &&
-                    failedAt != 0L) {
+                if (rung != lastRoute[pc.id] && rung != preferred &&
+                    now - failedAt < cooldown && failedAt != 0L) {
                     continue
                 }
                 val budget = when (rung) {
@@ -1518,6 +1670,10 @@ object Routes {
                         RouteRow(rung, false,
                             "answered, but it is a different PC — check the address")
                     else -> {
+                        // A proven rung must be usable by the
+                        // very next poll, not after a cooldown
+                        // recorded before it worked.
+                        clearCooldown(pc.id, rung)
                         noteRoute(ctx, pc, rung)
                         RouteRow(rung, true, when (rung) {
                             Rung.LAN -> "reached ${pc.name} on the home network"
@@ -1530,6 +1686,7 @@ object Routes {
                     }
                 }
             } catch (e: RouteFailure) {
+                rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
                 var detail = e.message ?: "failed"
                 if (presenceAgeMin != null && presenceAgeMin > 150 &&
                     rung != Rung.LAN && rung != Rung.VPN && rung != Rung.MANUAL) {
