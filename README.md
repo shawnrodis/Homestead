@@ -100,6 +100,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** desktop Settings cleanup — search stays
+  pinned above the scroll area, Accounts is one status line per
+  account, Backup & restore and Stream gateway & cameras start
+  folded shut (as does the diagnostics log), and the long
+  explanations are trimmed to one line each. Weather/Car refresh
+  intervals already live on their tiles.
+
 - **Patched 2026-12-19:** Companion pull-to-refresh now refreshes
   everything on the tab you're on. Home: thermostat, car (cached
   status, never wakes it) with outside temperature, and the

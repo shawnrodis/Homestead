@@ -17338,9 +17338,95 @@ impl App {
         result
     }
 
+    /// Settings panel folded shut by default (rarely-touched
+    /// sections); opens while searching or capturing a full
+    /// screenshot so nothing is hidden from either.
+    fn settings_panel_folded<R>(
+        screenshot: bool,
+        ui: &mut Ui,
+        pal: &Palette,
+        title: &str,
+        query: &str,
+        accent: Color32,
+        scroll_here: bool,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<R> {
+        if !settings_matches(query, title) {
+            return None;
+        }
+        let searching = !query.trim().is_empty();
+        let mut result = None;
+        let frame = Frame::new()
+            .fill(pal.card)
+            .stroke(if searching { Stroke::new(2.0, accent) } else { Stroke::new(1.0, pal.border) })
+            .corner_radius(CornerRadius::same(R_CARD))
+            .inner_margin(Margin::symmetric(22, 14))
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 44.0).max(200.0));
+                let title_text = RichText::new(title).size(15.5).strong();
+                egui::CollapsingHeader::new(if searching { title_text.color(accent) } else { title_text })
+                    .id_salt(("settings_fold", title))
+                    .default_open(searching || screenshot)
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        result = Some(add(ui));
+                    });
+            });
+        if scroll_here {
+            ui.scroll_to_rect(frame.response.rect, Some(Align::TOP));
+        }
+        ui.add_space(16.0);
+        result
+    }
+
     fn view_settings(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let accent = self.accent();
+        // Search pinned above the scroll area so it stays put
+        // however far down Settings is scrolled.
+        if self.settings_jump_thermostat || self.settings_jump_car {
+            self.settings_search.clear();
+        }
+        let max_w = 760.0_f32.min(ui.available_width());
+        let x_off = ((ui.available_width() - max_w) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(x_off);
+            ui.vertical(|ui| {
+                ui.set_width(max_w);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.settings_search)
+                            .desired_width((max_w - 92.0).max(160.0))
+                            .hint_text("🔍 Search settings… (e.g. camera, wake, theme)"),
+                    );
+                    if resp.changed() {
+                        self.settings_search_scroll = true;
+                    }
+                    if !self.settings_search.is_empty()
+                        && ui.add(Button::new("Clear")).clicked()
+                    {
+                        self.settings_search.clear();
+                        self.settings_search_scroll = false;
+                    }
+                });
+                if !self.settings_search.trim().is_empty() {
+                    let n = settings_match_count(&self.settings_search);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if n == 0 {
+                            "No settings match that search.".to_string()
+                        } else if n == 1 {
+                            "1 matching section".to_string()
+                        } else {
+                            format!("{n} matching sections")
+                        })
+                        .size(12.5)
+                        .color(pal.dim),
+                    );
+                }
+            });
+        });
+        ui.add_space(10.0);
         let mut scroll_area = ScrollArea::vertical().auto_shrink([false, false]);
         if self.screenshot_job.is_some() {
             scroll_area = scroll_area.scroll_bar_visibility(
@@ -17357,51 +17443,12 @@ impl App {
                     ui.add_space(x_off);
                     ui.vertical(|ui| {
                         ui.set_width(max_w);
-                        // A jump request (edit bar +Add thermostat/car)
-                        // must never land on a search-hidden panel.
-                        if self.settings_jump_thermostat || self.settings_jump_car {
-                            self.settings_search.clear();
-                        }
-                        // ---- Settings search ----
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                TextEdit::singleline(&mut self.settings_search)
-                                    .desired_width((max_w - 92.0).max(160.0))
-                                    .hint_text("🔍 Search settings… (e.g. camera, wake, theme)"),
-                            );
-                            if resp.changed() {
-                                self.settings_search_scroll = true;
-                            }
-                            if !self.settings_search.is_empty()
-                                && ui.add(Button::new("Clear")).clicked()
-                            {
-                                self.settings_search.clear();
-                                self.settings_search_scroll = false;
-                            }
-                        });
                         let sq = self.settings_search.clone();
                         let sq_first = if self.settings_search_scroll {
                             settings_first_match(&sq)
                         } else {
                             None
                         };
-                        if !sq.trim().is_empty() {
-                            let n = settings_match_count(&sq);
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(if n == 0 {
-                                    "No settings match that search.".to_string()
-                                } else if n == 1 {
-                                    "1 matching section".to_string()
-                                } else {
-                                    format!("{n} matching sections")
-                                })
-                                .size(12.5)
-                                .color(pal.dim),
-                            );
-                        }
-                        ui.add_space(14.0);
-
                         // ---- Accounts (v2.0.13) ----
                         // One place for every sign-in. Restructuring only:
                         // existing sessions are preserved exactly — nothing
@@ -17411,81 +17458,103 @@ impl App {
                             ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
                             ui.add_space(12.0);
                             ui.label(RichText::new("Connected accounts").size(12.0).strong().color(accent));
-                            // Smart Life / Tuya
-                            ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
-                            match &self.cfg.creds {
-                                Some(c) => {
-                                    ui.label(RichText::new(format!(
-                                        "Signed in as {} (saved login for silent re-login).", c.user_name
-                                    )).size(12.5).color(pal.dim));
-                                    ui.add_space(4.0);
-                                    if ui.add(Button::new(RichText::new("Forget saved login").color(DANGER))).clicked() {
-                                        self.cfg.creds = None;
-                                        self.cfg.session = None;
-                                        self.save();
-                                        self.toast("Saved login forgotten", false);
+                            // One line per account: status dot, name,
+                            // account/state, action at the right.
+                            ui.horizontal(|ui| {
+                                match &self.cfg.creds {
+                                    Some(c) => {
+                                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
+                                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
+                                        ui.label(RichText::new(&c.user_name).size(12.5).color(pal.dim));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(Button::new(RichText::new("Forget saved login").color(DANGER))).clicked() {
+                                                self.cfg.creds = None;
+                                                self.cfg.session = None;
+                                                self.save();
+                                                self.toast("Saved login forgotten", false);
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
+                                        ui.label(RichText::new("not signed in (optional)").size(12.5).color(pal.dim));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(Button::new("Sign in")).clicked() {
+                                                self.view = View::Login;
+                                            }
+                                        });
                                     }
                                 }
-                                None => {
-                                    ui.label(RichText::new("Not signed in.").size(12.5).color(pal.dim));
-                                    ui.label(RichText::new("Optional — everything except Tuya devices works without it.").size(12.5).color(pal.dim));
-                                    ui.add_space(4.0);
-                                    if ui.add(Button::new("Sign in")).clicked() {
-                                        self.view = View::Login;
+                            });
+                            ui.horizontal(|ui| {
+                                match &self.cfg.resideo {
+                                    Some(c) => {
+                                        let expired = self.resideo_needs_sign_in;
+                                        ui.label(RichText::new("●").size(11.0)
+                                            .color(if expired { DANGER } else { OK_GREEN }));
+                                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
+                                        ui.label(RichText::new(format!("{} · {}", c.email,
+                                            if expired { "session expired — Thermostat section below" } else { "connected" }))
+                                            .size(12.5).color(pal.dim));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                                self.disconnect_resideo();
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
+                                        ui.label(RichText::new("not connected — Thermostat section below").size(12.5).color(pal.dim));
                                     }
                                 }
-                            }
-                            ui.add_space(12.0);
-                            // Resideo Connect
-                            ui.label(RichText::new("Resideo Connect (thermostat cloud)").size(14.0).strong());
-                            match &self.cfg.resideo {
-                                Some(c) => {
-                                    let state = if self.resideo_needs_sign_in {
-                                        "session expired — sign in again in the Thermostat section below"
-                                    } else { "connected" };
-                                    ui.label(RichText::new(format!(
-                                        "{} · {} · {}", c.email,
-                                        if c.device_name.is_empty() { "thermostat" } else { &c.device_name },
-                                        state)).size(12.5).color(pal.dim));
-                                    ui.add_space(4.0);
-                                    if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                        self.disconnect_resideo();
+                            });
+                            ui.horizontal(|ui| {
+                                match &self.cfg.car {
+                                    Some(c) => {
+                                        let expired = self.car_needs_sign_in;
+                                        ui.label(RichText::new("●").size(11.0)
+                                            .color(if expired { DANGER } else { OK_GREEN }));
+                                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
+                                        ui.label(RichText::new(format!("{} · {}", c.email,
+                                            if expired { "session expired — Car section below" } else { "connected" }))
+                                            .size(12.5).color(pal.dim));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                                self.disconnect_car();
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
+                                        ui.label(RichText::new("not connected — Car section below").size(12.5).color(pal.dim));
                                     }
                                 }
-                                None => { ui.label(RichText::new("Not connected — sign in in the Thermostat section below.").size(12.5).color(pal.dim)); }
-                            }
-                            ui.add_space(12.0);
-                            // DroneMobile
-                            ui.label(RichText::new("DroneMobile (car)").size(14.0).strong());
-                            match &self.cfg.car {
-                                Some(c) => {
-                                    let state = if self.car_needs_sign_in {
-                                        "session expired — sign in again in the Car section below"
-                                    } else { "connected" };
-                                    ui.label(RichText::new(format!("{} · {}", c.email, state))
-                                        .size(12.5).color(pal.dim));
-                                    ui.add_space(4.0);
-                                    if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                        self.disconnect_car();
+                            });
+                            ui.horizontal(|ui| {
+                                match &self.cfg.thermostat {
+                                    Some(t) => {
+                                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
+                                        ui.label(RichText::new("HomeKit").size(14.0).strong());
+                                        ui.label(RichText::new(format!("paired with {}",
+                                            if t.accessory_name.is_empty() { "thermostat" } else { &t.accessory_name }))
+                                            .size(12.5).color(pal.dim));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                                        ui.label(RichText::new("HomeKit").size(14.0).strong());
+                                        ui.label(RichText::new("not paired — Thermostat section below").size(12.5).color(pal.dim));
                                     }
                                 }
-                                None => { ui.label(RichText::new("Not connected — sign in in the Car section below.").size(12.5).color(pal.dim)); }
-                            }
-                            ui.add_space(12.0);
-                            // HomeKit
-                            ui.label(RichText::new("HomeKit (thermostat, local)").size(14.0).strong());
-                            match &self.cfg.thermostat {
-                                Some(t) => { ui.label(RichText::new(format!(
-                                    "Paired with {}.", if t.accessory_name.is_empty() { "thermostat" } else { &t.accessory_name }
-                                )).size(12.5).color(pal.dim)); }
-                                None => { ui.label(RichText::new("Not paired — see the Thermostat section below.").size(12.5).color(pal.dim)); }
-                            }
+                            });
                             ui.add_space(14.0);
                             ui.label(RichText::new("Phone & desktop").size(12.0).strong().color(accent));
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
-                                "Pair the phone widgets app: it scans this QR code and receives account emails, settings, this computer as a Wake-on-LAN machine (wake + awake status + sleep/hibernate), PC stats (CPU/GPU/RAM), and Find My Phone setup over your Wi-Fi — no account passwords, no sessions. Sign in to each account on the phone."
+                                "QR pairing sends account emails, settings, Wake-on-LAN, PC stats and Find My Phone over Wi-Fi — no passwords or sessions."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(6.0);
                             let mut pc_stats = self.cfg.pc_stats_enabled;
@@ -17494,12 +17563,12 @@ impl App {
                                 self.pc_stats_enabled.store(pc_stats, std::sync::atomic::Ordering::Relaxed);
                                 save_config(&self.cfg);
                             }
-                            ui.label(RichText::new("Off by default. While off, nothing is sampled. While on, CPU/RAM sample every 3 seconds and GPU every 6. Pair again after turning it on so the phone picks it up.").size(11.5).color(pal.dim));
+                            ui.label(RichText::new("Off = nothing sampled. Pair again after turning it on.").size(11.5).color(pal.dim));
                             ui.add_space(6.0);
                             #[cfg(target_os = "windows")]
                             {
                                 ui.label(RichText::new(
-                                    "Windows Firewall blocks the phone from reaching Homestead until it's allowed inbound — pairing checks and asks once (admin prompt). If pairing times out on Wi-Fi or VPN, use this:"
+                                    "If pairing times out on Wi-Fi or VPN, allow Homestead through Windows Firewall:"
                                 ).size(11.5).color(pal.dim));
                                 if ui.add(Button::new("Allow through Windows Firewall")).clicked() {
                                     std::thread::spawn(|| {
@@ -17832,9 +17901,9 @@ impl App {
                             }
                         });
                         // ---- Backup & restore (v2.0.13) ----
-                        Self::settings_panel(ui, &pal, "Backup & restore", &sq, accent, sq_first == Some("Backup & restore"), |ui| {
+                        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Backup & restore", &sq, accent, sq_first == Some("Backup & restore"), |ui| {
                             ui.label(RichText::new(
-                                "Save your layout (widgets, positions, sizes), settings, cameras and account details to a file, and restore them after a logout or reset. Backups never contain passwords or session tokens, and restoring never signs anyone out."
+                                "Layout, settings, cameras and account details to a file. Never passwords or tokens; restoring never signs anyone out."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(8.0);
                             Self::field_label(ui, &pal, "Backup file");
@@ -18163,8 +18232,8 @@ impl App {
                             );
                         });
                         // ---- Stream gateway & cameras ----
-                        Self::settings_panel(ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
-                            ui.label(RichText::new("Cameras stream over RTSP and play in place via bundled ffmpeg — nothing to set up. Optionally point ▶ Watch at a go2rtc/MediaMTX gateway instead.").size(12.5).color(pal.dim));
+                        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
+                            ui.label(RichText::new("RTSP previews via bundled ffmpeg — nothing to set up. Optional go2rtc/MediaMTX gateway for ▶ Watch.").size(12.5).color(pal.dim));
                             self.settings_details(ui, &pal, "gw_help", "Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.");
                             ui.add_space(8.0);
                             let mut previews = self.cfg.prefs.previews;
@@ -18568,7 +18637,10 @@ impl App {
                             // setup codes, keys, or credentials —
                             // see hap::tstat_log.
                             ui.add_space(10.0);
-                            ui.label(RichText::new("Diagnostics log").size(14.0).strong());
+                            egui::CollapsingHeader::new(RichText::new("Diagnostics log").size(14.0).strong())
+                                .id_salt("settings_diag_log")
+                                .default_open(self.screenshot_job.is_some())
+                                .show(ui, |ui| {
                             ui.label(
                                 RichText::new("Recent thermostat/sync activity — copy it if something misbehaves.")
                                     .size(12.5)
@@ -18616,6 +18688,7 @@ impl App {
                                         .interactive(false),
                                 );
                             });
+                                });
                         });
                         if self.settings_jump_thermostat {
                             // One-shot jump (v2.0.2): the edit bar's
