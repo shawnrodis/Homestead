@@ -345,10 +345,15 @@ object Widgets {
         fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
         v.setTextViewText(R.id.cpu, "CPU ${pct(stats.cpuPct)}")
         v.setTextViewText(R.id.gpu, "GPU core ${pct(stats.gpuPct)}")
+        val vramPct = if (stats.gpuMemUsedGb != null && stats.gpuMemTotalGb != null && stats.gpuMemTotalGb > 0)
+            stats.gpuMemUsedGb / stats.gpuMemTotalGb * 100 else null
+        v.setViewVisibility(R.id.vram_col, if (vramPct != null) android.view.View.VISIBLE else android.view.View.GONE)
+        v.setTextViewText(R.id.vram, "VRAM ${pct(vramPct)}")
         v.setTextViewText(R.id.ram, "RAM ${pct(stats.ramPct)}")
         try {
             v.setImageViewBitmap(R.id.cpu_gauge, Draw.pctGauge(stats.cpuPct))
             v.setImageViewBitmap(R.id.gpu_gauge, Draw.pctGauge(stats.gpuPct))
+            v.setImageViewBitmap(R.id.vram_gauge, Draw.pctGauge(vramPct))
             v.setImageViewBitmap(R.id.ram_gauge, Draw.pctGauge(stats.ramPct))
         } catch (e: Exception) {}
         return v

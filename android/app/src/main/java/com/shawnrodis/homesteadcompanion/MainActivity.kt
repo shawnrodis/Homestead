@@ -858,9 +858,11 @@ fun PcStatsCard(
                     }
                 }
                 statRow("CPU", st.cpuPct, "")
-                statRow("GPU core", st.gpuPct,
-                    if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null)
-                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb) else "")
+                statRow("GPU core", st.gpuPct, "")
+                if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
+                    statRow("VRAM", st.gpuMemUsedGb / st.gpuMemTotalGb * 100,
+                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb))
+                }
                 statRow("RAM", st.ramPct,
                     if (st.ramUsedGb != null && st.ramTotalGb != null)
                         " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "")

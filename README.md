@@ -100,6 +100,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion VRAM gets its own meter row
+  (percent + used/total GB) in Home, the PCs tab, and the PC stats
+  widget, separate from GPU core.
 - **Companion v0.3.3 (2026-12-19):** multi-PC pairing — pair as
   many desktops as you like (main rig, server, …), no cap. The
   **PCs** tab lists every paired PC with live CPU/GPU/RAM; the
