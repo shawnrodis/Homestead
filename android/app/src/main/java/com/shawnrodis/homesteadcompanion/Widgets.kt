@@ -161,8 +161,10 @@ object Widgets {
         v.setTextViewText(R.id.value, voltage?.let { "%.1f V".format(it) } ?: "--.- V")
         if (voltage != null && car.lowBattery == true)
             v.setTextColor(R.id.value, Pal.DANGER) else v.setTextColor(R.id.value, Pal.TEXT)
-        try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
-        try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
+        if (layout != R.layout.widget_car_strip)
+            try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
+        if (layout != R.layout.widget_voltage)
+            try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
         val updated = car?.updatedMs?.let { "updated ${Gauges.ago(it)}" } ?: ""
         val error = store.get("car_error")
         // Jump-start warning (desktop logic) with outside temp at
@@ -238,7 +240,7 @@ object Widgets {
             R.id.value,
             current?.let { if (layout == R.layout.widget_thermostat) "%.0f°".format(it) else "%.0f°F".format(it) } ?: "--°",
         )
-        try {
+        if (layout != R.layout.widget_thermostat) try {
             v.setImageViewBitmap(
                 R.id.gauge,
                 Draw.tempGauge(
@@ -378,8 +380,25 @@ object Widgets {
 
     /** Refresh awake state + PC stats from the paired desktop, then
      *  redraw widgets. Blocking; call off-main. */
+    private val powerInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
     fun refreshPower(ctx: Context) {
         if (Power.endpoint(ctx) == null) return
+        // Widget onUpdate calls this and it ends in updateAll,
+        // which re-broadcasts onUpdate: without a gate that loop
+        // hammers the paired PC (and, via refreshCar, DroneMobile
+        // sign-in) as fast as the network answers.
+        val store = Store(ctx)
+        val last = store.get("power_widget_last_ms")?.toLongOrNull() ?: 0L
+        if (System.currentTimeMillis() - last < 5 * 60_000L) return
+        if (!powerInFlight.compareAndSet(false, true)) return
+        try {
+            store.put("power_widget_last_ms", System.currentTimeMillis().toString())
+            refreshPowerInner(ctx)
+        } finally { powerInFlight.set(false) }
+    }
+
+    private fun refreshPowerInner(ctx: Context) {
         val pc = Pcs.selected(ctx) ?: return
         val awake = Power.isAwake(ctx, pc)
         Wol.targets(ctx).filter { it.power && Pcs.forTarget(ctx, it)?.id == pc.id }
@@ -392,11 +411,32 @@ object Widgets {
 
 }
 
+/** Push one widget's RemoteViews; on any failure log it and push
+ *  the fallback tile instead of leaving the launcher placeholder. */
+fun pushWidget(ctx: Context, mgr: AppWidgetManager, id: Int, name: String, build: () -> RemoteViews) {
+    try {
+        mgr.updateAppWidget(id, build())
+    } catch (e: Exception) {
+        DiagLog.log(ctx, "widget: $name update failed: ${e.javaClass.simpleName}: ${e.message}")
+        try {
+            val v = RemoteViews(ctx.packageName, R.layout.widget_fallback)
+            v.setOnClickPendingIntent(R.id.root, Widgets.openApp(ctx))
+            mgr.updateAppWidget(id, v)
+        } catch (e2: Exception) {
+            DiagLog.log(ctx, "widget: $name fallback also failed: ${e2.javaClass.simpleName}: ${e2.message}")
+        }
+    }
+}
+
 abstract class BaseWidget(private val layout: Int, private val car: Boolean) : AppWidgetProvider() {
+    override fun onAppWidgetOptionsChanged(ctx: Context, mgr: AppWidgetManager, id: Int, opts: android.os.Bundle) =
+        onUpdate(ctx, mgr, intArrayOf(id))
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
         Repo.schedule(ctx)
         for (id in ids) {
-            mgr.updateAppWidget(id, if (car) Widgets.carViews(ctx, layout) else Widgets.thermoViews(ctx, layout))
+            pushWidget(ctx, mgr, id, javaClass.simpleName) {
+                if (car) Widgets.carViews(ctx, layout) else Widgets.thermoViews(ctx, layout)
+            }
         }
         // Opportunistic cached refresh when a widget is placed/updated.
         Thread {
@@ -416,8 +456,10 @@ class CarCardWidget : BaseWidget(R.layout.widget_car_card, true)
 class ThermostatCardWidget : BaseWidget(R.layout.widget_thermostat_card, false)
 
 class WolWidget : AppWidgetProvider() {
+    override fun onAppWidgetOptionsChanged(ctx: Context, mgr: AppWidgetManager, id: Int, opts: android.os.Bundle) =
+        onUpdate(ctx, mgr, intArrayOf(id))
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
-        for (id in ids) mgr.updateAppWidget(id, Widgets.wolViews(ctx, id))
+        for (id in ids) pushWidget(ctx, mgr, id, "WolWidget") { Widgets.wolViews(ctx, id) }
         Thread { try { Widgets.refreshPower(ctx) } catch (e: Exception) {} }.start()
     }
     override fun onDeleted(ctx: Context, ids: IntArray) {
@@ -426,8 +468,10 @@ class WolWidget : AppWidgetProvider() {
 }
 
 class PcStatsWidget : AppWidgetProvider() {
+    override fun onAppWidgetOptionsChanged(ctx: Context, mgr: AppWidgetManager, id: Int, opts: android.os.Bundle) =
+        onUpdate(ctx, mgr, intArrayOf(id))
     override fun onUpdate(ctx: Context, mgr: AppWidgetManager, ids: IntArray) {
-        for (id in ids) mgr.updateAppWidget(id, Widgets.pcStatsViews(ctx))
+        for (id in ids) pushWidget(ctx, mgr, id, "PcStatsWidget") { Widgets.pcStatsViews(ctx) }
         // Widget refresh is Android-paced (30 min here); the in-app
         // card polls every 3s for the live view.
         Thread { try { Widgets.refreshPower(ctx) } catch (e: Exception) {} }.start()

@@ -143,7 +143,13 @@ object Pcs {
 
     fun token(ctx: Context, pc: PairedPc): String? =
         Store(ctx).secret("power_token_${pc.id}")
-            ?: if (selected(ctx)?.id == pc.id) Store(ctx).secret("power_token") else null
+            // Legacy single-PC token only when it provably belongs
+            // to this record (selected + same host); otherwise a
+            // record missing its token could silently borrow the
+            // other PC's and cross the route ladder.
+            ?: if (selected(ctx)?.id == pc.id &&
+                Store(ctx).get("power_host") == pc.host)
+                Store(ctx).secret("power_token") else null
 
     /** Add or update a PC from pairing, select it, and return it.
      *  No limit on count. Matching, strongest first: stable
@@ -277,7 +283,14 @@ object Pcs {
             changed = false
             outer@ for (a in list.indices) for (b in a + 1 until list.size) {
                 val x = list[a]; val y = list[b]
+                // Identical pairing token = same desktop, even
+                // when the duplicate is asleep/unreachable and has
+                // no machine id yet (the leftover generic
+                // "This computer" card): identity probes can't
+                // heal a record that never answers.
+                val tx = token(ctx, x); val ty = token(ctx, y)
                 val same = (x.machineId.isNotEmpty() && x.machineId == y.machineId) ||
+                    (tx != null && tx == ty) ||
                     (x.hasRealName && x.name.equals(y.name, ignoreCase = true)) ||
                     (x.host == y.host && x.port == y.port)
                 if (!same) continue

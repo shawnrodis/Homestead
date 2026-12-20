@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Last-resort widget face if building the real RemoteViews
+     throws: better a tappable Homestead tile than the launcher's
+     "tap to open so your widget can refresh" placeholder. Only
+     RemoteViews-allowed classes (LinearLayout/TextView). -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_bg" android:orientation="vertical"
+    android:gravity="center" android:padding="8dp">
+    <TextView android:id="@+id/title" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="Homestead" android:textColor="#E7EBF2" android:textSize="13sp"
+        android:textStyle="bold" android:maxLines="1" android:fontFamily="sans-serif" />
+    <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="Tap to open" android:textColor="#8B94A7" android:textSize="10sp"
+        android:maxLines="1" android:fontFamily="sans-serif" />
+</LinearLayout>

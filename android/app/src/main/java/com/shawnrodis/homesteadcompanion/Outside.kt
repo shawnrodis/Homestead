@@ -622,6 +622,7 @@ class UdpHs1Session(
     val sk: SessionKeys,
     private val weInitiated: Boolean,
     private val ctx: Context,
+    val pcId: String = "",
 ) : Hs1Session {
     private val sendSeq = java.util.concurrent.atomic.AtomicInteger(0)
     val window = ReplayWindow()
@@ -765,15 +766,21 @@ object UdpEndpoint {
         while (System.currentTimeMillis() < deadline) {
             for (target in targets) {
                 sessions[target]?.let {
-                    DiagLog.log(ctx, "outside: punch session established with ${pc.name}")
-                    return it
+                    if (it.pcId == pc.id) {
+                        DiagLog.log(ctx, "outside: punch session established with ${pc.name}")
+                        return it
+                    }
+                    // Same public IP, other PC's session: never
+                    // reuse it for this PC; keep knocking.
+                    DiagLog.log(ctx, "outside: ignoring session at a ${pc.name} " +
+                        "candidate — it belongs to a different paired PC")
                 }
             }
             for (target in targets) sendRaw(helloPacket, target)
             Thread.sleep(500)
         }
         DiagLog.log(ctx, "outside: punch window ended without a session (${pc.name})")
-        return targets.firstNotNullOfOrNull { sessions[it] }
+        return targets.firstNotNullOfOrNull { sessions[it]?.takeIf { s -> s.pcId == pc.id } }
     }
 
     private fun recvLoop(s: DatagramSocket) {
@@ -832,7 +839,7 @@ object UdpEndpoint {
             Hs1.T_CONFIRM -> {
                 val pending = pendingResp.remove(peer) ?: return
                 if (Hs1.parseConfirm(pending.sk, payload, pending.serverNonce)) {
-                    establish(ctx, peer, pending.sk, weInitiated = false)
+                    establish(ctx, peer, pending.sk, weInitiated = false, pcId = pending.pcId)
                 }
             }
             Hs1.T_DATA -> {
@@ -896,13 +903,14 @@ object UdpEndpoint {
         val confirmPacket = packet(Hs1.T_CONFIRM, sk.sessionId, 0, 0, 1, confirm)
         repeat(3) { sendRaw(confirmPacket, peer) }
         pendingInit.remove(peer)
-        establish(ctx, peer, sk, weInitiated = true)
+        establish(ctx, peer, sk, weInitiated = true, pcId = pending.pcId)
     }
 
     private fun establish(
         ctx: Context, peer: InetSocketAddress, sk: SessionKeys, weInitiated: Boolean,
+        pcId: String = "",
     ): UdpHs1Session {
-        val session = UdpHs1Session(this, peer, sk, weInitiated, ctx)
+        val session = UdpHs1Session(this, peer, sk, weInitiated, ctx, pcId)
         sessions[peer] = session
         DiagLog.log(ctx, "outside: HS1/UDP session established with " +
             "${peer.address?.hostAddress} (${if (weInitiated) "we knocked" else "desktop knocked"})")
@@ -918,7 +926,7 @@ object UdpEndpoint {
             val pending = pendingResp.remove(peer)
             if (pending != null && pending.sk.sessionId.contentEquals(sessionId) &&
                 System.currentTimeMillis() < pending.expiryMs) {
-                session = establish(ctx, peer, pending.sk, weInitiated = false)
+                session = establish(ctx, peer, pending.sk, weInitiated = false, pcId = pending.pcId)
             } else {
                 return
             }
@@ -1099,7 +1107,7 @@ fun phoneCandidates(ctx: Context): Candidates {
         srflxHost = srflx?.address?.hostAddress ?: "",
         srflxPort = srflx?.port ?: 0,
         lanHost = lan ?: "",
-        lanPort = 0,
+        lanPort = UdpEndpoint.ensure(ctx).localPort,
         nat = nat,
     )
 }
@@ -1158,8 +1166,17 @@ object Routes {
             val v = Hs1.openMailbox(keys, sealed) ?: continue
             if (v.optString("kind") != "presence") continue
             val mid = v.optString("machine_id")
-            if (pc.machineId.isNotEmpty() && mid.isNotEmpty() && mid != pc.machineId)
+            if (mid.isNotEmpty() && pc.machineId.isNotEmpty() && mid != pc.machineId) {
+                DiagLog.log(ctx, "routes: presence for ${pc.name} named a " +
+                    "different machine — ignoring crossed presence")
                 continue
+            }
+            if (mid.isNotEmpty() && pc.machineId.isEmpty() &&
+                Pcs.list(ctx).any { it.id != pc.id && it.machineId == mid }) {
+                DiagLog.log(ctx, "routes: presence for ${pc.name} actually " +
+                    "belongs to another paired PC — ignoring")
+                continue
+            }
             val ts = v.optLong("ts")
             if (best == null || ts > best.second)
                 best = Candidates.fromJson(v.optJSONObject("candidates")) to ts
@@ -1279,8 +1296,16 @@ object Routes {
                 if (!Mailbox.publish(keys.topic(toDesktop = true),
                         Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD)))
                     throw RouteFailure(rung, "could not reach the rendezvous mailbox")
-                val targets = cand.udpTargets(pc.port)
-                val session = UdpEndpoint.punch(ctx, pc, token, targets, 10_000)
+                val targets = (cand.udpTargets(pc.port) + listOfNotNull(
+                    try {
+                        InetSocketAddress(InetAddress.getByName(pc.host), pc.port)
+                    } catch (e: Exception) { null }
+                )).distinct()
+                DiagLog.log(ctx, "routes: punch for ${pc.name} " +
+                    "(presence age ${(nowSecs() - presence.second) / 60}m, " +
+                    "srflx=${cand.srflxHost.isNotEmpty()} mapped=${cand.mappedHost.isNotEmpty()} " +
+                    "lan=${cand.lanHost.isNotEmpty()} nat=${cand.nat})")
+                val session = UdpEndpoint.punch(ctx, pc, token, targets, 12_000)
                     ?: throw RouteFailure(rung, when {
                         cand.nat == "symmetric" ->
                             "hole-punch failed — the desktop network uses symmetric NAT, which punch cannot cross"

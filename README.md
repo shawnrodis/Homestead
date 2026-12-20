@@ -126,6 +126,35 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   manual address stays (now encrypted, under Advanced) until
   the automatic routes are proven on cellular.
 - Companion is **v0.4.0** alongside this.
+- **Patched 2026-12-20 (Companion v0.4.0):** the car status row
+  widget renders again — its rebuilt layout used a plain `View`
+  divider, which Android widget hosts refuse to inflate, so the
+  launcher showed its "tap to open so your widget can refresh"
+  placeholder. Widgets also fall back to a tappable tile (and log
+  the failure) instead of blanking if an update ever throws.
+  DroneMobile sign-in stops hammering: widget updates no longer
+  loop into refreshes, polls reuse the cached sign-in token
+  instead of re-authenticating every time, a WAF/rate-limit block
+  backs off exponentially (15m up to 6h, persisted) with cached
+  car data and a "retrying at" note, and a credential rejection
+  parks auto sign-in entirely — one "sign-in needs attention"
+  state until you sign in again in Accounts, so retries can't
+  feed an account lockout.
+- **Patched 2026-12-20 (desktop v2.2.0 + Companion v0.4.0):**
+  route-ladder field fixes. Two Homesteads behind one router
+  share a public IP, and Companion keyed UDP sessions by peer
+  address alone, so the server's session could be reused for
+  the desktop ("answered, but it is a different PC") — sessions
+  are now tagged with the PC they authenticated as, crossed
+  presence/offers naming another machine are ignored, and the
+  punch rung also knocks the known LAN address. The phone's
+  LAN candidate carried port 0 and was dropped, so at home the
+  desktop could only knock the hairpin address. Desktop STUN
+  now refreshes every minute (the query holds the NAT mapping
+  open; 30-minute-old candidates pointed at dead mappings)
+  and presence heartbeats every 10 minutes. A leftover generic
+  "This computer" duplicate now merges when its pairing token
+  matches another record, even while asleep.
 
 ## What's new in 2.1.0
 

@@ -1700,15 +1700,19 @@ fn manager_loop(manager: Arc<Manager>) {
                     if let Some(addr) = srflx {
                         cand.srflx = Some((addr.ip().to_string(), addr.port()));
                     }
+                    let changed = cand.srflx != manager.candidates().srflx
+                        || nat != manager.candidates().nat;
                     cand.nat = nat;
-                    log(&format!(
-                        "outside: STUN srflx {} nat={}",
-                        cand.srflx.as_ref().map(|(h, p)| format!("{h}:{p}")).unwrap_or_else(|| "none".into()),
-                        cand.nat
-                    ));
+                    if changed {
+                        log(&format!(
+                            "outside: STUN srflx {} nat={}",
+                            cand.srflx.as_ref().map(|(h, p)| format!("{h}:{p}")).unwrap_or_else(|| "none".into()),
+                            cand.nat
+                        ));
+                    }
                 }
             }
-            stun_due = Instant::now() + Duration::from_secs(1800);
+            stun_due = Instant::now() + Duration::from_secs(60);
         }
         *manager.candidates.lock().unwrap() = cand.clone();
         // Status line for Settings.
@@ -1748,7 +1752,7 @@ fn manager_loop(manager: Arc<Manager>) {
             p.to_string()
         };
         let heartbeat_due = last_publish
-            .map(|t| t.elapsed() >= Duration::from_secs(7200))
+            .map(|t| t.elapsed() >= Duration::from_secs(600))
             .unwrap_or(true);
         if (presence_key != last_published_json || heartbeat_due)
             && Instant::now() >= publish_due {
@@ -1897,8 +1901,16 @@ fn handle_offer(manager: &Arc<Manager>, offer: &Value) {
         }
     }
     let purpose = offer["purpose"].as_str().unwrap_or("");
+    let offer_machine = offer["machine_id"].as_str().unwrap_or("");
+    if !offer_machine.is_empty() && offer_machine != manager.machine_id {
+        log("outside: offer named a different machine — ignoring crossed offer");
+        return;
+    }
     let cand = Candidates::from_json(&offer["candidates"]);
-    log(&format!("outside: offer received purpose={purpose}"));
+    log(&format!(
+        "outside: offer received purpose={purpose} candidates srflx={} mapped={} lan={} ipv6={}",
+        cand.srflx.is_some(), cand.mapped.is_some(), cand.lan.is_some(), cand.ipv6.len()
+    ));
     match purpose {
         // Phone wants a punch session, or is ready for Find My
         // Phone: knock on its candidates from UDP 18781 while it
