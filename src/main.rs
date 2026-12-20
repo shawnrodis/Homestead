@@ -476,7 +476,7 @@ impl Default for Prefs {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Config {
     #[serde(default)]
     creds: Option<Creds>,
@@ -527,9 +527,11 @@ struct Config {
     /// inside the encrypted QR pairing payload. Never in backups.
     #[serde(default)]
     companion_token: String,
-    /// PC stats (CPU/GPU/RAM) for Companion/Picket: explicit
-    /// opt-in, default OFF. While off nothing is sampled.
-    #[serde(default)]
+    /// PC stats (CPU/GPU/RAM) for Companion/Picket: default ON
+    /// for fresh installs (and configs predating the field); a
+    /// saved explicit off is preserved. While off nothing is
+    /// sampled.
+    #[serde(default = "default_true")]
     pc_stats_enabled: bool,
     /// Extra brands (v2.0.15): Hue/Kasa/Wemo/ecobee, untested*.
     #[serde(default)]
@@ -541,6 +543,14 @@ struct Config {
     /// Diagnostics logging toggle, default ON.
     #[serde(default = "default_diag_on")]
     diag_log_enabled: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        // Built from the serde defaults so fresh installs and
+        // configs missing newer fields agree (PC stats, diag
+        // log default on; intervals default).
+        serde_json::from_str("{}").expect("empty config defaults")
+    }
 }
 fn default_diag_on() -> bool { true }
 fn default_car_poll_min() -> u64 { 60 }
@@ -817,10 +827,10 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
         "Find My Phone: pairing turns phone listening on and registers the phone here".into()));
     if cfg.pc_stats_enabled {
         lines.push((true,
-            "PC stats: on (you opted in here) — CPU/GPU/RAM shared with the phone".into()));
+            "PC stats: on — CPU/GPU/RAM shared with the phone".into()));
     } else {
         lines.push((false,
-            "PC stats: off — not opted in here (Settings \u{2192} Accounts \u{2192} \"Share PC stats\"), so nothing is sampled or shared".into()));
+            "PC stats: off — turned off here (Settings \u{2192} Accounts \u{2192} \"Share PC stats\"), so nothing is sampled or shared".into()));
     }
     lines.push((true,
         "Passwords and sessions: never sent — the phone signs in to each account itself".into()));
@@ -21889,8 +21899,8 @@ mod tests {
 
 
     #[test]
-    fn pairing_lines_cover_everything_and_pc_stats_opt_in() {
-        // Default config: nothing connected, PC stats off.
+    fn pairing_lines_cover_everything_and_pc_stats_default_on() {
+        // Default config: nothing connected, PC stats on.
         let cfg = Config::default();
         let lines = companion_pairing_lines(&cfg);
         let find = |needle: &str| {
@@ -21903,13 +21913,19 @@ mod tests {
         assert!(find("Find My Phone").0);
         assert!(find("Passwords and sessions").0);
         let stats = find("PC stats");
-        assert!(!stats.0 && stats.1.contains("off"), "{stats:?}");
-        // Opted in flips the line to connected.
+        assert!(stats.0 && stats.1.contains("on"), "{stats:?}");
+        // Explicit off flips the line to disconnected, and a
+        // saved explicit off survives a load; a config without
+        // the field defaults on.
         let mut cfg = Config::default();
-        cfg.pc_stats_enabled = true;
+        cfg.pc_stats_enabled = false;
         let lines = companion_pairing_lines(&cfg);
         let stats = lines.iter().find(|(_, l)| l.contains("PC stats")).unwrap();
-        assert!(stats.0 && stats.1.contains("opted in"), "{stats:?}");
+        assert!(!stats.0 && stats.1.contains("off"), "{stats:?}");
+        let saved: Config = serde_json::from_str("{\"pc_stats_enabled\":false}").unwrap();
+        assert!(!saved.pc_stats_enabled);
+        let fresh: Config = serde_json::from_str("{}").unwrap();
+        assert!(fresh.pc_stats_enabled);
     }
 
     #[test]

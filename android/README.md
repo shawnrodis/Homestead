@@ -26,7 +26,8 @@ Widgets, styled like the desktop tiles:
 - **PC stats row (4×1)** — CPU/GPU/RAM gauges from desktop
   Homestead. Widget refresh is Android-paced (~30 min); the
   Home and Widgets-tab cards poll every 3 seconds for the live
-  view. PC stats are opt-in on the desktop (off by default); the
+  view. PC stats are on by default on the desktop (toggle in
+  Settings → Accounts); the
   card says so plainly while off.
 
 Find My Phone (Widgets tab): with listening on, desktop

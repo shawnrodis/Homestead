@@ -105,6 +105,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   predating the setting); a saved explicit off stays off. Quit
   remains on the tray icon menu.
 
+- **Patched 2026-12-19:** "Share PC stats" is on by default on
+  fresh desktop installs (and configs predating the setting);
+  a saved explicit off stays off. While off, nothing is sampled.
+
 - **Patched 2026-12-19:** Companion can now confirm a PC's LAN
   address and its public fallback address reach the same
   computer. Desktop Homestead serves a stable machine id at
@@ -173,7 +177,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Per-process GPU/VRAM/disk come from the Windows GPU Engine, GPU
   Process Memory and process IO counters; CPU/RAM work on
   Windows, macOS and Linux desktops. Desktop endpoint is
-  token-authorized and gated on the same "Share PC stats" opt-in.
+  token-authorized and gated on the same "Share PC stats" toggle (on by default).
   The PCs tab is cleaned up to match: one card per PC with the
   selected PC marked by an accent border and dot (no "selected"
   text), address muted under the hostname, compact chip actions
@@ -232,7 +236,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   **PCs** tab lists every paired PC with live CPU/GPU/RAM; the
   selected one drives the Home card and widget and polls every
   second, the rest every 5 seconds. Each PC keeps its own power
-  token, stats opt-in and cached stats; Wake-on-LAN sleep/hibernate
+  token, stats on/off state and cached stats; Wake-on-LAN sleep/hibernate
   goes to that target's own PC, and Find My Phone registers with
   (and can be rung by) every paired PC. Pairing an additional PC
   keeps the account emails/settings already on the phone. Existing
