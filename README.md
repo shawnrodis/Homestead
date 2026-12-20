@@ -100,6 +100,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion update-system audit. The
+  version now comes from the build config (no duplicate constant
+  to go stale); the whole release list is scanned and the
+  highest Companion version wins instead of trusting list order;
+  automatic checks throttle to every 6 hours with the last result
+  cached (manual Check for updates always runs); downloaded APKs
+  are verified against GitHub's SHA-256 digest, not just size;
+  install permission is asked before downloading; and a cancelled
+  installer no longer marks a patch as installed — it is offered
+  again until the install actually lands.
 - **Patched 2026-12-19:** Companion DroneMobile sign-in no longer
   reads "expired" right after a manual sign-in. Companion now
   confirms the Cognito remembered device and sends its device key

@@ -40,7 +40,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    // buildConfig: Updater.VERSION reads versionName from here,
+    // so the version lives in exactly one place.
+    buildFeatures { compose = true; buildConfig = true }
 }
 
 dependencies {
