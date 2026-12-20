@@ -386,8 +386,7 @@ object Widgets {
         if (Power.endpoint(ctx) == null) return
         // Widget onUpdate calls this and it ends in updateAll,
         // which re-broadcasts onUpdate: without a gate that loop
-        // hammers the paired PC (and the other widget refresh
-        // sign-in) as fast as the network answers.
+        // hammers the paired PC as fast as the network answers.
         val store = Store(ctx)
         val last = store.get("power_widget_last_ms")?.toLongOrNull() ?: 0L
         if (System.currentTimeMillis() - last < 5 * 60_000L) return
