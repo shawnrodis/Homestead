@@ -100,6 +100,15 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion can now confirm a PC's LAN
+  address and its public fallback address reach the same
+  computer. Desktop Homestead serves a stable machine id at
+  `GET /power/identity` (token-authorized, persisted across
+  restarts); the fallback-address editor in Companion's PCs tab
+  gains **Test both routes**, which asks both addresses for
+  that id and warns in red if they name different PCs, or
+  explains which route didn't answer.
+
 - **Patched 2026-12-19:** no login gate — desktop and web open
   straight to the dashboard; the Smart Life / Tuya sign-in form
   lives in Settings → Accounts. Existing sessions are untouched.

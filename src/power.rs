@@ -11,6 +11,9 @@
 //! phone pairs again).
 //!
 //!   GET  /power/status    -> {"awake":true,"hostname":...,...}
+//!   GET  /power/identity  -> {"machine_id":...,"hostname":...}
+//!     (lets Companion confirm the LAN and public fallback
+//!     addresses reach this same computer)
 //!   POST /power/hibernate -> hibernate this computer (primary)
 //!   POST /power/sleep     -> sleep this computer
 //!
@@ -116,6 +119,42 @@ pub fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "This computer".to_string())
+}
+
+/// Stable identity for this Homestead installation, persisted
+/// next to phone.json. Companion's route test compares it over
+/// the LAN and public fallback addresses: same id = same PC,
+/// different id = the fallback points at another machine.
+pub fn machine_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| machine_id_at(&phone_file().with_file_name("machine-id.txt")))
+        .clone()
+}
+
+fn machine_id_at(path: &std::path::Path) -> String {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let existing = existing.trim();
+        if existing.len() >= 16
+            && existing.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return existing.to_string();
+        }
+    }
+    use rand::RngCore;
+    let mut raw = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let id = raw.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, &id);
+    id
+}
+
+fn identity_json() -> Value {
+    json!({
+        "machine_id": machine_id(),
+        "hostname": hostname(),
+        "os": std::env::consts::OS,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
 }
 
 /// Fresh 256-bit token, base64url without padding.
@@ -290,12 +329,14 @@ fn handle(
             200,
             &json!({
                 "awake": true,
+                "machine_id": machine_id(),
                 "hostname": hostname(),
                 "os": std::env::consts::OS,
                 "version": env!("CARGO_PKG_VERSION"),
                 "hibernate": std::env::consts::OS != "macos",
             }),
         ),
+        ("GET", "/power/identity") => reply(&mut stream, 200, &identity_json()),
         ("GET", "/power/stats") => {
             let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             reply(&mut stream, 200, &body);
@@ -377,6 +418,18 @@ mod tests {
         assert!(!token_matches("ab", "abc"));
         assert!(!token_matches("", ""));
         assert_eq!(fresh_token().len(), 43);
+    }
+
+    #[test]
+    fn machine_id_persists() {
+        let dir = std::env::temp_dir()
+            .join(format!("homestead-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("machine-id.txt");
+        let first = machine_id_at(&path);
+        assert_eq!(first.len(), 32);
+        assert_eq!(machine_id_at(&path), first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

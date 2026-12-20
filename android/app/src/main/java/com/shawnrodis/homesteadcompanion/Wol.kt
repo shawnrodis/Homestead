@@ -273,6 +273,80 @@ object Power {
         return response.json()
     }
 
+    data class Identity(
+        val machineId: String, val hostname: String,
+        val os: String?, val version: String?,
+    )
+    data class RouteVerification(val message: String, val matches: Boolean?)
+
+    /** Identity over one specific route (no fallback logic), so
+     *  LAN and public addresses can be compared head-to-head. */
+    private fun identityOnRoute(ctx: Context, pc: PairedPc,
+                                host: String, port: Int): Identity {
+        val token = Pcs.token(ctx, pc)
+            ?: throw ApiException("no power token — pair again")
+        val urlHost = if (host.contains(':')) "[$host]" else host
+        val r = try {
+            Http.request("GET", "http://$urlHost:$port/power/identity",
+                headers = mapOf("Authorization" to "Bearer $token"),
+                timeoutMs = 4000)
+        } catch (e: Exception) {
+            throw ApiException("unreachable")
+        }
+        when (r.status) {
+            200 -> Unit
+            401 -> throw ApiException(
+                "refused the power token (a different PC, or re-pair)")
+            404 -> throw ApiException(
+                "answered without identity — update desktop Homestead")
+            else -> throw ApiException("HTTP ${r.status}")
+        }
+        val o = r.json()
+        val id = cleanStr(o, "machine_id")
+            ?: throw ApiException("answered without a machine id — update desktop Homestead")
+        return Identity(id, cleanStr(o, "hostname") ?: pc.name,
+            cleanStr(o, "os"), cleanStr(o, "version"))
+    }
+
+    /** Confirm the LAN address and the public fallback reach the
+     *  same computer: ask both routes for the desktop's stable
+     *  machine id and compare. Blocking. */
+    fun verifyRoutes(ctx: Context, pc: PairedPc): RouteVerification {
+        if (pc.fallbackHost.isEmpty())
+            return RouteVerification(
+                "No fallback address set for ${pc.name} — nothing to compare.", null)
+        val fbPort = if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port
+        val lan = runCatching { identityOnRoute(ctx, pc, pc.host, pc.port) }
+        val pub = runCatching { identityOnRoute(ctx, pc, pc.fallbackHost, fbPort) }
+        val result = when {
+            lan.isSuccess && pub.isSuccess -> {
+                val a = lan.getOrThrow(); val b = pub.getOrThrow()
+                if (a.machineId == b.machineId) RouteVerification(
+                    "✓ Same PC both ways — LAN and fallback both reach " +
+                        "${a.hostname}.", true)
+                else RouteVerification(
+                    "⚠ Different PCs — LAN reaches ${a.hostname}, but the " +
+                        "fallback reaches ${b.hostname}. Fix the fallback " +
+                        "address before relying on it.", false)
+            }
+            lan.isFailure && pub.isFailure -> RouteVerification(
+                "Neither route answered (${lan.exceptionOrNull()?.message} / " +
+                    "${pub.exceptionOrNull()?.message}) — PC asleep, or " +
+                    "Homestead not running.", null)
+            lan.isFailure -> RouteVerification(
+                "Fallback reaches ${pub.getOrThrow().hostname}, but the LAN " +
+                    "address didn't answer (${lan.exceptionOrNull()?.message}) " +
+                    "— can't confirm they're the same PC. Test again at home.",
+                null)
+            else -> RouteVerification(
+                "LAN reaches ${lan.getOrThrow().hostname}, but the fallback " +
+                    "didn't answer (${pub.exceptionOrNull()?.message}) — " +
+                    "check the public address / port forward.", null)
+        }
+        DiagLog.log(ctx, "power: route check ${pc.name} matches=${result.matches}")
+        return result
+    }
+
     /** True = that PC answered (awake), false = unreachable. Blocking. */
     fun isAwake(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean = try {
         call(ctx, "GET", "/power/status", timeoutMs = 2500, pc = pc).optBoolean("awake")

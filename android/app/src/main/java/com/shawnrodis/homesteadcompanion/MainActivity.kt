@@ -934,6 +934,21 @@ fun PcFallbackEditor(
         if (pc.fallbackHost.isNotEmpty()) {
             Text("LAN ${pc.host}:${pc.port} → fallback ${pc.fallbackDisplay}",
                 color = Dim, fontSize = 11.sp)
+            var routeCheck by remember(pc.id, pc.fallbackDisplay) {
+                mutableStateOf<Power.RouteVerification?>(null)
+            }
+            ActionChip("Test both routes") {
+                run("Testing LAN and fallback routes for ${pc.name}…") {
+                    routeCheck = Power.verifyRoutes(ctx, pc)
+                }
+            }
+            routeCheck?.let {
+                Text(it.message,
+                    color = when (it.matches) {
+                        true -> Green; false -> Danger; null -> Orange
+                    },
+                    fontSize = 12.sp)
+            }
         }
     }
 }
