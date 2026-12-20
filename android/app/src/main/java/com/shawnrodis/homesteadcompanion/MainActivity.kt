@@ -17,6 +17,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -396,12 +397,31 @@ fun commandLabel(apiName: String) = when (apiName) {
 }
 
 @Composable
-fun CardBox(content: @Composable ColumnScope.() -> Unit) {
+fun CardBox(borderColor: Color = Border,
+            content: @Composable ColumnScope.() -> Unit) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card)
-            .border(1.dp, Border, RoundedCornerShape(14.dp)).padding(16.dp),
+            .border(if (borderColor == Accent) 1.5.dp else 1.dp,
+                borderColor, RoundedCornerShape(14.dp)).padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content,
     )
+}
+
+/** Compact pill action (PCs tab): filled accent, or outlined. */
+@Composable
+fun ActionChip(label: String, filled: Boolean = false,
+               color: Color = Txt, onClick: () -> Unit) {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(if (filled) Accent else Color.Transparent)
+            .border(1.dp, if (filled) Accent else Border,
+                RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 7.dp),
+    ) {
+        Text(label, color = if (filled) Color.White else color,
+            fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    }
 }
 
 @Composable
@@ -644,47 +664,54 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
-    Text("PCs", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
-    Text(
-        if (pcs.isEmpty())
-            "No PCs paired yet. Pair a desktop in Accounts — you can pair " +
-                "as many as you like (main rig, server, …), no limit."
-        else
-            "${pcs.size} paired PC${if (pcs.size == 1) "" else "s"} — no limit, " +
-                "pair more in Accounts. The selected PC drives the Home card " +
-                "and widget and polls every second; the rest every 5 seconds.",
-        color = Dim, fontSize = 12.sp,
-    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("PCs", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+            color = Txt, modifier = Modifier.weight(1f))
+        if (pcs.isNotEmpty())
+            Text("${pcs.size} paired", color = Dim, fontSize = 12.sp)
+    }
     if (pcs.isEmpty()) {
         CardBox {
-            Text("Pair with desktop (QR) in Accounts. PC stats also need " +
-                "\"Share PC stats\" on in desktop Homestead Settings → Accounts.",
+            Text("No PCs paired yet — pair a desktop in Accounts. " +
+                "As many as you like, no limit.",
                 color = Dim, fontSize = 12.sp)
             Button(onClick = goAccounts,
                 colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
                 Text("Open Accounts")
             }
         }
+    } else {
+        Text("Long-press a stat for the top apps using it.",
+            color = Dim, fontSize = 11.sp)
     }
     pcs.forEach { pc ->
         key(pc.id) {
-            PcStatsCard(
-                run, alwaysShow = true, detailed = pc.id == selectedId,
-                goAccounts = goAccounts, pc = pc,
-                pollMs = if (pc.id == selectedId) 1000L else 5000L,
-                selected = pc.id == selectedId,
-                onSelect = {
-                    Pcs.select(ctx, pc.id); selectedId = pc.id
-                    Widgets.updateAll(ctx); run("Selected ${pc.name}.") {}
-                },
-                onRemove = {
-                    Pcs.remove(ctx, pc.id)
-                    pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
-                    Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
-                },
-            )
-            PcControls(run, pc, onPower)
-            PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
+            var showFallback by remember(pc.id) { mutableStateOf(false) }
+            // One card per PC; selected gets the accent border.
+            CardBox(borderColor = if (pc.id == selectedId) Accent else Border) {
+                PcStatsCard(
+                    run, alwaysShow = true, detailed = pc.id == selectedId,
+                    goAccounts = goAccounts, pc = pc, bare = true,
+                    pollMs = if (pc.id == selectedId) 1000L else 5000L,
+                    selected = pc.id == selectedId,
+                )
+                PcControls(
+                    run, pc, onPower,
+                    selected = pc.id == selectedId,
+                    onSelect = {
+                        Pcs.select(ctx, pc.id); selectedId = pc.id
+                        Widgets.updateAll(ctx); run("Selected ${pc.name}.") {}
+                    },
+                    onRemove = {
+                        Pcs.remove(ctx, pc.id)
+                        pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
+                        Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
+                    },
+                    onFallback = { showFallback = !showFallback },
+                )
+                if (showFallback)
+                    PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
+            }
         }
     }
     // Wake-on-LAN machines that are not paired PCs still get
@@ -693,7 +720,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
         pcs.none { it.id == t.pcId || (t.host.isNotEmpty() && it.host == t.host) }
     }
     if (unpaired.isNotEmpty()) {
-        Text("Other Wake-on-LAN machines", fontSize = 16.sp,
+        Text("Other Wake-on-LAN machines", fontSize = 15.sp,
             fontWeight = FontWeight.Bold, color = Txt)
         unpaired.forEach { target ->
             CardBox {
@@ -704,15 +731,14 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                             if (target.host.isNotEmpty()) " · ${target.host}" else "",
                             color = Dim, fontSize = 11.sp)
                     }
-                    Button(
-                        onClick = { run("Waking ${target.name}…") {
+                    ActionChip("Wake", filled = true) {
+                        run("Waking ${target.name}…") {
                             val err = Wol.wake(ctx, target)
                             Wol.recordResult(ctx, target.id, err)
                             Widgets.updateAll(ctx)
                             if (err != null) throw Exception(err)
-                        } },
-                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
-                    ) { Text("Wake") }
+                        }
+                    }
                 }
             }
         }
@@ -731,16 +757,13 @@ fun PcFallbackEditor(
     var value by remember(pc.id, pc.fallbackDisplay) {
         mutableStateOf(pc.fallbackDisplay)
     }
-    CardBox {
-        Text("Fallback address — ${pc.name}", color = Txt,
-            fontSize = 14.sp, fontWeight = FontWeight.Bold)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Fallback address", color = Txt,
+            fontSize = 13.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Public IP or hostname (e.g. your DDNS name), tried when " +
-                "${pc.host} is unreachable. Add :port if the forwarded " +
-                "port differs from ${pc.port}. Leave empty for none. " +
-                "Warning: the power endpoint is plain HTTP — anyone who " +
-                "can reach a forwarded port can try the token, and " +
-                "traffic is unencrypted. A VPN is safer where possible.",
+            "Public IP / hostname[:port], tried when ${pc.host} is " +
+                "unreachable. Plain HTTP — a forwarded port is exposed " +
+                "and unencrypted; VPN is safer.",
             color = Dim, fontSize = 11.sp,
         )
         Row(verticalAlignment = Alignment.CenterVertically,
@@ -782,43 +805,45 @@ fun PcFallbackEditor(
 fun PcControls(
     run: (String, () -> Unit) -> Unit, pc: PairedPc,
     onPower: (WolTarget) -> Unit,
+    selected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
+    onFallback: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val target = Wol.targets(ctx).firstOrNull {
         it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(
-            onClick = {
-                if (target == null) {
-                    run("No Wake-on-LAN target for ${pc.name} — pair again so " +
-                        "the desktop sends its MAC address.") {}
-                } else run("Waking ${pc.name}…") {
-                    val err = Wol.wake(ctx, target)
-                    Wol.recordResult(ctx, target.id, err)
-                    Widgets.updateAll(ctx)
-                    if (err != null) throw Exception(err)
-                    // Confirm awake like the widget does.
-                    repeat(6) {
-                        Thread.sleep(5000)
-                        if (Power.refreshAwake(ctx, target)) {
-                            Widgets.updateAll(ctx); return@run
-                        }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (!selected) onSelect?.let { ActionChip("Select", onClick = it) }
+        ActionChip("Wake", filled = true) {
+            if (target == null) {
+                run("No Wake-on-LAN target for ${pc.name} — pair again so " +
+                    "the desktop sends its MAC address.") {}
+            } else run("Waking ${pc.name}…") {
+                val err = Wol.wake(ctx, target)
+                Wol.recordResult(ctx, target.id, err)
+                Widgets.updateAll(ctx)
+                if (err != null) throw Exception(err)
+                // Confirm awake like the widget does.
+                repeat(6) {
+                    Thread.sleep(5000)
+                    if (Power.refreshAwake(ctx, target)) {
+                        Widgets.updateAll(ctx); return@run
                     }
-                    Widgets.updateAll(ctx)
                 }
-            },
-            colors = ButtonDefaults.buttonColors(containerColor = Accent),
-            modifier = Modifier.weight(1f),
-        ) { Text("Wake") }
-        OutlinedButton(
-            onClick = {
-                onPower(target ?: WolTarget(
-                    id = "pc-${pc.id}", name = pc.name, mac = "",
-                    host = pc.host, power = true, pcId = pc.id))
-            },
-            modifier = Modifier.weight(1f),
-        ) { Text("Hibernate / Sleep", color = Txt) }
+                Widgets.updateAll(ctx)
+            }
+        }
+        ActionChip("Hibernate") {
+            onPower(target ?: WolTarget(
+                id = "pc-${pc.id}", name = pc.name, mac = "",
+                host = pc.host, power = true, pcId = pc.id))
+        }
+        onFallback?.let { ActionChip("Address", color = Dim, onClick = it) }
+        Spacer(Modifier.weight(1f))
+        onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
     target?.let {
         Wol.lastResult(ctx, it.id)?.let { (ok, label) ->
@@ -842,8 +867,7 @@ fun PcStatsCard(
     pc: PairedPc? = null,
     pollMs: Long = 1000L,
     selected: Boolean = false,
-    onSelect: (() -> Unit)? = null,
-    onRemove: (() -> Unit)? = null,
+    bare: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val thisPc = pc ?: Pcs.selected(ctx)
@@ -852,10 +876,8 @@ fun PcStatsCard(
         if (alwaysShow) {
             Text("PC stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
             CardBox {
-                Text("Not paired with a desktop yet. Pair in Accounts \u2192 Pair with " +
-                    "desktop (QR); PC stats also need \"Share PC stats\" turned " +
-                    "on in desktop Homestead Settings \u2192 Accounts (off by default \u2014 " +
-                    "nothing is sampled while off).",
+                Text("Not paired yet — pair in Accounts, and turn on " +
+                    "\"Share PC stats\" on the desktop.",
                     color = Dim, fontSize = 12.sp)
                 goAccounts?.let {
                     Button(onClick = it, colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
@@ -923,27 +945,34 @@ fun PcStatsCard(
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("${stats?.hostname ?: endpoint.hostname}" + (if (selected) " \u00b7 selected" else ""),
-            fontSize = if (detailed) 18.sp else 16.sp,
-            fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
+        Box(Modifier.size(9.dp).clip(CircleShape)
+            .background(if (selected) Accent else Dim))
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            Text(stats?.hostname ?: endpoint.hostname,
+                fontSize = if (detailed) 17.sp else 15.sp,
+                fontWeight = FontWeight.Bold, color = Txt)
+            Text("${endpoint.host}:${endpoint.port}" +
+                if (endpoint.fallbackHost.isNotEmpty())
+                    " \u2192 ${thisPc?.fallbackDisplay ?: endpoint.fallbackHost}" else "",
+                color = Dim, fontSize = 11.sp)
+        }
         Text(
-            when (awake) { true -> "\u25cf Awake \u00b7 live"; false -> "\u25cb Asleep / unreachable"; null -> "\u2026" },
+            when (awake) { true -> "\u25cf Awake"; false -> "\u25cb Asleep"; null -> "\u2026" },
             color = if (awake == true) Green else Dim, fontSize = 12.sp,
         )
     }
-    CardBox {
+    val meters: @Composable () -> Unit = { Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         val st = stats
         when {
             st?.enabled == false -> {
-                Text("PC stats are off on the desktop. Turn on \"Share PC stats\" in " +
-                    "desktop Homestead Settings \u2192 Accounts \u2014 this screen picks it " +
-                    "up live, no need to pair again. Nothing is sampled while off.",
+                Text("Stats off on this PC — turn on \"Share PC stats\" " +
+                    "in desktop Settings \u2192 Accounts.",
                     color = Dim, fontSize = 12.sp)
             }
             st == null -> {
                 Text(
-                    error ?: ("No stats yet \u2014 desktop Homestead reports CPU/GPU/RAM " +
-                        "here once it answers. Same Wi-Fi network, Homestead running."),
+                    error ?: "No stats yet — same Wi-Fi, Homestead running.",
                     color = Dim, fontSize = 12.sp,
                 )
                 goAccounts?.let {
@@ -960,18 +989,20 @@ fun PcStatsCard(
                             .fillMaxWidth()
                             .combinedClickable(onClick = {},
                                 onLongClick = { topMetric = metric })
-                            .padding(vertical = 2.dp)
+                            .padding(vertical = 1.dp)
                         else Modifier) {
-                        Text(label, color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
-                            modifier = Modifier.width(if (detailed) 76.dp else 68.dp))
+                        Text(label, color = Dim, fontSize = if (detailed) 14.sp else 13.sp,
+                            modifier = Modifier.width(72.dp))
                         Box(Modifier.weight(1f)) {
-                            GaugeImage(Draw.pctGauge(pct), Modifier.height(if (detailed) 30.dp else 20.dp))
+                            GaugeImage(Draw.pctGauge(pct), Modifier.height(if (detailed) 24.dp else 18.dp))
                         }
                         Spacer(Modifier.width(10.dp))
                         Text(
                             (pct?.let { "%.0f%%".format(it) } ?: "--%") + detail,
-                            color = Txt, fontSize = if (detailed) 16.sp else 13.sp,
+                            color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            modifier = Modifier.width(if (detailed) 124.dp else 108.dp),
                         )
                     }
                 }
@@ -996,57 +1027,32 @@ fun PcStatsCard(
                         modifier = Modifier.fillMaxWidth()
                             .combinedClickable(onClick = {},
                                 onLongClick = { topMetric = "disk" })
-                            .padding(vertical = 2.dp)) {
+                            .padding(vertical = 1.dp)) {
                         Text("Disk" + (drive?.let { " ${it.name}" } ?: ""),
-                            color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
-                            modifier = Modifier.width(if (detailed) 76.dp else 68.dp))
+                            color = Dim, fontSize = if (detailed) 14.sp else 13.sp,
+                            modifier = Modifier.width(72.dp))
+                        Spacer(Modifier.weight(1f))
                         Text(
                             "\u2193 %.1f  \u2191 %.1f MB/s".format(read, write),
-                            color = Txt, fontSize = if (detailed) 16.sp else 13.sp,
+                            color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                         )
                     }
                 }
-                Text("Long-press a stat for the top apps using it.",
-                    color = Dim, fontSize = 11.sp)
                 st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
                 if (awake == false) {
                     Text("Showing last reading" +
                         (if (lastOkMs > 0) " from ${Gauges.ago(lastOkMs)}" else "") +
                         " \u2014 desktop not answering now.",
                         color = Orange, fontSize = 11.sp)
-                } else if (detailed) {
-                    Text(
-                        if (st.gpuUtilSource?.contains("windows") == true)
-                            "Updating every second \u00b7 GPU core from Windows GPU Engine counters, the metric Task Manager reports; CPU/RAM sample every 3s."
-                        else
-                            "Updating every second \u00b7 GPU core is nvidia-smi utilization.gpu, the metric NVIDIA overlay reports; CPU/RAM sample every 3s.",
-                        color = Dim, fontSize = 11.sp)
                 }
             }
         }
-    }
+    } }
+    if (bare) meters() else CardBox { meters() }
     topMetric?.let { metric ->
         TopProcessesSheet(metric, thisPc, stats?.hostname ?: endpoint.hostname) {
             topMetric = null
-        }
-    }
-    if (onSelect != null || onRemove != null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!selected) onSelect?.let {
-                Button(onClick = it,
-                    colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
-                    Text("Select")
-                }
-            }
-            onRemove?.let {
-                OutlinedButton(onClick = it) { Text("Remove", color = Danger) }
-            }
-            Text("${endpoint.host}:${endpoint.port}" +
-                if (endpoint.fallbackHost.isNotEmpty())
-                    " → ${thisPc?.fallbackDisplay ?: endpoint.fallbackHost}" else "",
-                color = Dim, fontSize = 11.sp,
-                modifier = Modifier.align(Alignment.CenterVertically))
         }
     }
 }
@@ -1389,7 +1395,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
             paired.forEach { pc ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text(pc.name + if (pc.id == Pcs.selected(ctx)?.id) " · selected" else "",
+                        Text((if (pc.id == Pcs.selected(ctx)?.id) "● " else "○ ") + pc.name,
                             color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         Text("${pc.host}:${pc.port}" +
                             (if (pc.fallbackHost.isNotEmpty())

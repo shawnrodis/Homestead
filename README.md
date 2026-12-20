@@ -113,6 +113,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Process Memory and process IO counters; CPU/RAM work on
   Windows, macOS and Linux desktops. Desktop endpoint is
   token-authorized and gated on the same "Share PC stats" opt-in.
+  The PCs tab is cleaned up to match: one card per PC with the
+  selected PC marked by an accent border and dot (no "selected"
+  text), address muted under the hostname, compact chip actions
+  (Select/Wake/Hibernate/Address/remove), the fallback-address
+  editor collapsed behind its chip, tighter aligned meters, and
+  the explanatory paragraphs removed.
 - **Patched 2026-12-19:** Companion error banners stay on their
   own tab. DroneMobile/Resideo errors show on Home and Accounts
   only (not PCs or Widgets), PC power errors on PCs, capture
