@@ -98,10 +98,24 @@ pub fn service_auto_install(enabled: bool, prompted: bool, state: ServiceState) 
 /// the user's profile (deleted right after; never on a command
 /// line, where any process could read the token).
 pub fn service_config_json(token: &str, machine_id: &str, stats_enabled: bool) -> Value {
+    service_config_json_outside(token, machine_id, stats_enabled,
+        crate::outside::Mode::Auto, false)
+}
+
+/// Service config incl. outside-access mode + pairing, so the
+/// service (endpoint owner pre-login) maps/publishes/answers
+/// HS1 exactly as the desktop toggle says — and exposes
+/// nothing before a phone has paired.
+pub fn service_config_json_outside(
+    token: &str, machine_id: &str, stats_enabled: bool,
+    outside_mode: crate::outside::Mode, paired: bool,
+) -> Value {
     json!({
         "token": token,
         "machine_id": machine_id,
         "stats_enabled": stats_enabled,
+        "outside_mode": outside_mode.as_str(),
+        "paired": paired,
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
@@ -133,7 +147,16 @@ fn run_elevated(args: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 pub fn install_service(token: &str, machine_id: &str, stats_enabled: bool) -> Result<String, String> {
-    let cfg = service_config_json(token, machine_id, stats_enabled);
+    install_service_outside(token, machine_id, stats_enabled,
+        crate::outside::Mode::Auto, false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_service_outside(
+    token: &str, machine_id: &str, stats_enabled: bool,
+    outside_mode: crate::outside::Mode, paired: bool,
+) -> Result<String, String> {
+    let cfg = service_config_json_outside(token, machine_id, stats_enabled, outside_mode, paired);
     let tmp = std::env::temp_dir().join(format!(
         "homestead-service-{}.json", std::process::id()));
     std::fs::write(&tmp, cfg.to_string())
@@ -173,6 +196,13 @@ pub fn install_service(_t: &str, _m: &str, _s: bool) -> Result<String, String> {
     Err("The pre-login service is Windows-only.".to_string())
 }
 #[cfg(not(target_os = "windows"))]
+pub fn install_service_outside(
+    _t: &str, _m: &str, _s: bool,
+    _mode: crate::outside::Mode, _paired: bool,
+) -> Result<String, String> {
+    Err("The pre-login service is Windows-only.".to_string())
+}
+#[cfg(not(target_os = "windows"))]
 pub fn uninstall_service() -> Result<String, String> {
     Err("The pre-login service is Windows-only.".to_string())
 }
@@ -181,11 +211,27 @@ pub fn uninstall_service() -> Result<String, String> {
 /// by the *current* token, so call before rotating locally (or
 /// pass the old token). Best-effort: no service = quiet no-op.
 pub fn sync_service_config(current_token: &str, new_token: Option<&str>, stats_enabled: bool) {
+    sync_service_config_outside(current_token, new_token, stats_enabled,
+        crate::outside::Mode::Auto, None);
+}
+
+/// Push token/stats/outside-mode changes to the running
+/// service. `paired: None` leaves the service's pairing flag
+/// as-is (it also learns it from register-phone directly).
+pub fn sync_service_config_outside(
+    current_token: &str, new_token: Option<&str>, stats_enabled: bool,
+    outside_mode: crate::outside::Mode, paired: Option<bool>,
+) {
     if service_state() != ServiceState::Running { return; }
-    let body = json!({
+    let mut body = json!({
         "token": new_token.unwrap_or(current_token),
         "stats_enabled": stats_enabled,
-    }).to_string();
+        "outside_mode": outside_mode.as_str(),
+    });
+    if let Some(paired) = paired {
+        body["paired"] = json!(paired);
+    }
+    let body = body.to_string();
     let addr = format!("127.0.0.1:{}", crate::power::POWER_PORT);
     let Ok(mut stream) = addr.parse()
         .map_err(|_| ())
@@ -308,6 +354,9 @@ fn start_endpoint() -> Result<(), String> {
     let stats_enabled = Arc::new(AtomicBool::new(
         cfg["stats_enabled"].as_bool().unwrap_or(true)));
     let machine_id = cfg["machine_id"].as_str().unwrap_or("").to_string();
+    let outside = crate::outside::OutsideState::new(
+        crate::outside::Mode::parse(cfg["outside_mode"].as_str().unwrap_or("auto")),
+        cfg["paired"].as_bool().unwrap_or(false));
     let phone: crate::power::PhoneAddr = Arc::new(RwLock::new(None));
     // On-demand sampling: stats threads idle until Companion
     // actually polls (stats::note_demand, 20 s window).
@@ -315,21 +364,25 @@ fn start_endpoint() -> Result<(), String> {
     let stats = crate::stats::start_sampler(stats_enabled.clone());
     let (tok_cb, flag_cb, mid_cb) =
         (token.clone(), stats_enabled.clone(), machine_id.clone());
+    let outside_cb = outside.clone();
     let ctx = crate::power::PowerContext {
         service: true,
         machine_id: (!machine_id.is_empty()).then(|| machine_id.clone()),
         phone_file: Some(service_phone_path()),
         stats_enabled: Some(stats_enabled.clone()),
+        outside: outside.clone(),
         on_service_config: Some(Arc::new(move |v: &Value| {
             let new_token = v["token"].as_str().unwrap_or("");
             if new_token.is_empty() { return Err("token required".into()); }
             let enabled = v["stats_enabled"].as_bool().unwrap_or(true);
-            save_service_config(&json!({
-                "token": new_token,
-                "machine_id": mid_cb,
-                "stats_enabled": enabled,
-                "version": env!("CARGO_PKG_VERSION"),
-            }))?;
+            let mode = crate::outside::Mode::parse(
+                v["outside_mode"].as_str().unwrap_or("auto"));
+            if let Some(paired) = v["paired"].as_bool() {
+                outside_cb.set_paired(paired);
+            }
+            outside_cb.set_mode(mode);
+            save_service_config(&service_config_json_outside(
+                new_token, &mid_cb, enabled, mode, outside_cb.paired()))?;
             if let Ok(mut t) = tok_cb.write() { *t = new_token.to_string(); }
             flag_cb.store(enabled, Ordering::Relaxed);
             Ok(())
@@ -482,16 +535,20 @@ fn install_elevated(cfg_file: &str) -> Result<String, String> {
         "/grant", "SYSTEM:(OI)(CI)F",
         "/grant", "Administrators:(OI)(CI)F",
     ]);
-    let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
-        &format!("name={SERVICE_FIREWALL_RULE}")]);
-    let (fw_ok, fw_out) = run_cmd("netsh", &[
-        "advfirewall", "firewall", "add", "rule",
-        &format!("name={SERVICE_FIREWALL_RULE}"),
-        "dir=in", "action=allow",
-        &format!("program={}", exe.display()),
-        "profile=any", "protocol=TCP", "enable=yes",
-    ]);
-    log(&format!("service: firewall rule added={fw_ok} {fw_out}"));
+    // TCP for LAN HTTP + HS1, UDP for HS1 punch/mapped routes.
+    for (rule, protocol) in [(SERVICE_FIREWALL_RULE, "TCP"),
+                             ("Homestead Companion Service UDP", "UDP")] {
+        let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
+            &format!("name={rule}")]);
+        let (fw_ok, fw_out) = run_cmd("netsh", &[
+            "advfirewall", "firewall", "add", "rule",
+            &format!("name={rule}"),
+            "dir=in", "action=allow",
+            &format!("program={}", exe.display()),
+            "profile=any", &format!("protocol={protocol}"), "enable=yes",
+        ]);
+        log(&format!("service: firewall rule {rule} added={fw_ok} {fw_out}"));
+    }
     let bin = format!("\"{}\" --service", exe.display());
     let verb = if service_state() == ServiceState::NotInstalled { "create" } else { "config" };
     let (ok, out) = run_cmd("sc.exe", &[verb, SERVICE_NAME, "binPath=", &bin,
@@ -523,8 +580,10 @@ fn uninstall_elevated() -> Result<String, String> {
         }
         let _ = wait_state(ServiceState::NotInstalled, 15);
     }
-    let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
-        &format!("name={SERVICE_FIREWALL_RULE}")]);
+    for rule in [SERVICE_FIREWALL_RULE, "Homestead Companion Service UDP"] {
+        let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
+            &format!("name={rule}")]);
+    }
     let _ = std::fs::remove_file(service_config_path());
     let _ = std::fs::remove_file(service_phone_path());
     Ok("uninstalled (log kept for diagnostics)".into())

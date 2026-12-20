@@ -345,8 +345,14 @@ object Pairing {
         if (power != null && powerHost.isNotEmpty() && powerToken.isNotEmpty()) {
             val powerPort = incomingPort
             val hostname = incomingName.ifEmpty { "Desktop" }
+            val incomingIpv6 = power.optJSONArray("ipv6")?.let { arr ->
+                (0 until arr.length()).mapNotNull {
+                    arr.optString(it).takeIf { v -> v.isNotEmpty() }
+                }
+            } ?: emptyList()
             pairedPc = Pcs.upsert(ctx, hostname, powerHost, powerPort,
-                powerToken, pcStatsOn, machineId = incomingMachineId)
+                powerToken, pcStatsOn, machineId = incomingMachineId,
+                ipv6 = incomingIpv6)
             // The freshly proven identity may merge an older
             // duplicate record of this same computer away.
             Power.reconcilePcs(ctx, force = true)
@@ -354,6 +360,16 @@ object Pairing {
             items += Item(true, "PC power control",
                 "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
                     "${Pcs.list(ctx).size} PC(s) paired; this one is selected in the PCs tab.")
+            val outsideOn = power.optBoolean("outside", true)
+            items += if (outsideOn)
+                Item(true, "Outside-network access",
+                    "on — Companion can reach $hostname away from home " +
+                        "(LAN first, then IPv6 / router mapping / hole-punch, " +
+                        "encrypted HS1; the pairing token never leaves your network)")
+            else
+                Item(false, "Outside-network access",
+                    "off on the desktop — home network only " +
+                        "(desktop Settings → Accounts → Outside-network access)")
         } else {
             items += Item(false, "PC power control",
                 "desktop sent no power endpoint — awake status and sleep/hibernate unavailable")

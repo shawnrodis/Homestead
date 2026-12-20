@@ -39,6 +39,7 @@ mod processes;
 mod stats;
 mod brands;
 mod service;
+mod outside;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -569,6 +570,12 @@ struct Config {
     /// existing installs.
     #[serde(default)]
     server_mode: bool,
+    /// Outside-network access (v2.2.0): Companion reaches this
+    /// PC away from home (IPv6 / router mapping / hole-punch /
+    /// manual HS1). None = auto: on once a phone is paired,
+    /// off (no exposure) before pairing. Some(false) = LAN only.
+    #[serde(default)]
+    outside_enabled: Option<bool>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -758,6 +765,12 @@ fn companion_payload(cfg: &Config) -> Value {
             "port": crate::power::POWER_PORT,
             "token": cfg.companion_token,
             "hostname": crate::power::hostname(),
+            // Outside-network ladder (v2.2.0): stable identity to
+            // pin HS1 sessions to, plus global IPv6 candidates
+            // for the IPv6 rung before presence is fetched.
+            "machine_id": crate::power::machine_id(),
+            "ipv6": crate::outside::ipv6_candidates(),
+            "outside": cfg.outside_enabled != Some(false),
         },
         // Wake-on-LAN machine for this computer, ready-made so
         // pairing adds it to the phone's WoL widget targets
@@ -855,6 +868,13 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
     }
     lines.push((true,
         "Find My Phone: pairing turns phone listening on and registers the phone here".into()));
+    if cfg.outside_enabled == Some(false) {
+        lines.push((false,
+            "Outside-network access: off here — Companion reaches this PC on your home network only".into()));
+    } else {
+        lines.push((true,
+            "Outside-network access: on once paired — Companion can reach this PC away from home (encrypted HS1 routes; the pairing token itself never leaves your network)".into()));
+    }
     if cfg.pc_stats_enabled {
         lines.push((true,
             "PC stats: on — CPU/GPU/RAM shared with the phone".into()));
@@ -7551,6 +7571,13 @@ struct App {
     /// result, refreshed off-thread (sc.exe query).
     service_status: Arc<Mutex<Option<String>>>,
     service_result: Arc<Mutex<Option<(bool, Result<bool, String>)>>>,
+    /// Outside-network access state, shared with the endpoint
+    /// owner (this process or synced to the SYSTEM service).
+    outside_state: Arc<crate::outside::OutsideState>,
+    /// Status line fetched from the endpoint owner on loopback
+    /// (the service's manager when it owns 18781).
+    outside_status_remote: Arc<Mutex<Option<String>>>,
+    outside_status_fetched: Option<Instant>,
     /// An install/uninstall thread is in flight (UAC pending).
     service_busy: bool,
     /// Extra brands (v2.0.15) inputs + async results.
@@ -7895,6 +7922,10 @@ impl App {
             find_phone_status: Arc::new(Mutex::new(None)),
             service_status: Arc::new(Mutex::new(None)),
             service_result: Arc::new(Mutex::new(None)),
+            outside_state: crate::outside::OutsideState::new(
+                crate::outside::Mode::Auto, false),
+            outside_status_remote: Arc::new(Mutex::new(None)),
+            outside_status_fetched: None,
             service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
@@ -7960,6 +7991,15 @@ impl App {
             *t = app.cfg.companion_token.clone();
         }
         app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
+        // Outside-network access (v2.2.0): mode from config
+        // (auto = on once paired); paired once a phone has
+        // registered. No exposure before pairing either way.
+        app.outside_state.set_mode(
+            crate::outside::Mode::from_config(app.cfg.outside_enabled));
+        crate::power::refresh_phone_registration(&app.phone_addr);
+        if app.phone_addr.read().map(|slot| slot.is_some()).unwrap_or(false) {
+            app.outside_state.note_paired();
+        }
         crate::stats::set_low_power(app.cfg.server_mode);
         crate::hap::DIAG_ENABLED.store(app.cfg.diag_log_enabled, std::sync::atomic::Ordering::Relaxed);
         app.maybe_auto_backup();
@@ -7970,6 +8010,16 @@ impl App {
         match crate::power::probe_service(&app.cfg.companion_token) {
             Some(true) => {
                 crate::hap::tstat_log("power: SYSTEM service owns port 18781 — desktop yields (pre-login endpoint)");
+                {
+                    let token = app.cfg.companion_token.clone();
+                    let stats_on = app.cfg.pc_stats_enabled;
+                    let mode = app.outside_state.mode();
+                    let paired = app.outside_state.paired();
+                    std::thread::spawn(move || {
+                        crate::service::sync_service_config_outside(
+                            &token, None, stats_on, mode, Some(paired));
+                    });
+                }
                 if let Ok(mut slot) = app.service_status.lock() {
                     *slot = Some(crate::service::ServiceState::Running.label().to_string());
                 }
@@ -7978,7 +8028,14 @@ impl App {
                 crate::hap::tstat_log("power: another Homestead owns port 18781 — desktop yields");
             }
             None => {
-                crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
+                let ctx = crate::power::PowerContext {
+                    outside: app.outside_state.clone(),
+                    ..Default::default()
+                };
+                crate::power::start_power_server_ctx(
+                    app.power_token.clone(),
+                    crate::stats::start_sampler(app.pc_stats_enabled.clone()),
+                    app.phone_addr.clone(), ctx, false);
             }
         }
         // Companion service (Windows, default on): if it is not
@@ -7993,6 +8050,8 @@ impl App {
             save_config(&app.cfg);
             let token = app.cfg.companion_token.clone();
             let stats_on = app.cfg.pc_stats_enabled;
+            let outside_mode = app.outside_state.mode();
+            let outside_paired = app.outside_state.paired();
             let slot = app.service_status.clone();
             let result_slot = app.service_result.clone();
             app.service_busy = true;
@@ -8002,8 +8061,9 @@ impl App {
             std::thread::spawn(move || {
                 let state = crate::service::service_state();
                 if crate::service::service_auto_install(true, false, state) {
-                    let (msg, result) = match crate::service::install_service(
-                        &token, &crate::power::machine_id(), stats_on) {
+                    let (msg, result) = match crate::service::install_service_outside(
+                        &token, &crate::power::machine_id(), stats_on,
+                        outside_mode, outside_paired) {
                         Ok(m) => (m, Ok(true)),
                         Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
                     };
@@ -14523,7 +14583,11 @@ impl App {
             *s = Some(if action == "ring" { "Contacting phone…".into() } else { "Stopping…".into() });
         }
         std::thread::spawn(move || {
-            let msg = match crate::power::find_phone(&phone, &token, action) {
+            // Via whoever owns 18781 (service holds the outside
+            // sessions pre-login); direct LAN if nobody answers.
+            let result = crate::power::find_via_owner(&token, action)
+                .unwrap_or_else(|| crate::power::find_phone(&phone, &token, action));
+            let msg = match result {
                 Ok(m) => m,
                 Err(e) => format!("{} failed: {e}", if action == "ring" { "Ring" } else { "Stop" }),
             };
@@ -14538,7 +14602,8 @@ impl App {
         if let Ok(mut s) = slot.lock() { *s = None; }
         if let Ok(mut s) = self.find_phone_status.lock() { *s = Some("Asking phone for location…".into()); }
         std::thread::spawn(move || {
-            let result = crate::power::phone_location(&phone, &token);
+            let result = crate::power::location_via_owner(&token)
+                .unwrap_or_else(|| crate::power::phone_location(&phone, &token));
             if let Ok(mut s) = slot.lock() { *s = Some(result); }
         });
     }
@@ -15423,6 +15488,19 @@ impl App {
                             vec![(false, session.status())]
                         };
                         self.pairing_popup = Some((ok, lines));
+                        if ok {
+                            // Pairing arms outside access (auto
+                            // mode) even before the phone's first
+                            // registration lands.
+                            self.outside_state.note_paired();
+                            let token = self.cfg.companion_token.clone();
+                            let stats_on = self.cfg.pc_stats_enabled;
+                            let mode = self.outside_state.mode();
+                            std::thread::spawn(move || {
+                                crate::service::sync_service_config_outside(
+                                    &token, None, stats_on, mode, Some(true));
+                            });
+                        }
                     }
                     self.pairing_popup_shown = true;
                 }
@@ -18120,11 +18198,72 @@ impl App {
                                 self.pc_stats_enabled.store(pc_stats, std::sync::atomic::Ordering::Relaxed);
                                 save_config(&self.cfg);
                                 let token = self.cfg.companion_token.clone();
+                                let mode = self.outside_state.mode();
                                 std::thread::spawn(move || {
-                                    crate::service::sync_service_config(&token, None, pc_stats);
+                                    crate::service::sync_service_config_outside(
+                                        &token, None, pc_stats, mode, None);
                                 });
                             }
                             ui.label(RichText::new("Off = nothing sampled. Pair again after turning it on.").size(11.5).color(pal.dim));
+                            ui.add_space(6.0);
+                            // Outside-network access (v2.2.0): route
+                            // ladder LAN -> IPv6 -> router mapping ->
+                            // hole-punch -> manual, HS1-encrypted
+                            // outside. Default on once paired; no
+                            // exposure before pairing.
+                            ui.label(RichText::new("Outside-network access").size(14.0).strong());
+                            let mut outside_on = self.cfg.outside_enabled != Some(false);
+                            if ui.checkbox(&mut outside_on,
+                                "Let Companion reach this PC away from home (encrypted; no VPN or manual port forwarding)")
+                                .changed() {
+                                self.cfg.outside_enabled = Some(outside_on);
+                                self.outside_state.set_mode(if outside_on {
+                                    crate::outside::Mode::On
+                                } else {
+                                    crate::outside::Mode::Off
+                                });
+                                self.save();
+                                crate::hap::tstat_log(&format!(
+                                    "outside: toggle {} from Settings",
+                                    if outside_on { "on" } else { "off" }));
+                                let token = self.cfg.companion_token.clone();
+                                let stats_on = self.cfg.pc_stats_enabled;
+                                let mode = self.outside_state.mode();
+                                let paired = self.outside_state.paired();
+                                std::thread::spawn(move || {
+                                    crate::service::sync_service_config_outside(
+                                        &token, None, stats_on, mode, Some(paired));
+                                });
+                            }
+                            ui.label(RichText::new(
+                                "On by default once a phone is paired; nothing is exposed before pairing. Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. Off deletes the router mapping and stops outside routes; home-network access is unchanged."
+                            ).size(11.5).color(pal.dim));
+                            {
+                                // Status from whoever owns 18781
+                                // (service manager pre-login, else
+                                // this process), refreshed gently.
+                                let due = self.outside_status_fetched
+                                    .map(|t| t.elapsed() > Duration::from_secs(10))
+                                    .unwrap_or(true);
+                                if due {
+                                    self.outside_status_fetched = Some(Instant::now());
+                                    let slot = self.outside_status_remote.clone();
+                                    let token = self.cfg.companion_token.clone();
+                                    std::thread::spawn(move || {
+                                        if let Some(status) =
+                                            crate::power::outside_status_via_owner(&token) {
+                                            if let Ok(mut g) = slot.lock() {
+                                                *g = Some(status);
+                                            }
+                                        }
+                                    });
+                                }
+                                let status = self.outside_status_remote.lock()
+                                    .ok().and_then(|g| g.clone())
+                                    .unwrap_or_else(|| self.outside_state.status());
+                                ui.label(RichText::new(format!("Status: {status}"))
+                                    .size(12.0).color(pal.dim));
+                            }
                             ui.add_space(6.0);
                             #[cfg(target_os = "windows")]
                             {
@@ -18159,6 +18298,8 @@ impl App {
                                     self.service_busy = true;
                                     let token = self.cfg.companion_token.clone();
                                     let stats_on = self.cfg.pc_stats_enabled;
+                                    let outside_mode = self.outside_state.mode();
+                                    let outside_paired = self.outside_state.paired();
                                     let slot = self.service_status.clone();
                                     let result_slot = self.service_result.clone();
                                     if let Ok(mut g) = slot.lock() {
@@ -18170,7 +18311,7 @@ impl App {
                                     }
                                     std::thread::spawn(move || {
                                         let (msg, result) = if service_on {
-                                            match crate::service::install_service(&token, &crate::power::machine_id(), stats_on) {
+                                            match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
                                                 Ok(m) => (m, Ok(true)),
                                                 Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
                                             }
@@ -18202,13 +18343,15 @@ impl App {
                                         self.service_busy = true;
                                         let token = self.cfg.companion_token.clone();
                                         let stats_on = self.cfg.pc_stats_enabled;
+                                        let outside_mode = self.outside_state.mode();
+                                        let outside_paired = self.outside_state.paired();
                                         let slot = self.service_status.clone();
                                         let result_slot = self.service_result.clone();
                                         if let Ok(mut g) = slot.lock() {
                                             *g = Some("Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string());
                                         }
                                         std::thread::spawn(move || {
-                                            let (msg, result) = match crate::service::install_service(&token, &crate::power::machine_id(), stats_on) {
+                                            let (msg, result) = match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
                                                 Ok(m) => (m, Ok(true)),
                                                 Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
                                             };
@@ -18296,8 +18439,10 @@ impl App {
                                 self.toast("Phone power token reset — pair the phone again", false);
                                 let new_token = self.cfg.companion_token.clone();
                                 let stats_on = self.cfg.pc_stats_enabled;
+                                let mode = self.outside_state.mode();
                                 std::thread::spawn(move || {
-                                    crate::service::sync_service_config(&old_token, Some(&new_token), stats_on);
+                                    crate::service::sync_service_config_outside(
+                                        &old_token, Some(&new_token), stats_on, mode, None);
                                 });
                             }
                             ui.add_space(10.0);
@@ -18333,7 +18478,8 @@ impl App {
                                     let status = self.find_phone_status.clone();
                                     if let Ok(mut s) = status.lock() { *s = Some("Contacting phone…".to_string()); }
                                     std::thread::spawn(move || {
-                                        let msg = match crate::power::find_phone(&phone, &token, "ring") {
+                                        let msg = match crate::power::find_via_owner(&token, "ring")
+                                            .unwrap_or_else(|| crate::power::find_phone(&phone, &token, "ring")) {
                                             Ok(m) => m,
                                             Err(e) => format!("Ring failed: {e}"),
                                         };
@@ -18346,7 +18492,8 @@ impl App {
                                     let status = self.find_phone_status.clone();
                                     if let Ok(mut s) = status.lock() { *s = Some("Stopping…".to_string()); }
                                     std::thread::spawn(move || {
-                                        let msg = match crate::power::find_phone(&phone, &token, "stop") {
+                                        let msg = match crate::power::find_via_owner(&token, "stop")
+                                            .unwrap_or_else(|| crate::power::find_phone(&phone, &token, "stop")) {
                                             Ok(m) => m,
                                             Err(e) => format!("Stop failed: {e}"),
                                         };
@@ -18362,7 +18509,8 @@ impl App {
                                     if let Ok(mut s) = slot.lock() { *s = None; }
                                     if let Ok(mut s) = self.find_phone_status.lock() { *s = Some("Asking phone for location…".to_string()); }
                                     std::thread::spawn(move || {
-                                        let result = crate::power::phone_location(&phone, &token);
+                                        let result = crate::power::location_via_owner(&token)
+                                            .unwrap_or_else(|| crate::power::phone_location(&phone, &token));
                                         if let Ok(mut s) = slot.lock() { *s = Some(result); }
                                     });
                                 }
@@ -21542,7 +21690,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.1.0");
+        assert_eq!(APP_VERSION, "2.2.0");
     }
 
     #[test]
@@ -26466,6 +26614,10 @@ mod tests {
             find_phone_status: Arc::new(Mutex::new(None)),
             service_status: Arc::new(Mutex::new(None)),
             service_result: Arc::new(Mutex::new(None)),
+            outside_state: crate::outside::OutsideState::new(
+                crate::outside::Mode::Auto, false),
+            outside_status_remote: Arc::new(Mutex::new(None)),
+            outside_status_fetched: None,
             service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),

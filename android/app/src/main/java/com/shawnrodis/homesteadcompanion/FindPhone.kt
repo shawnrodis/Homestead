@@ -116,8 +116,11 @@ object FindPhone {
         }
     }
 
-    /** Tell every paired desktop where this phone listens, so Ring
-     *  works from any of them. Blocking. Null if at least one PC
+    /** Tell every paired desktop where this phone listens, so
+     *  Ring works from any of them. Registration rides the
+     *  route ladder (LAN first, outside HS1 when away), which
+     *  also proves pairing to the desktop and arms its
+     *  outside access. Blocking. Null if at least one PC
      *  registered; otherwise the failure. */
     fun register(ctx: Context): String? {
         val pcs = Pcs.list(ctx)
@@ -126,38 +129,15 @@ object FindPhone {
         var ok = 0
         var lastError: String? = null
         for (pc in pcs) {
-            val token = Pcs.token(ctx, pc)
-            if (token == null) { lastError = "No token for ${pc.name} — pair with it again."; continue }
             try {
-                // LAN first, manual public fallback when unreachable.
-                val routes = Power.endpoint(ctx, pc)?.routes
-                    ?: listOf(pc.host to pc.port)
-                var r: HttpResult? = null
-                var routeError: Exception? = null
-                for ((index, route) in routes.withIndex()) {
-                    val (routeHost, routePort) = route
-                    try {
-                        val urlHost = if (routeHost.contains(':')) "[$routeHost]" else routeHost
-                        r = Http.request(
-                            "POST", "http://$urlHost:$routePort/power/register-phone",
-                            headers = mapOf(
-                                "Authorization" to "Bearer $token",
-                                "Content-Type" to "application/json",
-                            ),
-                            body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
-                            timeoutMs = if (index < routes.lastIndex) 2000 else 5000,
-                        )
-                        if (routeHost != pc.host)
-                            DiagLog.log(ctx, "find-phone: registered with ${pc.name} via fallback route")
-                        break
-                    } catch (e: Exception) { routeError = e }
-                }
-                val response = r ?: throw (routeError ?: Exception("unreachable"))
-                DiagLog.log(ctx, "find-phone: register $host:$PORT -> ${pc.name} HTTP ${response.status}")
-                if (response.status == 200) ok++
-                else lastError = "${pc.name} refused registration (HTTP ${response.status}) — pair again."
+                Power.call(ctx, "POST", "/power/register-phone", timeoutMs = 5000,
+                    pc = pc,
+                    body = org.json.JSONObject().put("host", host).put("port", PORT))
+                DiagLog.log(ctx, "find-phone: registered $host:$PORT with ${pc.name} " +
+                    "via ${Power.lastRouteLabel(pc) ?: "?"}")
+                ok++
             } catch (e: Exception) {
-                DiagLog.log(ctx, "find-phone: register with ${pc.name} failed ${e.javaClass.simpleName}: ${e.message}")
+                DiagLog.log(ctx, "find-phone: register with ${pc.name} failed — ${e.message}")
                 lastError = "Could not reach ${pc.name} to register — is Homestead running?"
             }
         }
@@ -288,6 +268,35 @@ class FindPhoneService : Service() {
             DiagLog.log(this, "find-phone: wifi lock failed ${e.javaClass.simpleName}: ${e.message}")
         }
         thread(name = "find-phone-server") { serve() }
+        // Outside routes: mailbox subscription so a desktop
+        // ring/stop/location offer reaches this phone away
+        // from home; requests then ride a direct HS1 session
+        // and dispatch through the same handlers as LAN.
+        OutsideDispatch.handler = { method, path ->
+            when {
+                method == "POST" && path == "/find/ring" -> {
+                    startRinging()
+                    200 to org.json.JSONObject().put("ok", true).put("ringing", true)
+                }
+                method == "POST" && path == "/find/stop" -> {
+                    stopRinging()
+                    200 to org.json.JSONObject().put("ok", true).put("ringing", false)
+                }
+                method == "GET" && path == "/find/status" ->
+                    200 to org.json.JSONObject().put("ok", true).put("ringing", ringing)
+                method == "GET" && path == "/find/location" -> {
+                    val (loc, locError) = currentLocation()
+                    if (loc == null) 404 to org.json.JSONObject()
+                        .put("error", locError ?: "location unavailable")
+                    else 200 to org.json.JSONObject()
+                        .put("lat", loc.latitude).put("lon", loc.longitude)
+                        .put("accuracy_m", loc.accuracy.toDouble())
+                        .put("time_ms", loc.time).put("provider", loc.provider ?: "")
+                }
+                else -> 404 to org.json.JSONObject().put("error", "not found")
+            }
+        }
+        OutsideMailbox.start(this)
         // Re-register when the network changes (Wi-Fi join, VPN up/down,
         // DHCP move) so desktop never holds a stale address.
         try {
@@ -330,6 +339,7 @@ class FindPhoneService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        OutsideMailbox.stop()
         DiagLog.log(this, "find-phone: service destroyed")
         try { wifiLock?.release() } catch (e: Exception) {}
         // User toggle-off clears the flag before stopping, so this

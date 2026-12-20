@@ -994,6 +994,23 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
                 )
+                // Route-in-use chip + per-rung test. The ladder:
+                // LAN -> IPv6 -> Mapped -> Punch -> Manual.
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val route = Power.lastRouteLabel(pc)
+                    Text(
+                        if (route != null) "Route: $route"
+                        else "Route: —",
+                        color = if (route == "LAN" || route == null) Dim else Green,
+                        fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                    )
+                    if (!pc.outsideEnabled)
+                        Text("outside access off for this PC",
+                            color = Orange, fontSize = 11.sp)
+                    Spacer(Modifier.weight(1f))
+                    TestRoutesButton(pc)
+                }
                 if (showFallback)
                     PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
             }
@@ -1014,12 +1031,76 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     }
 }
 
+/** Test routes: one popup row per ladder rung (LAN, IPv6,
+ *  Mapped, Punch, Manual) with a plain reason each. */
+@Composable
+fun TestRoutesButton(pc: PairedPc) {
+    val ctx = LocalContext.current
+    var testing by remember(pc.id) { mutableStateOf(false) }
+    var rows by remember(pc.id) { mutableStateOf<List<Routes.RouteRow>?>(null) }
+    ActionChip(if (testing) "Testing…" else "Test routes") {
+        if (!testing) {
+            testing = true
+            rows = null
+            Thread {
+                val result = try {
+                    Power.testRoutes(ctx, pc)
+                } catch (e: Exception) {
+                    listOf(Routes.RouteRow(Rung.LAN, false,
+                        "Route test failed: ${e.message ?: "unknown error"}"))
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    rows = result
+                    testing = false
+                }
+            }.start()
+        }
+    }
+    rows?.let { result ->
+        AlertDialog(
+            onDismissRequest = { rows = null },
+            containerColor = Card,
+            title = { Text("Routes to ${pc.name}", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    result.forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(when (row.ok) {
+                                true -> "✓"; false -> "✗"; null -> "—"
+                            }, color = when (row.ok) {
+                                true -> Green; false -> Danger; null -> Dim
+                            }, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            Column {
+                                Text(row.rung.label, color = Txt, fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold)
+                                Text(row.detail, color = Dim, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    Text("Companion tries these in order. Outside routes " +
+                        "are encrypted HS1; the pairing token never " +
+                        "leaves your home network.",
+                        color = Dim, fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { rows = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                    Text("OK")
+                }
+            },
+        )
+    }
+}
+
 /** Manual public IP/hostname fallback for one paired PC: tried
  *  when its LAN address is unreachable (away from home, no VPN).
  *  Needs the power port reachable at that address (port forward /
- *  DDNS); the endpoint is plain HTTP, so the warning is explicit.
+ *  DDNS); traffic is encrypted HS1 (v0.4.0), never plain HTTP.
+ *  Demoted to Advanced: the automatic ladder (IPv6 / mapping /
+ *  punch) is tried first, manual stays until cellular-proven.
  *
- *  Save and Test both routes report inline AND in a popup, on
+ *  Save reports inline AND in a popup, on
  *  success and failure alike — a status line that scrolls away
  *  (or a silent save of a nonsense address) is how "poop" ended
  *  up stored as a fallback with no complaint. Save validates
@@ -1046,10 +1127,30 @@ fun PcFallbackEditor(
         popup = Triple(title, body, isError)
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Fallback address", color = Txt,
+        Text("Advanced", color = Txt,
+            fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        // Per-PC outside-network refusal: LAN only for this PC.
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Outside-network access", color = Txt, fontSize = 13.sp)
+                Text("Off = this PC is reachable on your home " +
+                    "network only, even if the desktop allows outside routes.",
+                    color = Dim, fontSize = 11.sp)
+            }
+            Switch(checked = pc.outsideEnabled, onCheckedChange = { on ->
+                Pcs.setOutsideEnabled(ctx, pc.id, on)
+                onSaved()
+            })
+        }
+        Text("Manual address", color = Txt,
             fontSize = 13.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Tried when LAN is unreachable. Plain HTTP — VPN is safer.",
+            "Last resort in the route ladder (LAN → IPv6 → router " +
+                "mapping → hole-punch → manual). Needs the power port " +
+                "reachable at that address (port forward / DDNS); " +
+                "traffic is encrypted HS1, never plain HTTP. " +
+                "Kept until outside routes are proven on cellular.",
             color = Dim, fontSize = 11.sp,
         )
         Row(verticalAlignment = Alignment.CenterVertically,
@@ -1117,71 +1218,9 @@ fun PcFallbackEditor(
                 fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
         if (pc.fallbackHost.isNotEmpty()) {
-            Text("LAN ${pc.host}:${pc.port} → fallback ${pc.fallbackDisplay}",
+            Text("LAN ${pc.host}:${pc.port} → manual ${pc.fallbackDisplay} " +
+                "(last rung; use Test routes above to check every rung)",
                 color = Dim, fontSize = 11.sp)
-            var routeCheck by remember(pc.id, pc.fallbackDisplay) {
-                mutableStateOf<Power.RouteVerification?>(null)
-            }
-            var routeTesting by remember(pc.id, pc.fallbackDisplay) {
-                mutableStateOf(false)
-            }
-            // Deliberately not run(): run() clears its status and
-            // bumps refreshTick on completion, which recreates this
-            // editor and wiped the result before it could be read.
-            // Progress and verdict stay inline under the button,
-            // and the verdict also pops up so it can't be missed.
-            ActionChip(if (routeTesting) "Testing…" else "Test both routes") {
-                if (!routeTesting) {
-                    if (value.trim() != pc.fallbackDisplay) {
-                        val msg = "Save the fallback address first, " +
-                            "then test both routes."
-                        routeCheck = Power.RouteVerification(msg, null)
-                        report("Test both routes", msg, true, inlineToo = false)
-                    } else {
-                        routeTesting = true
-                        routeCheck = null
-                        Thread {
-                            val result = try {
-                                Power.verifyRoutes(ctx, pc)
-                            } catch (e: Exception) {
-                                Power.RouteVerification(
-                                    "Route test failed: " +
-                                        (e.message ?: "unknown error"), null)
-                            }
-                            android.os.Handler(
-                                android.os.Looper.getMainLooper()).post {
-                                routeCheck = result
-                                routeTesting = false
-                                report(
-                                    when (result.matches) {
-                                        true -> "✓ Same PC both ways"
-                                        false -> "⚠ Different PCs"
-                                        null -> "Route test inconclusive"
-                                    },
-                                    result.message,
-                                    result.matches != true,
-                                    inlineToo = false)
-                            }
-                        }.start()
-                    }
-                }
-            }
-            if (routeTesting) {
-                Row(verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CircularProgressIndicator(Modifier.size(16.dp),
-                        color = Accent, strokeWidth = 2.dp)
-                    Text("Testing LAN route, then fallback route…",
-                        color = Dim, fontSize = 12.sp)
-                }
-            }
-            routeCheck?.let {
-                Text(it.message,
-                    color = when (it.matches) {
-                        true -> Green; false -> Danger; null -> Orange
-                    },
-                    fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            }
         }
     }
     popup?.let { (title, body, isError) ->
@@ -1250,7 +1289,7 @@ fun PcControls(
             host = pc.host, power = true, pcId = pc.id)
         ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
         ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
-        onFallback?.let { ActionChip("Address", color = Dim, onClick = it) }
+        onFallback?.let { ActionChip("Advanced", color = Dim, onClick = it) }
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
     target?.let {

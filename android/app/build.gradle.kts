@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 9
-        versionName = "0.3.4"
+        versionCode = 10
+        versionName = "0.4.0"
     }
 
     lint { checkReleaseBuilds = false }

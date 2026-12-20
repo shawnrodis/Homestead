@@ -26,6 +26,12 @@ data class PairedPc(
      *  macOS GUI apps get no HOSTNAME — and a DHCP move changes
      *  the host, so name+host matching alone duplicated it). */
     val machineId: String = "",
+    /** Global IPv6 candidates from pairing (refreshed by
+     *  desktop presence) for the IPv6 rung of the ladder. */
+    val ipv6: List<String> = emptyList(),
+    /** Per-PC outside-network refusal (Advanced): false =
+     *  LAN only for this PC, whatever the desktop allows. */
+    val outsideEnabled: Boolean = true,
 ) {
     /** A name that actually identifies the machine, vs the
      *  generic placeholders a desktop reports when it cannot
@@ -49,6 +55,8 @@ data class PairedPc(
             put("fallback_port", fallbackPort)
         }
         if (machineId.isNotEmpty()) put("machine_id", machineId)
+        if (ipv6.isNotEmpty()) put("ipv6", org.json.JSONArray(ipv6))
+        if (!outsideEnabled) put("outside_enabled", false)
     }
 
     companion object {
@@ -64,6 +72,12 @@ data class PairedPc(
                 .takeIf { it in 1..65535 } ?: 0,
             machineId = o.optString("machine_id")
                 .takeIf { it.isNotEmpty() && it != "null" } ?: "",
+            ipv6 = o.optJSONArray("ipv6")?.let { arr ->
+                (0 until arr.length()).mapNotNull {
+                    arr.optString(it).takeIf { v -> v.isNotEmpty() }
+                }
+            } ?: emptyList(),
+            outsideEnabled = o.optBoolean("outside_enabled", true),
         )
     }
 }
@@ -141,6 +155,7 @@ object Pcs {
     fun upsert(
         ctx: Context, name: String, host: String, port: Int,
         token: String, statsEnabled: Boolean, machineId: String = "",
+        ipv6: List<String> = emptyList(),
     ): PairedPc {
         val list = list(ctx).toMutableList()
         val i = when {
@@ -159,13 +174,14 @@ object Pcs {
                 name = if (isRealName(name) || !old.hasRealName) name else old.name,
                 host = host, port = port, statsEnabled = statsEnabled,
                 machineId = machineId.ifEmpty { old.machineId },
+                ipv6 = ipv6.ifEmpty { old.ipv6 },
             ).also { list[i] = it }
         } else {
             var id = slug(name)
             var n = 2
             while (list.any { it.id == id }) id = "${slug(name)}-${n++}"
             PairedPc(id, name, host, port, statsEnabled,
-                machineId = machineId).also { list += it }
+                machineId = machineId, ipv6 = ipv6).also { list += it }
         }
         Store(ctx).putSecret("power_token_${pc.id}", token)
         save(ctx, list)
@@ -274,6 +290,9 @@ object Pcs {
                     fallbackPort = if (winner.fallbackHost.isNotEmpty())
                         winner.fallbackPort else loser.fallbackPort,
                     statsEnabled = winner.statsEnabled || loser.statsEnabled,
+                    ipv6 = winner.ipv6.ifEmpty { loser.ipv6 },
+                    // A refusal on either record sticks.
+                    outsideEnabled = winner.outsideEnabled && loser.outsideEnabled,
                 )
                 DiagLog.log(ctx, "pcs: merging duplicate ${loser.name} " +
                     "(${loser.host}) into ${merged.name} (${merged.host})")
@@ -321,6 +340,7 @@ object Pcs {
         val list = list(ctx).filter { it.id != id }
         Store(ctx).putSecret("power_token_$id", null)
         Store(ctx).put("pc_stats_json_$id", null)
+        Store(ctx).put("presence_$id", null)
         save(ctx, list)
         if (Store(ctx).get("power_selected_id") == id) {
             list.firstOrNull()?.let { select(ctx, it.id) }
@@ -478,6 +498,17 @@ object Pcs {
     fun setStatsEnabled(ctx: Context, id: String, on: Boolean) {
         val list = list(ctx).map { if (it.id == id) it.copy(statsEnabled = on) else it }
         save(ctx, list)
+    }
+
+    /** Per-PC outside-network refusal toggle (Advanced). */
+    fun setOutsideEnabled(ctx: Context, id: String, on: Boolean) {
+        val list = list(ctx).map {
+            if (it.id == id) it.copy(outsideEnabled = on) else it
+        }
+        save(ctx, list)
+        DiagLog.log(ctx, "pcs: outside-network access for " +
+            "${list.firstOrNull { it.id == id }?.name ?: id} " +
+            if (on) "allowed" else "refused (LAN only)")
     }
 
     /** Keep the old single-PC keys mirroring the selected PC so

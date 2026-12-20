@@ -1,0 +1,1591 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
+
+/**
+ * Built-in outside-network access (Companion v0.4.0): the route
+ * ladder to a paired PC — LAN, then IPv6, router-mapped port,
+ * NAT hole-punch, manual address — with every outside rung
+ * speaking HS1, the authenticated encrypted transport keyed by
+ * the pairing token. The token itself never leaves the LAN;
+ * HKDF-SHA256 derives auth/offer/topic/session keys from it.
+ *
+ * Wire format mirrors desktop src/outside.rs exactly (pinned
+ * test vectors there). Rendezvous is an ntfy.sh HTTPS mailbox
+ * with HMAC topics (never logged): desktop publishes sealed,
+ * padded presence (candidates only, change + 2h heartbeat);
+ * offers (60 s) set up punch / Find My Phone sessions. No
+ * stats or commands ride the mailbox.
+ */
+
+private val secureRandom = SecureRandom()
+private fun randomBytes(n: Int): ByteArray = ByteArray(n).also { secureRandom.nextBytes(it) }
+private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it) }
+private fun String.unhex(): ByteArray =
+    chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+private fun sha256(data: ByteArray): ByteArray =
+    MessageDigest.getInstance("SHA-256").digest(data)
+private fun hmacSha256(key: ByteArray, msg: ByteArray): ByteArray {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(key, "HmacSHA256"))
+    return mac.doFinal(msg)
+}
+
+/** HKDF-SHA256 (RFC 5869) by hand — no new dependencies. */
+private fun hkdf(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
+    val prk = hmacSha256(salt, ikm)
+    // Expand to 32 bytes = one block.
+    return hmacSha256(prk, info + byteArrayOf(1))
+}
+
+class Hs1Keys(token: String) {
+    val kAuth: ByteArray
+    val kOffer: ByteArray
+    val kTopic: ByteArray
+    val kSessionRoot: ByteArray
+    val keyId: ByteArray
+
+    init {
+        val raw = try {
+            Base64.getUrlDecoder().decode(token)
+        } catch (e: Exception) {
+            ByteArray(0)
+        }
+        val ikm = if (raw.size == 32) raw else sha256(token.toByteArray(Charsets.UTF_8))
+        val salt = "homestead-hs1-v1".toByteArray(Charsets.UTF_8)
+        kAuth = hkdf(ikm, salt, "hs1 k_auth".toByteArray(Charsets.UTF_8))
+        kOffer = hkdf(ikm, salt, "hs1 k_offer".toByteArray(Charsets.UTF_8))
+        kTopic = hkdf(ikm, salt, "hs1 k_topic".toByteArray(Charsets.UTF_8))
+        kSessionRoot = hkdf(ikm, salt, "hs1 k_session_root".toByteArray(Charsets.UTF_8))
+        keyId = hmacSha256(kAuth, "hs1 key id".toByteArray(Charsets.UTF_8)).copyOf(8)
+    }
+
+    /** Mailbox topic for one direction. Never log the result. */
+    fun topic(toDesktop: Boolean): String {
+        val mac = hmacSha256(
+            kTopic,
+            (if (toDesktop) "hs1 topic to-desktop" else "hs1 topic to-phone")
+                .toByteArray(Charsets.UTF_8),
+        )
+        return "hs1-" + mac.hex().substring(0, 32)
+    }
+
+    fun sessionKeys(clientNonce: ByteArray, serverNonce: ByteArray): SessionKeys {
+        val salt = clientNonce + serverNonce
+        return SessionKeys(
+            i2r = hkdf(kSessionRoot, salt, "hs1 session i2r".toByteArray(Charsets.UTF_8)),
+            r2i = hkdf(kSessionRoot, salt, "hs1 session r2i".toByteArray(Charsets.UTF_8)),
+            sessionId = sha256(clientNonce + serverNonce).copyOf(8),
+        )
+    }
+}
+
+class SessionKeys(val i2r: ByteArray, val r2i: ByteArray, val sessionId: ByteArray)
+
+private fun aeadSeal(key: ByteArray, nonce: ByteArray, aad: ByteArray, plain: ByteArray): ByteArray {
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+    cipher.updateAAD(aad)
+    return cipher.doFinal(plain)
+}
+
+private fun aeadOpen(key: ByteArray, nonce: ByteArray, aad: ByteArray, ct: ByteArray): ByteArray? =
+    try {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD(aad)
+        cipher.doFinal(ct)
+    } catch (e: Exception) {
+        null
+    }
+
+/** JSON padded to a fixed plaintext size with a "pad" field. */
+private fun paddedJson(v: JSONObject, target: Int): ByteArray {
+    v.put("pad", "")
+    val base = v.toString().toByteArray(Charsets.UTF_8).size
+    if (base < target) v.put("pad", " ".repeat(target - base))
+    return v.toString().toByteArray(Charsets.UTF_8)
+}
+
+private fun nowSecs(): Long = System.currentTimeMillis() / 1000
+private fun tsFresh(ts: Long): Boolean = kotlin.math.abs(nowSecs() - ts) <= 180
+
+object Hs1 {
+    val MAGIC = byteArrayOf('H'.code.toByte(), 'S'.code.toByte(), '1'.code.toByte(), 1)
+    const val T_HELLO = 1
+    const val T_ACK = 2
+    const val T_CONFIRM = 3
+    const val T_DATA = 4
+    const val PRESENCE_PAD = 1536
+    const val OFFER_PAD = 1024
+
+    fun makeHello(
+        keys: Hs1Keys, clientNonce: ByteArray, aeadNonce: ByteArray,
+        ts: Long, expectMachineId: String, role: String,
+    ): ByteArray {
+        val plain = paddedJson(
+            JSONObject().put("v", 1).put("ts", ts)
+                .put("machine_id", expectMachineId).put("role", role),
+            256,
+        )
+        val aad = "hs1 hello".toByteArray(Charsets.UTF_8) + keys.keyId + clientNonce
+        val ct = aeadSeal(keys.kAuth, aeadNonce, aad, plain)
+        return keys.keyId + clientNonce + aeadNonce + ct
+    }
+
+    /** (clientNonce, hello JSON) or null = silently drop. */
+    fun parseHello(
+        keys: Hs1Keys, payload: ByteArray,
+        selfMachineId: String, expectRole: String,
+    ): Pair<ByteArray, JSONObject>? {
+        if (payload.size < 8 + 16 + 12 + 16) return null
+        if (!payload.copyOf(8).contentEquals(keys.keyId)) return null
+        val clientNonce = payload.copyOfRange(8, 24)
+        val nonce = payload.copyOfRange(24, 36)
+        val aad = "hs1 hello".toByteArray(Charsets.UTF_8) + keys.keyId + clientNonce
+        val plain = aeadOpen(keys.kAuth, nonce, aad, payload.copyOfRange(36, payload.size))
+            ?: return null
+        val v = try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { return null }
+        if (v.optInt("v") != 1 || !tsFresh(v.optLong("ts"))) return null
+        if (v.optString("role") != expectRole) return null
+        val pinned = v.optString("machine_id")
+        if (pinned.isNotEmpty() && pinned != selfMachineId) return null
+        return clientNonce to v
+    }
+
+    fun makeAck(
+        keys: Hs1Keys, clientNonce: ByteArray, serverNonce: ByteArray,
+        aeadNonce: ByteArray, ts: Long, selfMachineId: String,
+    ): ByteArray {
+        val plain = paddedJson(
+            JSONObject().put("v", 1).put("ts", ts)
+                .put("machine_id", selfMachineId)
+                .put("client_nonce", clientNonce.hex()),
+            256,
+        )
+        val aad = "hs1 ack".toByteArray(Charsets.UTF_8) + clientNonce + serverNonce
+        val ct = aeadSeal(keys.kAuth, aeadNonce, aad, plain)
+        return serverNonce + clientNonce + aeadNonce + ct
+    }
+
+    /** (serverNonce, ack JSON); verifies echo + machine pinning. */
+    fun parseAck(
+        keys: Hs1Keys, payload: ByteArray,
+        clientNonce: ByteArray, expectMachineId: String,
+    ): Pair<ByteArray, JSONObject>? {
+        if (payload.size < 16 + 16 + 12 + 16) return null
+        val serverNonce = payload.copyOf(16)
+        if (!payload.copyOfRange(16, 32).contentEquals(clientNonce)) return null
+        val nonce = payload.copyOfRange(32, 44)
+        val aad = "hs1 ack".toByteArray(Charsets.UTF_8) + clientNonce + serverNonce
+        val plain = aeadOpen(keys.kAuth, nonce, aad, payload.copyOfRange(44, payload.size))
+            ?: return null
+        val v = try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { return null }
+        if (v.optInt("v") != 1 || !tsFresh(v.optLong("ts"))) return null
+        if (v.optString("client_nonce") != clientNonce.hex()) return null
+        val mid = v.optString("machine_id")
+        if (expectMachineId.isNotEmpty() && mid != expectMachineId) return null
+        return serverNonce to v
+    }
+
+    private fun dataNonce(fromInitiator: Boolean, seq: Int): ByteArray {
+        val n = ByteArray(12)
+        n[0] = if (fromInitiator) 0 else 1
+        n[1] = (seq ushr 24).toByte(); n[2] = (seq ushr 16).toByte()
+        n[3] = (seq ushr 8).toByte(); n[4] = seq.toByte()
+        return n
+    }
+
+    private fun dataAad(sessionId: ByteArray, seq: Int): ByteArray =
+        "hs1 data".toByteArray(Charsets.UTF_8) + sessionId + byteArrayOf(
+            (seq ushr 24).toByte(), (seq ushr 16).toByte(),
+            (seq ushr 8).toByte(), seq.toByte(),
+        )
+
+    fun makeConfirm(sk: SessionKeys, serverNonce: ByteArray, ts: Long): ByteArray {
+        val plain = JSONObject().put("v", 1).put("ts", ts)
+            .put("server_nonce", serverNonce.hex()).toString().toByteArray(Charsets.UTF_8)
+        val aad = "hs1 confirm".toByteArray(Charsets.UTF_8) + sk.sessionId
+        return sk.sessionId + aeadSeal(sk.i2r, dataNonce(true, 0), aad, plain)
+    }
+
+    fun parseConfirm(sk: SessionKeys, payload: ByteArray, serverNonce: ByteArray): Boolean {
+        if (payload.size < 8 + 16) return false
+        if (!payload.copyOf(8).contentEquals(sk.sessionId)) return false
+        val aad = "hs1 confirm".toByteArray(Charsets.UTF_8) + sk.sessionId
+        val plain = aeadOpen(sk.i2r, dataNonce(true, 0), aad,
+            payload.copyOfRange(8, payload.size)) ?: return false
+        val v = try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { return false }
+        return v.optInt("v") == 1 && tsFresh(v.optLong("ts")) &&
+            v.optString("server_nonce") == serverNonce.hex()
+    }
+
+    fun sealData(sk: SessionKeys, fromInitiator: Boolean, seq: Int, plain: ByteArray): ByteArray =
+        aeadSeal(if (fromInitiator) sk.i2r else sk.r2i,
+            dataNonce(fromInitiator, seq), dataAad(sk.sessionId, seq), plain)
+
+    fun openData(sk: SessionKeys, fromInitiator: Boolean, seq: Int, ct: ByteArray): ByteArray? =
+        aeadOpen(if (fromInitiator) sk.i2r else sk.r2i,
+            dataNonce(fromInitiator, seq), dataAad(sk.sessionId, seq), ct)
+
+    fun sealMailbox(keys: Hs1Keys, v: JSONObject, padTo: Int): String {
+        val nonce = randomBytes(12)
+        val ct = aeadSeal(keys.kOffer, nonce,
+            "hs1 mailbox".toByteArray(Charsets.UTF_8), paddedJson(v, padTo))
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(nonce + ct)
+    }
+
+    fun openMailbox(keys: Hs1Keys, sealed: String): JSONObject? {
+        val raw = try {
+            Base64.getUrlDecoder().decode(sealed.trim())
+        } catch (e: Exception) {
+            return null
+        }
+        if (raw.size < 12 + 16) return null
+        val plain = aeadOpen(keys.kOffer, raw.copyOf(12),
+            "hs1 mailbox".toByteArray(Charsets.UTF_8),
+            raw.copyOfRange(12, raw.size)) ?: return null
+        return try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { null }
+    }
+}
+
+/** 128-wide sliding replay window over data seq numbers. */
+class ReplayWindow {
+    private var highest = 0
+    private var seenLo = 0L // bits for highest-63..highest
+    private var seenHi = 0L // bits for highest-127..highest-64
+
+    @Synchronized
+    fun checkAndMark(seq: Int): Boolean {
+        if (seq == 0) return false
+        if (seq > highest) {
+            val shift = seq - highest
+            when {
+                shift >= 128 -> { seenLo = 0; seenHi = 0 }
+                shift >= 64 -> { seenHi = seenLo shl (shift - 64); seenLo = 0 }
+                else -> {
+                    seenHi = (seenHi shl shift) or (seenLo ushr (64 - shift))
+                    seenLo = seenLo shl shift
+                }
+            }
+            highest = seq
+            seenLo = seenLo or 1L
+            return true
+        }
+        val back = highest - seq
+        if (back >= 128) return false
+        return if (back < 64) {
+            val bit = 1L shl back
+            if (seenLo and bit != 0L) false else { seenLo = seenLo or bit; true }
+        } else {
+            val bit = 1L shl (back - 64)
+            if (seenHi and bit != 0L) false else { seenHi = seenHi or bit; true }
+        }
+    }
+}
+
+data class Candidates(
+    val ipv6: List<String> = emptyList(),
+    val mappedHost: String = "",
+    val mappedPort: Int = 0,
+    val mappedUdpPort: Int = 0,
+    val srflxHost: String = "",
+    val srflxPort: Int = 0,
+    val lanHost: String = "",
+    val lanPort: Int = 0,
+    val nat: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("ipv6", JSONArray(ipv6))
+        if (mappedHost.isNotEmpty())
+            put("mapped", JSONObject().put("host", mappedHost).put("port", mappedPort))
+        if (mappedUdpPort != 0) put("mapped_udp_port", mappedUdpPort)
+        if (srflxHost.isNotEmpty())
+            put("srflx", JSONObject().put("host", srflxHost).put("port", srflxPort))
+        if (lanHost.isNotEmpty())
+            put("lan", JSONObject().put("host", lanHost).put("port", lanPort))
+        put("nat", nat)
+    }
+
+    fun udpTargets(defaultPort: Int): List<InetSocketAddress> {
+        val out = mutableListOf<InetSocketAddress>()
+        fun push(host: String, port: Int) {
+            if (host.isEmpty() || port !in 1..65535) return
+            try {
+                val addr = InetSocketAddress(InetAddress.getByName(host), port)
+                if (addr !in out) out += addr
+            } catch (e: Exception) { /* unresolvable candidate */ }
+        }
+        push(srflxHost, srflxPort)
+        push(mappedHost, if (mappedUdpPort != 0) mappedUdpPort else mappedPort)
+        ipv6.forEach { push(it, defaultPort) }
+        push(lanHost, lanPort)
+        return out
+    }
+
+    companion object {
+        fun fromJson(v: JSONObject?): Candidates {
+            if (v == null) return Candidates()
+            fun pair(key: String): Pair<String, Int> {
+                val o = v.optJSONObject(key) ?: return "" to 0
+                return o.optString("host") to o.optInt("port")
+            }
+            val (mh, mp) = pair("mapped")
+            val (sh, sp) = pair("srflx")
+            val (lh, lp) = pair("lan")
+            val arr = v.optJSONArray("ipv6")
+            return Candidates(
+                ipv6 = if (arr == null) emptyList()
+                    else (0 until arr.length()).mapNotNull {
+                        arr.optString(it).takeIf { s -> s.isNotEmpty() }
+                    },
+                mappedHost = mh, mappedPort = mp,
+                mappedUdpPort = v.optInt("mapped_udp_port"),
+                srflxHost = sh, srflxPort = sp,
+                lanHost = lh, lanPort = lp,
+                nat = v.optString("nat"),
+            )
+        }
+    }
+}
+
+// ---- sessions: bidirectional HS1 request/response ----
+
+interface Hs1Session {
+    fun request(id: String, method: String, path: String, body: JSONObject?,
+                timeoutMs: Long): Pair<Int, JSONObject>
+    fun describe(): String
+    fun lastSeenMs(): Long
+    fun close()
+}
+
+/** Incoming desktop requests (Find My Phone) dispatch here;
+ *  FindPhone registers the real handler from its service. */
+object OutsideDispatch {
+    @Volatile var handler: ((String, String) -> Pair<Int, JSONObject>)? = null
+
+    fun dispatch(ctx: Context, method: String, path: String): Pair<Int, JSONObject> {
+        val h = handler
+        if (h == null) {
+            DiagLog.log(ctx, "outside: desktop request $method $path but Find My Phone listener is off")
+            return 503 to JSONObject().put("error",
+                "Find My Phone listening is off on the phone")
+        }
+        return try {
+            h(method, path)
+        } catch (e: Exception) {
+            500 to JSONObject().put("error", e.message ?: "phone error")
+        }
+    }
+}
+
+class Waiters {
+    private val map = ConcurrentHashMap<String, Pair<CountDownLatch, Array<Pair<Int, JSONObject>?>>>()
+    fun register(id: String): Pair<CountDownLatch, Array<Pair<Int, JSONObject>?>> {
+        val entry = CountDownLatch(1) to arrayOfNulls<Pair<Int, JSONObject>>(1)
+        map[id] = entry
+        return entry
+    }
+    fun fulfill(id: String, value: Pair<Int, JSONObject>): Boolean {
+        val entry = map.remove(id) ?: return false
+        entry.second[0] = value
+        entry.first.countDown()
+        return true
+    }
+    fun remove(id: String) { map.remove(id) }
+}
+
+private fun handleDataJson(
+    ctx: Context, plain: ByteArray, waiters: Waiters,
+    respond: (ByteArray) -> Unit,
+) {
+    val v = try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { return }
+    val id = v.optString("id")
+    if (!v.has("method")) {
+        val body = v.optJSONObject("body") ?: JSONObject()
+        waiters.fulfill(id, v.optInt("status", 500) to body)
+        return
+    }
+    val method = v.optString("method")
+    val path = v.optString("path")
+    thread(name = "hs1-dispatch") {
+        val (status, body) = OutsideDispatch.dispatch(ctx, method, path)
+        respond(JSONObject().put("id", id).put("status", status).put("body", body)
+            .toString().toByteArray(Charsets.UTF_8))
+    }
+}
+
+private fun int32be(v: Int): ByteArray = byteArrayOf(
+    (v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
+private fun beInt32(b: ByteArray, off: Int): Int =
+    ((b[off].toInt() and 0xff) shl 24) or ((b[off + 1].toInt() and 0xff) shl 16) or
+        ((b[off + 2].toInt() and 0xff) shl 8) or (b[off + 3].toInt() and 0xff)
+private fun beInt16(b: ByteArray, off: Int): Int =
+    ((b[off].toInt() and 0xff) shl 8) or (b[off + 1].toInt() and 0xff)
+
+class TcpHs1Session(
+    private val ctx: Context,
+    private val socket: Socket,
+    private val sk: SessionKeys,
+    private val weInitiated: Boolean,
+    private val peerLabel: String,
+) : Hs1Session {
+    private val sendSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val window = ReplayWindow()
+    private val dedupe = ConcurrentHashMap<Int, ByteArray>()
+    private val waiters = Waiters()
+    private val writeLock = Any()
+    @Volatile private var lastSeen = System.currentTimeMillis()
+    @Volatile private var closed = false
+
+    init {
+        thread(name = "hs1-tcp-reader") { readLoop() }
+    }
+
+    private fun writeFrame(kind: Int, seq: Int, payload: ByteArray) {
+        synchronized(writeLock) {
+            val out = socket.getOutputStream()
+            out.write(Hs1.MAGIC)
+            out.write(kind)
+            out.write(int32be(seq))
+            out.write(int32be(payload.size))
+            out.write(payload)
+            out.flush()
+        }
+    }
+
+    private fun sendData(plain: ByteArray) {
+        val seq = sendSeq.incrementAndGet()
+        writeFrame(Hs1.T_DATA, seq, Hs1.sealData(sk, weInitiated, seq, plain))
+    }
+
+    private fun readLoop() {
+        try {
+            val input = socket.getInputStream()
+            while (!closed) {
+                val header = ByteArray(13)
+                if (!readFully(input, header)) break
+                if (!header.copyOf(4).contentEquals(Hs1.MAGIC)) break
+                val kind = header[4].toInt()
+                val seq = beInt32(header, 5)
+                val len = beInt32(header, 9)
+                if (len < 0 || len > 1_048_576) break
+                val payload = ByteArray(len)
+                if (!readFully(input, payload)) break
+                lastSeen = System.currentTimeMillis()
+                if (kind != Hs1.T_DATA || seq == 0) continue
+                dedupe[seq]?.let { cached ->
+                    sendData(cached)
+                    return@let
+                }
+                if (dedupe.containsKey(seq)) continue
+                if (!window.checkAndMark(seq)) continue
+                val plain = Hs1.openData(sk, !weInitiated, seq, payload) ?: break
+                handleDataJson(ctx, plain, waiters) { resp ->
+                    dedupe[seq] = resp
+                    try { sendData(resp) } catch (e: Exception) { /* peer gone */ }
+                }
+            }
+        } catch (e: Exception) {
+            // Session ended; Routes drops the cached session.
+        }
+        closed = true
+        DiagLog.log(ctx, "outside: HS1/TCP session with $peerLabel ended")
+    }
+
+    private fun readFully(input: java.io.InputStream, buf: ByteArray): Boolean {
+        var off = 0
+        while (off < buf.size) {
+            val n = input.read(buf, off, buf.size - off)
+            if (n < 0) return false
+            off += n
+        }
+        return true
+    }
+
+    override fun request(id: String, method: String, path: String, body: JSONObject?,
+                         timeoutMs: Long): Pair<Int, JSONObject> {
+        if (closed) throw ApiException("outside session closed")
+        val entry = waiters.register(id)
+        val req = JSONObject().put("id", id).put("method", method).put("path", path)
+            .put("body", body ?: JSONObject.NULL)
+        try {
+            sendData(req.toString().toByteArray(Charsets.UTF_8))
+        } catch (e: Exception) {
+            waiters.remove(id)
+            closed = true
+            throw ApiException("outside session send failed (${e.javaClass.simpleName})")
+        }
+        if (!entry.first.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            waiters.remove(id)
+            throw ApiException("outside session timed out")
+        }
+        return entry.second[0] ?: throw ApiException("outside session closed")
+    }
+
+    override fun describe(): String = "HS1/TCP to $peerLabel"
+    override fun lastSeenMs(): Long = lastSeen
+    override fun close() {
+        closed = true
+        try { socket.close() } catch (e: Exception) {}
+    }
+    fun isClosed(): Boolean = closed
+
+    companion object {
+        /** Initiator handshake to a desktop candidate. */
+        fun connect(
+            ctx: Context, host: String, port: Int, token: String,
+            expectMachineId: String, timeoutMs: Int,
+        ): TcpHs1Session {
+            val keys = Hs1Keys(token)
+            val socket = Socket()
+            socket.connect(InetSocketAddress(InetAddress.getByName(host), port), timeoutMs)
+            socket.soTimeout = timeoutMs
+            socket.tcpNoDelay = true
+            val clientNonce = randomBytes(16)
+            val hello = Hs1.makeHello(keys, clientNonce, randomBytes(12),
+                nowSecs(), expectMachineId, "companion")
+            fun writeFrame(kind: Int, payload: ByteArray) {
+                val out = socket.getOutputStream()
+                out.write(Hs1.MAGIC); out.write(kind)
+                out.write(int32be(0)); out.write(int32be(payload.size))
+                out.write(payload); out.flush()
+            }
+            fun readFrame(): Pair<Int, ByteArray> {
+                val input = socket.getInputStream()
+                val header = ByteArray(13)
+                var off = 0
+                while (off < 13) {
+                    val n = input.read(header, off, 13 - off)
+                    if (n < 0) throw ApiException("desktop closed the HS1 handshake")
+                    off += n
+                }
+                if (!header.copyOf(4).contentEquals(Hs1.MAGIC))
+                    throw ApiException("that address is not Homestead HS1")
+                val len = beInt32(header, 9)
+                if (len < 0 || len > 1_048_576) throw ApiException("bad HS1 frame")
+                val payload = ByteArray(len)
+                off = 0
+                while (off < len) {
+                    val n = input.read(payload, off, len - off)
+                    if (n < 0) throw ApiException("desktop closed the HS1 handshake")
+                    off += n
+                }
+                return header[4].toInt() to payload
+            }
+            writeFrame(Hs1.T_HELLO, hello)
+            val (kind, ack) = readFrame()
+            if (kind != Hs1.T_ACK) throw ApiException("unexpected HS1 reply")
+            val (serverNonce, _) = Hs1.parseAck(keys, ack, clientNonce, expectMachineId)
+                ?: throw ApiException(
+                    "HS1 handshake refused — wrong PC, or outside access is off there")
+            val sk = keys.sessionKeys(clientNonce, serverNonce)
+            writeFrame(Hs1.T_CONFIRM, Hs1.makeConfirm(sk, serverNonce, nowSecs()))
+            socket.soTimeout = 0
+            return TcpHs1Session(ctx, socket, sk, weInitiated = true,
+                peerLabel = if (host.contains(':')) "[$host]" else host)
+        }
+    }
+}
+
+// ---- UDP endpoint: punch client + Find My Phone responder ----
+
+class UdpHs1Session(
+    private val endpoint: UdpEndpoint,
+    val peer: InetSocketAddress,
+    val sk: SessionKeys,
+    private val weInitiated: Boolean,
+    private val ctx: Context,
+) : Hs1Session {
+    private val sendSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    val window = ReplayWindow()
+    val dedupe = ConcurrentHashMap<Int, List<ByteArray>>()
+    val waiters = Waiters()
+    @Volatile private var lastSeen = System.currentTimeMillis()
+
+    fun touch() { lastSeen = System.currentTimeMillis() }
+
+    fun sendData(plain: ByteArray): List<ByteArray> {
+        val seq = sendSeq.incrementAndGet()
+        val ct = Hs1.sealData(sk, weInitiated, seq, plain)
+        val datagrams = UdpEndpoint.fragment(sk.sessionId, seq, ct)
+        datagrams.forEach { endpoint.sendRaw(it, peer) }
+        return datagrams
+    }
+
+    fun onData(seq: Int, ct: ByteArray) {
+        touch()
+        dedupe[seq]?.let { cached ->
+            cached.forEach { endpoint.sendRaw(it, peer) }
+            return
+        }
+        if (!window.checkAndMark(seq)) return
+        val plain = Hs1.openData(sk, !weInitiated, seq, ct) ?: run {
+            DiagLog.log(ctx, "outside: HS1/UDP data failed AEAD; dropping")
+            return
+        }
+        handleDataJson(ctx, plain, waiters) { resp ->
+            val datagrams = sendData(resp)
+            dedupe[seq] = datagrams
+        }
+    }
+
+    override fun request(id: String, method: String, path: String, body: JSONObject?,
+                         timeoutMs: Long): Pair<Int, JSONObject> {
+        val entry = waiters.register(id)
+        val req = JSONObject().put("id", id).put("method", method).put("path", path)
+            .put("body", body ?: JSONObject.NULL)
+        val datagrams = sendData(req.toString().toByteArray(Charsets.UTF_8))
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            if (entry.first.await(700, TimeUnit.MILLISECONDS)) {
+                return entry.second[0] ?: throw ApiException("outside session closed")
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                waiters.remove(id)
+                throw ApiException("outside UDP session timed out")
+            }
+            // Retransmit identical datagrams; peer dedupes.
+            datagrams.forEach { endpoint.sendRaw(it, peer) }
+        }
+    }
+
+    override fun describe(): String = "HS1/UDP with ${peer.address?.hostAddress}"
+    override fun lastSeenMs(): Long = lastSeen
+    override fun close() { endpoint.dropSession(peer) }
+}
+
+object UdpEndpoint {
+    private var socket: DatagramSocket? = null
+    private val sessions = ConcurrentHashMap<InetSocketAddress, UdpHs1Session>()
+    private data class PendingInit(
+        val clientNonce: ByteArray, val expectMachineId: String,
+        val pcId: String, val expiryMs: Long,
+    )
+    private data class PendingResp(
+        val serverNonce: ByteArray, val clientNonce: ByteArray,
+        val ackPacket: ByteArray, val sk: SessionKeys,
+        val pcId: String, val expiryMs: Long, var lastAckMs: Long,
+    )
+    private val pendingInit = ConcurrentHashMap<InetSocketAddress, PendingInit>()
+    private val pendingResp = ConcurrentHashMap<InetSocketAddress, PendingResp>()
+    private val reassembly = ConcurrentHashMap<String, Pair<Int, MutableMap<Int, ByteArray>>>()
+    @Volatile private var appCtx: Context? = null
+    // STUN replies arrive on this same socket (the punch
+    // socket); the single recv loop routes them to waiters by
+    // transaction id instead of a second receiver racing it.
+    val stunWaiters = ConcurrentHashMap<String, Pair<CountDownLatch, Array<InetSocketAddress?>>>()
+
+    @Synchronized
+    fun ensure(ctx: Context): DatagramSocket {
+        appCtx = ctx.applicationContext
+        socket?.let { if (!it.isClosed) return it }
+        val s = DatagramSocket()
+        socket = s
+        thread(name = "hs1-udp-recv") { recvLoop(s) }
+        DiagLog.log(ctx, "outside: HS1/UDP endpoint up (ephemeral port)")
+        return s
+    }
+
+    fun sendRaw(datagram: ByteArray, peer: InetSocketAddress) {
+        try {
+            socket?.send(DatagramPacket(datagram, datagram.size, peer))
+        } catch (e: Exception) { /* unreachable candidate */ }
+    }
+
+    fun dropSession(peer: InetSocketAddress) { sessions.remove(peer) }
+    fun sessionFor(peer: InetSocketAddress): UdpHs1Session? = sessions[peer]
+
+    fun packet(kind: Int, sessionId: ByteArray, seq: Int,
+               fragIdx: Int, fragCount: Int, payload: ByteArray): ByteArray {
+        val out = ByteArray(21 + payload.size)
+        System.arraycopy(Hs1.MAGIC, 0, out, 0, 4)
+        out[4] = kind.toByte()
+        System.arraycopy(sessionId, 0, out, 5, 8)
+        System.arraycopy(int32be(seq), 0, out, 13, 4)
+        out[17] = (fragIdx ushr 8).toByte(); out[18] = fragIdx.toByte()
+        out[19] = (fragCount ushr 8).toByte(); out[20] = fragCount.toByte()
+        System.arraycopy(payload, 0, out, 21, payload.size)
+        return out
+    }
+
+    fun fragment(sessionId: ByteArray, seq: Int, ciphertext: ByteArray): List<ByteArray> {
+        val chunks = ciphertext.toList().chunked(1000)
+        if (chunks.isEmpty())
+            return listOf(packet(Hs1.T_DATA, sessionId, seq, 0, 1, ByteArray(0)))
+        return chunks.mapIndexed { i, chunk ->
+            packet(Hs1.T_DATA, sessionId, seq, i, chunks.size, chunk.toByteArray())
+        }
+    }
+
+    /** Knock on the desktop's candidates until a session forms
+     *  (the desktop knocks back after our punch offer). */
+    fun punch(
+        ctx: Context, pc: PairedPc, token: String,
+        targets: List<InetSocketAddress>, budgetMs: Long,
+    ): UdpHs1Session? {
+        ensure(ctx)
+        val keys = Hs1Keys(token)
+        val clientNonce = randomBytes(16)
+        val hello = Hs1.makeHello(keys, clientNonce, randomBytes(12),
+            nowSecs(), pc.machineId, "companion")
+        val helloPacket = packet(Hs1.T_HELLO, ByteArray(8), 0, 0, 1, hello)
+        val deadline = System.currentTimeMillis() + budgetMs
+        for (target in targets) {
+            pendingInit[target] = PendingInit(clientNonce, pc.machineId, pc.id,
+                deadline + 5000)
+        }
+        DiagLog.log(ctx, "outside: punching toward ${targets.size} candidate(s) for ${pc.name}")
+        while (System.currentTimeMillis() < deadline) {
+            for (target in targets) {
+                sessions[target]?.let {
+                    DiagLog.log(ctx, "outside: punch session established with ${pc.name}")
+                    return it
+                }
+            }
+            for (target in targets) sendRaw(helloPacket, target)
+            Thread.sleep(500)
+        }
+        DiagLog.log(ctx, "outside: punch window ended without a session (${pc.name})")
+        return targets.firstNotNullOfOrNull { sessions[it] }
+    }
+
+    private fun recvLoop(s: DatagramSocket) {
+        val buf = ByteArray(2048)
+        while (!s.isClosed) {
+            val datagram = DatagramPacket(buf, buf.size)
+            try {
+                s.receive(datagram)
+            } catch (e: Exception) {
+                if (s.isClosed) return
+                continue
+            }
+            if (datagram.length > 1200) continue
+            val peer = InetSocketAddress(datagram.address, datagram.port)
+            val data = buf.copyOf(datagram.length)
+            try {
+                handle(peer, data)
+            } catch (e: Exception) {
+                appCtx?.let { DiagLog.log(it,
+                    "outside: UDP handler error ${e.javaClass.simpleName}") }
+            }
+        }
+    }
+
+    private fun pcForKeyId(ctx: Context, keyId: ByteArray): Pair<PairedPc, Hs1Keys>? {
+        for (pc in Pcs.list(ctx)) {
+            val token = Pcs.token(ctx, pc) ?: continue
+            val keys = Hs1Keys(token)
+            if (keys.keyId.contentEquals(keyId)) return pc to keys
+        }
+        return null
+    }
+
+    private fun handle(peer: InetSocketAddress, data: ByteArray) {
+        val ctx = appCtx ?: return
+        // STUN binding success response?
+        if (data.size >= 20 && data[0] == 0x01.toByte() && data[1] == 0x01.toByte()) {
+            val txid = data.copyOfRange(8, 20)
+            val waiter = stunWaiters.remove(txid.hex())
+            if (waiter != null) {
+                waiter.second[0] = Stun.parseMapped(data, txid)
+                waiter.first.countDown()
+            }
+            return
+        }
+        if (data.size < 21 || !data.copyOf(4).contentEquals(Hs1.MAGIC)) return
+        val kind = data[4].toInt()
+        val sessionId = data.copyOfRange(5, 13)
+        val seq = beInt32(data, 13)
+        val fragIdx = beInt16(data, 17)
+        val fragCount = beInt16(data, 19)
+        val payload = data.copyOfRange(21, data.size)
+        when (kind) {
+            Hs1.T_HELLO -> handleHello(ctx, peer, payload)
+            Hs1.T_ACK -> handleAck(ctx, peer, payload)
+            Hs1.T_CONFIRM -> {
+                val pending = pendingResp.remove(peer) ?: return
+                if (Hs1.parseConfirm(pending.sk, payload, pending.serverNonce)) {
+                    establish(ctx, peer, pending.sk, weInitiated = false)
+                }
+            }
+            Hs1.T_DATA -> {
+                if (seq == 0 || fragCount !in 1..512 || fragIdx >= fragCount) return
+                val key = "$peer|${sessionId.hex()}|$seq"
+                val entry = reassembly.getOrPut(key) { fragCount to mutableMapOf() }
+                synchronized(entry) {
+                    entry.second[fragIdx] = payload
+                    if (entry.second.size == fragCount) {
+                        val ct = (0 until fragCount)
+                            .fold(ByteArray(0)) { acc, i -> acc + entry.second[i]!! }
+                        reassembly.remove(key)
+                        onData(ctx, peer, sessionId, seq, ct)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleHello(ctx: Context, peer: InetSocketAddress, payload: ByteArray) {
+        if (payload.size < 24) return
+        // Retransmit of a hello we acked: resend the same ack.
+        val nonce = payload.copyOfRange(8, 24)
+        pendingResp[peer]?.let { pending ->
+            if (pending.clientNonce.contentEquals(nonce)) {
+                if (System.currentTimeMillis() - pending.lastAckMs >= 400) {
+                    pending.lastAckMs = System.currentTimeMillis()
+                    sendRaw(pending.ackPacket, peer)
+                }
+                return
+            }
+        }
+        val (pc, keys) = pcForKeyId(ctx, payload.copyOf(8)) ?: return
+        if (!pc.outsideEnabled) return // per-PC refusal toggle
+        // Desktop punch hello: role desktop, pinned to nothing
+        // (it cannot know a phone machine id); key_id + AEAD
+        // prove the pairing.
+        val (clientNonce, _) = Hs1.parseHello(keys, payload, "", "desktop") ?: return
+        val serverNonce = randomBytes(16)
+        val ack = Hs1.makeAck(keys, clientNonce, serverNonce, randomBytes(12),
+            nowSecs(), "")
+        val ackPacket = packet(Hs1.T_ACK, ByteArray(8), 0, 0, 1, ack)
+        pendingResp[peer] = PendingResp(
+            serverNonce, clientNonce, ackPacket,
+            keys.sessionKeys(clientNonce, serverNonce), pc.id,
+            System.currentTimeMillis() + 30_000, System.currentTimeMillis(),
+        )
+        sendRaw(ackPacket, peer)
+    }
+
+    private fun handleAck(ctx: Context, peer: InetSocketAddress, payload: ByteArray) {
+        val pending = pendingInit[peer] ?: return
+        if (System.currentTimeMillis() > pending.expiryMs) return
+        val pc = Pcs.list(ctx).firstOrNull { it.id == pending.pcId } ?: return
+        val token = Pcs.token(ctx, pc) ?: return
+        val keys = Hs1Keys(token)
+        val (serverNonce, _) = Hs1.parseAck(keys, payload,
+            pending.clientNonce, pending.expectMachineId) ?: return
+        val sk = keys.sessionKeys(pending.clientNonce, serverNonce)
+        val confirm = Hs1.makeConfirm(sk, serverNonce, nowSecs())
+        val confirmPacket = packet(Hs1.T_CONFIRM, sk.sessionId, 0, 0, 1, confirm)
+        repeat(3) { sendRaw(confirmPacket, peer) }
+        pendingInit.remove(peer)
+        establish(ctx, peer, sk, weInitiated = true)
+    }
+
+    private fun establish(
+        ctx: Context, peer: InetSocketAddress, sk: SessionKeys, weInitiated: Boolean,
+    ): UdpHs1Session {
+        val session = UdpHs1Session(this, peer, sk, weInitiated, ctx)
+        sessions[peer] = session
+        DiagLog.log(ctx, "outside: HS1/UDP session established with " +
+            "${peer.address?.hostAddress} (${if (weInitiated) "we knocked" else "desktop knocked"})")
+        return session
+    }
+
+    private fun onData(
+        ctx: Context, peer: InetSocketAddress,
+        sessionId: ByteArray, seq: Int, ct: ByteArray,
+    ) {
+        var session = sessions[peer]?.takeIf { it.sk.sessionId.contentEquals(sessionId) }
+        if (session == null) {
+            val pending = pendingResp.remove(peer)
+            if (pending != null && pending.sk.sessionId.contentEquals(sessionId) &&
+                System.currentTimeMillis() < pending.expiryMs) {
+                session = establish(ctx, peer, pending.sk, weInitiated = false)
+            } else {
+                return
+            }
+        }
+        session.onData(seq, ct)
+    }
+}
+
+// ---- STUN (hand-rolled, from the punch socket) ----
+
+object Stun {
+    fun query(socket: DatagramSocket, serverHost: String, serverPort: Int): InetSocketAddress? {
+        val txid = randomBytes(12)
+        val req = ByteArray(20)
+        req[0] = 0; req[1] = 1
+        req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42
+        System.arraycopy(txid, 0, req, 8, 12)
+        val server = try {
+            InetSocketAddress(InetAddress.getByName(serverHost), serverPort)
+        } catch (e: Exception) {
+            return null
+        }
+        // Replies are routed by UdpEndpoint's recv loop (single
+        // receiver on the punch socket) via stunWaiters.
+        repeat(2) {
+            val entry = CountDownLatch(1) to arrayOfNulls<InetSocketAddress>(1)
+            UdpEndpoint.stunWaiters[txid.hex()] = entry
+            try {
+                socket.send(DatagramPacket(req, req.size, server))
+            } catch (e: Exception) {
+                UdpEndpoint.stunWaiters.remove(txid.hex())
+                return null
+            }
+            if (entry.first.await(900, TimeUnit.MILLISECONDS)) {
+                return entry.second[0]
+            }
+            UdpEndpoint.stunWaiters.remove(txid.hex())
+        }
+        return null
+    }
+
+    fun parseMapped(packet: ByteArray, txid: ByteArray): InetSocketAddress? {
+        if (packet.size < 20 || packet[0] != 0x01.toByte() || packet[1] != 0x01.toByte())
+            return null
+        if (!packet.copyOfRange(8, 20).contentEquals(txid)) return null
+        val len = beInt16(packet, 2)
+        var i = 20
+        val end = minOf(20 + len, packet.size)
+        var fallback: InetSocketAddress? = null
+        while (i + 4 <= end) {
+            val attr = beInt16(packet, i)
+            val alen = beInt16(packet, i + 2)
+            if (i + 4 + alen > packet.size) return fallback
+            val value = packet.copyOfRange(i + 4, i + 4 + alen)
+            if ((attr == 0x0020 || attr == 0x0001) && alen >= 8) {
+                val family = value[1].toInt()
+                var port = beInt16(value, 2)
+                if (attr == 0x0020) port = port xor 0x2112
+                val addr = when (family) {
+                    1 -> {
+                        val octets = value.copyOfRange(4, 8)
+                        if (attr == 0x0020) {
+                            val cookie = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
+                            for (j in 0..3) octets[j] = (octets[j].toInt() xor cookie[j].toInt()).toByte()
+                        }
+                        InetSocketAddress(InetAddress.getByAddress(octets), port)
+                    }
+                    2 -> if (alen >= 20) {
+                        val bytes = value.copyOfRange(4, 20)
+                        if (attr == 0x0020) {
+                            val cookie = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
+                            for (j in 0..3) bytes[j] = (bytes[j].toInt() xor cookie[j].toInt()).toByte()
+                            for (j in 0..11) bytes[4 + j] =
+                                (bytes[4 + j].toInt() xor txid[j].toInt()).toByte()
+                        }
+                        InetSocketAddress(InetAddress.getByAddress(bytes), port)
+                    } else null
+                    else -> null
+                }
+                if (attr == 0x0020) return addr
+                fallback = addr
+            }
+            i += 4 + ((alen + 3) and 3.inv())
+        }
+        return fallback
+    }
+
+    /** (srflx, nat flavour) from the punch socket itself, so
+     *  the reflexive candidate matches the NAT mapping punch
+     *  traffic will use. Two servers: same mapped port = cone,
+     *  different = symmetric (punch unlikely; say so). */
+    fun srflx(ctx: Context): Pair<InetSocketAddress?, String> {
+        val socket = UdpEndpoint.ensure(ctx)
+        val a = query(socket, "stun.l.google.com", 19302)
+        val b = query(socket, "stun.cloudflare.com", 3478)
+        return when {
+            a != null && b != null ->
+                a to if (a.port == b.port && a.address == b.address) "cone" else "symmetric"
+            a != null -> a to "unknown"
+            b != null -> b to "unknown"
+            else -> null to "unknown"
+        }
+    }
+}
+
+// ---- rendezvous mailbox (ntfy.sh) ----
+
+object Mailbox {
+    private const val BASE = "https://ntfy.sh"
+
+    fun publish(topic: String, sealed: String): Boolean {
+        return try {
+            val conn = URL("$BASE/$topic").openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 15_000
+            conn.doOutput = true
+            conn.outputStream.use { it.write(sealed.toByteArray(Charsets.UTF_8)) }
+            val ok = conn.responseCode in 200..299
+            conn.disconnect()
+            ok
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Cached messages since a duration ("4h") or message id:
+     *  (id, time, sealed). Topic never logged. */
+    fun poll(topic: String, since: String): List<Triple<String, Long, String>> {
+        return try {
+            val conn = URL("$BASE/$topic/json?poll=1&since=$since")
+                .openConnection() as HttpURLConnection
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 20_000
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.disconnect()
+            parseLines(text)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun parseLines(text: String): List<Triple<String, Long, String>> {
+        val out = mutableListOf<Triple<String, Long, String>>()
+        for (line in text.lines()) {
+            val v = try { JSONObject(line) } catch (e: Exception) { continue }
+            if (v.optString("event") != "message") continue
+            val id = v.optString("id")
+            val msg = v.optString("message")
+            if (id.isNotEmpty() && msg.isNotEmpty())
+                out += Triple(id, v.optLong("time"), msg)
+        }
+        return out
+    }
+}
+
+/** Phone-side candidates for offers: srflx (STUN from the
+ *  punch socket), global IPv6, LAN. */
+fun phoneCandidates(ctx: Context): Candidates {
+    val (srflx, nat) = Stun.srflx(ctx)
+    val ipv6 = mutableListOf<String>()
+    try {
+        for (iface in NetworkInterface.getNetworkInterfaces()) {
+            if (!iface.isUp || iface.isLoopback) continue
+            for (addr in iface.inetAddresses) {
+                if (addr is Inet6Address && !addr.isLinkLocalAddress &&
+                    !addr.isLoopbackAddress && !addr.isSiteLocalAddress) {
+                    addr.hostAddress?.substringBefore('%')?.let {
+                        if (it !in ipv6) ipv6 += it
+                    }
+                }
+            }
+        }
+    } catch (e: Exception) { /* candidates are best-effort */ }
+    val lan = FindPhone.lanIp()
+    return Candidates(
+        ipv6 = ipv6.take(4),
+        srflxHost = srflx?.address?.hostAddress ?: "",
+        srflxPort = srflx?.port ?: 0,
+        lanHost = lan ?: "",
+        lanPort = 0,
+        nat = nat,
+    )
+}
+
+// ---- the route ladder ----
+
+enum class Rung(val label: String) {
+    LAN("LAN"), IPV6("IPv6"), MAPPED("Mapped"), PUNCH("Punch"), MANUAL("Manual")
+}
+
+class RouteFailure(val rung: Rung, message: String) : Exception(message)
+
+object Routes {
+    private val lastRoute = ConcurrentHashMap<String, Rung>()
+    private val lastRouteAt = ConcurrentHashMap<String, Long>()
+    private val rungFailedAt = ConcurrentHashMap<String, Long>()
+    private val tcpSessions = ConcurrentHashMap<String, TcpHs1Session>()
+    private val presenceCache = ConcurrentHashMap<String, Pair<Candidates, Long>>()
+    private val presenceFetchedAt = ConcurrentHashMap<String, Long>()
+    private val callLocks = ConcurrentHashMap<String, Any>()
+
+    fun lastRouteLabel(pcId: String): String? = lastRoute[pcId]?.label
+
+    private fun noteRoute(ctx: Context, pc: PairedPc, rung: Rung) {
+        val previous = lastRoute.put(pc.id, rung)
+        lastRouteAt[pc.id] = System.currentTimeMillis()
+        if (previous != rung)
+            DiagLog.log(ctx, "routes: ${pc.name} now reached via ${rung.label}")
+    }
+
+    /** Desktop presence (candidates) from the mailbox, cached.
+     *  Returns candidates + presence timestamp, or null. */
+    fun presence(ctx: Context, pc: PairedPc, force: Boolean = false): Pair<Candidates, Long>? {
+        val token = Pcs.token(ctx, pc) ?: return null
+        val now = System.currentTimeMillis()
+        val fetched = presenceFetchedAt[pc.id] ?: 0
+        if (!force && now - fetched < 10 * 60_000) {
+            presenceCache[pc.id]?.let { return it }
+            // Restore the persisted copy once.
+            Store(ctx).get("presence_${pc.id}")?.let { raw ->
+                try {
+                    val o = JSONObject(raw)
+                    val cand = Candidates.fromJson(o.optJSONObject("candidates"))
+                    val ts = o.optLong("ts")
+                    presenceCache[pc.id] = cand to ts
+                    return cand to ts
+                } catch (e: Exception) { /* stale shape */ }
+            }
+            if (fetched != 0L) return null
+        }
+        presenceFetchedAt[pc.id] = now
+        val keys = Hs1Keys(token)
+        val messages = Mailbox.poll(keys.topic(toDesktop = false), "4h")
+        var best: Pair<Candidates, Long>? = null
+        for ((_, _, sealed) in messages) {
+            val v = Hs1.openMailbox(keys, sealed) ?: continue
+            if (v.optString("kind") != "presence") continue
+            val mid = v.optString("machine_id")
+            if (pc.machineId.isNotEmpty() && mid.isNotEmpty() && mid != pc.machineId)
+                continue
+            val ts = v.optLong("ts")
+            if (best == null || ts > best.second)
+                best = Candidates.fromJson(v.optJSONObject("candidates")) to ts
+        }
+        if (best != null) {
+            presenceCache[pc.id] = best
+            Store(ctx).put("presence_${pc.id}", JSONObject()
+                .put("candidates", best.first.toJson()).put("ts", best.second).toString())
+            DiagLog.log(ctx, "routes: presence for ${pc.name} " +
+                "(ipv6=${best.first.ipv6.size} mapped=${best.first.mappedHost.isNotEmpty()} " +
+                "srflx=${best.first.srflxHost.isNotEmpty()} nat=${best.first.nat})")
+        } else {
+            DiagLog.log(ctx, "routes: no presence in mailbox for ${pc.name} " +
+                "(desktop off, asleep, or outside access off there)")
+        }
+        return best ?: presenceCache[pc.id]
+    }
+
+    private fun isPrivateHost(host: String): Boolean {
+        return try {
+            val addr = InetAddress.getByName(host)
+            addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** One rung attempt. Throws RouteFailure with a plain
+     *  reason, or ApiException for definitive answers (401). */
+    private fun attempt(
+        ctx: Context, pc: PairedPc, token: String, rung: Rung,
+        method: String, path: String, body: JSONObject?,
+        requestId: String, timeoutMs: Int,
+    ): JSONObject {
+        when (rung) {
+            Rung.LAN -> {
+                if (!isPrivateHost(pc.host))
+                    throw RouteFailure(rung, "paired address is not a LAN address")
+                val urlHost = if (pc.host.contains(':')) "[${pc.host}]" else pc.host
+                val r = try {
+                    Http.request(method, "http://$urlHost:${pc.port}$path",
+                        headers = mapOf(
+                            "Authorization" to "Bearer $token",
+                            "X-Homestead-Request-Id" to requestId,
+                            "Content-Type" to "application/json",
+                        ),
+                        body = body?.toString(),
+                        timeoutMs = timeoutMs)
+                } catch (e: Exception) {
+                    throw RouteFailure(rung,
+                        "LAN unreachable (${e.javaClass.simpleName})")
+                }
+                return httpResult(pc, r)
+            }
+            Rung.IPV6 -> {
+                val candidates = (pc.ipv6 +
+                    (presence(ctx, pc)?.first?.ipv6 ?: emptyList())).distinct()
+                if (candidates.isEmpty())
+                    throw RouteFailure(rung, "no IPv6 address known for this PC")
+                var last: Exception? = null
+                for (host in candidates) {
+                    try {
+                        return hs1Tcp(ctx, pc, token, host, pc.port,
+                            method, path, body, requestId, timeoutMs)
+                    } catch (e: ApiException) {
+                        if (e.message?.contains("refused the") == true) throw e
+                        last = e
+                    } catch (e: Exception) {
+                        last = e
+                    }
+                }
+                throw RouteFailure(rung,
+                    "IPv6 did not answer (${last?.message ?: "unreachable"})")
+            }
+            Rung.MAPPED -> {
+                val presence = presence(ctx, pc)
+                    ?: throw RouteFailure(rung,
+                        "no presence from the desktop (off/asleep, or outside access off there)")
+                val cand = presence.first
+                if (cand.mappedHost.isEmpty())
+                    throw RouteFailure(rung,
+                        "router did not map a port (UPnP/PCP/NAT-PMP unavailable or off)")
+                try {
+                    return hs1Tcp(ctx, pc, token, cand.mappedHost, cand.mappedPort,
+                        method, path, body, requestId, timeoutMs)
+                } catch (e: Exception) {
+                    if (e is ApiException && e.message?.contains("refused the") == true)
+                        throw e
+                    // TCP mapped failed; try mapped UDP.
+                    val udpPort = if (cand.mappedUdpPort != 0)
+                        cand.mappedUdpPort else cand.mappedPort
+                    val target = InetSocketAddress(
+                        InetAddress.getByName(cand.mappedHost), udpPort)
+                    val session = UdpEndpoint.punch(ctx, pc, token,
+                        listOf(target), timeoutMs.toLong().coerceAtLeast(3000))
+                        ?: throw RouteFailure(rung,
+                            "mapped port did not answer (${e.message})")
+                    return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+                }
+            }
+            Rung.PUNCH -> {
+                val presence = presence(ctx, pc)
+                    ?: throw RouteFailure(rung,
+                        "no presence from the desktop (off/asleep, or outside access off there)")
+                val cand = presence.first
+                if (cand.srflxHost.isEmpty() && cand.mappedHost.isEmpty())
+                    throw RouteFailure(rung,
+                        "desktop published no punch candidate (STUN and mapping both failed there)")
+                // Offer first (desktop knocks back), then knock.
+                val keys = Hs1Keys(token)
+                val offer = JSONObject()
+                    .put("kind", "offer").put("v", 1).put("ts", nowSecs())
+                    .put("id", UUID.randomUUID().toString())
+                    .put("purpose", "punch")
+                    .put("machine_id", pc.machineId)
+                    .put("candidates", phoneCandidates(ctx).toJson())
+                if (!Mailbox.publish(keys.topic(toDesktop = true),
+                        Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD)))
+                    throw RouteFailure(rung, "could not reach the rendezvous mailbox")
+                val targets = cand.udpTargets(pc.port)
+                val session = UdpEndpoint.punch(ctx, pc, token, targets, 10_000)
+                    ?: throw RouteFailure(rung, when {
+                        cand.nat == "symmetric" ->
+                            "hole-punch failed — the desktop network uses symmetric NAT, which punch cannot cross"
+                        else ->
+                            "hole-punch failed — NAT on one side would not open (symmetric NAT?)"
+                    })
+                return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+            }
+            Rung.MANUAL -> {
+                if (pc.fallbackHost.isEmpty())
+                    throw RouteFailure(rung, "no manual address set (Advanced)")
+                val port = if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port
+                try {
+                    return hs1Tcp(ctx, pc, token, pc.fallbackHost, port,
+                        method, path, body, requestId, timeoutMs)
+                } catch (e: Exception) {
+                    if (e is ApiException && e.message?.contains("refused the") == true)
+                        throw e
+                    throw RouteFailure(rung,
+                        "manual address did not answer HS1 (${e.message}) — " +
+                            "check the address/port forward and that desktop Homestead is updated")
+                }
+            }
+        }
+    }
+
+    private fun httpResult(pc: PairedPc, r: HttpResult): JSONObject {
+        if (r.status == 401)
+            throw ApiException("${pc.name} refused the power token — pair with it again.")
+        if (r.status != 200)
+            throw ApiException("${pc.name} power endpoint error (HTTP ${r.status}).")
+        return r.json()
+    }
+
+    private fun hs1Request(
+        pc: PairedPc, session: Hs1Session, method: String, path: String,
+        body: JSONObject?, requestId: String, timeoutMs: Int,
+    ): JSONObject {
+        val (status, respBody) = session.request(
+            requestId, method, path, body, timeoutMs.toLong().coerceAtLeast(3000))
+        if (status == 401)
+            throw ApiException("${pc.name} refused the pairing — pair with it again.")
+        if (status != 200)
+            throw ApiException(respBody.optString("error")
+                .ifEmpty { "${pc.name} answered HTTP $status over HS1." })
+        return respBody
+    }
+
+    /** HS1/TCP with a cached session per PC (stats poll every
+     *  second; a fresh handshake each time would be wasteful).
+     *  A dead cached session retries once fresh. */
+    private fun hs1Tcp(
+        ctx: Context, pc: PairedPc, token: String, host: String, port: Int,
+        method: String, path: String, body: JSONObject?,
+        requestId: String, timeoutMs: Int,
+    ): JSONObject {
+        val cacheKey = "${pc.id}|$host|$port"
+        tcpSessions[cacheKey]?.takeIf { !it.isClosed() }?.let { session ->
+            try {
+                return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+            } catch (e: ApiException) {
+                if (e.message?.contains("refused the") == true) throw e
+                tcpSessions.remove(cacheKey)
+                session.close()
+            }
+        }
+        val session = TcpHs1Session.connect(ctx, host, port, token, pc.machineId,
+            timeoutMs.coerceIn(1500, 6000))
+        tcpSessions[cacheKey] = session
+        DiagLog.log(ctx, "routes: HS1/TCP session to ${pc.name} established")
+        return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+    }
+
+    /**
+     * The ladder: LAN -> IPv6 -> Mapped -> Punch -> Manual.
+     * Outside rungs are skipped entirely when the per-PC
+     * refusal toggle is off. One request id across rungs, so a
+     * retry after a timeout never fires a reboot twice.
+     */
+    fun call(
+        ctx: Context, pc: PairedPc, method: String, path: String,
+        body: JSONObject? = null, timeoutMs: Int = 4000,
+    ): JSONObject {
+        val token = Pcs.token(ctx, pc)
+            ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+        val lock = callLocks.getOrPut(pc.id) { Any() }
+        synchronized(lock) {
+            val requestId = UUID.randomUUID().toString()
+            val rungs = if (pc.outsideEnabled)
+                listOf(Rung.LAN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+            else listOf(Rung.LAN)
+            val now = System.currentTimeMillis()
+            val failures = mutableListOf<String>()
+            for (rung in rungs) {
+                // Cooldowns keep 1-second stats polling from
+                // paying the full ladder every tick while away:
+                // LAN is re-probed once a minute, punch once a
+                // minute, the rest every 20 s. The route that
+                // last worked is always tried.
+                val failedAt = rungFailedAt["${pc.id}|$rung"] ?: 0
+                val cooldown = when (rung) {
+                    Rung.LAN, Rung.PUNCH -> 60_000L
+                    else -> 20_000L
+                }
+                if (rung != lastRoute[pc.id] && now - failedAt < cooldown &&
+                    failedAt != 0L) {
+                    continue
+                }
+                val budget = when (rung) {
+                    Rung.LAN -> minOf(timeoutMs, 1500)
+                    Rung.PUNCH -> maxOf(timeoutMs, 4000)
+                    else -> maxOf(timeoutMs, 3000)
+                }
+                try {
+                    val result = attempt(ctx, pc, token, rung, method, path,
+                        body, requestId, budget)
+                    rungFailedAt.remove("${pc.id}|$rung")
+                    noteRoute(ctx, pc, rung)
+                    return result
+                } catch (e: RouteFailure) {
+                    rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
+                    failures += "${rung.label}: ${e.message}"
+                    DiagLog.log(ctx, "routes: ${pc.name} ${rung.label} failed — ${e.message}")
+                }
+            }
+            throw ApiException(
+                "${pc.name} unreachable — asleep, off, or Homestead not running." +
+                    if (failures.isNotEmpty())
+                        " (${failures.joinToString("; ")})" else "")
+        }
+    }
+
+    data class RouteRow(val rung: Rung, val ok: Boolean?, val detail: String)
+
+    /** Test routes: one row per rung, plain reasons. Identity
+     *  check per rung (same PC proof), bypassing cooldowns. */
+    fun testRoutes(ctx: Context, pc: PairedPc): List<RouteRow> {
+        val token = Pcs.token(ctx, pc)
+            ?: return listOf(RouteRow(Rung.LAN, false, "no power token — pair again"))
+        if (!pc.outsideEnabled) {
+            val lan = try {
+                attempt(ctx, pc, token, Rung.LAN, "GET", "/power/identity",
+                    null, UUID.randomUUID().toString(), 3000)
+                RouteRow(Rung.LAN, true, "reached ${pc.name} on the home network")
+            } catch (e: Exception) {
+                RouteRow(Rung.LAN, false, e.message ?: "unreachable")
+            }
+            return listOf(lan) + listOf(Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+                .map { RouteRow(it, null,
+                    "outside-network access is off for this PC (Advanced)") }
+        }
+        // Fresh presence so rows reflect the desktop right now.
+        val presence = presence(ctx, pc, force = true)
+        val presenceAgeMin = presence?.let {
+            (nowSecs() - it.second) / 60
+        }
+        return Rung.values().map { rung ->
+            try {
+                val identity = attempt(ctx, pc, token, rung, "GET",
+                    "/power/identity", null, UUID.randomUUID().toString(),
+                    if (rung == Rung.PUNCH) 12_000 else 5000)
+                val mid = identity.optString("machine_id")
+                when {
+                    pc.machineId.isNotEmpty() && mid.isNotEmpty() &&
+                        mid != pc.machineId ->
+                        RouteRow(rung, false,
+                            "answered, but it is a different PC — check the address")
+                    else -> {
+                        noteRoute(ctx, pc, rung)
+                        RouteRow(rung, true, when (rung) {
+                            Rung.LAN -> "reached ${pc.name} on the home network"
+                            Rung.IPV6 -> "reached ${pc.name} over IPv6 (encrypted HS1)"
+                            Rung.MAPPED -> "reached ${pc.name} through the router mapping (encrypted HS1)"
+                            Rung.PUNCH -> "reached ${pc.name} by hole-punch (encrypted HS1)"
+                            Rung.MANUAL -> "reached ${pc.name} at the manual address (encrypted HS1)"
+                        })
+                    }
+                }
+            } catch (e: RouteFailure) {
+                var detail = e.message ?: "failed"
+                if (presenceAgeMin != null && presenceAgeMin > 150 &&
+                    rung != Rung.LAN && rung != Rung.MANUAL) {
+                    detail += " (desktop presence is ${presenceAgeMin / 60}h old — " +
+                        "it may be asleep or off)"
+                }
+                RouteRow(rung, false, detail)
+            } catch (e: Exception) {
+                RouteRow(rung, false, e.message ?: "failed")
+            }
+        }
+    }
+}
+
+// ---- Find My Phone mailbox subscription (foreground service) ----
+
+/**
+ * While Find My Phone listening is on, the foreground service
+ * long-polls each paired PC's to-phone mailbox. A find offer
+ * makes the phone knock on the desktop's candidates (and
+ * publish find-ready so the desktop knocks back); the ring /
+ * stop / location request then rides the direct HS1 session.
+ */
+object OutsideMailbox {
+    private val running = ConcurrentHashMap<String, Boolean>()
+    private val seenOffers = ConcurrentHashMap<String, Boolean>()
+
+    fun start(ctx: Context) {
+        for (pc in Pcs.list(ctx)) {
+            if (running.putIfAbsent(pc.id, true) == null) {
+                thread(name = "hs1-mailbox-${pc.id}") { loop(ctx.applicationContext, pc.id) }
+            }
+        }
+    }
+
+    fun stop() {
+        running.clear()
+    }
+
+    private fun loop(ctx: Context, pcId: String) {
+        var since = "2m"
+        while (running.containsKey(pcId)) {
+            val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
+            if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
+                Thread.sleep(10_000)
+                since = "2m"
+                continue
+            }
+            val token = Pcs.token(ctx, pc)
+            if (token == null) {
+                Thread.sleep(10_000)
+                continue
+            }
+            val keys = Hs1Keys(token)
+            try {
+                val conn = URL("https://ntfy.sh/${keys.topic(toDesktop = false)}/json?since=$since")
+                    .openConnection() as HttpURLConnection
+                conn.connectTimeout = 10_000
+                conn.readTimeout = 100_000
+                val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
+                while (running.containsKey(pcId)) {
+                    val line = reader.readLine() ?: break
+                    for ((id, _, sealed) in Mailbox.parseLines(line)) {
+                        since = id
+                        val offer = Hs1.openMailbox(keys, sealed) ?: continue
+                        handleOffer(ctx, pc, token, keys, offer)
+                    }
+                }
+                conn.disconnect()
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
+                    "failed (${e.javaClass.simpleName}); backing off")
+                Thread.sleep(20_000)
+            }
+        }
+    }
+
+    private fun handleOffer(
+        ctx: Context, pc: PairedPc, token: String, keys: Hs1Keys, offer: JSONObject,
+    ) {
+        if (offer.optString("kind") != "offer") return
+        if (kotlin.math.abs(nowSecs() - offer.optLong("ts")) > 90) return
+        val id = offer.optString("id")
+        if (seenOffers.putIfAbsent(id, true) != null) return
+        if (seenOffers.size > 128) seenOffers.clear()
+        val purpose = offer.optString("purpose")
+        if (!purpose.startsWith("find-")) return
+        DiagLog.log(ctx, "outside: find offer from ${pc.name} purpose=$purpose")
+        val desktop = Candidates.fromJson(offer.optJSONObject("candidates"))
+        thread(name = "hs1-find-connect") {
+            // Tell the desktop where to knock back, then knock
+            // on its candidates ourselves: TCP IPv6/mapped
+            // first, UDP punch alongside.
+            val ready = JSONObject()
+                .put("kind", "offer").put("v", 1).put("ts", nowSecs())
+                .put("id", UUID.randomUUID().toString())
+                .put("purpose", "find-ready")
+                .put("candidates", phoneCandidates(ctx).toJson())
+            Mailbox.publish(keys.topic(toDesktop = true),
+                Hs1.sealMailbox(keys, ready, Hs1.OFFER_PAD))
+            var connected = false
+            for (host in desktop.ipv6) {
+                try {
+                    TcpHs1Session.connect(ctx, host, pc.port, token, pc.machineId, 4000)
+                    connected = true
+                    DiagLog.log(ctx, "outside: find session via IPv6 to ${pc.name}")
+                    break
+                } catch (e: Exception) { /* next candidate */ }
+            }
+            if (!connected && desktop.mappedHost.isNotEmpty()) {
+                try {
+                    TcpHs1Session.connect(ctx, desktop.mappedHost,
+                        desktop.mappedPort, token, pc.machineId, 4000)
+                    connected = true
+                    DiagLog.log(ctx, "outside: find session via mapped port to ${pc.name}")
+                } catch (e: Exception) { /* fall through to punch */ }
+            }
+            // Punch regardless (or as the fallback): the desktop
+            // is knocking on our candidates after find-ready.
+            val session = UdpEndpoint.punch(ctx, pc, token,
+                desktop.udpTargets(pc.port), if (connected) 3000 else 12_000)
+            if (session != null)
+                DiagLog.log(ctx, "outside: find session via punch to ${pc.name}")
+            else if (!connected)
+                DiagLog.log(ctx, "outside: find offer from ${pc.name} could not " +
+                    "open a session (NAT?) — ring will fail on desktop")
+        }
+    }
+}

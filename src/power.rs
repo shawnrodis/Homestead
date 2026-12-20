@@ -52,11 +52,15 @@ pub struct PowerContext {
     pub on_service_config: Option<Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>>,
     #[allow(dead_code)]
     pub stats_enabled: Option<Arc<AtomicBool>>,
+    /// Outside-network access state (v2.2.0): toggle + pairing +
+    /// status line, shared with the desktop UI / service config.
+    pub outside: Arc<crate::outside::OutsideState>,
 }
 impl Default for PowerContext {
     fn default() -> Self {
         PowerContext { service: false, machine_id: None, phone_file: None,
-            on_service_config: None, stats_enabled: None }
+            on_service_config: None, stats_enabled: None,
+            outside: crate::outside::OutsideState::new(crate::outside::Mode::Auto, false) }
     }
 }
 impl PowerContext {
@@ -218,6 +222,19 @@ fn machine_id_at(path: &std::path::Path) -> String {
     id
 }
 
+fn outside_json(ctx: &PowerContext) -> Value {
+    let cand = crate::outside::manager().map(|m| m.candidates());
+    json!({
+        "enabled": ctx.outside.effective(),
+        "mode": ctx.outside.mode().as_str(),
+        "paired": ctx.outside.paired(),
+        "status": ctx.outside.status(),
+        "ipv6": cand.as_ref().map(|c| c.ipv6.clone()).unwrap_or_default(),
+        "mapped": cand.as_ref().map(|c| c.mapped.is_some()).unwrap_or(false),
+        "nat": cand.as_ref().map(|c| c.nat.clone()).unwrap_or_default(),
+    })
+}
+
 fn identity_json(ctx: &PowerContext) -> Value {
     json!({
         "machine_id": ctx.machine_id(),
@@ -226,6 +243,7 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "service": ctx.service,
         "pre_login": ctx.service,
+        "outside": outside_json(ctx),
     })
 }
 
@@ -314,6 +332,12 @@ fn run_power_action(action: &str) -> Result<(), String> {
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not run {program}: {e}"))
+}
+
+/// HS1 dispatch (outside.rs) runs the action after its reply
+/// is sent, same as the HTTP handler below.
+pub fn run_power_action_pub(action: &str) -> Result<(), String> {
+    run_power_action(action)
 }
 
 fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
@@ -437,6 +461,219 @@ pub fn refresh_phone_registration(phone: &PhoneAddr) {
     }
 }
 
+/// Request-id dedupe: a retransmitted request (HS1 retry, or a
+/// ladder rung retrying after a timeout) must not fire twice —
+/// reboot above all. Keyed by the client-generated id, kept
+/// 10 minutes. Applies to POSTs only; GETs are idempotent.
+fn dedupe_store(id: &str, status: u16, body: &Value) {
+    dedupe_cache().lock().unwrap().insert(
+        id.to_string(), (status, body.clone(), now_secs()));
+}
+fn dedupe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u16, Value, u64)>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u16, Value, u64)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The route semantics shared by LAN HTTP and HS1 (outside
+/// routes): same paths, same JSON, same opt-ins. Auth is done
+/// by the caller (bearer token / HS1 handshake). Returns
+/// (status, body, power action to run after replying).
+/// service-config and the find-phone owner routes are
+/// loopback-only and never answer over HS1.
+pub fn dispatch(
+    method: &str,
+    path: &str,
+    body: &Value,
+    peer: crate::outside::PeerClass,
+    via_hs1: bool,
+    request_id: Option<&str>,
+    stats: &Arc<RwLock<crate::stats::PcStats>>,
+    phone: &PhoneAddr,
+    ctx: &Arc<PowerContext>,
+) -> (u16, Value, Option<String>) {
+    use crate::outside::PeerClass;
+    if method == "POST" {
+        if let Some(id) = request_id.filter(|id| !id.is_empty()) {
+            if let Some((status, cached)) = dedupe_cache()
+                .lock().unwrap().get(id)
+                .filter(|(_, _, at)| now_secs().saturating_sub(*at) < 600)
+                .map(|(s, b, _)| (*s, b.clone()))
+            {
+                crate::hap::tstat_log(&format!(
+                    "power: duplicate request id for {method} {path} — cached reply, not re-run"));
+                return (status, cached, None);
+            }
+        }
+    }
+    let result = dispatch_inner(method, path, body, peer, via_hs1, stats, phone, ctx);
+    if method == "POST" {
+        if let Some(id) = request_id.filter(|id| !id.is_empty()) {
+            dedupe_store(id, result.0, &result.1);
+        }
+    }
+    let _ = PeerClass::Loopback;
+    result
+}
+
+fn dispatch_inner(
+    method: &str,
+    path: &str,
+    body: &Value,
+    peer: crate::outside::PeerClass,
+    via_hs1: bool,
+    stats: &Arc<RwLock<crate::stats::PcStats>>,
+    phone: &PhoneAddr,
+    ctx: &Arc<PowerContext>,
+) -> (u16, Value, Option<String>) {
+    use crate::outside::PeerClass;
+    // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
+    // Same opt-in as stats — nothing sampled while stats are off.
+    if method == "GET" && path.starts_with("/power/processes") {
+        crate::stats::note_demand();
+        let metric = path
+            .split("metric=")
+            .nth(1)
+            .unwrap_or("")
+            .split('&')
+            .next()
+            .unwrap_or("");
+        if crate::processes::metric_label(metric).is_none() {
+            return (404, json!({"error": "metric must be cpu, ram, gpu, vram or disk"}), None);
+        }
+        let enabled = stats.read().map(|s| s.enabled).unwrap_or(false);
+        if !enabled {
+            return (200, json!({
+                "metric": metric, "enabled": false, "processes": [],
+                "note": "PC stats are off on the desktop — turn on \"Share PC stats\" in Settings → Accounts.",
+            }), None);
+        }
+        let mut body = crate::processes::top_processes(metric, 10);
+        if metric == "disk" {
+            if let Ok(slot) = stats.read() {
+                body["drives"] = json!(slot.disk_drives.iter().map(|(n, r, w, a)| json!({
+                    "name": n, "read_mbps": r, "write_mbps": w,
+                    "active_pct": a,
+                })).collect::<Vec<_>>());
+                body["disk_read_mbps"] = json!(slot.disk_read_mbps);
+                body["disk_write_mbps"] = json!(slot.disk_write_mbps);
+                body["disk_active_pct"] = json!(slot.disk_active_pct);
+            }
+        }
+        return (200, body, None);
+    }
+    match (method, path) {
+        ("GET", "/power/status") => (200, json!({
+            "awake": true,
+            "machine_id": ctx.machine_id(),
+            "hostname": hostname(),
+            "os": std::env::consts::OS,
+            "version": env!("CARGO_PKG_VERSION"),
+            "hibernate": std::env::consts::OS != "macos",
+            "reboot": true,
+            "service": ctx.service,
+            "pre_login": ctx.service,
+            "outside": outside_json(ctx),
+        }), None),
+        ("GET", "/power/identity") => (200, identity_json(ctx), None),
+        ("GET", "/power/stats") => {
+            crate::stats::note_demand();
+            let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
+            (200, body, None)
+        }
+        ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
+            let action = path.trim_start_matches("/power/").to_string();
+            crate::hap::tstat_log(&format!(
+                "power: {action} requested via {} ({peer:?} peer)",
+                if via_hs1 { "HS1 outside route" } else { "LAN HTTP" }));
+            (200, json!({"ok": true, "action": action, "hostname": hostname()}),
+             Some(action))
+        }
+        ("POST", "/power/service-config") if ctx.service => {
+            // Desktop -> service sync (token reset / stats toggle /
+            // outside toggle), authorized by the current token.
+            // Loopback only: this route reconfigures the service,
+            // so LAN and HS1 peers never reach it.
+            if peer != PeerClass::Loopback || via_hs1 {
+                crate::hap::tstat_log("service: config sync REFUSED (not loopback)");
+                return (403, json!({"error": "loopback only"}), None);
+            }
+            match ctx.on_service_config.as_ref().map(|f| f(body)) {
+                Some(Ok(())) => {
+                    crate::hap::tstat_log("service: config synced from desktop");
+                    (200, json!({"ok": true, "service": true}), None)
+                }
+                Some(Err(e)) => (500, json!({"error": e}), None),
+                None => (404, json!({"error": "not a service"}), None),
+            }
+        }
+        // Find My Phone owner routes: the desktop UI asks whoever
+        // owns 18781 (itself or the SYSTEM service) to ring /
+        // locate, so the outside path runs in the process that
+        // holds the manager + sessions. Loopback only.
+        ("POST", "/power/find-phone") => {
+            if peer != PeerClass::Loopback || via_hs1 {
+                return (403, json!({"error": "loopback only"}), None);
+            }
+            let action = body["action"].as_str().unwrap_or("");
+            if action != "ring" && action != "stop" {
+                return (404, json!({"error": "action must be ring or stop"}), None);
+            }
+            let token = body["token"].as_str().unwrap_or("").to_string();
+            match find_phone(phone, &token, action) {
+                Ok(msg) => (200, json!({"ok": true, "message": msg}), None),
+                Err(e) => (502, json!({"error": e}), None),
+            }
+        }
+        ("GET", "/power/find-location") => {
+            if peer != PeerClass::Loopback || via_hs1 {
+                return (403, json!({"error": "loopback only"}), None);
+            }
+            // Token rides a header on HTTP; the loopback caller
+            // already proved it. Location itself needs the phone
+            // token, which the owner holds via the request body
+            // convention below (POST form).
+            (404, json!({"error": "use POST /power/find-location"}), None)
+        }
+        ("POST", "/power/find-location") => {
+            if peer != PeerClass::Loopback || via_hs1 {
+                return (403, json!({"error": "loopback only"}), None);
+            }
+            let token = body["token"].as_str().unwrap_or("").to_string();
+            match phone_location(phone, &token) {
+                Ok((lat, lon, acc, time_ms)) => (200, json!({
+                    "lat": lat, "lon": lon, "accuracy_m": acc, "time_ms": time_ms,
+                }), None),
+                Err(e) => (502, json!({"error": e}), None),
+            }
+        }
+        ("POST", "/power/register-phone") => {
+            // Companion tells us where its Find My Phone listener
+            // is. Registration also proves a phone is paired,
+            // which is what arms outside access in Auto mode.
+            let host = body["host"].as_str().unwrap_or("").to_string();
+            let port = body["port"].as_u64().unwrap_or(18782) as u16;
+            if host.is_empty() {
+                (404, json!({"error": "host required"}), None)
+            } else {
+                let at = now_secs();
+                if let Ok(mut slot) = phone.write() {
+                    *slot = Some((host.clone(), port, Some(at)));
+                }
+                save_phone_at(&ctx.phone_path(), &host, port, at);
+                ctx.outside.note_paired();
+                crate::hap::tstat_log(&format!(
+                    "find-phone: phone registered at {host}:{port} via {}",
+                    if via_hs1 { "HS1" } else { "LAN" }));
+                (200, json!({"ok": true, "host": host, "port": port}), None)
+            }
+        }
+        ("GET" | "POST", _) => (404, json!({"error": "not found"}), None),
+        _ => (405, json!({"error": "method not allowed"}), None),
+    }
+}
+
 fn handle(
     mut stream: TcpStream,
     token: Arc<RwLock<String>>,
@@ -444,6 +681,28 @@ fn handle(
     phone: PhoneAddr,
     ctx: Arc<PowerContext>,
 ) {
+    // Peer classification first: public peers get HS1 only.
+    // Plain HTTP from the internet is silently refused — no
+    // banner, no 401, nothing to fingerprint. Private/loopback
+    // peers keep LAN HTTP exactly as before.
+    let peer_addr = stream.peer_addr().ok();
+    let peer_class = peer_addr
+        .map(|a| crate::outside::classify(a.ip()))
+        .unwrap_or(crate::outside::PeerClass::Public);
+    let mut peek = [0u8; 4];
+    let peeked = stream.peek(&mut peek).unwrap_or(0);
+    if peeked == 4 && &peek == crate::outside::MAGIC {
+        if let Some(peer) = peer_addr {
+            crate::outside::handle_tcp(stream, peer);
+        }
+        return;
+    }
+    if peer_class == crate::outside::PeerClass::Public {
+        crate::hap::tstat_log(&format!(
+            "power: plain HTTP from public peer {} refused silently (HS1 only outside)",
+            peer_addr.map(|a| a.ip().to_string()).unwrap_or_default()));
+        return; // drop: silent refusal
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     // Read headers + body (register-phone / service-config carry
     // JSON); cap total so a LAN peer cannot stream forever.
@@ -469,142 +728,52 @@ fn handle(
             Err(_) => break,
         }
     }
-    let n = raw.len();
-    let buf = raw;
-    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let req = String::from_utf8_lossy(&raw).to_string();
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let bearer = req
-        .lines()
-        .find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            if name.trim().eq_ignore_ascii_case("authorization") {
-                value.trim().strip_prefix("Bearer ").map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        })
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let header = |name: &str| -> String {
+        req.lines()
+            .find_map(|l| {
+                let (n, value) = l.split_once(':')?;
+                if n.trim().eq_ignore_ascii_case(name) {
+                    Some(value.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+    let bearer = header("authorization")
+        .strip_prefix("Bearer ")
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let request_id = header("x-homestead-request-id");
+    let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
+    let body: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
     let expected = token.read().map(|t| t.clone()).unwrap_or_default();
     if !token_matches(&bearer, &expected) {
         crate::hap::tstat_log(&format!("power: {method} {path} REFUSED (bad token)"));
         reply(&mut stream, 401, &json!({"error": "unauthorized — pair the phone again"}));
         return;
     }
-    // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
-    // Same opt-in as stats — nothing sampled while stats are off.
-    if method == "GET" && path.starts_with("/power/processes") {
-        crate::stats::note_demand();
-        let metric = path
-            .split("metric=")
-            .nth(1)
-            .unwrap_or("")
-            .split('&')
-            .next()
-            .unwrap_or("");
-        if crate::processes::metric_label(metric).is_none() {
-            reply(&mut stream, 404, &json!({"error": "metric must be cpu, ram, gpu, vram or disk"}));
-            return;
-        }
-        let enabled = stats.read().map(|s| s.enabled).unwrap_or(false);
-        if !enabled {
-            reply(&mut stream, 200, &json!({
-                "metric": metric, "enabled": false, "processes": [],
-                "note": "PC stats are off on the desktop — turn on \"Share PC stats\" in Settings → Accounts.",
-            }));
-            return;
-        }
-        let mut body = crate::processes::top_processes(metric, 10);
-        if metric == "disk" {
-            // Per-drive breakdown rides along with top apps.
-            if let Ok(slot) = stats.read() {
-                body["drives"] = json!(slot.disk_drives.iter().map(|(n, r, w, a)| json!({
-                    "name": n, "read_mbps": r, "write_mbps": w,
-                    "active_pct": a,
-                })).collect::<Vec<_>>());
-                body["disk_read_mbps"] = json!(slot.disk_read_mbps);
-                body["disk_write_mbps"] = json!(slot.disk_write_mbps);
-                body["disk_active_pct"] = json!(slot.disk_active_pct);
+    let (status, resp_body, action) = dispatch(
+        &method, &path, &body, peer_class, false,
+        if request_id.is_empty() { None } else { Some(&request_id) },
+        &stats, &phone, &ctx,
+    );
+    reply(&mut stream, status, &resp_body);
+    if let Some(action) = action {
+        // Act after the reply is on its way so the phone can
+        // confirm before the machine goes down.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            if let Err(e) = run_power_action(&action) {
+                eprintln!("power endpoint: {e}");
             }
-        }
-        reply(&mut stream, 200, &body);
-        return;
-    }
-    match (method, path) {
-        ("GET", "/power/status") => reply(
-            &mut stream,
-            200,
-            &json!({
-                "awake": true,
-                "machine_id": ctx.machine_id(),
-                "hostname": hostname(),
-                "os": std::env::consts::OS,
-                "version": env!("CARGO_PKG_VERSION"),
-                "hibernate": std::env::consts::OS != "macos",
-                "reboot": true,
-                "service": ctx.service,
-                "pre_login": ctx.service,
-            }),
-        ),
-        ("GET", "/power/identity") => reply(&mut stream, 200, &identity_json(&ctx)),
-        ("GET", "/power/stats") => {
-            crate::stats::note_demand();
-            let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
-            reply(&mut stream, 200, &body);
-        }
-        ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
-            let action = path.trim_start_matches("/power/").to_string();
-            reply(
-                &mut stream,
-                200,
-                &json!({"ok": true, "action": action, "hostname": hostname()}),
-            );
-            // Act after the reply is on its way so the phone can
-            // confirm before the machine goes down.
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(800));
-                if let Err(e) = run_power_action(&action) {
-                    eprintln!("power endpoint: {e}");
-                }
-            });
-        }
-        ("POST", "/power/service-config") if ctx.service => {
-            // Desktop -> service sync (token reset / stats toggle),
-            // authorized by the current token like everything else.
-            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-            match ctx.on_service_config.as_ref().map(|f| f(&parsed)) {
-                Some(Ok(())) => {
-                    crate::hap::tstat_log("service: config synced from desktop");
-                    reply(&mut stream, 200, &json!({"ok": true, "service": true}));
-                }
-                Some(Err(e)) => reply(&mut stream, 500, &json!({"error": e})),
-                None => reply(&mut stream, 404, &json!({"error": "not a service"})),
-            }
-        }
-        ("POST", "/power/register-phone") => {
-            let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            // Companion tells us where its Find My Phone listener is.
-            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-            let host = parsed["host"].as_str().unwrap_or("").to_string();
-            let port = parsed["port"].as_u64().unwrap_or(18782) as u16;
-            if host.is_empty() {
-                reply(&mut stream, 404, &json!({"error": "host required"}));
-            } else {
-                let at = now_secs();
-                if let Ok(mut slot) = phone.write() {
-                    *slot = Some((host.clone(), port, Some(at)));
-                }
-                save_phone_at(&ctx.phone_path(), &host, port, at);
-                crate::hap::tstat_log(&format!("find-phone: phone registered at {host}:{port} (request from {peer})"));
-                reply(&mut stream, 200, &json!({"ok": true, "host": host, "port": port}));
-            }
-        }
-        ("GET" | "POST", _) => reply(&mut stream, 404, &json!({"error": "not found"})),
-        _ => reply(&mut stream, 405, &json!({"error": "method not allowed"})),
+        });
     }
 }
 
@@ -618,6 +787,12 @@ pub fn start_power_server(token: Arc<RwLock<String>>, stats: Arc<RwLock<crate::s
 /// desktop still owns the port (installed mid-session), then
 /// takes over when desktop exits. Desktop passes false: if the
 /// service (or another Homestead) owns 18781, desktop yields.
+///
+/// Listens on [::]:18781 and 0.0.0.0:18781 (whichever bind;
+/// Windows/macOS v6 sockets are v6-only, Linux dual-stack makes
+/// one redundant). Whoever binds owns outside access too: the
+/// manager (mapping, presence, HS1/UDP, offers) starts here,
+/// never in the yielding process.
 pub fn start_power_server_ctx(
     token: Arc<RwLock<String>>,
     stats: Arc<RwLock<crate::stats::PcStats>>,
@@ -628,38 +803,66 @@ pub fn start_power_server_ctx(
     let ctx = Arc::new(ctx);
     refresh_phone_registration(&phone);
     if let Some(addr) = load_phone_at(&ctx.phone_path()) {
+        ctx.outside.note_paired();
         if let Ok(mut slot) = phone.write() {
             if slot.is_none() { *slot = Some(addr); }
         }
     }
     std::thread::spawn(move || {
-        let listener = loop {
-            match TcpListener::bind(("0.0.0.0", POWER_PORT)) {
-                Ok(l) => break l,
-                Err(e) => {
-                    crate::hap::tstat_log(&format!(
-                        "power: bind 0.0.0.0:{POWER_PORT} failed ({e}){}",
-                        if retry_bind { " — desktop likely owns it; retrying" }
-                        else { " — yielding to whoever owns it (service?)" }));
-                    if !retry_bind { return; }
-                    std::thread::sleep(Duration::from_secs(5));
-                }
+        let listeners = loop {
+            let mut bound: Vec<TcpListener> = Vec::new();
+            if let Ok(l) = TcpListener::bind(("0.0.0.0", POWER_PORT)) {
+                bound.push(l);
             }
+            if let Ok(l) = TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, POWER_PORT)) {
+                bound.push(l);
+            }
+            if !bound.is_empty() {
+                break bound;
+            }
+            crate::hap::tstat_log(&format!(
+                "power: bind {POWER_PORT} failed{}",
+                if retry_bind { " — desktop likely owns it; retrying" }
+                else { " — yielding to whoever owns it (service?)" }));
+            if !retry_bind { return; }
+            std::thread::sleep(Duration::from_secs(5));
         };
         crate::hap::tstat_log(&format!(
-            "power: listening on 0.0.0.0:{POWER_PORT} ({})",
+            "power: listening on {POWER_PORT} ({} listener(s), {})",
+            listeners.len(),
             if ctx.service { "SYSTEM service, pre-login" } else { "desktop" }));
-        for stream in listener.incoming() {
-            match stream {
-                Ok(s) => {
-                    let token = token.clone();
-                    let stats = stats.clone();
-                    let phone = phone.clone();
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || handle(s, token, stats, phone, ctx));
+        // Outside manager: mapping/presence/HS1 for the owner.
+        {
+            let dispatch_stats = stats.clone();
+            let dispatch_phone = phone.clone();
+            let dispatch_ctx = ctx.clone();
+            let dispatch: crate::outside::DispatchFn = Arc::new(
+                move |method, path, body, peer, via_hs1, request_id| {
+                    dispatch(method, path, body, peer, via_hs1, request_id,
+                             &dispatch_stats, &dispatch_phone, &dispatch_ctx)
+                });
+            crate::outside::start_manager(
+                token.clone(), ctx.outside.clone(), dispatch, ctx.machine_id());
+        }
+        for listener in listeners {
+            let token = token.clone();
+            let stats = stats.clone();
+            let phone = phone.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    match stream {
+                        Ok(s) => {
+                            let token = token.clone();
+                            let stats = stats.clone();
+                            let phone = phone.clone();
+                            let ctx = ctx.clone();
+                            std::thread::spawn(move || handle(s, token, stats, phone, ctx));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                    }
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
-            }
+            });
         }
     });
 }
@@ -685,6 +888,61 @@ pub fn probe_service(token: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dispatch_ctx() -> (Arc<RwLock<crate::stats::PcStats>>, PhoneAddr, Arc<PowerContext>) {
+        let stats = Arc::new(RwLock::new(crate::stats::PcStats::default()));
+        let phone: PhoneAddr = Arc::new(RwLock::new(None));
+        let ctx = Arc::new(PowerContext::default());
+        (stats, phone, ctx)
+    }
+
+    #[test]
+    fn dispatch_reboot_dedupes_by_request_id() {
+        use crate::outside::PeerClass;
+        let (stats, phone, ctx) = test_dispatch_ctx();
+        let id = format!("test-reboot-{}", now_secs());
+        let (status, _, action) = dispatch("POST", "/power/reboot", &Value::Null,
+            PeerClass::Public, true, Some(&id), &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        assert_eq!(action.as_deref(), Some("reboot"));
+        // Retransmit (HS1 retry / next ladder rung): cached
+        // reply, action NOT returned again — reboot fires once.
+        let (status2, body2, action2) = dispatch("POST", "/power/reboot", &Value::Null,
+            PeerClass::Public, true, Some(&id), &stats, &phone, &ctx);
+        assert_eq!(status2, 200);
+        assert_eq!(body2["ok"], true);
+        assert!(action2.is_none());
+    }
+
+    #[test]
+    fn dispatch_service_config_loopback_only() {
+        use crate::outside::PeerClass;
+        let (stats, phone, _) = test_dispatch_ctx();
+        let ctx = Arc::new(PowerContext { service: true, ..Default::default() });
+        for (peer, via_hs1) in [(PeerClass::Private, false),
+                                (PeerClass::Public, true),
+                                (PeerClass::Loopback, true)] {
+            let (status, _, _) = dispatch("POST", "/power/service-config",
+                &json!({"token": "x"}), peer, via_hs1, None, &stats, &phone, &ctx);
+            assert_eq!(status, 403, "{peer:?} via_hs1={via_hs1} must be refused");
+        }
+        // Find-phone owner routes are loopback-only too.
+        let (status, _, _) = dispatch("POST", "/power/find-phone",
+            &json!({"action": "ring", "token": "x"}),
+            PeerClass::Private, false, None, &stats, &phone, &ctx);
+        assert_eq!(status, 403);
+    }
+
+    #[test]
+    fn dispatch_status_and_identity_carry_outside() {
+        use crate::outside::PeerClass;
+        let (stats, phone, ctx) = test_dispatch_ctx();
+        let (status, body, _) = dispatch("GET", "/power/status", &Value::Null,
+            PeerClass::Public, true, None, &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        assert_eq!(body["outside"]["enabled"], false); // unpaired: no exposure
+        assert_eq!(body["outside"]["paired"], false);
+    }
 
     #[test]
     fn token_compare() {
@@ -835,37 +1093,138 @@ fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
 }
 
 /// Send a Find My Phone ring/stop to the registered phone.
-/// Blocking; call off the UI thread. Returns a status line.
+/// LAN first, exactly as before; if the LAN route fails and
+/// outside access is on, the offer + direct HS1 session path
+/// (outside.rs) tries from wherever the phone is. Blocking;
+/// call off the UI thread. Returns a status line.
 pub fn find_phone(phone: &PhoneAddr, token: &str, action: &str) -> Result<String, String> {
-    let (status, _) = phone_request(phone, token, "POST", &format!("/find/{action}"),
-                                    Duration::from_secs(5))?;
-    match status {
-        200 => Ok(if action == "ring" {
+    let lan = phone_request(phone, token, "POST", &format!("/find/{action}"),
+                            Duration::from_secs(5));
+    match lan {
+        Ok((200, _)) => Ok(if action == "ring" {
             "Phone confirmed ringing — stop it from its notification, the app, or here.".to_string()
         } else {
             "Ringing stopped.".to_string()
         }),
-        401 => Err("Phone refused the token — pair with desktop again in Companion.".to_string()),
-        other => Err(format!("Phone answered HTTP {other} — is Companion up to date?")),
+        Ok((401, _)) => Err("Phone refused the token — pair with desktop again in Companion.".to_string()),
+        Ok((other, _)) => Err(format!("Phone answered HTTP {other} — is Companion up to date?")),
+        Err(lan_err) => {
+            crate::hap::tstat_log(&format!(
+                "find-phone: LAN {action} failed ({lan_err}); trying outside route"));
+            match crate::outside::find_outside("POST", &format!("/find/{action}")) {
+                Ok((200, _)) => Ok(if action == "ring" {
+                    "Phone confirmed ringing (outside route) — stop it from its notification, the app, or here.".to_string()
+                } else {
+                    "Ringing stopped (outside route).".to_string()
+                }),
+                Ok((401, _)) => Err("Phone refused the pairing — pair with desktop again in Companion.".to_string()),
+                Ok((other, body)) => Err(body["error"].as_str()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("Phone answered {other} over the outside route."))),
+                Err(outside_err) => Err(format!("{lan_err} Outside route: {outside_err}")),
+            }
+        }
     }
 }
 
-/// Ask the registered phone for its GPS location (LAN + token only).
-/// Blocking; call off the UI thread. Returns (lat, lon, accuracy_m, time_ms).
+/// Ask the registered phone for its GPS location: LAN first,
+/// then the outside HS1 session. Blocking; call off the UI
+/// thread. Returns (lat, lon, accuracy_m, time_ms).
 pub fn phone_location(phone: &PhoneAddr, token: &str) -> Result<(f64, f64, f64, u64), String> {
-    let (status, body) = phone_request(phone, token, "GET", "/find/location",
-                                       Duration::from_secs(12))?;
-    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-    if status == 200 {
-        Ok((
-            v["lat"].as_f64().unwrap_or(0.0),
-            v["lon"].as_f64().unwrap_or(0.0),
-            v["accuracy_m"].as_f64().unwrap_or(0.0),
-            v["time_ms"].as_u64().unwrap_or(0),
-        ))
-    } else if status == 401 {
-        Err("Phone refused the token — pair with desktop again in Companion.".to_string())
-    } else {
-        Err(v["error"].as_str().unwrap_or("Location unavailable.").to_string())
+    let lan = phone_request(phone, token, "GET", "/find/location",
+                            Duration::from_secs(12));
+    let parse = |status: u16, body: &str| -> Result<(f64, f64, f64, u64), String> {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        if status == 200 {
+            Ok((
+                v["lat"].as_f64().unwrap_or(0.0),
+                v["lon"].as_f64().unwrap_or(0.0),
+                v["accuracy_m"].as_f64().unwrap_or(0.0),
+                v["time_ms"].as_u64().unwrap_or(0),
+            ))
+        } else if status == 401 {
+            Err("Phone refused the token — pair with desktop again in Companion.".to_string())
+        } else {
+            Err(v["error"].as_str().unwrap_or("Location unavailable.").to_string())
+        }
+    };
+    match lan {
+        Ok((status, body)) if status == 200 || status == 401 => parse(status, &body),
+        Ok((status, body)) => {
+            // Phone answered but has no fix: that answer stands,
+            // an outside retry would ask the same phone.
+            parse(status, &body)
+        }
+        Err(lan_err) => {
+            crate::hap::tstat_log(&format!(
+                "find-phone: LAN location failed ({lan_err}); trying outside route"));
+            match crate::outside::find_outside("GET", "/find/location") {
+                Ok((status, body)) => parse(status, &body.to_string()),
+                Err(outside_err) => Err(format!("{lan_err} Outside route: {outside_err}")),
+            }
+        }
     }
+}
+
+/// Ask whoever owns 18781 on loopback (this desktop or the
+/// SYSTEM service) to ring/stop/locate, so the outside path
+/// runs in the process holding the sessions. None = nobody
+/// answered on loopback (caller falls back to direct LAN).
+pub fn find_via_owner(token: &str, action: &str) -> Option<Result<String, String>> {
+    let (status, body) = owner_request(token, "/power/find-phone",
+                                       &json!({"action": action, "token": token}))?;
+    Some(match status {
+        200 => Ok(body["message"].as_str().unwrap_or("Done.").to_string()),
+        _ => Err(body["error"].as_str().unwrap_or("Find My Phone failed.").to_string()),
+    })
+}
+
+pub fn location_via_owner(token: &str) -> Option<Result<(f64, f64, f64, u64), String>> {
+    let (status, body) = owner_request(token, "/power/find-location",
+                                       &json!({"token": token}))?;
+    Some(if status == 200 {
+        Ok((
+            body["lat"].as_f64().unwrap_or(0.0),
+            body["lon"].as_f64().unwrap_or(0.0),
+            body["accuracy_m"].as_f64().unwrap_or(0.0),
+            body["time_ms"].as_u64().unwrap_or(0),
+        ))
+    } else {
+        Err(body["error"].as_str().unwrap_or("Location unavailable.").to_string())
+    })
+}
+
+fn owner_request(token: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
+    let mut stream = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{POWER_PORT}").parse().ok()?,
+        Duration::from_millis(900)).ok()?;
+    // Ring/location over the outside route can take ~30 s while
+    // the phone knocks back; wait for the owner's verdict.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    let body_text = body.to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_text}",
+        body_text.len());
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let status: u16 = resp.split_whitespace().nth(1)?.parse().ok()?;
+    let parsed: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
+    Some((status, parsed))
+}
+
+/// Outside-access status line from whoever owns 18781, for the
+/// Settings toggle. None = endpoint not answering.
+pub fn outside_status_via_owner(token: &str) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{POWER_PORT}").parse().ok()?,
+        Duration::from_millis(900)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET /power/status HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
+    body["outside"]["status"].as_str().map(|s| s.to_string())
 }

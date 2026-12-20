@@ -102,6 +102,31 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.2.0
+
+- **Outside-network access, built in.** Companion can reach a
+  paired PC away from home with nothing extra to install — no
+  VPN, no manual port forwarding. It tries routes in order:
+  LAN, IPv6 direct, automatic router port mapping
+  (PCP/NAT-PMP/UPnP, TCP+UDP 18781 to this machine only,
+  removed when you turn it off), NAT hole-punching arranged
+  through an encrypted rendezvous mailbox, then the manual
+  address if you set one. Outside traffic is encrypted and
+  authenticated from the pairing token, which itself never
+  leaves the LAN; the mailbox (ntfy.sh) only ever carries
+  sealed presence/offers, never stats or commands. It turns on
+  once a phone is paired — before that nothing is exposed —
+  and Settings → Accounts has the toggle plus a live status
+  line. Companion shows which route is in use and Test routes
+  reports each rung with the reason it failed. Find My Phone
+  ring/location work away from home over the same direct
+  connection. Honest limit: if both networks use symmetric
+  NAT and there's no IPv6 or router mapping, the direct
+  connection can't be established — there's no relay. The
+  manual address stays (now encrypted, under Advanced) until
+  the automatic routes are proven on cellular.
+- Companion is **v0.4.0** alongside this.
+
 ## What's new in 2.1.0
 
 - **Patched 2026-12-20:** Find My Phone registration is shared

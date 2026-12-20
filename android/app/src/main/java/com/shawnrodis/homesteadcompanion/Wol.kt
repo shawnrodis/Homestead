@@ -206,10 +206,6 @@ object Power {
                 else emptyList()
     }
 
-    // Last route that answered per PC, so polling away from home
-    // doesn't pay the LAN timeout every second. In-memory only;
-    // a fresh app start tries LAN first again.
-    private val preferredRoute = java.util.concurrent.ConcurrentHashMap<String, String>()
     data class Drive(val name: String, val readMbps: Double, val writeMbps: Double,
                      val activePct: Double? = null) {
         val totalMbps get() = readMbps + writeMbps
@@ -232,46 +228,24 @@ object Power {
         return Endpoint(pc.host, pc.port, pc.name, pc.fallbackHost, pc.fallbackPort)
     }
 
-    private fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
-                     pc: PairedPc? = Pcs.selected(ctx)): org.json.JSONObject {
-        val ep = endpoint(ctx, pc) ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
-        val token = pc?.let { Pcs.token(ctx, it) } ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
-        // LAN first, manual public fallback when LAN is unreachable
-        // (network error only — an HTTP answer means we reached the
-        // right PC, so 401 etc. never fall through). Whichever route
-        // answered last is tried first next time.
-        val routes = ep.routes.sortedByDescending {
-            pc != null && preferredRoute[pc.id] == "${it.first}:${it.second}"
-        }
-        var r: HttpResult? = null
-        var lastError: Exception? = null
-        for ((index, route) in routes.withIndex()) {
-            val (host, port) = route
-            val attemptMs = if (index < routes.lastIndex)
-                minOf(timeoutMs, 1500) else timeoutMs
-            try {
-                val urlHost = if (host.contains(':')) "[$host]" else host
-                r = Http.request(method, "http://$urlHost:$port$path",
-                    headers = mapOf("Authorization" to "Bearer $token"),
-                    timeoutMs = attemptMs)
-                if (pc != null) preferredRoute[pc.id] = "$host:$port"
-                if (index > 0 || host != ep.host) {
-                    DiagLog.log(ctx, "power: ${ep.hostname} reached via fallback route")
-                }
-                break
-            } catch (e: Exception) {
-                lastError = e
-                if (pc != null && preferredRoute[pc.id] == "$host:$port")
-                    preferredRoute.remove(pc.id)
-            }
-        }
-        val response = r ?: throw ApiException(
-            "${ep.hostname} unreachable — asleep, off, or Homestead not running." +
-                if (ep.fallbackHost.isNotEmpty()) " (LAN and fallback both failed.)" else "")
-        if (response.status == 401) throw ApiException("${ep.hostname} refused the power token — pair with it again.")
-        if (response.status != 200) throw ApiException("${ep.hostname} power endpoint error (HTTP ${response.status}).")
-        return response.json()
+    /** Every power call climbs the route ladder (Routes):
+     *  LAN HTTP, then IPv6 / mapped / punch / manual over
+     *  encrypted HS1. Outside rungs are skipped when the
+     *  per-PC refusal toggle is off. */
+    fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
+             pc: PairedPc? = Pcs.selected(ctx),
+             body: org.json.JSONObject? = null): org.json.JSONObject {
+        val target = pc ?: throw ApiException(
+            "No paired desktop power endpoint — pair with desktop in Accounts.")
+        return Routes.call(ctx, target, method, path, body, timeoutMs)
     }
+
+    /** Route-in-use label for the PCs tab chip. */
+    fun lastRouteLabel(pc: PairedPc): String? = Routes.lastRouteLabel(pc.id)
+
+    /** Test routes popup rows: one per ladder rung. */
+    fun testRoutes(ctx: Context, pc: PairedPc): List<Routes.RouteRow> =
+        Routes.testRoutes(ctx, pc)
 
     data class Identity(
         val machineId: String, val hostname: String,
@@ -280,20 +254,6 @@ object Power {
          *  is proven reachable (LAN vs fallback). */
         val host: String = "", val port: Int = 0,
     )
-    data class RouteVerification(val message: String, val matches: Boolean?)
-
-    /** Identity over one specific route (no fallback logic), so
-     *  LAN and public addresses can be compared head-to-head.
-     *  Failures keep their distinct reason — DNS, timeout, and
-     *  connection-refused need different fixes, and collapsing
-     *  them into "unreachable" hid which one Shawn had. */
-    private fun identityOnRoute(ctx: Context, pc: PairedPc,
-                                host: String, port: Int,
-                                timeoutMs: Int = 4000): Identity {
-        val token = Pcs.token(ctx, pc)
-            ?: throw ApiException("no power token — pair again")
-        return identityWithToken(host, port, token, pc.name, timeoutMs)
-    }
 
     fun identityWithToken(host: String, port: Int, token: String,
                           fallbackName: String = "Desktop",
@@ -330,21 +290,13 @@ object Power {
             cleanStr(o, "os"), cleanStr(o, "version"), host, port)
     }
 
-    /** Identity via whichever route answers (LAN, then fallback).
-     *  Blocking; throws the last route's reason. */
+    /** Identity via whichever ladder rung answers. Blocking. */
     fun identity(ctx: Context, pc: PairedPc, timeoutMs: Int = 3000): Identity {
-        val routes = listOf(pc.host to pc.port) +
-            if (pc.fallbackHost.isNotEmpty())
-                listOf(pc.fallbackHost to
-                    if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port)
-            else emptyList()
-        var last: Exception? = null
-        for ((host, port) in routes) {
-            try {
-                return identityOnRoute(ctx, pc, host, port, timeoutMs)
-            } catch (e: Exception) { last = e }
-        }
-        throw last ?: ApiException("unreachable")
+        val o = call(ctx, "GET", "/power/identity", timeoutMs = timeoutMs, pc = pc)
+        val id = cleanStr(o, "machine_id")
+            ?: throw ApiException("answered without a machine id — update desktop Homestead")
+        return Identity(id, cleanStr(o, "hostname") ?: pc.name,
+            cleanStr(o, "os"), cleanStr(o, "version"), pc.host, pc.port)
     }
 
     private val reconcileLock = Any()
@@ -390,45 +342,6 @@ object Power {
                 "pcs: reconcile healed list ${before.size} -> ${after.size} PC(s)")
             return changed
         }
-    }
-
-    /** Confirm the LAN address and the public fallback reach the
-     *  same computer: ask both routes for the desktop's stable
-     *  machine id and compare. Blocking. */
-    fun verifyRoutes(ctx: Context, pc: PairedPc): RouteVerification {
-        if (pc.fallbackHost.isEmpty())
-            return RouteVerification(
-                "No fallback address set for ${pc.name} — nothing to compare.", null)
-        val fbPort = if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port
-        val lan = runCatching { identityOnRoute(ctx, pc, pc.host, pc.port) }
-        val pub = runCatching { identityOnRoute(ctx, pc, pc.fallbackHost, fbPort) }
-        val result = when {
-            lan.isSuccess && pub.isSuccess -> {
-                val a = lan.getOrThrow(); val b = pub.getOrThrow()
-                if (a.machineId == b.machineId) RouteVerification(
-                    "✓ Same PC both ways — LAN and fallback both reach " +
-                        "${a.hostname}.", true)
-                else RouteVerification(
-                    "⚠ Different PCs — LAN reaches ${a.hostname}, but the " +
-                        "fallback reaches ${b.hostname}. Fix the fallback " +
-                        "address before relying on it.", false)
-            }
-            lan.isFailure && pub.isFailure -> RouteVerification(
-                "Neither route answered (${lan.exceptionOrNull()?.message} / " +
-                    "${pub.exceptionOrNull()?.message}) — PC asleep, or " +
-                    "Homestead not running.", null)
-            lan.isFailure -> RouteVerification(
-                "Fallback reaches ${pub.getOrThrow().hostname}, but the LAN " +
-                    "address didn't answer (${lan.exceptionOrNull()?.message}) " +
-                    "— can't confirm they're the same PC. Test again at home.",
-                null)
-            else -> RouteVerification(
-                "LAN reaches ${lan.getOrThrow().hostname}, but the fallback " +
-                    "didn't answer (${pub.exceptionOrNull()?.message}) — " +
-                    "check the public address / port forward.", null)
-        }
-        DiagLog.log(ctx, "power: route check ${pc.name} matches=${result.matches}")
-        return result
     }
 
     /** Best-effort reverse-DNS name for a LAN host, bounded.

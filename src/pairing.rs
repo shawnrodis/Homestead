@@ -76,13 +76,17 @@ pub fn ensure_firewall_rule() -> String {
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
     };
+    // TCP (LAN HTTP + HS1) and UDP (HS1 punch/mapped) rules.
     let show = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
-    if let Ok(out) = &show {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() && text.contains(FIREWALL_RULE) {
-            crate::hap::tstat_log("firewall: Homestead Companion rule present");
-            return "Windows Firewall already allows Homestead.".to_string();
-        }
+    let show_udp = run(&["advfirewall", "firewall", "show", "rule",
+        &format!("name={FIREWALL_RULE} UDP")]);
+    let present = |out: &std::io::Result<std::process::Output>, name: &str| {
+        out.as_ref().map(|o| o.status.success()
+            && String::from_utf8_lossy(&o.stdout).contains(name)).unwrap_or(false)
+    };
+    if present(&show, FIREWALL_RULE) && present(&show_udp, &format!("{FIREWALL_RULE} UDP")) {
+        crate::hap::tstat_log("firewall: Homestead Companion rules present (TCP+UDP)");
+        return "Windows Firewall already allows Homestead.".to_string();
     }
     let exe = match std::env::current_exe() {
         Ok(p) => p.display().to_string(),
@@ -91,7 +95,7 @@ pub fn ensure_firewall_rule() -> String {
     crate::hap::tstat_log("firewall: rule missing, requesting admin to add it");
     // Elevated netsh via PowerShell Start-Process -Verb RunAs.
     let add_args = format!(
-        "advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes"
+        "advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes & advfirewall firewall add rule name=\"{FIREWALL_RULE} UDP\" dir=in action=allow program=\"{exe}\" profile=any protocol=UDP enable=yes"
     );
     let ps = format!(
         "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add_args}'"
