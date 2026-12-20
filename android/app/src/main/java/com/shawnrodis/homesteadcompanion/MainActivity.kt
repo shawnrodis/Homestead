@@ -601,8 +601,11 @@ fun ActionChip(label: String, filled: Boolean = false,
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
+        // One line always: a squeezed chip (e.g. Address next to
+        // Wake) must never break its label mid-word.
         Text(label, color = if (filled) Color.White else color,
-            fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            fontSize = 12.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, softWrap = false)
     }
 }
 
@@ -1067,8 +1070,13 @@ fun PcControls(
     val target = Wol.targets(ctx).firstOrNull {
         it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+    // FlowRow, not Row: with Select + Wake + Hibernate + Reboot +
+    // Address + ✕ the chips don't fit one line, and a plain Row
+    // squeezes the last chip until its label wraps mid-word.
+    // Wrapping whole chips to a second line is the clean fallback.
+    @OptIn(ExperimentalLayoutApi::class)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!selected) onSelect?.let { ActionChip("Select", onClick = it) }
         // No Wake chip while the PC is already awake.
         if (awake != true) ActionChip("Wake", filled = true) {
@@ -1096,7 +1104,6 @@ fun PcControls(
         ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
         ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
         onFallback?.let { ActionChip("Address", color = Dim, onClick = it) }
-        Spacer(Modifier.weight(1f))
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
     target?.let {
@@ -1262,7 +1269,11 @@ fun PcStatsCard(
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            modifier = Modifier.width(if (detailed) 124.dp else 108.dp),
+                            maxLines = 1, softWrap = false,
+                            // Same value-column width on every row
+                            // (disk included) so all gauges — and
+                            // their 14 segments — are identical.
+                            modifier = Modifier.width(if (detailed) 138.dp else 122.dp),
                         )
                     }
                 }
@@ -1306,7 +1317,11 @@ fun PcStatsCard(
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            modifier = Modifier.width(if (detailed) 150.dp else 132.dp),
+                            maxLines = 1, softWrap = false,
+                            // Matches statRow's value column — the
+                            // wider disk column used to squeeze
+                            // this gauge's segments smaller.
+                            modifier = Modifier.width(if (detailed) 138.dp else 122.dp),
                         )
                     }
                 }

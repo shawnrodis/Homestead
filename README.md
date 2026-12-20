@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion PC stats meters line up —
+  the disk row's value column was wider than the others, which
+  squeezed its gauge segments smaller; every row now shares one
+  value-column width, so all 14-segment gauges match. PC control
+  chips also wrap as whole chips instead of squeezing the last
+  one until its label breaks mid-word ("Addr/ess" next to Wake).
 - **Patched 2026-12-19:** Companion update prompt is hard to
   miss now — a popup on the Home tab when an update or patched
   build is ready (once per build per session; Later leaves the
