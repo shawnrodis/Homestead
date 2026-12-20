@@ -100,6 +100,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion thermostat edits now stage
+  first — the temperature slider, Heat/Cool/Auto/Off pills,
+  the −/+ setpoint buttons, and the fan toggle change only a
+  draft shown on the card ("Unsaved: …"). Nothing is sent to
+  the thermostat until **Confirm changes**; **Cancel** drops
+  the draft and the card reverts to the actual state.
+
 - **Patched 2026-12-19:** Find My Phone reliability — Companion
   restarts its listener on app open, boot, and app update (updates
   and reboots killed it while the toggle still said Listening),

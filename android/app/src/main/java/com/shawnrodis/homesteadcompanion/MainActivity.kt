@@ -118,7 +118,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var refreshTick by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     // Tabs the status/error banner belongs on (0 Home, 1 PCs,
-    // 2 Accounts, 3 Widgets). A DroneMobile error has no business
+    // 2 Accounts, 3 Widgets, 4 Settings). A DroneMobile error has no business
     // sitting over the PCs tab.
     var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
@@ -161,7 +161,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             "dronemobile" in t || "resideo" in t || "thermostat" in t ||
                     " car" in t || "car " in t ->
                 setOf(0, 2)
-            "update" in t -> setOf(0, 1, 2, 3)
+            "update" in t -> setOf(0, 1, 2, 3, 4)
             else -> setOf(origin)
         }
     }
@@ -169,21 +169,21 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     fun captureAll() {
         val activity = ctx as? android.app.Activity ?: return
         val startTab = tab
-        busy = true; status = "Capturing screens…"; statusTabs = setOf(3)
+        busy = true; status = "Capturing screens…"; statusTabs = setOf(4)
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
-                for ((i, name) in listOf("home", "pcs", "accounts", "widgets").withIndex()) {
+                for ((i, name) in listOf("home", "pcs", "accounts", "widgets", "settings").withIndex()) {
                     tab = i; refreshTick++
                     delay(700)
                     Capture.window(activity, name)?.let { uris += it }
                 }
                 uris += Capture.widgets(ctx)
                 status = "Saved ${uris.size} screenshots to Pictures/HomesteadCompanion."
-                statusTabs = setOf(3)
+                statusTabs = setOf(4)
                 Capture.share(ctx, uris)
             } catch (e: Exception) {
-                status = e.message ?: "Capture failed."; statusTabs = setOf(3)
+                status = e.message ?: "Capture failed."; statusTabs = setOf(4)
             } finally {
                 tab = startTab; busy = false; refreshTick++
             }
@@ -218,6 +218,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         val scopeTabs = when (origin) {
             1 -> setOf(1)
             3 -> setOf(3, 0, 2)
+            4 -> setOf(4)
             else -> setOf(0, 2)
         }
         run("Refreshing…", tabs = scopeTabs) {
@@ -288,13 +289,14 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     refreshFindPhone()
                 }
                 // Widgets: the data behind every widget (car,
-                // thermostat, selected PC, WoL awake states),
-                // Find My Phone registration, and the update check.
-                else -> {
+                // thermostat, selected PC, WoL awake states).
+                3 -> {
                     refreshAccounts()
                     Pcs.selected(ctx)?.let { refreshPc(it) }
                     refreshUnpairedWol()
-                    refreshFindPhone()
+                }
+                // Settings: update check.
+                else -> {
                     attempt {
                         val found = Updater.check(ctx, force = true)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -375,7 +377,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             NavigationBar(containerColor = Card) {
                 listOf("Home" to Icons.Filled.Home, "PCs" to Icons.Filled.Computer,
                     "Accounts" to Icons.Filled.Person,
-                    "Widgets" to Icons.Filled.Widgets).forEachIndexed { i, (label, icon) ->
+                    "Widgets" to Icons.Filled.Widgets,
+                    "Settings" to Icons.Filled.Settings).forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
                         icon = { Icon(icon, label) }, label = { Text(label) },
@@ -444,7 +447,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     1 -> PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 2 },
                         onPower = { target -> powerPuzzleFor = target })
                     2 -> AccountsTab(run = { label, block -> run(label, block = block) })
-                    else -> WidgetsTab(
+                    3 -> WidgetsTab()
+                    else -> SettingsTab(
                         run = { label, block -> run(label, block = block) },
                         onCheckUpdates = { checkUpdates() },
                         updateMsg = updateMsg,
@@ -523,10 +527,10 @@ fun ActionChip(label: String, filled: Boolean = false,
             .border(1.dp, if (filled) Accent else Border,
                 RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 7.dp),
+            .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(label, color = if (filled) Color.White else color,
-            fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -546,6 +550,15 @@ fun HomeTab(
     val thermo = store.thermo
     val car = store.car
     var controlsOpen by remember { mutableStateOf(false) }
+    // Thermostat edits stage here first — slider, mode pills, +/-
+    // and fan change only this draft. Nothing is sent to Resideo
+    // until Confirm; Cancel drops the draft and the card reverts
+    // to the thermostat's actual state.
+    var draftMode by remember { mutableStateOf<Int?>(null) }
+    var draftSetpoint by remember { mutableStateOf<Double?>(null) }
+    var draftHeat by remember { mutableStateOf<Double?>(null) }
+    var draftCool by remember { mutableStateOf<Double?>(null) }
+    var draftFanOn by remember { mutableStateOf<Boolean?>(null) }
     var carLocOpen by remember { mutableStateOf(false) }
     var carLocValue by remember { mutableStateOf(CarWeather.override(ctx)) }
 
@@ -596,44 +609,52 @@ fun HomeTab(
                 Text(thermo.currentF?.let { "%.0f°F".format(it) } ?: "—",
                     color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
             }
+            val effMode = draftMode ?: thermo.mode
+            val effHeat = draftHeat ?: thermo.heatF
+            val effCool = draftCool ?: thermo.coolF
+            val effSetpoint = draftSetpoint ?: thermo.activeSetpoint ?: 70.0
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("Off", "Heat", "Cool", "Auto").forEachIndexed { mode, label ->
-                    val selected = thermo.mode == mode
+                    val selected = effMode == mode
                     Box(
                         Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(50))
                             .background(if (selected) Accent else Color.Transparent)
                             .border(1.dp, if (selected) Accent else Border, RoundedCornerShape(50))
-                            .clickable { run("Setting mode…") { Repo.applyThermo(ctx, mode = mode) } },
+                            .clickable {
+                                draftMode = if (mode == thermo.mode) null else mode
+                                // Setpoint drafts don't carry across
+                                // the Auto boundary (one setpoint vs
+                                // separate heat/cool).
+                                if (mode == 3) draftSetpoint = null
+                                else { draftHeat = null; draftCool = null }
+                            },
                         contentAlignment = Alignment.Center,
                     ) { Text(label, color = if (selected) Color.White else Txt, fontSize = 14.sp) }
                 }
             }
-            if (thermo.mode == 3) {
-                thermo.heatF?.let { heat ->
+            if (effMode == 3) {
+                effHeat?.let { heat ->
                     SetpointRow("Heat to %.0f°F".format(heat)) { d ->
-                        run("Setting setpoint…") { Repo.applyThermo(ctx, heatF = heat + d) }
+                        val v = (heat + d).coerceIn(50.0, 90.0)
+                        draftHeat = if (v == thermo.heatF) null else v
                     }
                 }
-                thermo.coolF?.let { cool ->
+                effCool?.let { cool ->
                     SetpointRow("Cool to %.0f°F".format(cool)) { d ->
-                        run("Setting setpoint…") { Repo.applyThermo(ctx, coolF = cool + d) }
+                        val v = (cool + d).coerceIn(50.0, 90.0)
+                        draftCool = if (v == thermo.coolF) null else v
                     }
                 }
             } else {
-                var slider by remember(thermo.activeSetpoint) {
-                    mutableFloatStateOf((thermo.activeSetpoint ?: 70.0).toFloat())
-                }
-                SetpointRow("Setpoint %.0f°F".format(slider)) { d ->
-                    run("Setting setpoint…") {
-                        Repo.applyThermo(ctx, setpointF = (thermo.activeSetpoint ?: 70.0) + d)
-                    }
+                SetpointRow("Setpoint %.0f°F".format(effSetpoint)) { d ->
+                    val v = (effSetpoint + d).coerceIn(50.0, 90.0)
+                    draftSetpoint = if (v == thermo.activeSetpoint) null else v
                 }
                 Slider(
-                    value = slider, onValueChange = { slider = it },
-                    onValueChangeFinished = {
-                        val target = Math.round(slider).toDouble()
-                        if (kotlin.math.abs(target - (thermo.activeSetpoint ?: target)) >= 0.5)
-                            run("Setting setpoint…") { Repo.applyThermo(ctx, setpointF = target) }
+                    value = effSetpoint.toFloat(),
+                    onValueChange = {
+                        val v = Math.round(it).toDouble()
+                        draftSetpoint = if (v == thermo.activeSetpoint) null else v
                     },
                     valueRange = 50f..90f, steps = 39,
                     colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent),
@@ -645,15 +666,47 @@ fun HomeTab(
                 }
             }
             thermo.fan?.let { fan ->
+                val effFanOn = draftFanOn ?: (fan == "On")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Fan", color = Txt, fontSize = 14.sp)
                     Spacer(Modifier.width(12.dp))
                     listOf("Auto" to false, "On" to true).forEach { (label, on) ->
-                        val selected = (fan == "On") == on
-                        ActionChip(label, filled = selected) {
-                            run("Setting fan…") { Repo.applyThermo(ctx, fanOn = on) }
+                        ActionChip(label, filled = effFanOn == on) {
+                            draftFanOn = if (on == (fan == "On")) null else on
                         }
                         Spacer(Modifier.width(6.dp))
+                    }
+                }
+            }
+            val hasDraft = draftMode != null || draftSetpoint != null ||
+                draftHeat != null || draftCool != null || draftFanOn != null
+            if (hasDraft) {
+                val summary = listOfNotNull(
+                    draftMode?.let { "mode ${listOf("Off", "Heat", "Cool", "Auto")[it]}" },
+                    if (effMode == 3) draftHeat?.let { "heat to %.0f°F".format(it) } else null,
+                    if (effMode == 3) draftCool?.let { "cool to %.0f°F".format(it) } else null,
+                    if (effMode != 3) draftSetpoint?.let { "setpoint %.0f°F".format(it) } else null,
+                    draftFanOn?.let { if (it) "fan on" else "fan auto" },
+                ).joinToString(", ")
+                Text("Unsaved: $summary", color = Dim, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ActionChip("Cancel") {
+                        draftMode = null; draftSetpoint = null
+                        draftHeat = null; draftCool = null; draftFanOn = null
+                    }
+                    ActionChip("Confirm changes", filled = true) {
+                        val m = draftMode; val sp = draftSetpoint
+                        val h = draftHeat; val c = draftCool; val f = draftFanOn
+                        draftMode = null; draftSetpoint = null
+                        draftHeat = null; draftCool = null; draftFanOn = null
+                        run("Applying thermostat changes…") {
+                            Repo.applyThermo(
+                                ctx, mode = m, fanOn = f,
+                                setpointF = if (effMode != 3) sp else null,
+                                heatF = if (effMode == 3) h else null,
+                                coolF = if (effMode == 3) c else null,
+                            )
+                        }
                     }
                 }
             }
@@ -813,8 +866,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     }
     if (pcs.isEmpty()) {
         CardBox {
-            Text("No PCs paired yet — pair a desktop in Accounts. " +
-                "As many as you like, no limit.",
+            Text("No PCs paired yet.",
                 color = Dim, fontSize = 12.sp)
             Button(onClick = goAccounts,
                 colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
@@ -855,35 +907,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
             }
         }
     }
-    // Wake-on-LAN machines that are not paired PCs still get
-    // in-app wake buttons here (same as their 1x1 widgets).
-    val unpaired = Wol.targets(ctx).filter { t ->
-        pcs.none { it.id == t.pcId || (t.host.isNotEmpty() && it.host == t.host) }
-    }
-    if (unpaired.isNotEmpty()) {
-        Text("Other Wake-on-LAN machines", fontSize = 15.sp,
-            fontWeight = FontWeight.Bold, color = Txt)
-        unpaired.forEach { target ->
-            CardBox {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(target.name, color = Txt, fontWeight = FontWeight.Bold)
-                        Text("${target.mac}" +
-                            if (target.host.isNotEmpty()) " · ${target.host}" else "",
-                            color = Dim, fontSize = 11.sp)
-                    }
-                    ActionChip("Wake", filled = true) {
-                        run("Waking ${target.name}…") {
-                            val err = Wol.wake(ctx, target)
-                            Wol.recordResult(ctx, target.id, err)
-                            Widgets.updateAll(ctx)
-                            if (err != null) throw Exception(err)
-                        }
-                    }
-                }
-            }
-        }
-    }
+    WolManager(run)
 }
 
 /** Manual public IP/hostname fallback for one paired PC: tried
@@ -902,9 +926,7 @@ fun PcFallbackEditor(
         Text("Fallback address", color = Txt,
             fontSize = 13.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Public IP / hostname[:port], tried when ${pc.host} is " +
-                "unreachable. Plain HTTP — a forwarded port is exposed " +
-                "and unencrypted; VPN is safer.",
+            "Tried when LAN is unreachable. Plain HTTP — VPN is safer.",
             color = Dim, fontSize = 11.sp,
         )
         Row(verticalAlignment = Alignment.CenterVertically,
@@ -1114,10 +1136,8 @@ fun PcStatsCard(
             Text(stats?.hostname ?: endpoint.hostname,
                 fontSize = if (detailed) 17.sp else 15.sp,
                 fontWeight = FontWeight.Bold, color = Txt)
-            Text("${endpoint.host}:${endpoint.port}" +
-                if (endpoint.fallbackHost.isNotEmpty())
-                    " \u2192 ${thisPc?.fallbackDisplay ?: endpoint.fallbackHost}" else "",
-                color = Dim, fontSize = 11.sp)
+            if (thisPc?.fallbackHost?.isNotEmpty() == true)
+                Text("fallback set", color = Dim, fontSize = 11.sp)
         }
         Text(
             when (awake) { true -> "\u25cf Awake"; false -> "\u25cb Asleep"; null -> "\u2026" },
@@ -1212,7 +1232,7 @@ fun PcStatsCard(
                         )
                     }
                 }
-                st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
+                if (!bare) st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
                 if (awake == false) {
                     Text("Showing last reading" +
                         (if (lastOkMs > 0) " from ${Gauges.ago(lastOkMs)}" else "") +
@@ -1431,8 +1451,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     var pasted by remember { mutableStateOf("") }
 
     Text("Accounts", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
-    Text("Passwords never stored — encrypted tokens only.",
-        color = Dim, fontSize = 11.sp)
 
     CardBox {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1508,9 +1526,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 Widgets.updateAll(ctx); run("Signed out.") {}
             }
         } else {
-            Text("Sign in on Resideo's own page in your browser, then paste " +
-                "the callback address it lands on. Your password never " +
-                "enters this app.", color = Dim, fontSize = 12.sp)
+            Text("Browser sign-in; paste the callback address.",
+                color = Dim, fontSize = 12.sp)
             ActionChip("Sign in with browser", filled = true) {
                 val req = Resideo.buildAuthorize()
                 browserReq = req
@@ -1544,7 +1561,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 Text("${paired.size} paired", color = Dim, fontSize = 12.sp)
         }
         if (paired.isEmpty()) {
-            Text("None yet — pair a desktop below. As many as you like, no limit.",
+            Text("None yet — pair a desktop below.",
                 color = Dim, fontSize = 12.sp)
         } else {
             paired.forEach { pc ->
@@ -1552,10 +1569,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text((if (pc.id == Pcs.selected(ctx)?.id) "● " else "○ ") + pc.name,
                             color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        Text("${pc.host}:${pc.port}" +
-                            (if (pc.fallbackHost.isNotEmpty())
-                                " → ${pc.fallbackDisplay}" else "") +
-                            if (pc.statsEnabled) " · stats on" else " · stats off",
+                        Text((if (pc.fallbackHost.isNotEmpty()) "fallback set · " else "") +
+                            if (pc.statsEnabled) "stats on" else "stats off",
                             color = Dim, fontSize = 11.sp)
                     }
                     if (pc.id != Pcs.selected(ctx)?.id) {
@@ -1576,8 +1591,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
 
     CardBox {
         Text("Pair with desktop", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Desktop: Settings → Accounts → Pair phone. " +
-            "Emails/settings only — no passwords.",
+        Text("Desktop: Settings → Accounts → Pair phone.",
             color = Dim, fontSize = 12.sp)
         var pairMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // text to isError
         var pairReport by remember { mutableStateOf<Pairing.Report?>(null) }
@@ -1694,10 +1708,69 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         }
     }
 
+    FindPhoneCard(run)
+}
+
+@Composable
+fun WidgetsTab() {
+    Text("Widgets", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text("Long-press home screen → Widgets → Homestead Companion.",
+        color = Dim, fontSize = 11.sp)
+    CardBox {
+        listOf(
+            "Car voltage" to "1×1",
+            "Thermostat" to "1×1",
+            "Car status" to "Full row",
+            "Thermostat strip" to "Full row",
+            "Car / Thermostat cards" to "Card",
+            "Wake-on-LAN" to "1×1",
+            "PC stats" to "Full row",
+        ).forEachIndexed { i, (name, size) ->
+            if (i > 0) HorizontalDivider(color = Border)
+            Row(verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(vertical = 2.dp)) {
+                Text(name, color = Txt, fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                Text(size, color = Dim, fontSize = 11.sp)
+            }
+        }
+    }
+    Text("Cached refresh (~30 min); never wakes the car.",
+        color = Dim, fontSize = 11.sp)
+}
+
+@Composable
+fun SettingsTab(
+    run: (String, () -> Unit) -> Unit,
+    onCheckUpdates: () -> Unit, updateMsg: String?, onCaptureAll: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    CardBox {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Updates", fontWeight = FontWeight.Bold, color = Txt,
+                modifier = Modifier.weight(1f))
+            Text("v${Updater.VERSION}", color = Dim, fontSize = 12.sp)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ActionChip("Check", onClick = onCheckUpdates)
+            ActionChip("Reinstall") {
+                run("Downloading latest build…") {
+                    val latest = Updater.latest(ctx)
+                        ?: throw ApiException("No companion build found (or it would be a downgrade).")
+                    Updater.downloadAndInstall(ctx, latest)
+                }
+            }
+        }
+        updateMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
+    }
+    CardBox {
+        Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Review/redact before posting.", color = Dim, fontSize = 12.sp)
+        ActionChip("Capture all screens", onClick = onCaptureAll)
+    }
     CardBox {
         Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Pairing/update/account errors — never passwords or tokens.",
-            color = Dim, fontSize = 12.sp)
         var logOn by remember { mutableStateOf(DiagLog.enabled(ctx)) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(checked = logOn, onCheckedChange = { on ->
@@ -1715,78 +1788,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     }
 }
 
-@Composable
-fun WidgetsTab(
-    run: (String, () -> Unit) -> Unit,
-    onCheckUpdates: () -> Unit, updateMsg: String?, onCaptureAll: () -> Unit,
-) {
-    val ctx = LocalContext.current
-    Text("Widgets", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
-    Text("Long-press home screen → Widgets → Homestead Companion. " +
-        "Cached refresh (~30 min); never wakes the car.",
-        color = Dim, fontSize = 11.sp)
-    CardBox {
-        listOf(
-            Triple("Car voltage", "1×1", "Voltage gauge, low-battery warning"),
-            Triple("Thermostat", "1×1", "Indoor temp, −/+ setpoint"),
-            Triple("Car status", "Full row", "Diagram, voltage, lock/engine/doors/trunk"),
-            Triple("Thermostat", "Full row", "Gauge with setpoint marker, −/+"),
-            Triple("Car / Thermostat cards", "Card", "Facts, mode and controls"),
-            Triple("Wake-on-LAN", "1×1", "Wake a machine; awake state, hibernate"),
-            Triple("PC stats", "Full row", "CPU / GPU core / VRAM / RAM gauges"),
-        ).forEachIndexed { i, (name, size, desc) ->
-            if (i > 0) HorizontalDivider(color = Border)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(name, color = Txt, fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium)
-                    Text(desc, color = Dim, fontSize = 11.sp)
-                }
-                Text(size, color = Dim, fontSize = 11.sp)
-            }
-        }
-    }
-    PcStatsCard(run, alwaysShow = true, selected = true)
-    WolManager(run)
-    FindPhoneCard(run)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        ActionChip("↻ Refresh") {
-            run("Refreshing…") {
-                if (Repo.droneSignedIn(ctx)) Repo.refreshCar(ctx)
-                if (Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
-            }
-        }
-        ActionChip("Wake car") { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }
-        Text("counts vs ~500/mo", color = Dim, fontSize = 11.sp)
-    }
-    CardBox {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Updates", fontWeight = FontWeight.Bold, color = Txt,
-                modifier = Modifier.weight(1f))
-            Text("v${Updater.VERSION}", color = Dim, fontSize = 12.sp)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ActionChip("Check for updates", onClick = onCheckUpdates)
-            ActionChip("Reinstall / patch") {
-                run("Downloading latest build…") {
-                    val latest = Updater.latest(ctx)
-                        ?: throw ApiException("No companion build found (or it would be a downgrade).")
-                    Updater.downloadAndInstall(ctx, latest)
-                }
-            }
-        }
-        updateMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
-    }
-    CardBox {
-        Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Every screen + widget as PNGs. Review/redact before posting.",
-            color = Dim, fontSize = 12.sp)
-        ActionChip("Capture all screens", onClick = onCaptureAll)
-    }
-}
-
-/** Wake-on-LAN target manager (Widgets tab): add/edit/delete machines
+/** Wake-on-LAN target manager (PCs tab): add/edit/delete machines
  *  and send a test wake with status feedback. Placed 1x1 widgets pick
  *  from the same list. */
 @Composable
@@ -1797,12 +1799,10 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
     var adding by remember { mutableStateOf(false) }
     var wakeMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     Text("Wake-on-LAN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
-    Text("Magic packet on your LAN — target needs WoL enabled in BIOS/adapter.",
-        color = Dim, fontSize = 11.sp)
     if (targets.isEmpty() && !adding) {
         CardBox {
             Text("No machines yet.", color = Dim, fontSize = 13.sp)
-            ActionChip("Add a machine", filled = true) { adding = true }
+            ActionChip("Add", filled = true) { adding = true }
         }
     }
     targets.forEach { target ->
@@ -1820,17 +1820,11 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(target.name, fontWeight = FontWeight.Bold, color = Txt)
-                        Text(
-                            target.mac +
-                                (if (target.host.isNotBlank()) " · ${target.host}" else "") +
-                                " · port ${target.port}",
-                            color = Dim, fontSize = 12.sp,
-                        )
                         Wol.lastResult(ctx, target.id)?.let { (ok, msg) ->
                             Text(msg, color = if (ok) Green else Danger, fontSize = 12.sp)
                         }
                     }
-                    ActionChip("⏻ Wake", filled = true) {
+                    ActionChip("Wake", filled = true) {
                             run("Sending wake packet to ${target.name}…") {
                                 val error = Wol.wake(ctx, target)
                                 Wol.recordResult(ctx, target.id, error)
@@ -1853,9 +1847,9 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
                                 Widgets.updateAll(ctx)
                             }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Spacer(Modifier.width(6.dp))
                     ActionChip("Edit") { editing = target }
+                    Spacer(Modifier.width(6.dp))
                     ActionChip("✕", color = Danger) {
                         targets = Wol.remove(ctx, target.id)
                         Widgets.updateAll(ctx)
@@ -1874,14 +1868,14 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
             onCancel = { adding = false },
         )
     } else if (targets.isNotEmpty()) {
-        ActionChip("Add a machine") { adding = true }
+        ActionChip("Add") { adding = true }
     }
     wakeMsg?.let { (msg, isError) ->
         Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
     }
 }
 
-/** Find My Phone listener toggle + test/stop (Widgets tab). */
+/** Find My Phone listener toggle + test/stop (Accounts tab). */
 @Composable
 fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
@@ -1889,8 +1883,6 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
     var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     Text("Find My Phone", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
     CardBox {
-        Text("Desktop can ring this phone at alarm volume, through silent mode.",
-            color = Dim, fontSize = 12.sp)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(checked = listening, onCheckedChange = { on ->
                 listening = on
@@ -1942,8 +1934,7 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
             ActivityResultContracts.RequestMultiplePermissions()
         ) { locationAsked = true }
         Text(
-            if (locationGranted || locationAsked)
-                "● Location: desktop can ask over LAN while listening"
+            if (locationGranted || locationAsked) "● Location granted"
             else "○ Location not granted",
             color = Dim, fontSize = 12.sp,
         )
