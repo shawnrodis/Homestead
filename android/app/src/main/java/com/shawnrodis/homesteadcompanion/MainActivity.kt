@@ -206,6 +206,117 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }
     }
 
+    // Pull-to-refresh refreshes everything on the current tab.
+    // Every item is attempted even if another fails (a DroneMobile
+    // error must not skip the thermostat); failures are collected
+    // and shown together. Cached car status only — pull never
+    // wakes the car. A PC that doesn't answer is simply asleep,
+    // not an error banner; a refused token still is.
+    fun pullRefresh() {
+        val origin = tab
+        val scopeTabs = when (origin) {
+            1 -> setOf(1)
+            3 -> setOf(3, 0, 2)
+            else -> setOf(0, 2)
+        }
+        run("Refreshing…", tabs = scopeTabs) {
+            val errors = mutableListOf<String>()
+            fun attempt(block: () -> Unit) {
+                try { block() } catch (e: Exception) {
+                    errors += e.message ?: "Refresh failed."
+                }
+            }
+            fun refreshAccounts() {
+                if (Repo.droneSignedIn(ctx)) attempt { Repo.refreshCar(ctx) }
+                if (Repo.resideoSignedIn(ctx)) attempt { Repo.refreshThermo(ctx) }
+            }
+            fun refreshPc(pc: PairedPc) {
+                try {
+                    val st = Power.stats(ctx, pc)
+                    Power.cacheStats(ctx, st, pc)
+                    st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                    }.forEach { Power.recordAwake(ctx, it.id, true) }
+                } catch (e: Exception) {
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                    }.forEach { Power.recordAwake(ctx, it.id, false) }
+                    if ("unreachable" !in (e.message ?: ""))
+                        errors += e.message ?: "${pc.name} refresh failed."
+                }
+            }
+            fun refreshUnpairedWol() {
+                val pcs = Pcs.list(ctx)
+                Wol.targets(ctx).filter { t ->
+                    pcs.none { it.id == t.pcId ||
+                        (t.host.isNotEmpty() && it.host == t.host) }
+                }.forEach { target ->
+                    attempt {
+                        Wol.isOnline(target)?.let {
+                            Power.recordAwake(ctx, target.id, it)
+                        }
+                    }
+                }
+            }
+            fun refreshFindPhone() {
+                if (FindPhone.isListening(ctx)) attempt {
+                    FindPhone.register(ctx)?.let { errors += it }
+                }
+            }
+            when (origin) {
+                // Home: thermostat, car (+ outside temp for the
+                // jump-start warning), selected PC stats.
+                0 -> {
+                    refreshAccounts()
+                    attempt { CarWeather.refresh(ctx, force = true) }
+                    Pcs.selected(ctx)?.let { refreshPc(it) }
+                }
+                // PCs: every paired PC's stats/awake state, plus
+                // online checks for unpaired WoL machines.
+                1 -> {
+                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    refreshUnpairedWol()
+                }
+                // Accounts: both account sessions, each paired
+                // PC's stats on/off + reachability, Find My Phone
+                // registration with every desktop.
+                2 -> {
+                    refreshAccounts()
+                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    refreshFindPhone()
+                }
+                // Widgets: the data behind every widget (car,
+                // thermostat, selected PC, WoL awake states),
+                // Find My Phone registration, and the update check.
+                else -> {
+                    refreshAccounts()
+                    Pcs.selected(ctx)?.let { refreshPc(it) }
+                    refreshUnpairedWol()
+                    refreshFindPhone()
+                    attempt {
+                        val found = Updater.check(ctx, force = true)
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            update = found
+                            updateMsg = when {
+                                found == null ->
+                                    "You're up to date (v${Updater.VERSION})."
+                                found.patched ->
+                                    "Patched build available (v${found.version}) — see banner above."
+                                else ->
+                                    "Update available: v${found.version} — see banner above."
+                            }
+                        }
+                    }
+                }
+            }
+            Widgets.updateAll(ctx)
+            DiagLog.log(ctx, "pull-refresh: tab=$origin errors=${errors.size}")
+            if (errors.isNotEmpty())
+                throw Exception(errors.distinct().joinToString("\n"))
+        }
+    }
+
     LaunchedEffect(pendingTab) {
         if (pendingTab == "widgets") { tab = 3; clearTab() }
         if (pendingTab == "pc") { tab = 1; clearTab() }
@@ -279,13 +390,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     ) { pad ->
         PullToRefreshBox(
             isRefreshing = busy,
-            onRefresh = {
-                // Cached car status only — pull never wakes the car.
-                run("Refreshing…", tabs = setOf(0, 2)) {
-                    if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) { throw e }
-                    if (Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
-                }
-            },
+            onRefresh = { pullRefresh() },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
         Column(

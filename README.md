@@ -100,6 +100,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion pull-to-refresh now refreshes
+  everything on the tab you're on. Home: thermostat, car (cached
+  status, never wakes it) with outside temperature, and the
+  selected PC's stats. PCs: every paired PC's stats and awake
+  state, plus online checks for unpaired Wake-on-LAN machines.
+  Accounts: both account sessions, each paired PC's reachability
+  and stats on/off, and Find My Phone registration. Widgets:
+  the data behind every widget, Find My Phone registration, and
+  the update check. Everything is attempted even if one item
+  fails, and failures are shown together; a PC that doesn't
+  answer counts as asleep, not an error.
 - **Patched 2026-12-19:** Companion gets the desktop jump-start
   warning: at or below 11.0 V the car card (and voltage/car
   widgets) says it likely needs a jump start, cross-referenced
