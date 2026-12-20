@@ -165,17 +165,24 @@ object Widgets {
         try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
         val updated = car?.updatedMs?.let { "updated ${Gauges.ago(it)}" } ?: ""
         val error = store.get("car_error")
+        // Jump-start warning (desktop logic) with outside temp at
+        // the car's location — phone GPS unless overridden.
+        val jumpWarning = voltage?.let {
+            JumpStart.warning(it, CarWeather.cached(ctx)?.tempF)
+        }
         when (layout) {
             R.layout.widget_voltage -> {
                 v.setTextViewText(
                     R.id.sub,
                     when {
                         car == null -> "Sign in"
+                        jumpWarning != null -> jumpWarning
                         car.lowBattery == true -> "⚠ Low battery"
                         else -> updated.ifEmpty { car.name }
                     },
                 )
-                if (car?.lowBattery == true) v.setTextColor(R.id.sub, Pal.DANGER)
+                if (car?.lowBattery == true || jumpWarning != null)
+                    v.setTextColor(R.id.sub, Pal.DANGER)
             }
             R.layout.widget_car_strip -> {
                 v.setTextViewText(R.id.stat_lock, when (car?.armed) { true -> "Locked"; false -> "Unlocked"; null -> "—" })
@@ -201,7 +208,8 @@ object Widgets {
                 car?.doorOpen?.let { facts += "Doors ${if (it) "open" else "closed"}" }
                 car?.trunkOpen?.let { facts += "Trunk ${if (it) "open" else "closed"}" }
                 car?.hoodOpen?.let { facts += "Hood ${if (it) "open" else "closed"}" }
-                if (car?.lowBattery == true) facts += "⚠ Low battery"
+                if (jumpWarning != null) facts += jumpWarning
+                else if (car?.lowBattery == true) facts += "⚠ Low battery"
                 v.setTextViewText(R.id.facts, facts.joinToString("\n"))
                 v.setOnClickPendingIntent(R.id.btn_refresh, action(ctx, "refresh_car"))
                 // Commands open the app for the puzzle confirmation.

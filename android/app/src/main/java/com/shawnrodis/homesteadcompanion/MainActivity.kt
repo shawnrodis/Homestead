@@ -440,6 +440,8 @@ fun HomeTab(
     val thermo = store.thermo
     val car = store.car
     var controlsOpen by remember { mutableStateOf(false) }
+    var carLocOpen by remember { mutableStateOf(false) }
+    var carLocValue by remember { mutableStateOf(CarWeather.override(ctx)) }
 
     // Thermostat card — same layout/data as the desktop tile.
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -586,8 +588,57 @@ fun HomeTab(
             }
             if (car.lowBattery == true)
                 Text("⚠ Low battery", color = Danger, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            // Same jump-start logic as desktop: <= 11.0 V, cold
+            // outside air at the car's location makes it worse.
+            // Weather follows the phone unless overridden below.
+            val carWeather = CarWeather.cached(ctx)
+            car.voltage?.let { v ->
+                JumpStart.warning(v, carWeather?.tempF)?.let { warning ->
+                    Text(warning, color = Danger,
+                        fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            }
             Text("* module reading — true voltage is somewhat higher",
                 color = Dim, fontSize = 11.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    carWeather?.describe()
+                        ?: "Outside temp unavailable — grant location or set car location",
+                    color = Dim, fontSize = 11.sp, modifier = Modifier.weight(1f),
+                )
+                Text(
+                    if (carLocOpen) "▾ Car location" else "▸ Car location",
+                    color = Txt, fontSize = 12.sp,
+                    modifier = Modifier.clickable { carLocOpen = !carLocOpen }
+                        .padding(vertical = 4.dp, horizontal = 6.dp),
+                )
+            }
+            if (carLocOpen) {
+                Text(
+                    "Weather for the jump-start warning follows this " +
+                        "phone's location, assuming the car is with you. " +
+                        "Set a city or ZIP if the car is somewhere else; " +
+                        "clear it to go back to phone location.",
+                    color = Dim, fontSize = 11.sp,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        carLocValue, { carLocValue = it },
+                        label = { Text("Car city or ZIP (blank = phone)") },
+                        singleLine = true, modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            run("Setting car location…") {
+                                CarWeather.setOverride(ctx, carLocValue)
+                                Widgets.updateAll(ctx)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                    ) { Text("Save") }
+                }
+            }
             car.cabinTempF?.let { tempF ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Cabin", color = Dim, fontSize = 13.sp, modifier = Modifier.width(52.dp))

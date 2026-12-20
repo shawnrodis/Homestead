@@ -100,6 +100,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion gets the desktop jump-start
+  warning: at or below 11.0 V the car card (and voltage/car
+  widgets) says it likely needs a jump start, cross-referenced
+  with the outside temperature where the car is. Weather follows
+  the phone's own location by default, assuming the car is with
+  you; "Car location" on the car card sets a manual city/ZIP
+  override for when it isn't (clear it to go back to phone
+  location). Fallbacks when there's no GPS fix: the weather
+  location paired from the desktop, then network location — the
+  card always labels which source the temperature came from.
+  Conditions from Open-Meteo, same as desktop.
 - **Patched 2026-12-19:** Companion's Disk row is now a meter
   like Task Manager's: active-time % for the most active drive
   (100 − % Idle Time on Windows, I/O-time share on Linux),
