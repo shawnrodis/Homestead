@@ -13,6 +13,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -868,6 +870,30 @@ fun PcStatsCard(
     var awake by remember { mutableStateOf<Boolean?>(null) }
     var lastOkMs by remember(thisPc?.id) { mutableLongStateOf(Power.cachedStats(ctx, thisPc)?.second ?: 0L) }
     var error by remember { mutableStateOf<String?>(null) }
+    var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
+    // Most-active drive for the Disk row, with hysteresis: another
+    // drive must beat the shown one by 25% + 1 MB/s for 3 polls
+    // straight before the card switches, so it doesn't flap when
+    // two drives trade places.
+    var shownDrive by remember(thisPc?.id) { mutableStateOf<String?>(null) }
+    var challengerStreak by remember(thisPc?.id) { mutableIntStateOf(0) }
+    LaunchedEffect(stats?.diskDrives) {
+        val drives = stats?.diskDrives ?: return@LaunchedEffect
+        if (drives.isEmpty()) return@LaunchedEffect
+        val candidate = drives.maxByOrNull { it.totalMbps } ?: return@LaunchedEffect
+        val current = drives.firstOrNull { it.name == shownDrive }
+        when {
+            current == null -> { shownDrive = candidate.name; challengerStreak = 0 }
+            candidate.name == current.name -> challengerStreak = 0
+            candidate.totalMbps > current.totalMbps * 1.25 + 1.0 -> {
+                challengerStreak++
+                if (challengerStreak >= 3) {
+                    shownDrive = candidate.name; challengerStreak = 0
+                }
+            }
+            else -> challengerStreak = 0
+        }
+    }
     LaunchedEffect(endpoint.host, endpoint.port, endpoint.fallbackHost, endpoint.fallbackPort) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -925,9 +951,17 @@ fun PcStatsCard(
                 }
             }
             else -> {
+                @OptIn(ExperimentalFoundationApi::class)
                 @Composable
-                fun statRow(label: String, pct: Double?, detail: String) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                fun statRow(label: String, pct: Double?, detail: String,
+                            metric: String? = null) {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = if (metric != null) Modifier
+                            .fillMaxWidth()
+                            .combinedClickable(onClick = {},
+                                onLongClick = { topMetric = metric })
+                            .padding(vertical = 2.dp)
+                        else Modifier) {
                         Text(label, color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
                             modifier = Modifier.width(if (detailed) 76.dp else 68.dp))
                         Box(Modifier.weight(1f)) {
@@ -941,15 +975,40 @@ fun PcStatsCard(
                         )
                     }
                 }
-                statRow("CPU", st.cpuPct, "")
-                statRow("GPU core", st.gpuPct, "")
+                statRow("CPU", st.cpuPct, "", "cpu")
+                statRow("GPU core", st.gpuPct, "", "gpu")
                 if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
                     statRow("VRAM", st.gpuMemUsedGb / st.gpuMemTotalGb * 100,
-                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb))
+                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb), "vram")
                 }
                 statRow("RAM", st.ramPct,
                     if (st.ramUsedGb != null && st.ramTotalGb != null)
-                        " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "")
+                        " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "", "ram")
+                // Disk: most active drive (hysteresis above); overall
+                // + every drive + top apps on long-press.
+                val drive = st.diskDrives.firstOrNull { it.name == shownDrive }
+                    ?: st.diskDrives.maxByOrNull { it.totalMbps }
+                if (drive != null || st.diskReadMbps != null) {
+                    val read = drive?.readMbps ?: st.diskReadMbps ?: 0.0
+                    val write = drive?.writeMbps ?: st.diskWriteMbps ?: 0.0
+                    @OptIn(ExperimentalFoundationApi::class)
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                            .combinedClickable(onClick = {},
+                                onLongClick = { topMetric = "disk" })
+                            .padding(vertical = 2.dp)) {
+                        Text("Disk" + (drive?.let { " ${it.name}" } ?: ""),
+                            color = Dim, fontSize = if (detailed) 15.sp else 13.sp,
+                            modifier = Modifier.width(if (detailed) 76.dp else 68.dp))
+                        Text(
+                            "\u2193 %.1f  \u2191 %.1f MB/s".format(read, write),
+                            color = Txt, fontSize = if (detailed) 16.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Text("Long-press a stat for the top apps using it.",
+                    color = Dim, fontSize = 11.sp)
                 st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
                 if (awake == false) {
                     Text("Showing last reading" +
@@ -965,6 +1024,11 @@ fun PcStatsCard(
                         color = Dim, fontSize = 11.sp)
                 }
             }
+        }
+    }
+    topMetric?.let { metric ->
+        TopProcessesSheet(metric, thisPc, stats?.hostname ?: endpoint.hostname) {
+            topMetric = null
         }
     }
     if (onSelect != null || onRemove != null) {
@@ -983,6 +1047,101 @@ fun PcStatsCard(
                     " → ${thisPc?.fallbackDisplay ?: endpoint.fallbackHost}" else "",
                 color = Dim, fontSize = 11.sp,
                 modifier = Modifier.align(Alignment.CenterVertically))
+        }
+    }
+}
+
+
+/** Long-press a stat: top apps using it on that PC, refreshed
+ *  every 2 seconds while open. Disk also shows overall +
+ *  per-drive read/write above the app list. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
+                      onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    var result by remember(metric, pc?.id) {
+        mutableStateOf<Power.TopProcesses?>(null)
+    }
+    var error by remember(metric, pc?.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(metric, pc?.id) {
+        while (true) {
+            val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try { Power.topProcesses(ctx, metric, pc) to null }
+                catch (e: Exception) { null to (e.message ?: "Could not load.") }
+            }
+            if (r.first != null) { result = r.first; error = null }
+            else if (result == null) error = r.second
+            delay(2000)
+        }
+    }
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Card) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val label = result?.label ?: metric.uppercase()
+            Text("Top $label \u00b7 $hostname", color = Txt,
+                fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            when {
+                error != null -> Text(error!!, color = Danger, fontSize = 13.sp)
+                result == null -> Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(Modifier.size(18.dp),
+                        color = Accent, strokeWidth = 2.dp)
+                    Text("Sampling on $hostname\u2026", color = Dim, fontSize = 13.sp)
+                }
+                else -> {
+                    val r = result!!
+                    if (metric == "disk") {
+                        if (r.diskReadMbps != null || r.diskWriteMbps != null) {
+                            Text("Overall  \u2193 %.1f  \u2191 %.1f MB/s".format(
+                                r.diskReadMbps ?: 0.0, r.diskWriteMbps ?: 0.0),
+                                color = Txt, fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                        r.drives.forEach { d ->
+                            Row(Modifier.fillMaxWidth()) {
+                                Text(d.name, color = Dim, fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f))
+                                Text("\u2193 %.1f  \u2191 %.1f MB/s".format(
+                                    d.readMbps, d.writeMbps),
+                                    color = Txt, fontSize = 13.sp)
+                            }
+                        }
+                        if (r.drives.isNotEmpty())
+                            Text("Top apps by disk use", color = Dim,
+                                fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    r.note?.let { Text(it, color = Dim, fontSize = 12.sp) }
+                    if (r.processes.isEmpty() && r.note == null) {
+                        Text("Nothing measurable right now.", color = Dim,
+                            fontSize = 13.sp)
+                    }
+                    r.processes.forEach { p ->
+                        Row(Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(p.name, color = Txt, fontSize = 14.sp)
+                                Text("pid ${p.pid}" +
+                                    if (p.count > 1) " \u00b7 ${p.count} processes" else "",
+                                    color = Dim, fontSize = 11.sp)
+                            }
+                            Text(
+                                when (r.unit) {
+                                    "gb" -> "%.2f GB".format(p.value)
+                                    "mbps" -> "%.1f MB/s".format(p.value)
+                                    else -> "%.1f%%".format(p.value)
+                                },
+                                color = Txt, fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Text("Same-name processes grouped \u00b7 updates every 2s",
+                        color = Dim, fontSize = 11.sp)
+                }
+            }
         }
     }
 }

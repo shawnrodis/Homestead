@@ -35,6 +35,7 @@ mod resideo;
 mod weather;
 mod pairing;
 mod power;
+mod processes;
 mod stats;
 mod brands;
 

@@ -100,6 +100,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Companion v0.3.4 (2026-12-19):** long-press any PC stat
+  (CPU, GPU core, VRAM, RAM, Disk) in Companion for the top apps
+  using it on that PC, grouped by executable and refreshed every
+  2 seconds while the sheet is open. New Disk stat: overall
+  read/write MB/s sampled on the desktop (Windows PhysicalDisk
+  counters, per-drive), the card shows the most active drive and
+  only switches when another drive beats it by 25% + 1 MB/s for
+  three polls straight (no flapping), and long-pressing Disk
+  shows overall + per-drive breakdown plus top apps by disk use.
+  Per-process GPU/VRAM/disk come from the Windows GPU Engine, GPU
+  Process Memory and process IO counters; CPU/RAM work on
+  Windows, macOS and Linux desktops. Desktop endpoint is
+  token-authorized and gated on the same "Share PC stats" opt-in.
 - **Patched 2026-12-19:** Companion error banners stay on their
   own tab. DroneMobile/Resideo errors show on Home and Accounts
   only (not PCs or Widgets), PC power errors on PCs, capture

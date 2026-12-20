@@ -246,6 +246,42 @@ fn handle(
         reply(&mut stream, 401, &json!({"error": "unauthorized — pair the phone again"}));
         return;
     }
+    // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
+    // Same opt-in as stats — nothing sampled while stats are off.
+    if method == "GET" && path.starts_with("/power/processes") {
+        let metric = path
+            .split("metric=")
+            .nth(1)
+            .unwrap_or("")
+            .split('&')
+            .next()
+            .unwrap_or("");
+        if crate::processes::metric_label(metric).is_none() {
+            reply(&mut stream, 404, &json!({"error": "metric must be cpu, ram, gpu, vram or disk"}));
+            return;
+        }
+        let enabled = stats.read().map(|s| s.enabled).unwrap_or(false);
+        if !enabled {
+            reply(&mut stream, 200, &json!({
+                "metric": metric, "enabled": false, "processes": [],
+                "note": "PC stats are off on the desktop — turn on \"Share PC stats\" in Settings → Accounts.",
+            }));
+            return;
+        }
+        let mut body = crate::processes::top_processes(metric, 10);
+        if metric == "disk" {
+            // Per-drive breakdown rides along with top apps.
+            if let Ok(slot) = stats.read() {
+                body["drives"] = json!(slot.disk_drives.iter().map(|(n, r, w)| json!({
+                    "name": n, "read_mbps": r, "write_mbps": w,
+                })).collect::<Vec<_>>());
+                body["disk_read_mbps"] = json!(slot.disk_read_mbps);
+                body["disk_write_mbps"] = json!(slot.disk_write_mbps);
+            }
+        }
+        reply(&mut stream, 200, &body);
+        return;
+    }
     match (method, path) {
         ("GET", "/power/status") => reply(
             &mut stream,
