@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** **Find My Phone widget** on the desktop
+  dashboard — Ring / Stop / Show location with registration
+  status and age, resizable like the other wide tiles,
+  removable in Edit mode and re-added from the edit bar
+  ("+ Add Find My Phone"). Settings → Accounts keeps the same
+  controls.
 - **Patched 2026-12-19:** **Server mode** service (Windows,
   off by default everywhere including existing installs).
   Settings \u2192 Accounts toggle: the same Homestead.exe runs as

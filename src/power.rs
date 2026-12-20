@@ -683,12 +683,12 @@ fn connect_phone(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, 
 fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
                  read_timeout: Duration) -> Result<(u16, String), String> {
     let (host, port, at) = registered(phone)
-        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening (and pair with this desktop).")?;
+        .ok_or("No phone registered yet — in Companion, Accounts tab, turn on Find My Phone listening (and pair with this desktop).")?;
     let started = std::time::Instant::now();
     crate::hap::tstat_log(&format!("find-phone: {method} {path} -> {host}:{port}{}", age_hint(at)));
     let mut stream = connect_phone(&host, port, Duration::from_secs(4)).map_err(|e| {
         crate::hap::tstat_log(&format!("find-phone: connect {host}:{port} FAILED after {:?}: {e}", started.elapsed()));
-        format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi/VPN? Is Companion's Find My Phone listening on (Widgets tab)?{}",
+        format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi/VPN? Is Companion's Find My Phone listening on (Accounts tab)?{}",
                 age_hint(at))
     })?;
     let _ = stream.set_read_timeout(Some(read_timeout));

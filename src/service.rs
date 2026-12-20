@@ -287,6 +287,7 @@ fn start_endpoint() -> Result<(), String> {
     let phone: crate::power::PhoneAddr = Arc::new(RwLock::new(None));
     // On-demand sampling: stats threads idle until Companion
     // actually polls (stats::note_demand, 20 s window).
+    crate::stats::set_low_power(true);
     let stats = crate::stats::start_sampler(stats_enabled.clone());
     let (tok_cb, flag_cb, mid_cb) =
         (token.clone(), stats_enabled.clone(), machine_id.clone());

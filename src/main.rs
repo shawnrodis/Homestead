@@ -1425,6 +1425,7 @@ fn wide_default_tier(key: &str) -> u8 {
         // with the corner filled (2026-12-15).
         "thermostat" => 70,
         "weather" => 25,
+        "find-phone" => 40,
         _ => 100,
     }
 }
@@ -5202,6 +5203,7 @@ enum SectionKind {
     Thermostat,
     Weather,
     Car,
+    FindPhone,
     Pinned,
     Lighting,
     Cameras,
@@ -5498,12 +5500,13 @@ fn default_section_seq(sections: &[Section]) -> Vec<String> {
             SectionKind::Thermostat => 0,
             SectionKind::Weather => 1,
             SectionKind::Car => 2,
-            SectionKind::Cameras => 3,
-            SectionKind::Pinned => 4,
-            SectionKind::Lighting => 5,
-            SectionKind::Group => 6,
-            SectionKind::Ungrouped => 7,
-            SectionKind::Scenes => 8,
+            SectionKind::FindPhone => 3,
+            SectionKind::Cameras => 4,
+            SectionKind::Pinned => 5,
+            SectionKind::Lighting => 6,
+            SectionKind::Group => 7,
+            SectionKind::Ungrouped => 8,
+            SectionKind::Scenes => 9,
         }
     }
     let mut idx: Vec<usize> = (0..sections.len()).collect();
@@ -5609,6 +5612,7 @@ fn build_sections(
     thermostat_paired: bool,
     car_connected: bool,
     weather_enabled: bool,
+    find_phone_enabled: bool,
 ) -> Vec<Section> {
     let visible: Vec<&CardEntry> = filter_entries(entries, layout, query)
         .into_iter()
@@ -5673,6 +5677,19 @@ fn build_sections(
             order_key: "car".into(),
             title: "Car".into(),
             kind: SectionKind::Car,
+            group_id: None,
+            ids: Vec::new(),
+        });
+    }
+    // Find My Phone widget: shown by default, removable in
+    // Edit mode (hidden_widgets "find-phone"), re-added from
+    // the edit bar. No device ids, like Thermostat/Car.
+    if find_phone_enabled {
+        sections.push(Section {
+            key: "find-phone".into(),
+            order_key: "find-phone".into(),
+            title: "Find My Phone".into(),
+            kind: SectionKind::FindPhone,
             group_id: None,
             ids: Vec::new(),
         });
@@ -5762,6 +5779,7 @@ fn build_sections(
             || s.kind == SectionKind::Thermostat
             || s.kind == SectionKind::Weather
             || s.kind == SectionKind::Car
+            || s.kind == SectionKind::FindPhone
             || (editing
                 && (s.kind == SectionKind::Group
                     || s.kind == SectionKind::Lighting
@@ -9951,7 +9969,7 @@ impl App {
                 SectionKind::Ungrouped | SectionKind::Lighting | SectionKind::Cameras => {
                     self.cfg.layout.assign.remove(&drag.id);
                 }
-                SectionKind::Scenes | SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car => {}
+                SectionKind::Scenes | SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car | SectionKind::FindPhone => {}
             }
         }
         let mut list: Vec<String> = tsec
@@ -10131,7 +10149,7 @@ impl App {
     /// ~1 s inside net_control (that wait is its extra spacing), so
     /// the summary only ever names genuine failures (v1.2.0).
     fn group_broadcast(&mut self, sec: &Section, kind: GroupKind, num: i64, hex: Option<String>) {
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"), !self.cfg.layout.hidden_widgets.iter().any(|w| w=="find-phone"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -12857,19 +12875,20 @@ impl App {
                     let accent = self.accent();
                     let mut act: Option<&str> = None;
                     let buttons = |ui: &mut Ui, act: &mut Option<&str>, right_to_left: bool| {
-                        let items: [(&str, &str); 7] = [
+                        let items: [(&str, &str); 8] = [
                             ("group", "+ New group"),
                             ("camera", "+ Add camera"),
                             ("thermostat", "+ Add thermostat"),
                             ("weather", "+ Add weather"),
                             ("car", "+ Add car"),
+                            ("find-phone", "+ Add Find My Phone"),
                             ("lighting", "+ Add lighting"),
                             ("done", "Done"),
                         ];
                         let order: Vec<usize> = if right_to_left {
-                            (0..7).rev().collect()
+                            (0..8).rev().collect()
                         } else {
-                            (0..7).collect()
+                            (0..8).collect()
                         };
                         for i in order {
                             let (key, label) = items[i];
@@ -12939,6 +12958,10 @@ impl App {
                             self.cfg.layout.hidden_widgets.retain(|w| w != "thermostat");
                             self.save();
                             if !self.thermostat_available() { self.open_thermostat_settings(); }
+                        }
+                        Some("find-phone") => {
+                            self.cfg.layout.hidden_widgets.retain(|w| w != "find-phone");
+                            self.save();
                         }
                         Some("camera") => self.open_camera_form(None),
                         Some("group") => self.new_group = Some(String::new()),
@@ -14209,6 +14232,143 @@ impl App {
     /// DroneMobile car section. Status is read-only; Refresh wakes
     /// the car with one DEVICE_STATUS command for a fresh report
     /// (v2.0.10). No lock/start/trunk commands exist.
+
+    /// Find My Phone dashboard widget: Ring/Stop/Show location
+    /// plus registration status + age, same actions as
+    /// Settings -> Accounts. Wide tile: resizable via the
+    /// usual pull bars, removable in Edit mode.
+    fn find_phone_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
+        let collapsed = self.cfg.layout.collapsed.get("find-phone").copied().unwrap_or(false);
+        ui.horizontal(|ui| {
+            let chev = if collapsed { "▸" } else { "▾" };
+            if ui.add(Button::new(chev).frame(false)).clicked() {
+                self.cfg.layout.collapsed.insert("find-phone".to_string(), !collapsed);
+                self.save();
+            }
+            ui.label(RichText::new("Find My Phone").size(16.5).strong());
+            if self.editing {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("✕").small())
+                        .on_hover_text("Remove Find My Phone widget (re-add from the edit bar)")
+                        .clicked()
+                    {
+                        if !self.cfg.layout.hidden_widgets.iter().any(|w| w == "find-phone") {
+                            self.cfg.layout.hidden_widgets.push("find-phone".to_string());
+                        }
+                        self.save();
+                    }
+                    if ui.add_enabled(sec_idx + 1 < sec_total, Button::new("↓").small())
+                        .on_hover_text("Move section down").clicked() {
+                        self.move_section("find-phone", 1);
+                    }
+                    if ui.add_enabled(sec_idx > 0, Button::new("↑").small())
+                        .on_hover_text("Move section up").clicked() {
+                        self.move_section("find-phone", -1);
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if collapsed {
+            ui.add_space(10.0);
+            return;
+        }
+        let pal = self.pal();
+        let accent = self.accent();
+        let registered = self.phone_addr.read().ok().and_then(|s| s.clone());
+        let frame_resp = Frame::new()
+            .fill(pal.card)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                let content_w = (ui.available_width() - 34.0).max(0.0);
+                ui.set_max_width(content_w);
+                ui.set_width(content_w);
+                match &registered {
+                    Some((host, port, at)) => {
+                        let age = at.map(|at| {
+                            let secs = crate::power::now_secs().saturating_sub(at);
+                            if secs < 120 { format!("{secs}s ago") }
+                            else if secs < 7200 { format!("{} min ago", secs / 60) }
+                            else { format!("{}h ago", secs / 3600) }
+                        }).unwrap_or_else(|| "time unknown".to_string());
+                        ui.label(RichText::new(format!("● Phone registered ({age})")).size(13.0).color(OK_GREEN));
+                        ui.label(RichText::new(format!("{host}:{port} — open Companion once to re-register if it changed networks.")).size(12.0).color(pal.dim));
+                    }
+                    None => {
+                        ui.label(RichText::new("● No phone registered yet").size(13.0).color(DANGER));
+                        ui.label(RichText::new("Pair Companion with this desktop and keep Find My Phone listening on (Accounts tab).").size(12.0).color(pal.dim));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(registered.is_some(),
+                        Button::new(RichText::new("🔔 Ring").color(Color32::WHITE)).fill(accent)).clicked() {
+                        self.spawn_find_phone("ring");
+                    }
+                    if ui.add_enabled(registered.is_some(), Button::new("Stop")).clicked() {
+                        self.spawn_find_phone("stop");
+                    }
+                    if ui.add_enabled(registered.is_some(), Button::new("📍 Show location")).clicked() {
+                        self.spawn_phone_location();
+                    }
+                });
+                if let Ok(slot) = self.phone_location.lock() {
+                    if let Some(result) = &*slot {
+                        match result {
+                            Ok((lat, lon, acc, _)) => {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("{lat:.6}, {lon:.6} (±{acc:.0} m)")).size(12.5));
+                                    ui.hyperlink_to("Open in maps", format!("https://www.google.com/maps?q={lat},{lon}"));
+                                });
+                            }
+                            Err(e) => { ui.label(RichText::new(e.clone()).size(12.0).color(DANGER)); }
+                        }
+                    }
+                }
+                if let Ok(slot) = self.find_phone_status.lock() {
+                    if let Some(status) = &*slot {
+                        let failed = status.contains("failed") || status.contains("Could not");
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(status.clone()).size(12.0)
+                            .color(if failed { DANGER } else { pal.dim }));
+                    }
+                }
+            });
+        self.last_card_rect = Some(frame_resp.response.rect);
+        ui.add_space(14.0);
+    }
+
+    fn spawn_find_phone(&mut self, action: &'static str) {
+        let phone = self.phone_addr.clone();
+        let token = self.cfg.companion_token.clone();
+        let status = self.find_phone_status.clone();
+        if let Ok(mut s) = status.lock() {
+            *s = Some(if action == "ring" { "Contacting phone…".into() } else { "Stopping…".into() });
+        }
+        std::thread::spawn(move || {
+            let msg = match crate::power::find_phone(&phone, &token, action) {
+                Ok(m) => m,
+                Err(e) => format!("{} failed: {e}", if action == "ring" { "Ring" } else { "Stop" }),
+            };
+            if let Ok(mut s) = status.lock() { *s = Some(msg); }
+        });
+    }
+
+    fn spawn_phone_location(&mut self) {
+        let phone = self.phone_addr.clone();
+        let token = self.cfg.companion_token.clone();
+        let slot = self.phone_location.clone();
+        if let Ok(mut s) = slot.lock() { *s = None; }
+        if let Ok(mut s) = self.find_phone_status.lock() { *s = Some("Asking phone for location…".into()); }
+        std::thread::spawn(move || {
+            let result = crate::power::phone_location(&phone, &token);
+            if let Ok(mut s) = slot.lock() { *s = Some(result); }
+        });
+    }
+
     fn car_section_view(&mut self, ui: &mut Ui, sec_idx: usize, sec_total: usize) {
         let collapsed = self
             .cfg
@@ -15128,7 +15288,7 @@ impl App {
                             Some((host, port, _at)) => ("\u{2713}", OK_GREEN, format!(
                                 "Phone registered for Find My Phone at {host}:{port} \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
                             None => ("\u{2717}", DANGER,
-                                "Phone not registered for Find My Phone yet \u{2014} in Companion, Widgets tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
+                                "Phone not registered for Find My Phone yet \u{2014} in Companion, Accounts tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(mark).size(13.0).color(color));
@@ -15260,7 +15420,7 @@ impl App {
     /// as before. The resize handle overlays each wide tile.
     fn render_sections(&mut self, ui: &mut Ui, sections: &[Section], avail: f32) {
         let wide = |k: &SectionKind| {
-            matches!(k, SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car)
+            matches!(k, SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car | SectionKind::FindPhone)
         };
         let avail = avail.min(ui.available_width()).max(0.0);
         let mut i = 0;
@@ -15484,7 +15644,7 @@ impl App {
     fn view_dashboard(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let entries = self.all_entries();
-        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
+        let sections = build_sections(&entries, &self.cfg.layout, self.editing, &self.query, self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"), !self.cfg.layout.hidden_widgets.iter().any(|w| w=="find-phone"));
         self.sections_cache = sections.clone();
         // Geometry maps are rebuilt by section_view below; update_drag
         // has already consumed last frame's rects in this update pass.
@@ -15518,6 +15678,7 @@ impl App {
                                 SectionKind::Thermostat
                                     | SectionKind::Weather
                                     | SectionKind::Car
+                                    | SectionKind::FindPhone
                             )
                         })
                         .cloned()
@@ -15584,7 +15745,7 @@ impl App {
         if sec.kind != SectionKind::Lighting && sec.kind != SectionKind::Group {
             return;
         }
-        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"));
+        let full = build_sections(&self.all_entries(), &self.cfg.layout, self.editing, "", self.thermostat_available() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="thermostat"), self.cfg.car.is_some() && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="car"), self.cfg.weather.enabled && !self.cfg.layout.hidden_widgets.iter().any(|w| w=="weather"), !self.cfg.layout.hidden_widgets.iter().any(|w| w=="find-phone"));
         let Some(fsec) = full.iter().find(|s| s.key == sec.key) else { return };
         let members: Vec<Device> = fsec
             .ids
@@ -15931,6 +16092,10 @@ impl App {
         }
         if sec.kind == SectionKind::Car {
             self.car_section_view(ui, sec_idx, sec_total);
+            return;
+        }
+        if sec.kind == SectionKind::FindPhone {
+            self.find_phone_section_view(ui, sec_idx, sec_total);
             return;
         }
         // ---- header ----
@@ -17929,7 +18094,7 @@ impl App {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Find My Phone").size(14.0).strong());
                             ui.label(RichText::new(
-                                "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Widgets tab → Find My Phone listening on. Stop from the phone's notification, the app, or here."
+                                "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Accounts tab → Find My Phone listening on. Stop from the phone's notification, the app, or here."
                             ).size(12.5).color(pal.dim));
                             ui.horizontal(|ui| {
                                 // Registered address + age, so a stale
@@ -20756,7 +20921,7 @@ mod tests {
         let plug = dev("p1", "Plug", json!({ "state": false }));
         let c = cam("tapo1", "");
         let entries = vec![device_entry(&b), device_entry(&plug), camera_entry(&c)];
-        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true, false, false);
+        let secs = build_sections(&entries, &LayoutCfg::default(), false, "", true, false, false, false);
         // Default section order: the Thermostat section first, then
         // Cameras, Lighting, Ungrouped.
         assert_eq!(keys(&secs), vec!["thermostat", "cameras", "lighting", "ungrouped"]);
@@ -20779,7 +20944,7 @@ mod tests {
         layout.assign.insert("lb".into(), "g1".into());
         layout.assign.insert("cam:1".into(), "g1".into());
         let entries = vec![device_entry(&b), camera_entry(&c)];
-        let secs = build_sections(&entries, &layout, false, "", true, false, false);
+        let secs = build_sections(&entries, &layout, false, "", true, false, false, false);
         assert_eq!(keys(&secs), vec!["thermostat", "g1"]);
         assert_eq!(secs[1].ids.len(), 2);
     }
@@ -22132,7 +22297,7 @@ mod tests {
     #[test]
     fn section_order_default_thermostat_first() {
         let layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -22153,7 +22318,7 @@ mod tests {
             "lighting".into(),
             "cameras".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         // The thermostat is missing from the stored order, so it
         // slots first (no default-order predecessor); the rest
         // keeps the stored order.
@@ -22167,7 +22332,7 @@ mod tests {
         // slots in by the default order around them.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         // thermostat (front, no predecessor) → cameras (after
         // thermostat) → pinned (after cameras) → scenes → lighting
         // (stored relative order) → group (after lighting) →
@@ -22183,7 +22348,7 @@ mod tests {
         // Moving within the RENDERED list, ends are no-ops, and the
         // result survives a serde round-trip of the whole layout.
         let mut layout = grouped_layout();
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         assert_eq!(
             keys(&secs),
             vec!["thermostat", "cameras", "pinned", "lighting", "g1", "ungrouped", "scenes"]
@@ -22212,7 +22377,7 @@ mod tests {
         let mut layout2 = LayoutCfg::default();
         layout2.assign.insert("p1".into(), "g1".into());
         layout2.groups.push(Group { id: "g1".into(), name: "Kitchen".into() });
-        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true, false, false);
+        let secs_no_pins = build_sections(&full_entry_set(), &layout2, false, "", true, false, false, false);
         let with_extra = vec!["pinned".to_string()];
         let seq4 = moved_section_seq(&with_extra, &secs_no_pins, "cameras", 1);
         assert_eq!(seq4.last().map(|s| s.as_str()), Some("pinned"));
@@ -22226,7 +22391,7 @@ mod tests {
         // And a rebuild with the round-tripped layout honours it:
         // the thermostat stays on top, pinned has moved with the
         // bulb, ungrouped sits above g1.
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false, false);
         assert_eq!(
             keys(&secs2),
             vec!["thermostat", "cameras", "pinned", "lighting", "ungrouped", "g1", "scenes"]
@@ -22443,7 +22608,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         assert_eq!(secs[0].key, "thermostat");
         // First position: ↑ disabled, ↓ enabled (the header's
         // add_enabled conditions: sec_idx > 0 / sec_idx + 1 < total).
@@ -22456,7 +22621,7 @@ mod tests {
         // moving back up restores it to first.
         let mut layout2 = grouped_layout();
         layout2.section_seq = down.clone();
-        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true, false, false);
+        let secs2 = build_sections(&full_entry_set(), &layout2, false, "", true, false, false, false);
         assert_eq!(secs2[1].key, "thermostat");
         let back = moved_section_seq(&down, &secs2, "thermostat", -1);
         assert_eq!(back[0], "thermostat");
@@ -22501,9 +22666,9 @@ mod tests {
         // exist on the dashboard until a thermostat is paired —
         // no section, no card, no "Not paired" text, on the
         // dashboard, with no devices, or under a search.
-        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false, false, false);
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", false, false, false, false);
         assert!(!secs.iter().any(|s| s.kind == SectionKind::Thermostat));
-        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false);
+        let paired = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false, false);
         assert!(paired[0].kind == SectionKind::Thermostat);
         // Dashboard render level: unpaired shows no Thermostat
         // header at all; paired shows it.
@@ -23460,15 +23625,15 @@ mod tests {
         // default-order predecessor.
         let mut layout = grouped_layout();
         layout.section_seq = vec!["scenes".into(), "lighting".into()];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         assert_eq!(secs[0].key, "thermostat");
         assert_eq!(secs[0].order_key, "thermostat");
         assert_eq!(secs[0].title, "Thermostat");
         // No devices at all: the thermostat section still renders
         // when paired — and is absent until a thermostat is paired.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true, false, false);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", true, false, false, false);
         assert_eq!(keys(&empty), vec!["thermostat"]);
-        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false, false, false);
+        let empty_unpaired = build_sections(&[], &LayoutCfg::default(), false, "", false, false, false, false);
         assert!(empty_unpaired.is_empty());
         // A search matching no device drops every device section
         // but never the paired thermostat (it is not a device).
@@ -23480,6 +23645,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert_eq!(keys(&nomatch), vec!["thermostat"]);
         let nomatch_unpaired = build_sections(
@@ -23487,6 +23653,7 @@ mod tests {
             &LayoutCfg::default(),
             false,
             "zzz-no-such-device",
+            false,
             false,
             false,
             false,
@@ -23509,7 +23676,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, false, false, false);
         assert_eq!(secs[1].key, "thermostat");
         let down = moved_section_seq(&layout.section_seq, &secs, "thermostat", 1);
         assert_eq!(down[2], "thermostat");
@@ -23518,7 +23685,7 @@ mod tests {
         let text = serde_json::to_string(&layout).unwrap();
         let back: LayoutCfg = serde_json::from_str(&text).unwrap();
         assert_eq!(back.section_seq, layout.section_seq);
-        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false);
+        let secs2 = build_sections(&full_entry_set(), &back, false, "", true, false, false, false);
         assert_eq!(secs2[1].key, "thermostat");
     }
 
@@ -23529,11 +23696,11 @@ mod tests {
         // order (no "car" key) slots it the same way with no
         // migration and no duplicates.
         let disconnected =
-            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false);
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, false, false, false);
         assert!(!disconnected.iter().any(|s| s.key == "car"));
 
         let connected =
-            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false);
+            build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false, false);
         assert_eq!(
             keys(&connected)[..3],
             ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
@@ -23549,7 +23716,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, false);
+        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, false, false);
         assert_eq!(
             keys(&slotted)[..3],
             ["thermostat".to_string(), "car".to_string(), "cameras".to_string()]
@@ -23558,7 +23725,7 @@ mod tests {
 
         // No devices and a no-match search still keep the connected
         // Car section, exactly like the paired thermostat.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, true, false);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, true, false, false);
         assert_eq!(keys(&empty), vec!["car"]);
         let nomatch = build_sections(
             &full_entry_set(),
@@ -23567,6 +23734,7 @@ mod tests {
             "zzz-no-such-device",
             false,
             true,
+            false,
             false,
         );
         assert_eq!(keys(&nomatch), vec!["car"]);
@@ -23585,7 +23753,7 @@ mod tests {
             "ungrouped".into(),
             "scenes".into(),
         ];
-        let secs = build_sections(&full_entry_set(), &layout, false, "", true, true, false);
+        let secs = build_sections(&full_entry_set(), &layout, false, "", true, true, false, false);
         assert_eq!(secs[1].key, "car");
         let down = moved_section_seq(&layout.section_seq, &secs, "car", 1);
         assert_eq!(down[2], "car");
@@ -24597,23 +24765,34 @@ mod tests {
         // Weather slots after Thermostat, before Car/Cameras;
         // a stored pre-weather order slots it there with no
         // migration; disabled = no section at all.
-        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, true);
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, true, false);
         let keys: Vec<&str> = secs.iter().map(|s| s.key.as_str()).collect();
         assert_eq!(&keys[..3], &["thermostat", "weather", "car"]);
         let mut legacy = LayoutCfg::default();
         legacy.section_seq = vec!["cameras".into(), "thermostat".into(), "car".into()];
-        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, true);
+        let slotted = build_sections(&full_entry_set(), &legacy, false, "", true, true, true, false);
         let keys: Vec<&str> = slotted.iter().map(|s| s.key.as_str()).collect();
         let t = keys.iter().position(|k| *k == "thermostat").unwrap();
         assert_eq!(keys[t + 1], "weather");
-        let off = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false);
+        let off = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, false, false);
         assert!(!off.iter().any(|s| s.kind == SectionKind::Weather));
         // No devices + weather on: the tile still shows.
-        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, false, true);
+        let empty = build_sections(&[], &LayoutCfg::default(), false, "", false, false, true, false);
         assert_eq!(empty.len(), 1);
         assert!(empty[0].kind == SectionKind::Weather);
     }
 
+
+
+    #[test]
+    fn find_phone_section_slots_after_car_and_hides() {
+        let secs = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, true, true);
+        let keys: Vec<&str> = secs.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(&keys[..4], &["thermostat", "weather", "car", "find-phone"]);
+        let off = build_sections(&full_entry_set(), &LayoutCfg::default(), false, "", true, true, true, false);
+        assert!(!off.iter().any(|s| s.kind == SectionKind::FindPhone));
+        assert_eq!(wide_tier_of(&LayoutCfg::default(), "find-phone"), 40);
+    }
 
     #[test]
     fn weather_tile_and_edit_bar_render() {
