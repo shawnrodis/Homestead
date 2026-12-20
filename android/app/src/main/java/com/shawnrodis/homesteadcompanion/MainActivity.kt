@@ -239,6 +239,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 try {
                     val st = Power.stats(ctx, pc)
                     Power.cacheStats(ctx, st, pc)
+                    Pcs.noteHostname(ctx, pc.id, st.hostname)
                     st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
                     Wol.targets(ctx).filter {
                         it.power && Pcs.forTarget(ctx, it)?.id == pc.id
@@ -280,6 +281,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 // PCs: every paired PC's stats/awake state, plus
                 // online checks for unpaired WoL machines.
                 1 -> {
+                    Power.reconcilePcs(ctx, force = true)
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshUnpairedWol()
                 }
@@ -288,6 +290,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 // registration with every desktop.
                 2 -> {
                     refreshAccounts()
+                    Power.reconcilePcs(ctx, force = true)
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshFindPhone()
                 }
@@ -340,6 +343,14 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }
     }
     LaunchedEffect(Unit) {
+        // Self-heal duplicate PC records (same machine id /
+        // hostname) in the background; redraw if one merged away.
+        Thread {
+            if (Power.reconcilePcs(ctx)) {
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post { refreshTick++ }
+            }
+        }.start()
         // Cached refresh on open (never wakes the car).
         async({
             if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) {}
@@ -416,7 +427,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Homestead Companion", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Txt)
-                    Text("Thermostat + car + PC stats + Wake-on-LAN widgets · v${Updater.VERSION}", fontSize = 12.sp, color = Dim)
                 }
                 if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
@@ -967,6 +977,12 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     pollMs = if (pc.id == selectedId) 1000L else 5000L,
                     selected = pc.id == selectedId,
                     onAwakeChange = { awakeByPc[pc.id] = it },
+                    onIdentityChange = {
+                        // A duplicate merged away / a generic name
+                        // became real: reload the card list.
+                        pcs = Pcs.list(ctx)
+                        selectedId = Pcs.selected(ctx)?.id
+                    },
                 )
                 PcControls(
                     run, pc, onPower, awake = awakeByPc[pc.id],
@@ -1001,7 +1017,13 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
 /** Manual public IP/hostname fallback for one paired PC: tried
  *  when its LAN address is unreachable (away from home, no VPN).
  *  Needs the power port reachable at that address (port forward /
- *  DDNS); the endpoint is plain HTTP, so the warning is explicit. */
+ *  DDNS); the endpoint is plain HTTP, so the warning is explicit.
+ *
+ *  Save and Test both routes report inline AND in a popup, on
+ *  success and failure alike — a status line that scrolls away
+ *  (or a silent save of a nonsense address) is how "poop" ended
+ *  up stored as a fallback with no complaint. Save validates
+ *  syntax and DNS resolution before storing anything. */
 @Composable
 fun PcFallbackEditor(
     run: (String, () -> Unit) -> Unit, pc: PairedPc, onSaved: () -> Unit,
@@ -1009,6 +1031,19 @@ fun PcFallbackEditor(
     val ctx = LocalContext.current
     var value by remember(pc.id, pc.fallbackDisplay) {
         mutableStateOf(pc.fallbackDisplay)
+    }
+    // Keyed by pc.id only: onSaved() reloads the PC list with a
+    // new fallbackDisplay, and the popup/inline verdict must
+    // survive that recomposition to be read.
+    var saving by remember(pc.id) { mutableStateOf(false) }
+    var inline by remember(pc.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var popup by remember(pc.id) {
+        mutableStateOf<Triple<String, String, Boolean>?>(null)
+    } // title, body, isError
+    fun report(title: String, body: String, isError: Boolean,
+               inlineToo: Boolean = true) {
+        if (inlineToo) inline = body to isError
+        popup = Triple(title, body, isError)
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Fallback address", color = Txt,
@@ -1023,24 +1058,63 @@ fun PcFallbackEditor(
                 value, { value = it },
                 label = { Text("Public IP / hostname[:port]") },
                 singleLine = true, modifier = Modifier.weight(1f),
+                enabled = !saving,
             )
             Button(
                 onClick = {
-                    try {
-                        val saved = Pcs.setFallback(ctx, pc.id, value)
-                        value = saved
-                        onSaved()
-                        run(
-                            if (saved.isEmpty())
-                                "Fallback cleared for ${pc.name}."
-                            else "Fallback for ${pc.name}: $saved"
-                        ) {}
-                    } catch (e: Exception) {
-                        run(e.message ?: "That address doesn't look right.") {}
+                    if (!saving) {
+                        saving = true
+                        inline = "Checking address…" to false
+                        val raw = value
+                        Thread {
+                            val outcome = try {
+                                val (saved, resolved) =
+                                    Pcs.setFallback(ctx, pc.id, raw)
+                                Triple(saved, resolved, null as String?)
+                            } catch (e: Exception) {
+                                DiagLog.log(ctx, "pcs: fallback save for " +
+                                    "${pc.name} refused — ${e.message}")
+                                Triple("", "", e.message
+                                    ?: "That address doesn't look right.")
+                            }
+                            android.os.Handler(
+                                android.os.Looper.getMainLooper()).post {
+                                saving = false
+                                val (saved, resolved, error) = outcome
+                                when {
+                                    error != null -> report(
+                                        "✗ Fallback not saved", error, true)
+                                    saved.isEmpty() -> {
+                                        value = ""
+                                        onSaved()
+                                        report("✓ Fallback cleared",
+                                            "Fallback address cleared for " +
+                                                "${pc.name}. LAN only now.",
+                                            false)
+                                    }
+                                    else -> {
+                                        value = saved
+                                        onSaved()
+                                        report("✓ Fallback saved",
+                                            "Fallback for ${pc.name}: $saved" +
+                                                if (resolved.isNotEmpty() &&
+                                                    resolved != saved)
+                                                    " (resolves to $resolved)"
+                                                else "",
+                                            false)
+                                    }
+                                }
+                            }
+                        }.start()
                     }
                 },
+                enabled = !saving,
                 colors = ButtonDefaults.buttonColors(containerColor = Accent),
-            ) { Text("Save") }
+            ) { Text(if (saving) "Checking…" else "Save") }
+        }
+        inline?.let { (msg, isError) ->
+            Text(msg, color = if (isError) Danger else Green,
+                fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
         if (pc.fallbackHost.isNotEmpty()) {
             Text("LAN ${pc.host}:${pc.port} → fallback ${pc.fallbackDisplay}",
@@ -1054,14 +1128,15 @@ fun PcFallbackEditor(
             // Deliberately not run(): run() clears its status and
             // bumps refreshTick on completion, which recreates this
             // editor and wiped the result before it could be read.
-            // Keep progress and the verdict inline, right under the
-            // button that asked for them.
+            // Progress and verdict stay inline under the button,
+            // and the verdict also pops up so it can't be missed.
             ActionChip(if (routeTesting) "Testing…" else "Test both routes") {
                 if (!routeTesting) {
                     if (value.trim() != pc.fallbackDisplay) {
-                        routeCheck = Power.RouteVerification(
-                            "Save the fallback address first, then test both routes.",
-                            null)
+                        val msg = "Save the fallback address first, " +
+                            "then test both routes."
+                        routeCheck = Power.RouteVerification(msg, null)
+                        report("Test both routes", msg, true, inlineToo = false)
                     } else {
                         routeTesting = true
                         routeCheck = null
@@ -1077,6 +1152,15 @@ fun PcFallbackEditor(
                                 android.os.Looper.getMainLooper()).post {
                                 routeCheck = result
                                 routeTesting = false
+                                report(
+                                    when (result.matches) {
+                                        true -> "✓ Same PC both ways"
+                                        false -> "⚠ Different PCs"
+                                        null -> "Route test inconclusive"
+                                    },
+                                    result.message,
+                                    result.matches != true,
+                                    inlineToo = false)
                             }
                         }.start()
                     }
@@ -1099,6 +1183,20 @@ fun PcFallbackEditor(
                     fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
+    }
+    popup?.let { (title, body, isError) ->
+        AlertDialog(
+            onDismissRequest = { popup = null },
+            containerColor = Card,
+            title = { Text(title, color = if (isError) Danger else Txt) },
+            text = { Text(body, color = Dim, fontSize = 13.sp) },
+            confirmButton = {
+                Button(
+                    onClick = { popup = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("OK") }
+            },
+        )
     }
 }
 
@@ -1179,6 +1277,7 @@ fun PcStatsCard(
     selected: Boolean = false,
     bare: Boolean = false,
     onAwakeChange: ((Boolean?) -> Unit)? = null,
+    onIdentityChange: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val thisPc = pc ?: Pcs.selected(ctx)
@@ -1240,6 +1339,10 @@ fun PcStatsCard(
                 try {
                     val st = Power.stats(ctx, thisPc)
                     Power.cacheStats(ctx, st, thisPc)
+                    if (thisPc != null &&
+                        Pcs.noteHostname(ctx, thisPc.id, st.hostname))
+                        android.os.Handler(android.os.Looper.getMainLooper())
+                            .post { onIdentityChange?.invoke() }
                     st.enabled?.let { on ->
                         thisPc?.let { Pcs.setStatsEnabled(ctx, it.id, on) }
                     }
@@ -1327,7 +1430,8 @@ fun PcStatsCard(
                     }
                 }
                 statRow("CPU", st.cpuPct, "", "cpu")
-                statRow("GPU core", st.gpuPct, "", "gpu")
+                if (st.gpuPct != null)
+                    statRow("GPU core", st.gpuPct, "", "gpu")
                 if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
                     statRow("VRAM", st.gpuMemUsedGb / st.gpuMemTotalGb * 100,
                         " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb), "vram")
@@ -1936,6 +2040,15 @@ fun SettingsTab(
         updateMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
     }
     CardBox {
+        Text("About", fontWeight = FontWeight.Bold, color = Txt)
+        Text("Homestead Companion v${Updater.VERSION}",
+            color = Txt, fontSize = 13.sp)
+        Text("Thermostat + car + PC stats + Wake-on-LAN widgets — " +
+            "the things the official apps don't widget, paired " +
+            "with desktop Homestead.",
+            color = Dim, fontSize = 12.sp)
+    }
+    CardBox {
         Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
         Text("Review/redact before posting.", color = Dim, fontSize = 12.sp)
         ActionChip("Capture all screens", onClick = onCaptureAll)
@@ -2118,18 +2231,51 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
         if (!dndGranted) {
             ActionChip("Grant DND access") { FindPhone.openDndSettings(ctx) }
         }
-        val locationGranted = androidx.core.content.ContextCompat.checkSelfPermission(
-            ctx, android.Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        var locationAsked by remember { mutableStateOf(false) }
+        // Location for desktop pulls, including with the app
+        // closed: while-in-use permission alone makes Android
+        // return no fix to the background listener (the false
+        // "grant location / enable device location" message), so
+        // background ("allow all the time") is its own state here.
+        var locationTick by remember { mutableIntStateOf(0) }
+        fun hasPerm(perm: String) =
+            androidx.core.content.ContextCompat.checkSelfPermission(ctx, perm) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        val locationGranted = hasPerm(android.Manifest.permission.ACCESS_FINE_LOCATION) ||
+            hasPerm(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+        val backgroundGranted =
+            hasPerm(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         val locationLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
-        ) { locationAsked = true }
-        Text(
-            if (locationGranted || locationAsked) "● Location granted"
-            else "○ Location not granted",
-            color = Dim, fontSize = 12.sp,
-        )
+        ) {
+            locationTick++
+            // Restart the listener so it can claim the location
+            // foreground-service type now the permission is held.
+            FindPhone.ensureListening(ctx)
+        }
+        val backgroundLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) {
+            locationTick++
+            FindPhone.ensureListening(ctx)
+        }
+        key(locationTick) {
+            Text(
+                when {
+                    backgroundGranted ->
+                        "● Location allowed all the time — desktop can " +
+                            "pull it with Companion closed"
+                    locationGranted ->
+                        "◐ Location while in use only — desktop pulls " +
+                            "fail with Companion closed"
+                    else -> "○ Location not granted"
+                },
+                color = when {
+                    backgroundGranted -> Green
+                    locationGranted -> Orange
+                    else -> Dim
+                }, fontSize = 12.sp,
+            )
+        }
         if (!locationGranted) {
             ActionChip("Grant location") {
                 locationLauncher.launch(
@@ -2139,6 +2285,19 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
                     )
                 )
             }
+        } else if (!backgroundGranted) {
+            ActionChip("Allow location all the time") {
+                // Android 11+ sends this to system settings where
+                // "Allow all the time" is picked; that is the only
+                // route to closed-app location.
+                backgroundLauncher.launch(
+                    android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            }
+            Text(
+                "Pick \"Allow all the time\" — ring works either way; " +
+                    "this is only for pulling location while closed.",
+                color = Dim, fontSize = 11.sp,
+            )
         }
     }
 }

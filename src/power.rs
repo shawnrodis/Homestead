@@ -155,9 +155,40 @@ pub fn mac_address() -> Option<String> {
 }
 
 pub fn hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "This computer".to_string())
+    // GUI apps on macOS get neither COMPUTERNAME nor HOSTNAME in
+    // their environment (that is why Companion showed the Mac as
+    // "This computer"); ask the OS. Cached: identity/status/
+    // pairing all call this, and the name does not change mid-run.
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        for var in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(v) = std::env::var(var) {
+                let v = v.trim();
+                if !v.is_empty() { return v.to_string(); }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(out) = std::process::Command::new("scutil")
+                .args(["--get", key]).output() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if out.status.success() && !name.is_empty() { return name; }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Ok(out) = std::process::Command::new("hostname").output() {
+            let name = String::from_utf8_lossy(&out.stdout).trim()
+                .trim_end_matches(".local").to_string();
+            if out.status.success() && !name.is_empty() { return name; }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+            let name = name.trim();
+            if !name.is_empty() { return name.to_string(); }
+        }
+        crate::hap::tstat_log("power: could not determine hostname; reporting \"This computer\"");
+        "This computer".to_string()
+    }).clone()
 }
 
 /// Stable identity for this Homestead installation, persisted
@@ -337,8 +368,73 @@ fn load_phone_at(path: &std::path::Path) -> Option<(String, u16, Option<u64>)> {
 fn save_phone_at(f: &std::path::Path, host: &str, port: u16, registered_at: u64) {
     let f = f.to_path_buf();
     if let Some(dir) = f.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = std::fs::write(f, json!({"host": host, "port": port,
+    let _ = std::fs::write(&f, json!({"host": host, "port": port,
         "registered_at": registered_at}).to_string());
+    // The SYSTEM service writes phone.json under ProgramData,
+    // whose directory ACL is SYSTEM+Administrators only — the
+    // desktop (running as the user) could not read it back, so
+    // the Find My Phone widget claimed "No phone registered yet"
+    // while ringing worked. The file holds only host/port/time
+    // (no token), so grant Users read on this file alone.
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.args([f.display().to_string(), "/grant".into(), "BUILTIN\\Users:R".into()]);
+        crate::hide_console(&mut cmd);
+        let _ = cmd.output();
+        // Traverse-only on the parent (no inheritance, so
+        // service.json and its token stay SYSTEM+Admins only).
+        if let Some(dir) = f.parent() {
+            let mut cmd = std::process::Command::new("icacls");
+            cmd.args([dir.display().to_string(), "/grant".into(), "BUILTIN\\Users:X".into()]);
+            crate::hide_console(&mut cmd);
+            let _ = cmd.output();
+        }
+    }
+}
+
+/// Every phone.json this machine might have: the desktop's own
+/// (user profile) and, on Windows, the SYSTEM service's
+/// (ProgramData). Whoever owns port 18781 receives registrations;
+/// both processes must see the same record.
+fn phone_candidates() -> Vec<std::path::PathBuf> {
+    let mut v = vec![phone_file()];
+    #[cfg(target_os = "windows")]
+    v.push(crate::service::service_phone_path());
+    v
+}
+
+/// Newest registration across all candidate files, with the
+/// source path for diagnostics. Pure over the given paths.
+fn newest_phone_at(paths: &[std::path::PathBuf])
+    -> Option<((String, u16, Option<u64>), std::path::PathBuf)> {
+    let mut best: Option<((String, u16, Option<u64>), std::path::PathBuf)> = None;
+    for path in paths {
+        if let Some(addr) = load_phone_at(path) {
+            let newer = match &best {
+                None => true,
+                Some((cur, _)) => addr.2.unwrap_or(0) >= cur.2.unwrap_or(0),
+            };
+            if newer { best = Some((addr, path.clone())); }
+        }
+    }
+    best
+}
+
+/// Re-read registration from disk into the shared slot. Desktop
+/// calls this before rendering Find My Phone and before ring/
+/// location, so a registration received by the SYSTEM service
+/// shows up without restarting Homestead. Logs only on change.
+pub fn refresh_phone_registration(phone: &PhoneAddr) {
+    let Some((addr, source)) = newest_phone_at(&phone_candidates()) else { return };
+    if let Ok(mut slot) = phone.write() {
+        if slot.as_ref() != Some(&addr) {
+            crate::hap::tstat_log(&format!(
+                "find-phone: registration {}:{} (from {})",
+                addr.0, addr.1, source.display()));
+            *slot = Some(addr);
+        }
+    }
 }
 
 fn handle(
@@ -530,9 +626,11 @@ pub fn start_power_server_ctx(
     retry_bind: bool,
 ) {
     let ctx = Arc::new(ctx);
+    refresh_phone_registration(&phone);
     if let Some(addr) = load_phone_at(&ctx.phone_path()) {
-        crate::hap::tstat_log(&format!("find-phone: restored registered phone {}:{}", addr.0, addr.1));
-        if let Ok(mut slot) = phone.write() { *slot = Some(addr); }
+        if let Ok(mut slot) = phone.write() {
+            if slot.is_none() { *slot = Some(addr); }
+        }
     }
     std::thread::spawn(move || {
         let listener = loop {
@@ -610,6 +708,26 @@ mod tests {
     }
 
     #[test]
+    fn newest_phone_registration_wins() {
+        let dir = std::env::temp_dir()
+            .join(format!("homestead-phone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let desktop = dir.join("desktop-phone.json");
+        let service = dir.join("service-phone.json");
+        save_phone_at(&desktop, "192.168.1.10", 18782, 100);
+        save_phone_at(&service, "192.168.1.11", 18782, 200);
+        let (addr, source) = newest_phone_at(&[desktop.clone(), service.clone()]).unwrap();
+        assert_eq!(addr.0, "192.168.1.11");
+        assert_eq!(source, service);
+        save_phone_at(&desktop, "192.168.1.12", 18782, 300);
+        let (addr, _) = newest_phone_at(&[desktop, service]).unwrap();
+        assert_eq!(addr.0, "192.168.1.12");
+        assert!(newest_phone_at(&[]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn power_commands_per_os() {
         assert_eq!(power_command("hibernate", "windows").unwrap().0, "shutdown");
         assert_eq!(power_command("sleep", "windows").unwrap().0, "rundll32");
@@ -648,6 +766,7 @@ mod tests {
 }
 
 fn registered(phone: &PhoneAddr) -> Option<(String, u16, Option<u64>)> {
+    refresh_phone_registration(phone);
     phone.read().ok().and_then(|slot| slot.clone())
 }
 

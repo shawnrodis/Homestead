@@ -21,12 +21,20 @@ Long-press any stat for the top apps using it on that PC.
 Wake/Hibernate/Sleep/Reboot and removing a PC are puzzle-gated.
 A PC can carry a public fallback address for when the LAN one is
 unreachable, with **Test both routes** to confirm both reach the
-same computer. That endpoint is plain HTTP, so a forwarded port
+same computer. Saving validates the address (syntax and DNS —
+a name that doesn't resolve is refused, with the reason in a
+popup), and the route test pops its verdict up too. PCs are
+matched by the desktop's stable machine identity, so re-pairing
+the same computer (a Mac pairs as "This computer" until its real
+hostname is known) updates its card instead of duplicating it;
+duplicates merge on refresh, keeping tokens, fallback address,
+and Wake-on-LAN targets. GPU/VRAM meters hide on PCs that don't
+report them (Mac) instead of showing --%. That endpoint is plain HTTP, so a forwarded port
 is exposed and unencrypted — a VPN is safer where possible.
 
 Widgets, styled like the desktop tiles:
 
-- **Car voltage 1x1** — battery voltage with the segmented gauge
+- **Car voltage 1x1** — car name, battery voltage, segmented gauge
 - **Thermostat 1x1** — indoor temp, setpoint -/+
 - **Car status row (4x1)** — car diagram, voltage, lock/engine/doors/trunk
 - **Thermostat row (4x1)** — temp, gauge, mode, setpoint -/+
@@ -55,7 +63,10 @@ Find My Phone (Accounts tab): on by default once paired, the
 listener stays up in the background so desktop Homestead can
 ring this phone at alarm volume + vibrate + flash through
 silent (DND bypass if you grant notification-policy access),
-stop it, and ask for GPS location over the LAN. It survives the
+stop it, and ask for GPS location over the LAN (allow location
+"all the time" in Accounts for pulls while the app is closed;
+failures say exactly which of permission / device location /
+no-fix-yet it was). It survives the
 app being closed or swiped away; force stop is the one
 exception, since Android won't restart any app after that until
 it's opened again. Accounts shows battery status with a one-tap

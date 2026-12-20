@@ -232,12 +232,43 @@ class FindPhoneService : Service() {
         DiagLog.log(this, "find-phone: service created")
         try {
             if (Build.VERSION.SDK_INT >= 34) {
+                // specialUse for the ring listener + location so a
+                // location request is still answered with the app
+                // closed/swiped away. With specialUse alone Android
+                // treats the service as background for location:
+                // permission granted + device location on, yet every
+                // provider returned null — the false "grant location
+                // permission / enable device location" message.
+                // The location type may only be claimed while the
+                // permission is actually held (Android 14 throws
+                // otherwise, which would kill the ring listener for
+                // anyone who hasn't granted location yet). Granting
+                // it later restarts the service via ensureListening.
+                val hasLocation =
+                    checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                    checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                DiagLog.log(this, "find-phone: FGS types specialUse" +
+                    if (hasLocation) "+location" else " (no location permission yet)")
                 startForeground(NOTIF_ID,
                     notification("Listening for Find My Phone from desktop Homestead"),
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                        if (hasLocation)
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                        else 0)
             } else {
                 startForeground(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
             }
+        } catch (e: SecurityException) {
+            // Location type refused (permission state changed
+            // under us): the ring listener must still come up.
+            if (Build.VERSION.SDK_INT < 34) throw e
+            DiagLog.log(this, "find-phone: startForeground with location " +
+                "type refused (${e.message}) — retrying specialUse only")
+            startForeground(NOTIF_ID,
+                notification("Listening for Find My Phone from desktop Homestead"),
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } catch (e: Exception) {
             DiagLog.log(this, "find-phone: startForeground FAILED ${e.javaClass.simpleName}: ${e.message}")
             throw e
@@ -368,8 +399,9 @@ class FindPhoneService : Service() {
                 first.startsWith("POST /find/stop") -> { stopRinging(); 200 to """{"ok":true,"ringing":false}""" }
                 first.startsWith("GET /find/status") -> 200 to """{"ok":true,"ringing":$ringing}"""
                 first.startsWith("GET /find/location") -> {
-                    val loc = currentLocation()
-                    if (loc == null) 404 to """{"error":"location unavailable — grant location permission in Companion (Widgets tab) and enable device location"} """.trim()
+                    val (loc, locError) = currentLocation()
+                    if (loc == null) 404 to org.json.JSONObject()
+                        .put("error", locError ?: "location unavailable").toString()
                     else 200 to org.json.JSONObject()
                         .put("lat", loc.latitude).put("lon", loc.longitude)
                         .put("accuracy_m", loc.accuracy.toDouble())
@@ -385,43 +417,127 @@ class FindPhoneService : Service() {
         }
     }
 
-    /** Best available fix: freshest last-known across providers,
-     *  after nudging for a current update. LAN + token only; the
-     *  location never leaves the home network. */
-    private fun currentLocation(): android.location.Location? {
-        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED &&
-            checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) !=
+    /** Best available fix, or the honest distinct reason there
+     *  is none. The old code returned null for every failure and
+     *  the endpoint blamed permission/device-location even when
+     *  both were on — the real causes were last-known being null
+     *  (nothing had asked for a fix in a while) and the
+     *  background location restriction with the app closed.
+     *  Now: permission, device-location-off, and no-fix-yet are
+     *  told apart, and a fresh fix is actively requested with a
+     *  bounded wait (desktop reads for 12s; stay well inside).
+     *  LAN + token only; location never leaves the home network. */
+    private fun currentLocation(): Pair<android.location.Location?, String?> {
+        val fine = checkSelfPermission(
+            android.Manifest.permission.ACCESS_FINE_LOCATION) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) return null
+        val coarse = checkSelfPermission(
+            android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) {
+            DiagLog.log(this, "find-phone: location refused — permission not granted")
+            return null to "location permission not granted — in Companion, " +
+                "Accounts tab, Find My Phone, tap Grant location"
+        }
         val lm = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
+        if (Build.VERSION.SDK_INT >= 28 && !lm.isLocationEnabled) {
+            DiagLog.log(this, "find-phone: location refused — device location off")
+            return null to "device location is turned off on the phone — " +
+                "turn Location on in Android quick settings"
+        }
+        val providers = lm.getProviders(true)
+            .filter { it != android.location.LocationManager.PASSIVE_PROVIDER }
+        if (providers.isEmpty()) {
+            DiagLog.log(this, "find-phone: location refused — no enabled provider")
+            return null to "no location provider is enabled on the phone " +
+                "(GPS/network location off in Android settings)"
+        }
         var best: android.location.Location? = null
-        for (provider in lm.getProviders(true)) {
+        for (provider in providers) {
             try {
                 @Suppress("MissingPermission")
                 val loc = lm.getLastKnownLocation(provider) ?: continue
                 if (best == null || loc.time > best!!.time) best = loc
-                // Nudge a fresh fix for next time / a better one now.
-                @Suppress("MissingPermission")
-                lm.requestSingleUpdate(provider, { }, mainLooper)
+            } catch (e: SecurityException) {
+                DiagLog.log(this, "find-phone: last-known $provider SecurityException")
             } catch (e: Exception) {}
         }
-        // Give a fresh fix a brief chance if the cached one is stale.
-        if (best == null || System.currentTimeMillis() - best!!.time > 120_000) {
-            val deadline = System.currentTimeMillis() + 4000
-            while (System.currentTimeMillis() < deadline) {
-                Thread.sleep(500)
-                for (provider in lm.getProviders(true)) {
-                    try {
-                        @Suppress("MissingPermission")
-                        val loc = lm.getLastKnownLocation(provider) ?: continue
-                        if (best == null || loc.time > best!!.time) best = loc
-                    } catch (e: Exception) {}
-                }
-                if (best != null && System.currentTimeMillis() - best!!.time <= 120_000) break
+        val ageMs = best?.let { System.currentTimeMillis() - it.time }
+        DiagLog.log(this, "find-phone: location last-known=" +
+            (best?.let { "${it.provider} age=${ageMs}ms acc=${it.accuracy}m" } ?: "none") +
+            " providers=$providers fine=$fine")
+        if (best != null && ageMs != null && ageMs <= 120_000) return best to null
+
+        // Ask for a fresh fix and actually wait for the callback
+        // (the old code fired requestSingleUpdate with an empty
+        // listener and polled last-known, which often never
+        // updated in the background). Fused first when present.
+        val ordered = providers.sortedBy {
+            when (it) {
+                "fused" -> 0
+                android.location.LocationManager.NETWORK_PROVIDER -> 1
+                android.location.LocationManager.GPS_PROVIDER -> 2
+                else -> 3
             }
         }
-        return best
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val fresh = java.util.concurrent.atomic.AtomicReference<android.location.Location?>()
+        val cancel = android.os.CancellationSignal()
+        var requested = 0
+        for (provider in ordered) {
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    @Suppress("MissingPermission")
+                    lm.getCurrentLocation(provider, cancel,
+                        { r -> Thread(r, "find-location").apply { isDaemon = true }.start() },
+                        { loc ->
+                            if (loc != null) {
+                                fresh.set(loc); latch.countDown()
+                            }
+                        })
+                } else {
+                    @Suppress("MissingPermission", "DEPRECATION")
+                    lm.requestSingleUpdate(provider,
+                        { loc -> fresh.set(loc); latch.countDown() }, mainLooper)
+                }
+                requested++
+            } catch (e: SecurityException) {
+                DiagLog.log(this, "find-phone: fresh-fix $provider SecurityException — " +
+                    "background location restriction?")
+            } catch (e: Exception) {
+                DiagLog.log(this, "find-phone: fresh-fix $provider failed " +
+                    "${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        if (requested > 0) {
+            val got = latch.await(8, java.util.concurrent.TimeUnit.SECONDS)
+            cancel.cancel()
+            val loc = fresh.get()
+            DiagLog.log(this, "find-phone: fresh fix " +
+                if (got && loc != null)
+                    "${loc.provider} acc=${loc.accuracy}m"
+                else "none within 8s (requested=$requested)")
+            if (loc != null) return loc to null
+        }
+        // No fresh fix: a stale last-known still beats nothing —
+        // desktop shows its age from time_ms.
+        if (best != null) {
+            DiagLog.log(this, "find-phone: returning stale fix age=${ageMs}ms")
+            return best to null
+        }
+        val background = checkSelfPermission(
+            android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        return null to if (background)
+            "no location fix yet — permission is granted and device " +
+                "location is on, but Android only lets Companion use " +
+                "location while open. In Companion, Accounts tab, " +
+                "Find My Phone, allow location all the time; then " +
+                "desktop can pull it with the app closed"
+        else
+            "no location fix yet — permission and device location are " +
+                "on, but no provider produced a fix in 8s (indoors / " +
+                "weak GPS). Try again near a window"
     }
 
     private fun startRinging() {

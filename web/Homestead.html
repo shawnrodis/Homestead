@@ -594,13 +594,12 @@
         </div>
       </div>
 
-      <div class="panel" data-search="version check reinstall download patch patched github release update">
+      <div class="panel" data-search="version check download patch patched github release update">
         <h3>App updates</h3>
         <p class="hint">Version <b id="upd-current">2.1.0</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
-          <button class="btn" id="btn-reinstall">Reinstall latest</button>
           <a class="btn primary hidden" id="btn-download-update" href="#" download>Download the new version</a>
         </div>
         <details><summary>Details</summary><p class="hint">A web page can't overwrite its own file: save the
@@ -2339,7 +2338,7 @@ function renderUpdateUi() {
     if (S.updateChecking) status.textContent = "Checking for updates…";
     else if (S.updateError) status.textContent = S.updateError;
     else if (newer) status.textContent = "Version " + info.version + " is available.";
-    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Use Reinstall latest.";
+    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Download the patched build below.";
     else if (info) status.textContent = "You're up to date — " + info.version + " is the latest version.";
     else status.textContent = "";
   }
@@ -4699,7 +4698,6 @@ function init() {
      the throttled silent launch check. */
   $("upd-current").textContent = APP_VERSION;
   $("btn-check-update").addEventListener("click", function () { checkForUpdate(true); });
-  $("btn-reinstall").addEventListener("click", function () { checkForUpdate(true, true); });
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();

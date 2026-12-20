@@ -104,6 +104,23 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-20:** Find My Phone registration is shared
+  between the desktop and the SYSTEM service, so the widget and
+  Settings stop claiming no phone is registered when the service
+  received the registration. The Mac reports its real name to
+  Companion instead of "This computer", closing the window on
+  Mac keeps the app in the Dock with its running dot (no
+  minimized thumbnail), and the Reinstall latest button is gone
+  (patch detection already offers patched builds). Companion:
+  fallback-address Save and Test both routes now pop up success
+  or failure with the reason and refuse addresses that don't
+  resolve; the header subtitle moved to Settings → About;
+  closed-app location pulls work with an honest permission
+  state; duplicate PC cards merge by machine identity; GPU
+  meters hide on Macs that don't report them; the car strip
+  widget spacing is fixed and the 1x1 voltage widget shows the
+  car name.
+
 - **Patched 2026-12-19:** the **Companion service** is separate
   from **Server mode** and on by default on Windows (including
   existing installs). The same Homestead.exe runs as a SYSTEM

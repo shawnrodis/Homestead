@@ -872,7 +872,7 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
 /// match counts, and first-match jump.
 const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Appearance", "theme dark light black accent colour color density compact comfortable"),
-    ("App updates", "version check reinstall download patch patched github release update"),
+    ("App updates", "version check download patch patched github release update"),
     ("Startup & background", "start login tray close minimize launch mode autostart background windows mac low power server idle cpu"),
     ("Connection", "tuya proxy cors autorefresh refresh interval region endpoint china direct"),
     ("Stream gateway & cameras", "rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream"),
@@ -2204,13 +2204,13 @@ const CLOSE_TO_TRAY_LABEL: &str =
     "Keep running in the system tray when the window is closed";
 #[cfg(not(target_os = "windows"))]
 const CLOSE_TO_TRAY_LABEL: &str =
-    "Keep running in the menu bar when the window is closed";
+    "Keep running in the Dock when the window is closed";
 
 #[cfg(not(target_os = "macos"))]
 const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. The “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. With “Keep running in the system tray” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the tray icon's right-click menu. The tray icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
-const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the menu bar at the top of the screen, and clicking the icon (or “Open” on its menu) brings the window back. With “Keep running in the menu bar” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. With “Keep running in the Dock” on, closing the window hides it instead of quitting — no minimized thumbnail in the Dock — device refresh and camera previews keep running in the background, and Quit lives on the menu-bar icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
 
 // ---------------------------------------------------------------------------
 // Snap to monitor (v1.3.0; mechanism replaced in v1.3.1): a
@@ -3043,17 +3043,13 @@ fn app_icon_data() -> Option<egui::IconData> {
 }
 
 /// Which viewport command hides the window for close-to-tray.
-/// macOS Dock clicks restore MINIMIZED windows automatically
-/// but do nothing for ordered-out (invisible) windows, and
-/// winit 0.30 has no applicationShouldHandleReopen handler —
-/// so macOS minimizes (Dock-click restorable) while other
-/// platforms order out (unchanged behavior).
-fn hide_command_for_close_to_tray(macos: bool) -> egui::ViewportCommand {
-    if macos {
-        egui::ViewportCommand::Minimized(true)
-    } else {
-        egui::ViewportCommand::Visible(false)
-    }
+/// Order out on every platform. macOS used to minimize so Dock
+/// clicks would restore it, but that leaves a minimized-window
+/// thumbnail in the Dock — Shawn wants standard Mac behaviour:
+/// window closes, app stays in the Dock with its running dot,
+/// restored from the Dock/menu-bar icon. No thumbnail.
+fn hide_command_for_close_to_tray(_macos: bool) -> egui::ViewportCommand {
+    egui::ViewportCommand::Visible(false)
 }
 
 /// Reconcile the hidden flag with a real focus event: a window
@@ -8478,19 +8474,6 @@ impl App {
             let remaining = (UPDATE_PERIOD_MS - elapsed.max(0)).max(1_000);
             ctx.request_repaint_after(Duration::from_millis(remaining as u64));
         }
-    }
-
-    /// Reinstall latest (v2.0.11): fetch the latest release
-    /// and install it even when the version matches — how
-    /// same-version patched builds are picked up without a
-    /// manual download. Same verified asset path as updates.
-    fn spawn_reinstall(&mut self) {
-        if self.update_checking || self.update_dl.is_some() {
-            return;
-        }
-        crate::hap::tstat_log("Reinstall latest requested");
-        self.toast("Fetching the latest build…", false);
-        self.spawn_update_check_inner(true, true, "reinstall");
     }
 
     fn spawn_update_check_inner(&mut self, manual: bool, reinstall: bool, trigger: &'static str) {
@@ -14465,6 +14448,7 @@ impl App {
         }
         let pal = self.pal();
         let accent = self.accent();
+        crate::power::refresh_phone_registration(&self.phone_addr);
         let registered = self.phone_addr.read().ok().and_then(|s| s.clone());
         let frame_resp = Frame::new()
             .fill(pal.card)
@@ -18324,6 +18308,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 // Registered address + age, so a stale
                                 // registration is visible before ringing.
+                                crate::power::refresh_phone_registration(&self.phone_addr);
                                 match self.phone_addr.read().ok().and_then(|s| s.clone()) {
                                     Some((host, port, at)) => {
                                         let age = at.map(|at| {
@@ -18876,21 +18861,10 @@ impl App {
                                 if ui.add(Button::new("Check for updates")).clicked() {
                                     upd_act = Some("check");
                                 }
-                                if ui
-                                    .add(Button::new("Reinstall latest"))
-                                    .on_hover_text(
-                                        "Download and install the newest published build even if the version number is unchanged — picks up same-version patched builds",
-                                    )
-                                    .clicked()
-                                {
-                                    upd_act = Some("reinstall");
-                                }
                             });
-                            self.settings_details(ui, &pal, "upd_reinstall", "Reinstall latest fetches the newest published build even when the version matches — how same-version patches are picked up.");
                         });
                         match upd_act {
                             Some("check") => self.spawn_update_check(true),
-                            Some("reinstall") => self.spawn_reinstall(),
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
@@ -26271,11 +26245,11 @@ mod tests {
 
     #[test]
     fn close_to_tray_hide_command_branches() {
-        // macOS minimizes (Dock-click restorable); everywhere
-        // else orders out, as before.
+        // Every platform orders out: on macOS the app stays in
+        // the Dock with its running dot, no minimized thumbnail.
         assert_eq!(
             hide_command_for_close_to_tray(true),
-            egui::ViewportCommand::Minimized(true)
+            egui::ViewportCommand::Visible(false)
         );
         assert_eq!(
             hide_command_for_close_to_tray(false),

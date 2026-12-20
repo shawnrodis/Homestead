@@ -20,7 +20,18 @@ data class PairedPc(
      *  port as the LAN endpoint. */
     val fallbackHost: String = "",
     val fallbackPort: Int = 0,
+    /** Stable identity from the desktop's /power/identity, once
+     *  known. This is what makes two records provably the same
+     *  computer (a Mac pairs as the generic "This computer" —
+     *  macOS GUI apps get no HOSTNAME — and a DHCP move changes
+     *  the host, so name+host matching alone duplicated it). */
+    val machineId: String = "",
 ) {
+    /** A name that actually identifies the machine, vs the
+     *  generic placeholders a desktop reports when it cannot
+     *  read its own hostname. Generic names never match PCs
+     *  to each other and never overwrite a real name. */
+    val hasRealName: Boolean get() = isRealName(name)
     val fallbackDisplay: String
         get() = when {
             fallbackHost.isEmpty() -> ""
@@ -37,6 +48,7 @@ data class PairedPc(
             put("fallback_host", fallbackHost)
             put("fallback_port", fallbackPort)
         }
+        if (machineId.isNotEmpty()) put("machine_id", machineId)
     }
 
     companion object {
@@ -50,8 +62,18 @@ data class PairedPc(
                 .takeIf { it.isNotEmpty() && it != "null" } ?: "",
             fallbackPort = o.optInt("fallback_port", 0)
                 .takeIf { it in 1..65535 } ?: 0,
+            machineId = o.optString("machine_id")
+                .takeIf { it.isNotEmpty() && it != "null" } ?: "",
         )
     }
+}
+
+/** Placeholder names a desktop reports when it cannot read its
+ *  own hostname (macOS GUI apps have no HOSTNAME env). */
+fun isRealName(name: String): Boolean {
+    val n = name.trim()
+    return n.isNotEmpty() && !n.equals("This computer", ignoreCase = true) &&
+        !n.equals("Desktop", ignoreCase = true) && n != "null"
 }
 
 object Pcs {
@@ -109,31 +131,191 @@ object Pcs {
         Store(ctx).secret("power_token_${pc.id}")
             ?: if (selected(ctx)?.id == pc.id) Store(ctx).secret("power_token") else null
 
-    /** Add or update a PC from pairing (matched by hostname, else
-     *  host), select it, and return it. No limit on count. */
+    /** Add or update a PC from pairing, select it, and return it.
+     *  No limit on count. Matching, strongest first: stable
+     *  machine id, then a real hostname, then host. A generic
+     *  name ("This computer" from a Mac) matches nothing — two
+     *  different Macs must not collapse into one, and the same
+     *  Mac at a new DHCP address is reunited by machine id via
+     *  [recordIdentity] right after pairing instead. */
     fun upsert(
         ctx: Context, name: String, host: String, port: Int,
-        token: String, statsEnabled: Boolean,
+        token: String, statsEnabled: Boolean, machineId: String = "",
     ): PairedPc {
         val list = list(ctx).toMutableList()
-        val i = list.indexOfFirst {
-            it.name.equals(name, ignoreCase = true) || it.host == host
-        }
+        val i = when {
+            machineId.isNotEmpty() ->
+                list.indexOfFirst { it.machineId == machineId }
+            else -> -1
+        }.takeIf { it >= 0 }
+            ?: list.indexOfFirst {
+                isRealName(name) && it.name.equals(name, ignoreCase = true)
+            }.takeIf { it >= 0 }
+            ?: list.indexOfFirst { it.host == host && it.port == port }
         val pc = if (i >= 0) {
-            list[i].copy(name = name, host = host, port = port, statsEnabled = statsEnabled)
-                .also { list[i] = it }
+            val old = list[i]
+            old.copy(
+                // A generic incoming name never clobbers a real one.
+                name = if (isRealName(name) || !old.hasRealName) name else old.name,
+                host = host, port = port, statsEnabled = statsEnabled,
+                machineId = machineId.ifEmpty { old.machineId },
+            ).also { list[i] = it }
         } else {
             var id = slug(name)
             var n = 2
             while (list.any { it.id == id }) id = "${slug(name)}-${n++}"
-            PairedPc(id, name, host, port, statsEnabled).also { list += it }
+            PairedPc(id, name, host, port, statsEnabled,
+                machineId = machineId).also { list += it }
         }
         Store(ctx).putSecret("power_token_${pc.id}", token)
         save(ctx, list)
         select(ctx, pc.id)
         DiagLog.log(ctx, "pcs: paired ${pc.name} at $host:$port (${list.size} PC(s) total)")
-        return pc
+        // The new record may prove an older one is the same PC.
+        // If this record merges away, the survivor keeps the
+        // just-paired (fresh) token, not a possibly rotated one.
+        val merged = mergeDuplicates(ctx)
+        val survivor = merged.firstOrNull { it.id == pc.id }
+            ?: merged.firstOrNull {
+                machineId.isNotEmpty() && it.machineId == machineId
+            } ?: selected(ctx) ?: pc
+        if (survivor.id != pc.id) {
+            Store(ctx).putSecret("power_token_${survivor.id}", token)
+            select(ctx, survivor.id)
+            // Survivor also takes the just-paired LAN address —
+            // its stored one may be the stale DHCP lease that
+            // caused the duplicate in the first place.
+            save(ctx, Pcs.list(ctx).map {
+                if (it.id == survivor.id) it.copy(host = host, port = port) else it
+            })
+        }
+        return survivor
     }
+
+    /** Record a PC's proven identity (from /power/identity) and
+     *  merge any other record that turns out to be the same
+     *  computer. Returns the surviving record. */
+    fun recordIdentity(
+        ctx: Context, pcId: String, machineId: String, hostname: String,
+        provenHost: String = "", provenPort: Int = 0,
+    ): PairedPc? {
+        val list = list(ctx)
+        val pc = list.firstOrNull { it.id == pcId } ?: return null
+        val updated = pc.copy(
+            machineId = machineId.ifEmpty { pc.machineId },
+            name = if (isRealName(hostname) || !pc.hasRealName)
+                hostname.ifEmpty { pc.name } else pc.name,
+        )
+        if (updated != pc) {
+            save(ctx, list.map { if (it.id == pcId) updated else it })
+            DiagLog.log(ctx, "pcs: identity for ${updated.name} recorded" +
+                if (updated.name != pc.name) " (was ${pc.name})" else "")
+        }
+        // This record's token just proved itself (identity/stats
+        // answered with it); if it merges away, the survivor
+        // inherits that proven token over a possibly stale one.
+        val provenToken = token(ctx, pc)
+        val merged = mergeDuplicates(ctx)
+        val survivor = merged.firstOrNull {
+            it.machineId == machineId && machineId.isNotEmpty()
+        } ?: merged.firstOrNull { it.id == pcId }
+        if (survivor != null && survivor.id != pcId) {
+            if (provenToken != null)
+                Store(ctx).putSecret("power_token_${survivor.id}", provenToken)
+            if (provenHost.isNotEmpty())
+                save(ctx, Pcs.list(ctx).map {
+                    if (it.id == survivor.id)
+                        it.copy(host = provenHost,
+                            port = if (provenPort in 1..65535) provenPort else it.port)
+                    else it
+                })
+            else save(ctx, Pcs.list(ctx))
+        }
+        return survivor
+    }
+
+    /** A stats reply carries the hostname too: if it is real and
+     *  differs from the stored (generic) name, adopt it and merge
+     *  duplicates. Returns true when the list changed, so the UI
+     *  can reload. Cheap no-op in the steady state. */
+    fun noteHostname(ctx: Context, pcId: String, hostname: String): Boolean {
+        if (!isRealName(hostname)) return false
+        val pc = list(ctx).firstOrNull { it.id == pcId } ?: return false
+        if (pc.name == hostname) return false
+        DiagLog.log(ctx, "pcs: ${pc.name} reports hostname $hostname — adopting")
+        recordIdentity(ctx, pcId, pc.machineId, hostname)
+        return true
+    }
+
+    /** Self-heal duplicate records of one computer: same machine
+     *  id, same real hostname, or same host:port endpoint. The
+     *  survivor prefers a real hostname and stats; the loser's
+     *  fallback address, machine id, stats flag, cached stats,
+     *  token (only if the survivor has none) and Wake-on-LAN
+     *  targets carry over — merging never loses a pairing.
+     *  Returns the healed list. */
+    fun mergeDuplicates(ctx: Context): List<PairedPc> {
+        var list = list(ctx)
+        var changed = true
+        while (changed) {
+            changed = false
+            outer@ for (a in list.indices) for (b in a + 1 until list.size) {
+                val x = list[a]; val y = list[b]
+                val same = (x.machineId.isNotEmpty() && x.machineId == y.machineId) ||
+                    (x.hasRealName && x.name.equals(y.name, ignoreCase = true)) ||
+                    (x.host == y.host && x.port == y.port)
+                if (!same) continue
+                val (winner, loser) =
+                    if (mergeScore(ctx, x) >= mergeScore(ctx, y)) x to y else y to x
+                val merged = winner.copy(
+                    name = if (winner.hasRealName) winner.name else loser.name,
+                    machineId = winner.machineId.ifEmpty { loser.machineId },
+                    fallbackHost = winner.fallbackHost.ifEmpty { loser.fallbackHost },
+                    fallbackPort = if (winner.fallbackHost.isNotEmpty())
+                        winner.fallbackPort else loser.fallbackPort,
+                    statsEnabled = winner.statsEnabled || loser.statsEnabled,
+                )
+                DiagLog.log(ctx, "pcs: merging duplicate ${loser.name} " +
+                    "(${loser.host}) into ${merged.name} (${merged.host})")
+                // Token: survivor's wins; loser's only fills a gap.
+                if (token(ctx, winner) == null)
+                    Store(ctx).putSecret("power_token_${winner.id}", token(ctx, loser))
+                Store(ctx).putSecret("power_token_${loser.id}", null)
+                // Cached stats: keep whichever exists, winner first.
+                if (Store(ctx).get("pc_stats_json_${winner.id}") == null)
+                    Store(ctx).get("pc_stats_json_${loser.id}")?.let {
+                        Store(ctx).put("pc_stats_json_${winner.id}", it)
+                    }
+                Store(ctx).put("pc_stats_json_${loser.id}", null)
+                // Wake-on-LAN targets follow the survivor; same-MAC
+                // targets collapse to one (power-linked preferred).
+                val targets = Wol.targets(ctx).map {
+                    if (it.pcId == loser.id) it.copy(pcId = winner.id) else it
+                }
+                Wol.saveTargets(ctx, targets
+                    .groupBy { Wol.normalizeMac(it.mac)?.lowercase() ?: it.id }
+                    .values.map { group ->
+                        group.firstOrNull { it.power } ?: group.first()
+                    })
+                if (Store(ctx).get("power_selected_id") == loser.id)
+                    Store(ctx).put("power_selected_id", winner.id)
+                list = list.filter { it.id != loser.id }
+                    .map { if (it.id == winner.id) merged else it }
+                save(ctx, list)
+                changed = true
+                break@outer
+            }
+        }
+        return list
+    }
+
+    private fun mergeScore(ctx: Context, pc: PairedPc): Int =
+        (if (pc.hasRealName) 4 else 0) +
+            (if (pc.machineId.isNotEmpty()) 2 else 0) +
+            (if (pc.fallbackHost.isNotEmpty()) 2 else 0) +
+            (if (pc.statsEnabled) 1 else 0) +
+            (if (Store(ctx).get("pc_stats_json_${pc.id}") != null) 1 else 0) +
+            (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
 
     fun remove(ctx: Context, id: String) {
         val list = list(ctx).filter { it.id != id }
@@ -156,52 +338,141 @@ object Pcs {
             ?: selected(ctx)
     }
 
-    /** Set/clear one PC's manual public IP/hostname fallback.
-     *  Accepts "host", "host:port", "[ipv6]:port", with an optional
-     *  http:// prefix; empty clears. Returns the stored display
-     *  form ("" when cleared). Throws on garbage input. */
-    fun setFallback(ctx: Context, id: String, raw: String): String {
-        var input = raw.trim()
+    /** Parse a fallback address: "host", "host:port",
+     *  "[ipv6]:port", optional http:// prefix; empty = clear.
+     *  Syntax only — [validateFallback] adds the DNS check.
+     *  Throws with the specific reason; nothing is saved here. */
+    fun parseFallback(raw: String): Pair<String, Int> {
+        val input = raw.trim()
             .removePrefix("http://").removePrefix("https://")
             .substringBefore('/').trim()
-        var host = ""
+        if (input.isEmpty()) return "" to 0
+        var host: String
         var port = 0
-        if (input.isNotEmpty()) {
-            if (input.startsWith("[")) {
-                val close = input.indexOf(']')
-                require(close > 1) { "Use host, host:port, or [ipv6]:port." }
-                host = input.substring(1, close)
-                val rest = input.substring(close + 1)
-                if (rest.isNotEmpty()) {
-                    require(rest.startsWith(":")) { "Use host, host:port, or [ipv6]:port." }
-                    port = rest.drop(1).toIntOrNull()
-                        ?.takeIf { it in 1..65535 }
-                        ?: throw IllegalArgumentException("Port must be 1-65535.")
-                }
-            } else {
-                val parts = input.split(':')
-                require(parts.size <= 2) {
-                    "Use host or host:port (bracket IPv6: [addr]:port)."
-                }
-                host = parts[0].trim()
-                if (parts.size == 2) {
-                    port = parts[1].trim().toIntOrNull()
-                        ?.takeIf { it in 1..65535 }
-                        ?: throw IllegalArgumentException("Port must be 1-65535.")
-                }
+        fun parsePort(text: String): Int {
+            val n = text.trim().toIntOrNull()
+                ?: throw IllegalArgumentException(
+                    "Port \"$text\" is not a number — use host:port " +
+                        "with a port from 1 to 65535.")
+            if (n !in 1..65535) throw IllegalArgumentException(
+                "Port $n is out of range — ports run 1 to 65535.")
+            return n
+        }
+        if (input.startsWith("[")) {
+            val close = input.indexOf(']')
+            require(close > 1) {
+                "That IPv6 address is missing its closing bracket — " +
+                    "use [address] or [address]:port."
             }
-            require(host.isNotEmpty() && host.none { it.isWhitespace() }) {
+            host = input.substring(1, close)
+            val rest = input.substring(close + 1)
+            if (rest.isNotEmpty()) {
+                require(rest.startsWith(":")) {
+                    "Use [ipv6] or [ipv6]:port — nothing after the bracket " +
+                        "except :port."
+                }
+                port = parsePort(rest.drop(1))
+            }
+            // IPv6 literal: hex groups and colons (zone ids no).
+            require(host.contains(':') && host.all {
+                it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' ||
+                    it == ':' || it == '.'
+            }) { "\"$host\" is not a valid IPv6 address." }
+        } else {
+            val parts = input.split(':')
+            require(parts.size <= 2) {
+                "Too many colons — use host or host:port " +
+                    "(bracket IPv6 like [addr]:port)."
+            }
+            host = parts[0].trim().trimEnd('.')
+            if (parts.size == 2) port = parsePort(parts[1])
+            require(host.isNotEmpty()) {
                 "Enter a public IP address or hostname, or leave empty to clear."
             }
+            require(host.none { it.isWhitespace() }) {
+                "Hostnames can't contain spaces — check \"$host\"."
+            }
+            if (host.all { it.isDigit() || it == '.' }) {
+                // Digits and dots must be a real IPv4 address,
+                // not 999.1.1.1-style nonsense DNS would choke on.
+                val octets = host.split('.')
+                require(octets.size == 4 && octets.all {
+                    it.isNotEmpty() && (it.toIntOrNull() ?: -1) in 0..255
+                }) { "\"$host\" is not a valid IPv4 address (four numbers, each 0-255)." }
+            } else {
+                val labels = host.split('.')
+                require(host.length <= 253 && labels.all { label ->
+                    label.length in 1..63 &&
+                        label.all { it.isLetterOrDigit() || it == '-' } &&
+                        !label.startsWith('-') && !label.endsWith('-')
+                }) {
+                    "\"$host\" is not a valid hostname — letters, digits, " +
+                        "hyphens and dots only (like myhome.duckdns.org)."
+                }
+            }
         }
+        return host to port
+    }
+
+    /** DNS-check a parsed fallback host. Blocking, bounded:
+     *  IP literals pass instantly; a name must actually resolve
+     *  ("poop" does not, and must not be saved as if it did).
+     *  Returns a human summary of what it resolved to; throws
+     *  with the distinct reason (no such name vs DNS timeout). */
+    fun validateFallback(host: String): String {
+        if (host.isEmpty()) return ""
+        // Literal IP: no DNS involved.
+        val literal = host.contains(':') ||
+            host.all { it.isDigit() || it == '.' }
+        if (literal) return host
+        val future = java.util.concurrent.Executors
+            .newSingleThreadExecutor { r ->
+                Thread(r, "fallback-dns").apply { isDaemon = true }
+            }
+            .submit(java.util.concurrent.Callable {
+                java.net.InetAddress.getAllByName(host)
+                    .mapNotNull { it.hostAddress }
+            })
+        val addresses = try {
+            future.get(6, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+            throw IllegalArgumentException(
+                "DNS lookup for \"$host\" timed out — the name may be " +
+                    "fine but this network's DNS isn't answering. " +
+                    "Nothing was saved; try again.")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            val cause = e.cause
+            if (cause is java.net.UnknownHostException)
+                throw IllegalArgumentException(
+                    "\"$host\" doesn't resolve — no such hostname in DNS. " +
+                        "Check the spelling (a DDNS name looks like " +
+                        "myhome.duckdns.org). Nothing was saved.")
+            throw IllegalArgumentException(
+                "Could not look up \"$host\" " +
+                    "(${cause?.javaClass?.simpleName ?: "DNS error"}). " +
+                    "Nothing was saved.")
+        }
+        if (addresses.isEmpty()) throw IllegalArgumentException(
+            "\"$host\" resolved to no addresses. Nothing was saved.")
+        return addresses.first()
+    }
+
+    /** Set/clear one PC's manual public IP/hostname fallback.
+     *  Validates syntax AND resolution first (blocking — call
+     *  off-main); nonsense is refused, never silently saved.
+     *  Returns display form to resolved-address summary. */
+    fun setFallback(ctx: Context, id: String, raw: String): Pair<String, String> {
+        val (host, port) = parseFallback(raw)
+        val resolved = validateFallback(host)
         val list = list(ctx).map {
             if (it.id == id) it.copy(fallbackHost = host, fallbackPort = port) else it
         }
         save(ctx, list)
         val pc = list.firstOrNull { it.id == id }
         DiagLog.log(ctx, "pcs: fallback for ${pc?.name ?: id} " +
-            if (host.isEmpty()) "cleared" else "set")
-        return pc?.fallbackDisplay ?: ""
+            if (host.isEmpty()) "cleared" else "set (resolves)")
+        return (pc?.fallbackDisplay ?: "") to resolved
     }
 
     fun setStatsEnabled(ctx: Context, id: String, on: Boolean) {

@@ -276,22 +276,44 @@ object Power {
     data class Identity(
         val machineId: String, val hostname: String,
         val os: String?, val version: String?,
+        /** Route that answered, so callers know which address
+         *  is proven reachable (LAN vs fallback). */
+        val host: String = "", val port: Int = 0,
     )
     data class RouteVerification(val message: String, val matches: Boolean?)
 
     /** Identity over one specific route (no fallback logic), so
-     *  LAN and public addresses can be compared head-to-head. */
+     *  LAN and public addresses can be compared head-to-head.
+     *  Failures keep their distinct reason — DNS, timeout, and
+     *  connection-refused need different fixes, and collapsing
+     *  them into "unreachable" hid which one Shawn had. */
     private fun identityOnRoute(ctx: Context, pc: PairedPc,
-                                host: String, port: Int): Identity {
+                                host: String, port: Int,
+                                timeoutMs: Int = 4000): Identity {
         val token = Pcs.token(ctx, pc)
             ?: throw ApiException("no power token — pair again")
+        return identityWithToken(host, port, token, pc.name, timeoutMs)
+    }
+
+    fun identityWithToken(host: String, port: Int, token: String,
+                          fallbackName: String = "Desktop",
+                          timeoutMs: Int = 4000): Identity {
         val urlHost = if (host.contains(':')) "[$host]" else host
         val r = try {
             Http.request("GET", "http://$urlHost:$port/power/identity",
                 headers = mapOf("Authorization" to "Bearer $token"),
-                timeoutMs = 4000)
+                timeoutMs = timeoutMs)
+        } catch (e: java.net.UnknownHostException) {
+            throw ApiException("hostname \"$host\" doesn't resolve (DNS)")
+        } catch (e: java.net.SocketTimeoutException) {
+            throw ApiException("timed out after ${timeoutMs / 1000}s " +
+                "(PC asleep/off, or port $port not forwarded)")
+        } catch (e: java.net.ConnectException) {
+            throw ApiException("connection refused at $host:$port " +
+                "(Homestead not running, or wrong port)")
         } catch (e: Exception) {
-            throw ApiException("unreachable")
+            throw ApiException("unreachable (${e.javaClass.simpleName}" +
+                (e.message?.let { ": $it" } ?: "") + ")")
         }
         when (r.status) {
             200 -> Unit
@@ -304,8 +326,70 @@ object Power {
         val o = r.json()
         val id = cleanStr(o, "machine_id")
             ?: throw ApiException("answered without a machine id — update desktop Homestead")
-        return Identity(id, cleanStr(o, "hostname") ?: pc.name,
-            cleanStr(o, "os"), cleanStr(o, "version"))
+        return Identity(id, cleanStr(o, "hostname") ?: fallbackName,
+            cleanStr(o, "os"), cleanStr(o, "version"), host, port)
+    }
+
+    /** Identity via whichever route answers (LAN, then fallback).
+     *  Blocking; throws the last route's reason. */
+    fun identity(ctx: Context, pc: PairedPc, timeoutMs: Int = 3000): Identity {
+        val routes = listOf(pc.host to pc.port) +
+            if (pc.fallbackHost.isNotEmpty())
+                listOf(pc.fallbackHost to
+                    if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port)
+            else emptyList()
+        var last: Exception? = null
+        for ((host, port) in routes) {
+            try {
+                return identityOnRoute(ctx, pc, host, port, timeoutMs)
+            } catch (e: Exception) { last = e }
+        }
+        throw last ?: ApiException("unreachable")
+    }
+
+    private val reconcileLock = Any()
+    @Volatile private var lastReconcileMs = 0L
+
+    /** Self-heal duplicate PCs: ask every paired PC who it is
+     *  (/power/identity), record machine id + real hostname, and
+     *  merge records that prove to be one computer — the Mac
+     *  that paired as a third "This computer" card beside the
+     *  two Windows PCs. Asleep PCs are skipped (logged), never
+     *  deleted. Blocking; throttled unless [force]. Returns
+     *  true when the PC list changed. */
+    fun reconcilePcs(ctx: Context, force: Boolean = false): Boolean {
+        synchronized(reconcileLock) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastReconcileMs < 10 * 60_000) return false
+            lastReconcileMs = now
+            val before = Pcs.list(ctx)
+            if (before.isEmpty()) return false
+            for (pc in before) {
+                // A merge earlier in this sweep may have absorbed it.
+                val current = Pcs.list(ctx).firstOrNull { it.id == pc.id }
+                    ?: continue
+                try {
+                    val id = identity(ctx, current, timeoutMs = 2500)
+                    // A Mac's desktop may still report the generic
+                    // "This computer"; the router/mDNS often knows
+                    // its real name by reverse lookup.
+                    val hostname = if (isRealName(id.hostname)) id.hostname
+                        else reverseDnsName(current.host) ?: id.hostname
+                    Pcs.recordIdentity(ctx, current.id, id.machineId, hostname,
+                        provenHost = if (id.host == current.host) id.host else "",
+                        provenPort = if (id.host == current.host) id.port else 0)
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "pcs: identity check ${current.name} " +
+                        "skipped — ${e.message}")
+                }
+            }
+            Pcs.mergeDuplicates(ctx)
+            val after = Pcs.list(ctx)
+            val changed = after != before
+            if (changed) DiagLog.log(ctx,
+                "pcs: reconcile healed list ${before.size} -> ${after.size} PC(s)")
+            return changed
+        }
     }
 
     /** Confirm the LAN address and the public fallback reach the
@@ -345,6 +429,31 @@ object Power {
         }
         DiagLog.log(ctx, "power: route check ${pc.name} matches=${result.matches}")
         return result
+    }
+
+    /** Best-effort reverse-DNS name for a LAN host, bounded.
+     *  Accepts only a plausible hostname (not the IP echoed
+     *  back, not "unknown"); strips .local/.lan-style suffixes. */
+    private fun reverseDnsName(host: String): String? {
+        if (host.isEmpty() || host.contains(':')) return null
+        val future = java.util.concurrent.Executors
+            .newSingleThreadExecutor { r ->
+                Thread(r, "reverse-dns").apply { isDaemon = true }
+            }
+            .submit(java.util.concurrent.Callable {
+                java.net.InetAddress.getByName(host).canonicalHostName
+            })
+        val name = try {
+            future.get(2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: Exception) { future.cancel(true); return null }
+        val first = name.trim().trimEnd('.').substringBefore('.')
+        return first.takeIf {
+            isRealName(it) && it != host &&
+                !it.equals("unknown", ignoreCase = true) &&
+                !it.equals("localhost", ignoreCase = true) &&
+                it.any { c -> c.isLetter() } &&
+                it.all { c -> c.isLetterOrDigit() || c == '-' || c == '_' }
+        }
     }
 
     /** True = that PC answered (awake), false = unreachable. Blocking. */

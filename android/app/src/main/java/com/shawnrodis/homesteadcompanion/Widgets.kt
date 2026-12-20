@@ -172,13 +172,17 @@ object Widgets {
         }
         when (layout) {
             R.layout.widget_voltage -> {
+                // Car name on the 1x1 too (trimmed display name,
+                // e.g. "2022 Honda Accord"); sub keeps the
+                // warning/updated line.
+                v.setTextViewText(R.id.title, car?.name ?: "Car")
                 v.setTextViewText(
                     R.id.sub,
                     when {
                         car == null -> "Sign in"
                         jumpWarning != null -> jumpWarning
                         car.lowBattery == true -> "⚠ Low battery"
-                        else -> updated.ifEmpty { car.name }
+                        else -> updated
                     },
                 )
                 if (car?.lowBattery == true || jumpWarning != null)
@@ -352,6 +356,11 @@ object Widgets {
         v.setTextViewText(R.id.sub, "updated ${Gauges.ago(ms)} · live in app")
         fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
         v.setTextViewText(R.id.cpu, "CPU ${pct(stats.cpuPct)}")
+        // No GPU stats on this PC (Mac): hide the column instead
+        // of rendering a "--%" meter.
+        v.setViewVisibility(R.id.gpu_col,
+            if (stats.gpuPct != null) android.view.View.VISIBLE
+            else android.view.View.GONE)
         v.setTextViewText(R.id.gpu, "GPU core ${pct(stats.gpuPct)}")
         val vramPct = if (stats.gpuMemUsedGb != null && stats.gpuMemTotalGb != null && stats.gpuMemTotalGb > 0)
             stats.gpuMemUsedGb / stats.gpuMemTotalGb * 100 else null

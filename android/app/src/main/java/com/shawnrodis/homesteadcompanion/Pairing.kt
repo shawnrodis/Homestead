@@ -179,11 +179,37 @@ object Pairing {
         // Multi-PC: pairing another computer must not overwrite the
         // account emails/settings already on the phone. Only the
         // first PC (or re-pairing the same one) applies those.
-        val incomingName = payload.optJSONObject("power")?.optString("hostname").orEmpty()
-        val incomingHost = payload.optJSONObject("power")?.optString("host").orEmpty()
+        val powerObj = payload.optJSONObject("power")
+        var incomingName = powerObj?.optString("hostname").orEmpty()
+        val incomingHost = powerObj?.optString("host").orEmpty()
+        val incomingPort = powerObj?.optInt("port", 18781) ?: 18781
+        val incomingToken = powerObj?.optString("token").orEmpty()
+        // Prove who this computer is before deciding anything:
+        // a Mac pairs as the generic "This computer" at whatever
+        // DHCP address it has today, so name+host matching made
+        // it a duplicate third card. The identity endpoint's
+        // stable machine id (and real hostname, when the desktop
+        // can read it) is the match key. Payload machine_id is
+        // accepted too if the desktop sends one.
+        var incomingMachineId = powerObj?.optString("machine_id").orEmpty()
+            .takeIf { it != "null" } ?: ""
+        if (incomingHost.isNotEmpty() && incomingToken.isNotEmpty()) {
+            try {
+                val identity = Power.identityWithToken(
+                    incomingHost, incomingPort, incomingToken, incomingName)
+                incomingMachineId = identity.machineId
+                if (isRealName(identity.hostname)) incomingName = identity.hostname
+                DiagLog.log(ctx, "pair: identity $incomingName confirmed")
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "pair: identity check skipped — ${e.message}")
+            }
+        }
         val existingPcs = Pcs.list(ctx)
         val additionalPc = existingPcs.isNotEmpty() && existingPcs.none {
-            it.name.equals(incomingName, ignoreCase = true) || it.host == incomingHost
+            (incomingMachineId.isNotEmpty() && it.machineId == incomingMachineId) ||
+                (isRealName(incomingName) &&
+                    it.name.equals(incomingName, ignoreCase = true)) ||
+                it.host == incomingHost
         }
         if (additionalPc) {
             items += Item(true, "Additional PC",
@@ -311,15 +337,20 @@ object Pairing {
         // PC power control (awake status + sleep/hibernate).
         // Unlimited paired PCs: this one is added/updated in the
         // list and selected, others are kept.
-        val power = payload.optJSONObject("power")
-        val powerHost = power?.optString("host").orEmpty()
-        val powerToken = power?.optString("token").orEmpty()
+        val power = powerObj
+        val powerHost = incomingHost
+        val powerToken = incomingToken
         val pcStatsOn = payload.optJSONObject("pc_stats")?.optBoolean("enable") == true
         var pairedPc: PairedPc? = null
         if (power != null && powerHost.isNotEmpty() && powerToken.isNotEmpty()) {
-            val powerPort = power.optInt("port", 18781)
-            val hostname = power.optString("hostname", "Desktop").ifEmpty { "Desktop" }
-            pairedPc = Pcs.upsert(ctx, hostname, powerHost, powerPort, powerToken, pcStatsOn)
+            val powerPort = incomingPort
+            val hostname = incomingName.ifEmpty { "Desktop" }
+            pairedPc = Pcs.upsert(ctx, hostname, powerHost, powerPort,
+                powerToken, pcStatsOn, machineId = incomingMachineId)
+            // The freshly proven identity may merge an older
+            // duplicate record of this same computer away.
+            Power.reconcilePcs(ctx, force = true)
+            pairedPc = Pcs.selected(ctx) ?: pairedPc
             items += Item(true, "PC power control",
                 "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
                     "${Pcs.list(ctx).size} PC(s) paired; this one is selected in the PCs tab.")
@@ -336,7 +367,9 @@ object Pairing {
         if (wolArr != null) {
             for (i in 0 until wolArr.length()) {
                 val m = wolArr.optJSONObject(i) ?: continue
-                val name = m.optString("name", "Desktop").ifEmpty { "Desktop" }
+                val payloadName = m.optString("name", "Desktop").ifEmpty { "Desktop" }
+                val name = if (isRealName(payloadName)) payloadName
+                    else pairedPc?.name?.takeIf { isRealName(it) } ?: payloadName
                 val mac = Wol.normalizeMac(m.optString("mac"))
                 if (mac == null) {
                     items += Item(false, "Wake-on-LAN machine",
@@ -399,8 +432,9 @@ object Pairing {
                 Power.cacheStats(ctx, st, pairedPc)
                 fun pct(v: Double?) = v?.let { "%.0f%%".format(it) } ?: "--%"
                 items += Item(true, "PC stats",
-                    "on (opted in on desktop) · CPU ${pct(st.cpuPct)} · " +
-                        "GPU core ${pct(st.gpuPct)} · RAM ${pct(st.ramPct)}")
+                    "on (opted in on desktop) · CPU ${pct(st.cpuPct)}" +
+                        (st.gpuPct?.let { " · GPU core ${pct(it)}" } ?: "") +
+                        " · RAM ${pct(st.ramPct)}")
             } catch (e: Exception) {
                 items += Item(false, "PC stats",
                     "on (opted in on desktop), but the desktop did not answer yet — " +
