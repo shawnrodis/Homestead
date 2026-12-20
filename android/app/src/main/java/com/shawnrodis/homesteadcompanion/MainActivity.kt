@@ -1048,9 +1048,47 @@ fun PcFallbackEditor(
             var routeCheck by remember(pc.id, pc.fallbackDisplay) {
                 mutableStateOf<Power.RouteVerification?>(null)
             }
-            ActionChip("Test both routes") {
-                run("Testing LAN and fallback routes for ${pc.name}…") {
-                    routeCheck = Power.verifyRoutes(ctx, pc)
+            var routeTesting by remember(pc.id, pc.fallbackDisplay) {
+                mutableStateOf(false)
+            }
+            // Deliberately not run(): run() clears its status and
+            // bumps refreshTick on completion, which recreates this
+            // editor and wiped the result before it could be read.
+            // Keep progress and the verdict inline, right under the
+            // button that asked for them.
+            ActionChip(if (routeTesting) "Testing…" else "Test both routes") {
+                if (!routeTesting) {
+                    if (value.trim() != pc.fallbackDisplay) {
+                        routeCheck = Power.RouteVerification(
+                            "Save the fallback address first, then test both routes.",
+                            null)
+                    } else {
+                        routeTesting = true
+                        routeCheck = null
+                        Thread {
+                            val result = try {
+                                Power.verifyRoutes(ctx, pc)
+                            } catch (e: Exception) {
+                                Power.RouteVerification(
+                                    "Route test failed: " +
+                                        (e.message ?: "unknown error"), null)
+                            }
+                            android.os.Handler(
+                                android.os.Looper.getMainLooper()).post {
+                                routeCheck = result
+                                routeTesting = false
+                            }
+                        }.start()
+                    }
+                }
+            }
+            if (routeTesting) {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp),
+                        color = Accent, strokeWidth = 2.dp)
+                    Text("Testing LAN route, then fallback route…",
+                        color = Dim, fontSize = 12.sp)
                 }
             }
             routeCheck?.let {
@@ -1058,7 +1096,7 @@ fun PcFallbackEditor(
                     color = when (it.matches) {
                         true -> Green; false -> Danger; null -> Orange
                     },
-                    fontSize = 12.sp)
+                    fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
     }

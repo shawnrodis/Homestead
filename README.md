@@ -100,6 +100,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion's **Test both routes**
+  now answers where you tapped it — the button switches to
+  "Testing…" with a spinner and "Testing LAN route, then
+  fallback route…" underneath, then the verdict (same PC,
+  different PCs, or which route didn't answer) stays inline
+  in the fallback editor. Before, the result was wiped by
+  the completion refresh before it could be read. Testing
+  with unsaved fallback edits says to save first instead of
+  silently testing the old address.
+
 - **Patched 2026-12-19:** removing a paired PC in Companion is
   puzzle-gated now, same as Hibernate/Reboot — the ✕ on the
   PCs tab and in Accounts → Paired PCs asks the math puzzle
