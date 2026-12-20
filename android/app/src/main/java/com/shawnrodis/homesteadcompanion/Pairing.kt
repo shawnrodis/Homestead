@@ -205,8 +205,17 @@ object Pairing {
                     items += Item(false, label, missing)
                 }
             }
-            emailItem("Car account (DroneMobile)", "drone_email", "drone_email",
-                "no car account on the desktop — sign in manually below")
+            // Pairing must never clobber a live DroneMobile session:
+            // it carries no tokens, so if the phone is already signed
+            // in, keep its email/token exactly as they are.
+            if (Repo.droneSignedIn(ctx)) {
+                items += Item(true, "Car account (DroneMobile)",
+                    "already signed in on this phone — session kept")
+                DiagLog.log(ctx, "pair: existing DroneMobile session preserved")
+            } else {
+                emailItem("Car account (DroneMobile)", "drone_email", "drone_email",
+                    "no car account on the desktop — sign in manually below")
+            }
             emailItem("Thermostat account (Resideo)", "resideo_email", "resideo_email",
                 "no Resideo account on the desktop — sign in manually below")
             emailItem("Smart Life account", "tuya_email", "tuya_email",
