@@ -232,7 +232,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 }
             }
             fun refreshAccounts() {
-                if (Repo.droneSignedIn(ctx)) attempt { Repo.refreshCar(ctx) }
+                if (Repo.droneSignedIn(ctx)) attempt { Repo.refreshCar(ctx, force = true) }
                 if (Repo.resideoSignedIn(ctx)) attempt { Repo.refreshThermo(ctx, force = true) }
             }
             fun refreshPc(pc: PairedPc) {
@@ -1768,7 +1768,10 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         if (Repo.droneSignedIn(ctx)) {
             Text(store.get("drone_email") ?: "", color = Dim, fontSize = 12.sp)
             ActionChip("Sign out") {
-                store.putSecret("drone_refresh", null); store.putSecret("drone_device", null); store.put("car_error", null); store.car = null
+                store.putSecret("drone_refresh", null); store.putSecret("drone_device", null)
+                store.putSecret("drone_id", null); store.put("drone_id_exp", null)
+                store.put("drone_needs_attention", null); store.put("drone_block_count", null)
+                store.put("drone_backoff_until", null); store.put("car_error", null); store.car = null
                 Widgets.updateAll(ctx); run("Signed out.") {}
             }
         } else {
@@ -1784,8 +1787,13 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                                 store.put("drone_email", droneEmail.trim())
                                 store.putSecret("drone_refresh", r.refreshToken)
                                 r.deviceKey?.let { store.putSecret("drone_device", it) }
+                                store.putSecret("drone_id", r.idToken)
+                                store.put("drone_id_exp", r.idExpMs.toString())
+                                store.put("drone_needs_attention", null)
+                                store.put("drone_block_count", null)
+                                store.put("drone_backoff_until", null)
                                 store.put("car_error", null)
-                                Repo.refreshCar(ctx)
+                                Repo.refreshCar(ctx, force = true)
                             }
                             is Drone.SignIn.Mfa -> android.os.Handler(android.os.Looper.getMainLooper())
                                 .post { mfa = r }
@@ -1806,9 +1814,14 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             store.put("drone_email", droneEmail.trim())
                             store.putSecret("drone_refresh", done.refreshToken)
                             done.deviceKey?.let { store.putSecret("drone_device", it) }
+                            store.putSecret("drone_id", done.idToken)
+                            store.put("drone_id_exp", done.idExpMs.toString())
+                            store.put("drone_needs_attention", null)
+                            store.put("drone_block_count", null)
+                            store.put("drone_backoff_until", null)
                             store.put("car_error", null)
                             android.os.Handler(android.os.Looper.getMainLooper()).post { mfa = null }
-                            Repo.refreshCar(ctx)
+                            Repo.refreshCar(ctx, force = true)
                         }
                     }
             }

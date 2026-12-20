@@ -5,7 +5,7 @@
     android:gravity="center_vertical" android:paddingStart="8dp" android:paddingEnd="4dp"
     android:paddingTop="4dp" android:paddingBottom="4dp">
     <ImageView android:id="@+id/diagram" android:layout_width="68dp" android:layout_height="38dp"
-        android:scaleType="fitCenter" android:src="@drawable/preview_car" />
+        android:scaleType="fitCenter" android:background="@drawable/widget_btn" />
     <LinearLayout android:layout_width="64dp" android:layout_height="wrap_content"
         android:orientation="vertical" android:layout_marginStart="6dp">
         <TextView android:id="@+id/value" android:layout_width="match_parent" android:layout_height="wrap_content"

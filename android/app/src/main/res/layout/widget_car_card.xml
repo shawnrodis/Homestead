@@ -7,7 +7,7 @@
             android:layout_height="wrap_content" android:text="Car" android:textColor="#E7EBF2"
             android:textSize="13sp" android:textStyle="bold" android:maxLines="1"  android:fontFamily="sans-serif" />
         <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="" android:textColor="#8B94A7" android:textSize="11sp"  android:fontFamily="sans-serif" />
+            android:text="" android:textColor="#8B94A7" android:textSize="11sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_refresh" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:paddingStart="8dp" android:text="↻" android:textColor="#8B94A7" android:textSize="15sp"  android:fontFamily="sans-serif" />
     </LinearLayout>
@@ -15,13 +15,13 @@
         android:orientation="horizontal" android:gravity="center_vertical">
         <LinearLayout android:layout_width="0dp" android:layout_weight="1.2" android:layout_height="wrap_content" android:orientation="vertical">
             <TextView android:id="@+id/value" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:text="--.- V" android:textColor="#E7EBF2" android:textSize="24sp" android:textStyle="bold"  android:fontFamily="sans-serif" />
+                android:text="--.- V" android:textColor="#E7EBF2" android:textSize="20sp" android:maxLines="1" android:ellipsize="end" android:textStyle="bold"  android:fontFamily="sans-serif" />
             <ImageView android:id="@+id/gauge" android:layout_width="match_parent" android:layout_height="18dp"
                 android:scaleType="fitXY" />
             <TextView android:id="@+id/cabin" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:layout_marginTop="4dp" android:text="" android:textColor="#8B94A7" android:textSize="12sp"  android:fontFamily="sans-serif" />
+                android:layout_marginTop="4dp" android:text="" android:textColor="#8B94A7" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         </LinearLayout>
-        <ImageView android:id="@+id/diagram" android:layout_width="110dp" android:layout_height="60dp"
+        <ImageView android:id="@+id/diagram" android:layout_width="84dp" android:layout_height="48dp"
             android:layout_marginStart="8dp" android:scaleType="fitCenter" />
         <TextView android:id="@+id/facts" android:layout_width="0dp" android:layout_weight="1"
             android:layout_height="wrap_content" android:layout_marginStart="8dp"
@@ -30,18 +30,18 @@
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
         <TextView android:id="@+id/btn_lock" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
             android:background="@drawable/widget_btn" android:gravity="center" android:padding="6dp"
-            android:text="Lock" android:textColor="#E7EBF2" android:textSize="12sp"  android:fontFamily="sans-serif" />
+            android:text="Lock" android:textColor="#E7EBF2" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_unlock" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
             android:layout_marginStart="6dp" android:background="@drawable/widget_btn" android:gravity="center" android:padding="6dp"
-            android:text="Unlock" android:textColor="#E7EBF2" android:textSize="12sp"  android:fontFamily="sans-serif" />
+            android:text="Unlock" android:textColor="#E7EBF2" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_start" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
             android:layout_marginStart="6dp" android:background="@drawable/widget_btn" android:gravity="center" android:padding="6dp"
-            android:text="Start" android:textColor="#E7EBF2" android:textSize="12sp"  android:fontFamily="sans-serif" />
+            android:text="Start" android:textColor="#E7EBF2" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_stop" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
             android:layout_marginStart="6dp" android:background="@drawable/widget_btn" android:gravity="center" android:padding="6dp"
-            android:text="Stop" android:textColor="#E7EBF2" android:textSize="12sp"  android:fontFamily="sans-serif" />
+            android:text="Stop" android:textColor="#E7EBF2" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
         <TextView android:id="@+id/btn_trunk" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
             android:layout_marginStart="6dp" android:background="@drawable/widget_btn" android:gravity="center" android:padding="6dp"
-            android:text="Trunk" android:textColor="#E7EBF2" android:textSize="12sp"  android:fontFamily="sans-serif" />
+            android:text="Trunk" android:textColor="#E7EBF2" android:textSize="12sp"  android:maxLines="1" android:ellipsize="end" android:fontFamily="sans-serif" />
     </LinearLayout>
 </LinearLayout>
