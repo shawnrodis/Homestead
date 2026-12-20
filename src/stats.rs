@@ -13,7 +13,7 @@
 //! — the same sources Task Manager uses.
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -771,10 +771,48 @@ mod os {
     }
 }
 
+/// Demand gate (idle audit): sampling runs only while someone is
+/// actually reading stats. The endpoint stamps `note_demand` on
+/// every /power/stats and /power/processes hit; Companion polls
+/// ~1 s in-app (5 s for non-selected PCs), so a 20 s window keeps
+/// cadence identical while watched and drops to zero sampling —
+/// no nvidia-smi spawns, no PDH queries — when nobody is looking.
+/// That matters on the 24/7 N100 server, where the GUI may sit in
+/// the tray for days between Companion opens.
+static LAST_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
+/// Low-power/server mode (Settings toggle, default OFF). Off =
+/// sampling exactly as before, demand ignored.
+static LOW_POWER: AtomicBool = AtomicBool::new(false);
+
+pub fn set_low_power(on: bool) {
+    LOW_POWER.store(on, Ordering::Relaxed);
+    if on {
+        // Fresh window so stats don't blank the moment it's enabled.
+        note_demand();
+    }
+}
+const DEMAND_WINDOW_MS: u64 = 20_000;
+
+pub fn note_demand() {
+    LAST_DEMAND_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+fn demanded_at(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < DEMAND_WINDOW_MS
+}
+
+fn demanded() -> bool {
+    !LOW_POWER.load(Ordering::Relaxed)
+        || demanded_at(LAST_DEMAND_MS.load(Ordering::Relaxed), now_ms())
+}
+
 /// Start the sampler; returns the shared cache the endpoint reads.
 /// Explicit opt-in: while `enabled` is false nothing is sampled at
-/// all (no nvidia-smi, no counters) — the thread just waits.
+/// all (no nvidia-smi, no counters) — the thread just waits. Same
+/// while enabled but undemanded (see note_demand).
 pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
+    // Warm the cache for the first poll after launch.
+    note_demand();
     let cache = Arc::new(RwLock::new(PcStats::default()));
     // GPU core on its own 1s thread: utilization.gpu is the metric
     // NVIDIA overlay shows, and at the old 6s cadence it visibly
@@ -785,7 +823,8 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
         std::thread::spawn(move || {
             let mut gpu_sampler = GpuSampler::new();
             loop {
-                if enabled.load(Ordering::Relaxed) {
+                let active = enabled.load(Ordering::Relaxed) && demanded();
+                if active {
                     let mut gpu = PcStats::default();
                     sample_gpu(&mut gpu, &mut gpu_sampler);
                     if let Ok(mut slot) = shared.write() {
@@ -796,7 +835,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_util_source = gpu.gpu_util_source;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(Duration::from_millis(if active { 1000 } else { 250 }));
             }
         });
     }
@@ -809,7 +848,8 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
         std::thread::spawn(move || {
             let mut disk = disk::DiskSampler::new();
             loop {
-                if enabled.load(Ordering::Relaxed) {
+                let active = enabled.load(Ordering::Relaxed) && demanded();
+                if active {
                     if let Some((read, write, active, drives)) = disk.sample() {
                         if let Ok(mut slot) = shared.write() {
                             slot.disk_read_mbps = Some(read);
@@ -819,7 +859,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(1000));
+                std::thread::sleep(Duration::from_millis(if active { 1000 } else { 250 }));
             }
         });
     }
@@ -832,6 +872,16 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     if slot.enabled { *slot = PcStats::default(); }
                 }
                 std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            if !demanded() {
+                // Enabled but nobody polling: keep the flag (the
+                // processes endpoint gates on it) and last values,
+                // sample nothing.
+                if let Ok(mut slot) = shared.write() {
+                    slot.enabled = true;
+                }
+                std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
@@ -1060,6 +1110,14 @@ mod disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demand_window_gates_sampling() {
+        assert!(!demanded_at(0, 1_000_000));
+        assert!(demanded_at(1_000_000, 1_000_000));
+        assert!(demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS - 1));
+        assert!(!demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS));
+    }
 
     #[test]
     fn parses_nvidia_smi_line() {

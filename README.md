@@ -100,6 +100,34 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** **Server mode** service (Windows,
+  off by default everywhere including existing installs).
+  Settings \u2192 Accounts toggle: the same Homestead.exe runs as
+  a SYSTEM service (`--service`, auto-start, restart on
+  failure) owning Companion's token endpoint on port 18781, so
+  status, identity, on-demand PC stats/processes, and
+  sleep/hibernate/reboot work before sign-in and after logout.
+  GUI autostart turns off, closing the window quits, hidden
+  background polling pauses; desktop yields the port to the
+  service and token/stats changes sync to it. Install/uninstall
+  ask once for admin; config/log in
+  `%ProgramData%\Homestead` (config ACL: SYSTEM +
+  Administrators), firewall program rule added. One app, one
+  installer, one update path: the update helper stops/restarts
+  the service around the swap (one admin prompt). Off removes
+  the service and restores current behaviour exactly.
+  Field gate: enable on the server, reboot, do **not** sign in;
+  from Companion check stats, then puzzle-gated Reboot; confirm
+  it answers again pre-login, then sign in and confirm desktop
+  yields the port. Not field-verified yet.
+- **Patched 2026-12-19:** idle-CPU audit behind **Server mode**
+  (off by default everywhere; off is exactly the old
+  behavior). On: camera decode
+  runs only for an on-screen window, the player, or a polling
+  Picket widget; PC stats sample only while Companion polls;
+  off-screen UI wakes slow from 500 ms to 5 s with refresh
+  rates unchanged. Tray event threads now block instead of
+  waking 25×/s. For a 24/7 server sitting in the tray.
 - **Patched 2026-12-19:** Companion Widgets cleanup — the tab is
   just a compact widget catalog now. Wake-on-LAN moved to PCs,
   Find My Phone to Accounts, and Updates/Screenshots/Diagnostics

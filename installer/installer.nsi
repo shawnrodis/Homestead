@@ -31,6 +31,15 @@ ShowInstDetails show
 
 Section "Homestead" SecApp
   SectionIn RO  ; required — cannot be unchecked
+  ; Server mode: same exe is the SYSTEM service and locks the
+  ; file. Stop it (one admin prompt) before replacing, restart
+  ; after — in-app updates do the same in their helper.
+  nsExec::ExecToStack 'sc.exe query HomesteadService'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 +3
+    ExecShellWait "runas" "sc.exe" "stop HomesteadService" SW_HIDE
+    Sleep 2000
   SetOutPath "$INSTDIR"
   File "Homestead.exe"
   ; Bundled FFmpeg 7.1.1 (gyan.dev essentials build, GPL v3 — see the
@@ -56,6 +65,11 @@ Section "Homestead" SecApp
   CreateDirectory "$SMPROGRAMS\Homestead"
   CreateShortcut "$SMPROGRAMS\Homestead\Homestead.lnk" "$INSTDIR\Homestead.exe"
   CreateShortcut "$SMPROGRAMS\Homestead\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+  nsExec::ExecToStack 'sc.exe query HomesteadService'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 +2
+    ExecShellWait "runas" "sc.exe" "start HomesteadService" SW_HIDE
 SectionEnd
 
 Section "Desktop Icon" SecDesktop
@@ -68,6 +82,13 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  ; Remove the server-mode service too (one admin prompt).
+  nsExec::ExecToStack 'sc.exe query HomesteadService'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 +5
+    ExecShellWait "runas" "$INSTDIR\Homestead.exe" "--uninstall-service" SW_HIDE
+    Sleep 2000
   Delete "$INSTDIR\Homestead.exe"
   Delete "$INSTDIR\ffmpeg.exe"
   Delete "$INSTDIR\licenses\FFmpeg-LICENSE.txt"

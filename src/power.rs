@@ -21,17 +21,52 @@
 //! Actions reply first, then act after a short delay so the phone
 //! sees the confirmation. macOS has no distinct hibernate, so
 //! hibernate/sleep both sleep there. Reboot works at the Windows
-//! lock screen: Homestead runs in the logged-in session and locking
-//! does not stop it. It cannot work logged out / pre-login, because
-//! Homestead is not running then and nothing answers the endpoint.
+//! lock screen while Homestead runs in the logged-in session.
+//! With the optional Windows SYSTEM service installed
+//! (Settings -> Accounts), the service owns this same endpoint
+//! from boot, so status/stats/hibernate/sleep/reboot also work
+//! logged out / pre-login; desktop Homestead then detects the
+//! service and does not bind the port itself.
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub const POWER_PORT: u16 = 18781;
+
+/// Who is serving the endpoint and where its state lives.
+/// Desktop default: user profile, machine id from beside
+/// phone.json. Windows service: ProgramData, machine id handed
+/// over at install so Companion's route test sees the same PC
+/// before and after login.
+#[derive(Clone)]
+pub struct PowerContext {
+    pub service: bool,
+    pub machine_id: Option<String>,
+    pub phone_file: Option<std::path::PathBuf>,
+    /// Service only: persist a desktop-pushed config update
+    /// (new token / stats on-off) and apply it live.
+    pub on_service_config: Option<Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>>,
+    #[allow(dead_code)]
+    pub stats_enabled: Option<Arc<AtomicBool>>,
+}
+impl Default for PowerContext {
+    fn default() -> Self {
+        PowerContext { service: false, machine_id: None, phone_file: None,
+            on_service_config: None, stats_enabled: None }
+    }
+}
+impl PowerContext {
+    fn machine_id(&self) -> String {
+        self.machine_id.clone().unwrap_or_else(machine_id)
+    }
+    fn phone_path(&self) -> std::path::PathBuf {
+        self.phone_file.clone().unwrap_or_else(phone_file)
+    }
+}
 
 pub fn lan_ip() -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -152,12 +187,14 @@ fn machine_id_at(path: &std::path::Path) -> String {
     id
 }
 
-fn identity_json() -> Value {
+fn identity_json(ctx: &PowerContext) -> Value {
     json!({
-        "machine_id": machine_id(),
+        "machine_id": ctx.machine_id(),
         "hostname": hostname(),
         "os": std::env::consts::OS,
         "version": env!("CARGO_PKG_VERSION"),
+        "service": ctx.service,
+        "pre_login": ctx.service,
     })
 }
 
@@ -210,6 +247,33 @@ pub fn power_command(action: &str, os: &str) -> Option<(&'static str, Vec<&'stat
     }
 }
 
+#[cfg(target_os = "windows")]
+fn run_power_action(action: &str) -> Result<(), String> {
+    // SetSuspendState directly: rundll32 in session 0 (the
+    // SYSTEM service, pre-login) is unreliable, and the API
+    // works from both the desktop session and the service.
+    if action == "sleep" || action == "hibernate" {
+        #[link(name = "powrprof")]
+        extern "system" {
+            fn SetSuspendState(hibernate: i32, force: i32, wakeup_events_disabled: i32) -> i32;
+        }
+        let ok = unsafe { SetSuspendState(if action == "hibernate" { 1 } else { 0 }, 1, 0) };
+        if ok != 0 { return Ok(()); }
+        if action == "sleep" {
+            return Err("SetSuspendState refused sleep (sleep may be disabled)".into());
+        }
+        // Hibernate refused (disabled): fall through to shutdown /h
+        // so the error surfaces from a real command.
+    }
+    let (program, args) = power_command(action, "windows")
+        .ok_or_else(|| format!("Unknown power action: {action}"))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&args);
+    crate::hide_console(&mut cmd);
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not run {program}: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn run_power_action(action: &str) -> Result<(), String> {
     let (program, args) = power_command(action, std::env::consts::OS)
         .ok_or_else(|| format!("Unknown power action: {action}"))?;
@@ -265,13 +329,13 @@ fn phone_file() -> std::path::PathBuf {
     }.unwrap_or_else(|| std::path::PathBuf::from("."));
     base.join("Homestead").join("phone.json")
 }
-fn load_phone() -> Option<(String, u16, Option<u64>)> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(phone_file()).ok()?).ok()?;
+fn load_phone_at(path: &std::path::Path) -> Option<(String, u16, Option<u64>)> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some((v["host"].as_str()?.to_string(), v["port"].as_u64()? as u16,
           v["registered_at"].as_u64()))
 }
-fn save_phone(host: &str, port: u16, registered_at: u64) {
-    let f = phone_file();
+fn save_phone_at(f: &std::path::Path, host: &str, port: u16, registered_at: u64) {
+    let f = f.to_path_buf();
     if let Some(dir) = f.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(f, json!({"host": host, "port": port,
         "registered_at": registered_at}).to_string());
@@ -282,10 +346,35 @@ fn handle(
     token: Arc<RwLock<String>>,
     stats: Arc<RwLock<crate::stats::PcStats>>,
     phone: PhoneAddr,
+    ctx: Arc<PowerContext>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // Read headers + body (register-phone / service-config carry
+    // JSON); cap total so a LAN peer cannot stream forever.
+    let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).unwrap_or(0);
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let want: usize = text[..head_end].lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse().ok()
+                        } else { None }
+                    }).unwrap_or(0);
+                    if raw.len() >= head_end + 4 + want { break; }
+                }
+                if raw.len() > 65_536 { break; }
+            }
+            Err(_) => break,
+        }
+    }
+    let n = raw.len();
+    let buf = raw;
     let req = String::from_utf8_lossy(&buf[..n]).to_string();
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
@@ -313,6 +402,7 @@ fn handle(
     // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
     // Same opt-in as stats — nothing sampled while stats are off.
     if method == "GET" && path.starts_with("/power/processes") {
+        crate::stats::note_demand();
         let metric = path
             .split("metric=")
             .nth(1)
@@ -354,16 +444,19 @@ fn handle(
             200,
             &json!({
                 "awake": true,
-                "machine_id": machine_id(),
+                "machine_id": ctx.machine_id(),
                 "hostname": hostname(),
                 "os": std::env::consts::OS,
                 "version": env!("CARGO_PKG_VERSION"),
                 "hibernate": std::env::consts::OS != "macos",
                 "reboot": true,
+                "service": ctx.service,
+                "pre_login": ctx.service,
             }),
         ),
-        ("GET", "/power/identity") => reply(&mut stream, 200, &identity_json()),
+        ("GET", "/power/identity") => reply(&mut stream, 200, &identity_json(&ctx)),
         ("GET", "/power/stats") => {
+            crate::stats::note_demand();
             let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             reply(&mut stream, 200, &body);
         }
@@ -383,6 +476,19 @@ fn handle(
                 }
             });
         }
+        ("POST", "/power/service-config") if ctx.service => {
+            // Desktop -> service sync (token reset / stats toggle),
+            // authorized by the current token like everything else.
+            let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            match ctx.on_service_config.as_ref().map(|f| f(&parsed)) {
+                Some(Ok(())) => {
+                    crate::hap::tstat_log("service: config synced from desktop");
+                    reply(&mut stream, 200, &json!({"ok": true, "service": true}));
+                }
+                Some(Err(e)) => reply(&mut stream, 500, &json!({"error": e})),
+                None => reply(&mut stream, 404, &json!({"error": "not a service"})),
+            }
+        }
         ("POST", "/power/register-phone") => {
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             // Companion tells us where its Find My Phone listener is.
@@ -396,7 +502,7 @@ fn handle(
                 if let Ok(mut slot) = phone.write() {
                     *slot = Some((host.clone(), port, Some(at)));
                 }
-                save_phone(&host, port, at);
+                save_phone_at(&ctx.phone_path(), &host, port, at);
                 crate::hap::tstat_log(&format!("find-phone: phone registered at {host}:{port} (request from {peer})"));
                 reply(&mut stream, 200, &json!({"ok": true, "host": host, "port": port}));
             }
@@ -409,30 +515,73 @@ fn handle(
 /// Start the LAN power server. `token` is shared so Settings can
 /// reset it live. A bind failure only disables phone power control.
 pub fn start_power_server(token: Arc<RwLock<String>>, stats: Arc<RwLock<crate::stats::PcStats>>, phone: PhoneAddr) {
-    if let Some(addr) = load_phone() {
+    start_power_server_ctx(token, stats, phone, PowerContext::default(), false);
+}
+
+/// `retry_bind`: the Windows service keeps retrying while the
+/// desktop still owns the port (installed mid-session), then
+/// takes over when desktop exits. Desktop passes false: if the
+/// service (or another Homestead) owns 18781, desktop yields.
+pub fn start_power_server_ctx(
+    token: Arc<RwLock<String>>,
+    stats: Arc<RwLock<crate::stats::PcStats>>,
+    phone: PhoneAddr,
+    ctx: PowerContext,
+    retry_bind: bool,
+) {
+    let ctx = Arc::new(ctx);
+    if let Some(addr) = load_phone_at(&ctx.phone_path()) {
         crate::hap::tstat_log(&format!("find-phone: restored registered phone {}:{}", addr.0, addr.1));
         if let Ok(mut slot) = phone.write() { *slot = Some(addr); }
     }
     std::thread::spawn(move || {
-        let listener = match TcpListener::bind(("0.0.0.0", POWER_PORT)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("power endpoint: could not bind port {POWER_PORT}: {e}");
-                return;
+        let listener = loop {
+            match TcpListener::bind(("0.0.0.0", POWER_PORT)) {
+                Ok(l) => break l,
+                Err(e) => {
+                    crate::hap::tstat_log(&format!(
+                        "power: bind 0.0.0.0:{POWER_PORT} failed ({e}){}",
+                        if retry_bind { " — desktop likely owns it; retrying" }
+                        else { " — yielding to whoever owns it (service?)" }));
+                    if !retry_bind { return; }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
             }
         };
+        crate::hap::tstat_log(&format!(
+            "power: listening on 0.0.0.0:{POWER_PORT} ({})",
+            if ctx.service { "SYSTEM service, pre-login" } else { "desktop" }));
         for stream in listener.incoming() {
             match stream {
                 Ok(s) => {
                     let token = token.clone();
                     let stats = stats.clone();
                     let phone = phone.clone();
-                    std::thread::spawn(move || handle(s, token, stats, phone));
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || handle(s, token, stats, phone, ctx));
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
             }
         }
     });
+}
+
+/// Is something already answering the power endpoint, and is it
+/// the SYSTEM service? Desktop uses this at startup to yield the
+/// port to the service instead of racing it. Token-authorized
+/// identity probe on loopback; None = nobody answered.
+pub fn probe_service(token: &str) -> Option<bool> {
+    let mut stream = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{POWER_PORT}").parse().ok()?,
+        Duration::from_millis(700)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /power/identity HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
+    Some(body["service"].as_bool().unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -481,7 +630,7 @@ mod tests {
         let t = token.clone();
         std::thread::spawn(move || {
             for s in listener.incoming().take(2) {
-                handle(s.unwrap(), t.clone(), Arc::new(RwLock::new(crate::stats::PcStats::default())), Arc::new(RwLock::new(None)));
+                handle(s.unwrap(), t.clone(), Arc::new(RwLock::new(crate::stats::PcStats::default())), Arc::new(RwLock::new(None)), Arc::new(PowerContext::default()));
             }
         });
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();

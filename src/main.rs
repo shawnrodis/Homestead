@@ -38,6 +38,7 @@ mod power;
 mod processes;
 mod stats;
 mod brands;
+mod service;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -546,6 +547,12 @@ struct Config {
     /// Automatic daily layout backups (keep last 7), default ON.
     #[serde(default = "default_diag_on")]
     auto_backup_enabled: bool,
+    /// Server mode (Windows): SYSTEM service answers Companion
+    /// pre-login, GUI autostart off, minimal polling. Default
+    /// OFF everywhere, including existing installs — enabling
+    /// is an explicit Settings toggle (UAC) by the user.
+    #[serde(default)]
+    server_mode: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -850,10 +857,10 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
 const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Appearance", "theme dark light black accent colour color density compact comfortable"),
     ("App updates", "version check reinstall download patch patched github release update"),
-    ("Startup & background", "start login tray close minimize launch mode autostart background windows mac"),
+    ("Startup & background", "start login tray close minimize launch mode autostart background windows mac low power server idle cpu"),
     ("Connection", "tuya proxy cors autorefresh refresh interval region endpoint china direct"),
     ("Stream gateway & cameras", "rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream"),
-    ("Accounts", "account sign in sign out login tuya smart life resideo dronemobile homekit pair phone companion qr forget password credentials"),
+    ("Accounts", "account sign in sign out login tuya smart life resideo dronemobile homekit pair phone companion qr forget password credentials service pre-login reboot hibernate system"),
     ("Backup & restore", "backup export import restore layout settings reset json file automatic daily history"),
     ("Thermostat", "homekit resideo connect cloud pairing pair setup code diagnostics log fan heat cool temperature"),
     ("Car (DroneMobile)", "dronemobile vehicle wake automatic stale allowance battery lock unlock remote start trunk sign in mfa"),
@@ -3195,42 +3202,41 @@ fn spawn_tray_thread(open_id: tray_icon::menu::MenuId, quit_id: tray_icon::menu:
     std::thread::Builder::new()
         .name("tray-events".to_string())
         .spawn(move || {
-            let menu_rx = tray_icon::menu::MenuEvent::receiver();
-            let icon_rx = tray_icon::TrayIconEvent::receiver();
-            loop {
-                match menu_rx.recv_timeout(std::time::Duration::from_millis(40)) {
-                    Ok(ev) => {
-                        if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &quit_id) {
+            // Idle audit: block on each channel instead of the old
+            // 40 ms recv_timeout poll (25 wakeups/s forever, even
+            // in the tray). Two threads, zero idle wakeups; event
+            // latency is unchanged (blocking recv is instant).
+            std::thread::Builder::new()
+                .name("tray-icon-events".to_string())
+                .spawn(move || {
+                    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+                    let icon_rx = tray_icon::TrayIconEvent::receiver();
+                    while let Ok(ev) = icon_rx.recv() {
+                        let (dbl, left, up) = match &ev {
+                            TrayIconEvent::DoubleClick { button, .. } => {
+                                (true, *button == MouseButton::Left, false)
+                            }
+                            TrayIconEvent::Click {
+                                button,
+                                button_state,
+                                ..
+                            } => (
+                                false,
+                                *button == MouseButton::Left,
+                                *button_state == MouseButtonState::Up,
+                            ),
+                            _ => (false, false, false),
+                        };
+                        if let Some(a) = tray_action_for_icon_parts(dbl, left, up) {
                             dispatch_tray_action(a);
                         }
                     }
-                    Err(_) => {}
-                }
-                while let Ok(ev) = menu_rx.try_recv() {
-                    if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &quit_id) {
-                        dispatch_tray_action(a);
-                    }
-                }
-                while let Ok(ev) = icon_rx.try_recv() {
-                    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-                    let (dbl, left, up) = match &ev {
-                        TrayIconEvent::DoubleClick { button, .. } => {
-                            (true, *button == MouseButton::Left, false)
-                        }
-                        TrayIconEvent::Click {
-                            button,
-                            button_state,
-                            ..
-                        } => (
-                            false,
-                            *button == MouseButton::Left,
-                            *button_state == MouseButtonState::Up,
-                        ),
-                        _ => (false, false, false),
-                    };
-                    if let Some(a) = tray_action_for_icon_parts(dbl, left, up) {
-                        dispatch_tray_action(a);
-                    }
+                })
+                .ok();
+            let menu_rx = tray_icon::menu::MenuEvent::receiver();
+            while let Ok(ev) = menu_rx.recv() {
+                if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &quit_id) {
+                    dispatch_tray_action(a);
                 }
             }
         })
@@ -4095,6 +4101,22 @@ fn tile_pump_wanted(
     previews && !hidden && !user_paused && !player_holds_this
 }
 
+/// Idle audit: camera decode runs only for an actual viewer —
+/// the window on screen, the big player, or a widget host
+/// (Picket) that polled /widgets within the demand window.
+/// Minimized/tray with Picket open still decodes at full Native
+/// rate exactly as before; minimized/tray with nobody watching
+/// stops ffmpeg entirely instead of decoding 24/7 on the server.
+fn pump_demand(on_screen: bool, widget_recent: bool, player_open: bool) -> bool {
+    on_screen || widget_recent || player_open
+}
+
+/// Window actually visible to a human (not tray-hidden, not
+/// minimized/occluded per the viewport report).
+fn window_on_screen(ctx: &egui::Context, window_hidden: bool) -> bool {
+    !window_hidden && ctx.input(|i| i.viewport().visible()) != Some(false)
+}
+
 /// How long to wait before the next frame is needed purely to fire
 /// a lapsed pump retry — clamped so a Backoff pump restarts on
 /// schedule even when nothing else is repainting the window
@@ -4571,6 +4593,10 @@ struct Pump {
     h: usize,
     rx: Receiver<FrameMsg>,
     stop: Arc<AtomicBool>,
+    /// False while only a widget host is watching (window off
+    /// screen): the worker then skips the per-frame channel clone
+    /// (~2 MB at 960x540) the UI would only drain and discard.
+    ui_wants_frames: Arc<AtomicBool>,
     child: Arc<Mutex<Option<std::process::Child>>>,
     texture: Option<egui::TextureHandle>,
     /// Consecutive failures — drives the backoff schedule.
@@ -4713,9 +4739,11 @@ fn spawn_pump(
     let (tx, rx) = channel::<FrameMsg>();
     let (pts_tx, pts_rx) = channel::<(u64, f64)>();
     let stop = Arc::new(AtomicBool::new(false));
+    let ui_wants_frames = Arc::new(AtomicBool::new(true));
     let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     {
         let stop = stop.clone();
+        let ui_wants_frames = ui_wants_frames.clone();
         let child_slot = child_slot.clone();
         let ctx = ctx.clone();
         let ff = ffmpeg.to_path_buf();
@@ -4811,7 +4839,9 @@ fn spawn_pump(
                                     );
                                 }
                             }
-                            if tx.send(FrameMsg::Frame(buf.clone())).is_err() {
+                            if ui_wants_frames.load(Ordering::Relaxed)
+                                && tx.send(FrameMsg::Frame(buf.clone())).is_err()
+                            {
                                 break;
                             }
                             // Timing patch: arrivals queue
@@ -4856,6 +4886,7 @@ fn spawn_pump(
         h,
         rx,
         stop,
+        ui_wants_frames,
         child: child_slot,
         texture: None,
         streak: 0,
@@ -6139,6 +6170,19 @@ const WINDOWS_UPDATE_HELPER: &str = r#"
 param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile)
 $ErrorActionPreference = 'Continue'
 function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
+# Server mode: same exe is the SYSTEM service, so it locks the
+# file being replaced. If the service exists, this helper must
+# run elevated: stop it, install, start it again — one update
+# path, service included.
+$svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($svc -and -not $isAdmin) {
+  Log 'helper: service present, relaunching elevated'
+  $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile)
+  try { Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $a } catch { Log "helper: elevation declined $_" }
+  exit 0
+}
+if ($svc) { Log 'helper: stopping HomesteadService'; Stop-Service -Name 'HomesteadService' -Force -ErrorAction SilentlyContinue; $svc.WaitForStatus('Stopped','00:00:30') }
 Log "helper: waiting for pid $PidToWait"
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -6146,9 +6190,16 @@ if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app
 $backup = "$ExePath.update-backup"
 $hadBackup = $false
 if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
+function RestartService {
+  if (Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue) {
+    Log 'helper: starting HomesteadService'
+    Start-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+  }
+}
 function Rollback {
   Log 'helper: rolling back'
   if ($hadBackup) { Copy-Item $backup $ExePath -Force }
+  RestartService
   if (Test-Path $ExePath) { Start-Process $ExePath }
 }
 $args = @('/S')
@@ -6165,6 +6216,7 @@ try {
 $target = $ExePath
 if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
 if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; exit 1 }
+RestartService
 Start-Process $target
 Log 'helper: update installed and relaunched'
 if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
@@ -7400,6 +7452,10 @@ struct App {
     /// (confirmed ringing, or the exact failure) reaches the UI —
     /// it used to be discarded, leaving "Ringing…" up forever.
     find_phone_status: Arc<Mutex<Option<String>>>,
+    /// Windows SYSTEM service state + last install/uninstall
+    /// result, refreshed off-thread (sc.exe query).
+    service_status: Arc<Mutex<Option<String>>>,
+    service_result: Arc<Mutex<Option<Result<bool, String>>>>,
     /// Extra brands (v2.0.15) inputs + async results.
     hue_host_input: String,
     wemo_host_input: String,
@@ -7740,6 +7796,8 @@ impl App {
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: Arc::new(Mutex::new(None)),
+            service_status: Arc::new(Mutex::new(None)),
+            service_result: Arc::new(Mutex::new(None)),
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),
@@ -7804,9 +7862,27 @@ impl App {
             *t = app.cfg.companion_token.clone();
         }
         app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
+        crate::stats::set_low_power(app.cfg.server_mode);
         crate::hap::DIAG_ENABLED.store(app.cfg.diag_log_enabled, std::sync::atomic::Ordering::Relaxed);
         app.maybe_auto_backup();
-        crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
+        // Port coexistence: if the SYSTEM service already owns
+        // 18781 (it starts at boot, before sign-in), desktop
+        // yields — one endpoint, same token/machine id. Without
+        // the service, desktop serves it as before.
+        match crate::power::probe_service(&app.cfg.companion_token) {
+            Some(true) => {
+                crate::hap::tstat_log("power: SYSTEM service owns port 18781 — desktop yields (pre-login endpoint)");
+                if let Ok(mut slot) = app.service_status.lock() {
+                    *slot = Some(crate::service::ServiceState::Running.label().to_string());
+                }
+            }
+            Some(false) => {
+                crate::hap::tstat_log("power: another Homestead owns port 18781 — desktop yields");
+            }
+            None => {
+                crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
+            }
+        }
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
         // create the tray icon when this session needs one — the
@@ -8592,7 +8668,38 @@ impl App {
     /// repaint is armed for the earliest one so an idle window
     /// can't strand a feed. One pump per key, never duplicates.
     fn sync_pumps(&mut self, ctx: &egui::Context) {
-        let ff = self.ffmpeg_path();
+        // Idle audit demand gate: no viewer (window off screen,
+        // no widget host polling, no player) => desired stays
+        // empty below and every pump stops, ffmpeg included.
+        // A slow wake re-checks demand; a widget poll after idle
+        // also wakes us directly via the bridge wake_ctx.
+        let on_screen = window_on_screen(ctx, self.window_hidden);
+        let widget_recent =
+            bridge::widget_polled_recently(&self.widget_shared, Duration::from_secs(15));
+        let demand = !self.cfg.server_mode
+            || pump_demand(on_screen, widget_recent, self.player_for.is_some());
+        if !demand {
+            if !self.pumps.is_empty() {
+                crate::hap::tstat_log(
+                    "camera pumps suspended: window off screen and no widget host polling",
+                );
+                // Free retained widget frames/PNGs while suspended.
+                if let Ok(mut g) = self.widget_shared.lock() {
+                    g.frames.clear();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        for p in self.pumps.values() {
+            p.ui_wants_frames
+                .store(!self.cfg.server_mode || on_screen, Ordering::Relaxed);
+        }
+        if let Ok(mut g) = self.widget_shared.lock() {
+            if g.wake_ctx.is_none() {
+                g.wake_ctx = Some(ctx.clone());
+            }
+        }
+        let ff = if demand { self.ffmpeg_path() } else { None };
         let mut desired: HashMap<String, String> = HashMap::new(); // key -> source key
         let mut specs: HashMap<String, (String, usize, usize, bool)> = HashMap::new(); // key -> (url, w, h, native_fps)
         if let Some(ffp) = &ff {
@@ -8993,7 +9100,17 @@ impl App {
             }
         }
         if any_active {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // On screen: 50 ms pacer loop as before. Widget-only
+            // (minimized + Picket): the worker feeds Picket
+            // directly, the UI only drains at 1 s so the frame
+            // channel cannot grow — no 20 passes/s rendering an
+            // invisible dashboard.
+            let tick = if !self.cfg.server_mode || window_on_screen(ctx, self.window_hidden) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(1)
+            };
+            ctx.request_repaint_after(tick);
         }
         if let Some(t) = next_retry {
             // Arm a wake-up for the earliest scheduled retry so it
@@ -9783,7 +9900,7 @@ impl App {
         // never clears, so launch-hidden state is untouched.
         self.window_hidden = sync_hidden_with_focus(self.window_hidden, focused_opt);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if close_action(self.cfg.prefs.close_to_tray, self.quitting)
+            if close_action(self.cfg.prefs.close_to_tray && !self.cfg.server_mode, self.quitting)
                 == CloseAction::HideToTray
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -11291,6 +11408,10 @@ impl App {
 
     fn car_base_poll_secs(&self) -> u64 { car_poll_interval_min(self.cfg.car_poll_interval_min) * 60 }
     fn maybe_poll_car(&mut self, ctx: &egui::Context) {
+        if self.cfg.server_mode && !window_on_screen(ctx, self.window_hidden) {
+            ctx.request_repaint_after(Duration::from_secs(60));
+            return;
+        }
         if self.cfg.car.is_none()
             || self.car_busy
             || self.car_needs_sign_in
@@ -11640,10 +11761,23 @@ impl App {
     /// plenty for everything published here.
     fn publish_widget_snapshot(&mut self, force: bool) {
         let now = Instant::now();
+        // Idle audit: with no widget host polling, republishing
+        // the JSON snapshot 5x/s is pure waste — 30 s keeps it
+        // fresh enough for a first poll, and that poll wakes us
+        // for an immediate republish on the next pass.
+        let throttle = if !self.cfg.server_mode
+            || bridge::widget_polled_recently(
+            &self.widget_shared,
+            Duration::from_secs(15),
+        ) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(30)
+        };
         if !force
             && self
                 .widget_publish_at
-                .map(|t| now.duration_since(t) < Duration::from_millis(200))
+                .map(|t| now.duration_since(t) < throttle)
                 .unwrap_or(false)
         {
             return;
@@ -17645,6 +17779,10 @@ impl App {
                                 self.cfg.pc_stats_enabled = pc_stats;
                                 self.pc_stats_enabled.store(pc_stats, std::sync::atomic::Ordering::Relaxed);
                                 save_config(&self.cfg);
+                                let token = self.cfg.companion_token.clone();
+                                std::thread::spawn(move || {
+                                    crate::service::sync_service_config(&token, None, pc_stats);
+                                });
                             }
                             ui.label(RichText::new("Off = nothing sampled. Pair again after turning it on.").size(11.5).color(pal.dim));
                             ui.add_space(6.0);
@@ -17659,6 +17797,81 @@ impl App {
                                         crate::hap::tstat_log(&format!("firewall: {msg}"));
                                     });
                                     self.toast("Checking Windows Firewall — approve the admin prompt if it appears", false);
+                                }
+                                ui.add_space(6.0);
+                            }
+                            #[cfg(target_os = "windows")]
+                            {
+                                // Apply a finished install/uninstall.
+                                let pending = self.service_result.lock().ok()
+                                    .and_then(|mut g| g.take());
+                                if let Some(result) = pending {
+                                    match result {
+                                        Ok(true) => {
+                                            self.cfg.server_mode = true;
+                                            crate::stats::set_low_power(true);
+                                            self.cfg.prefs.start_with_windows = false;
+                                            apply_autostart(&self.cfg.prefs);
+                                            self.save();
+                                        }
+                                        Ok(false) => {
+                                            self.cfg.server_mode = false;
+                                            crate::stats::set_low_power(false);
+                                            self.save();
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
+                                let mut server_on = self.cfg.server_mode;
+                                if ui.checkbox(&mut server_on,
+                                    "Server mode: service answers Companion before sign-in; GUI does not autostart or idle")
+                                    .changed() {
+                                    let token = self.cfg.companion_token.clone();
+                                    let stats_on = self.cfg.pc_stats_enabled;
+                                    let slot = self.service_status.clone();
+                                    let result_slot = self.service_result.clone();
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(if server_on {
+                                            "Enabling server mode \u{2014} approve the admin prompt\u{2026}".to_string()
+                                        } else {
+                                            "Disabling server mode \u{2014} approve the admin prompt\u{2026}".to_string()
+                                        });
+                                    }
+                                    std::thread::spawn(move || {
+                                        let (msg, result) = if server_on {
+                                            match crate::service::install_service(&token, &crate::power::machine_id(), stats_on) {
+                                                Ok(m) => (m, Ok(true)),
+                                                Err(e) => (format!("Server mode failed: {e}"), Err(e)),
+                                            }
+                                        } else {
+                                            match crate::service::uninstall_service() {
+                                                Ok(m) => (m, Ok(false)),
+                                                Err(e) => (format!("Server mode off failed: {e}"), Err(e)),
+                                            }
+                                        };
+                                        crate::hap::tstat_log(&format!("service: {msg}"));
+                                        if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                                        if let Ok(mut g) = result_slot.lock() { *g = Some(result); }
+                                    });
+                                }
+                                ui.label(RichText::new(
+                                    "Off by default. On: same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand PC stats, sleep/hibernate/reboot before sign-in; GUI autostart off, closing the window quits, background polling pauses while hidden. Off: current behaviour, no service. One admin prompt each way."
+                                ).size(11.5).color(pal.dim));
+                                if let Ok(slot) = self.service_status.lock() {
+                                    if let Some(msg) = &*slot {
+                                        ui.label(RichText::new(msg.clone()).size(12.0).color(pal.dim));
+                                    }
+                                }
+                                if ui.add(Button::new("Check service")).clicked() {
+                                    let slot = self.service_status.clone();
+                                    std::thread::spawn(move || {
+                                        let state = crate::service::service_state();
+                                        let msg = format!("Service: {}. Log: {}", state.label(),
+                                            crate::service::service_log_path().display());
+                                        crate::hap::tstat_log(&format!("service: check -> {msg}"));
+                                        if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                                    });
                                 }
                                 ui.add_space(6.0);
                             }
@@ -17700,12 +17913,18 @@ impl App {
                                 "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again."
                             ).size(11.5).color(pal.dim));
                             if ui.add(Button::new("Reset phone power token")).clicked() {
+                                let old_token = self.cfg.companion_token.clone();
                                 self.cfg.companion_token = crate::power::fresh_token();
                                 if let Ok(mut t) = self.power_token.write() {
                                     *t = self.cfg.companion_token.clone();
                                 }
                                 save_config(&self.cfg);
                                 self.toast("Phone power token reset — pair the phone again", false);
+                                let new_token = self.cfg.companion_token.clone();
+                                let stats_on = self.cfg.pc_stats_enabled;
+                                std::thread::spawn(move || {
+                                    crate::service::sync_service_config(&old_token, Some(&new_token), stats_on);
+                                });
                             }
                             ui.add_space(10.0);
                             ui.label(RichText::new("Find My Phone").size(14.0).strong());
@@ -18337,6 +18556,12 @@ impl App {
                         });
                         match start_act {
                             Some(("toggle", v)) => {
+                                if self.cfg.server_mode && v == "true" {
+                                    self.toast("Server mode: GUI autostart stays off — the service answers Companion. Turn server mode off first.", true);
+                                    self.cfg.prefs.start_with_windows = false;
+                                    apply_autostart(&self.cfg.prefs);
+                                    self.save();
+                                } else {
                                 self.cfg.prefs.start_with_windows = v == "true";
                                 if apply_autostart(&self.cfg.prefs) {
                                     self.toast(
@@ -18357,6 +18582,7 @@ impl App {
                                     );
                                 }
                                 self.save();
+                                }
                             }
                             Some(("mode", m)) => {
                                 self.cfg.prefs.launch_mode = m;
@@ -19664,6 +19890,12 @@ impl App {
     /// backoff is set to the same value by note_rate_limited, so
     /// the two waits agree and the effective wait is their max.
     fn maybe_autorefresh(&mut self, ctx: &egui::Context) {
+        // Server mode: no background polling while hidden — the
+        // service answers Companion; GUI polls only on screen.
+        if self.cfg.server_mode && !window_on_screen(ctx, self.window_hidden) {
+            ctx.request_repaint_after(Duration::from_secs(60));
+            return;
+        }
         if self.view == View::Dashboard
             && self.session.is_some()
             && !self.editing
@@ -19683,7 +19915,16 @@ impl App {
             if due && !self.disc_busy && !backed_off {
                 self.spawn_discovery(false);
             }
-            ctx.request_repaint_after(Duration::from_millis(500));
+            // 500 ms poll only while visible (net-result latency);
+            // off screen the refresh intervals are >=30 s, so a
+            // 5 s wake fires them on schedule without 2 passes/s
+            // rendering an invisible dashboard. Rates unchanged.
+            let tick = if !self.cfg.server_mode || window_on_screen(ctx, self.window_hidden) {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
+            ctx.request_repaint_after(tick);
         }
     }
 }
@@ -20230,7 +20471,8 @@ impl eframe::App for App {
         // piggybacks the same interval while on the dashboard.
         // Cloud-sourced tiles poll the Resideo shadow every ~90 s
         // instead (backing off on failures).
-        if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy {
+        if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy
+            && !(self.cfg.server_mode && !window_on_screen(ui.ctx(), self.window_hidden)) {
             let interval = if self.tstat_source() == TstatSource::Cloud {
                 self.resideo_poll_interval_secs
             } else {
@@ -20243,7 +20485,14 @@ impl eframe::App for App {
             if due {
                 self.spawn_tstat_fetch();
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            let tick = if !self.cfg.server_mode
+                || window_on_screen(ui.ctx(), self.window_hidden)
+            {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(5)
+            };
+            ui.ctx().request_repaint_after(tick);
         }
         // DroneMobile cached-status poll — gentle (~5 min, backoff
         // on errors), independent of Tuya, and read-only.
@@ -20304,6 +20553,11 @@ impl Drop for App {
 }
 
 fn main() -> eframe::Result<()> {
+    // Server mode: same exe under SCM (--service) or elevated
+    // install/uninstall. Before single-instance/GUI, always.
+    if let Some(code) = crate::service::main_mode(&std::env::args().collect::<Vec<String>>()) {
+        std::process::exit(code);
+    }
     // Single instance (v1.2.2, Windows): when another copy is
     // already running — typically hidden in the tray — signal it to
     // show its window and exit immediately, before creating a
@@ -21306,6 +21560,7 @@ mod tests {
             h: TILE_H,
             rx,
             stop: Arc::new(AtomicBool::new(false)),
+            ui_wants_frames: Arc::new(AtomicBool::new(true)),
             child: Arc::new(Mutex::new(None)),
             texture: None,
                 streak: 0,
@@ -21423,6 +21678,21 @@ mod tests {
             !tile_pump_wanted(true, false, false, true),
             "the big player holds this camera's session — tile stands down"
         );
+    }
+
+    #[test]
+    fn server_mode_defaults_off() {
+        assert!(!Config::default().server_mode);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.server_mode, "configs predating the toggle stay off");
+    }
+
+    #[test]
+    fn pump_demand_needs_a_viewer() {
+        assert!(pump_demand(true, false, false), "window on screen");
+        assert!(pump_demand(false, true, false), "Picket polling while minimized");
+        assert!(pump_demand(false, false, true), "big player open");
+        assert!(!pump_demand(false, false, false), "tray/minimized, nobody watching");
     }
 
     #[test]
@@ -25708,6 +25978,8 @@ mod tests {
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
             find_phone_status: Arc::new(Mutex::new(None)),
+            service_status: Arc::new(Mutex::new(None)),
+            service_result: Arc::new(Mutex::new(None)),
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),

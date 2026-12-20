@@ -53,7 +53,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Loopback only — never 0.0.0.0. The port is fixed so the web page
 /// knows where to look; it is not shown in user-facing copy.
@@ -105,6 +105,25 @@ pub struct WidgetShared {
     /// `widgets_response` fills frames in from `frames`.
     pub snapshot: Value,
     pub frames: HashMap<String, WidgetFrame>,
+    /// Last GET /widgets poll (idle audit): camera pumps decode
+    /// only while the window is on screen or a widget host has
+    /// polled recently — Picket polls every 2 s while its flyout
+    /// is open, so a 15 s window keeps Native preview identical
+    /// while watched and lets ffmpeg stop entirely when not.
+    pub last_poll: Option<Instant>,
+    /// UI wake handle, set by the UI thread on publish: a poll
+    /// arriving after an idle stretch requests a repaint so
+    /// suspended pumps restart immediately, not on the next
+    /// slow timer tick.
+    pub wake_ctx: Option<egui::Context>,
+}
+
+/// True while a widget host has polled within `within`.
+pub fn widget_polled_recently(shared: &SharedWidgets, within: Duration) -> bool {
+    shared
+        .lock()
+        .map(|g| g.last_poll.map(|t| t.elapsed() < within).unwrap_or(false))
+        .unwrap_or(false)
 }
 
 pub type SharedWidgets = Arc<Mutex<WidgetShared>>;
@@ -120,7 +139,17 @@ pub fn new_shared_widgets() -> SharedWidgets {
 /// its first snapshot, so the caller can fall back to the UI job.
 pub fn widgets_response(shared: &SharedWidgets) -> Option<Value> {
     let mut body = {
-        let g = shared.lock().ok()?;
+        let mut g = shared.lock().ok()?;
+        let was_idle = g
+            .last_poll
+            .map(|t| t.elapsed() >= Duration::from_secs(15))
+            .unwrap_or(true);
+        g.last_poll = Some(Instant::now());
+        if was_idle {
+            if let Some(ctx) = &g.wake_ctx {
+                ctx.request_repaint();
+            }
+        }
         if g.snapshot.is_null() {
             return None;
         }

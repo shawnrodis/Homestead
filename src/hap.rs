@@ -219,6 +219,17 @@ pub fn tstat_log(line: &str) {
         Err(p) => p.into_inner(),
     };
     buf.push_back(format!("{stamp} {line}"));
+    // Service mode (--service, SYSTEM, no UI to read the buffer):
+    // also append to the file named by the environment.
+    if let Ok(path) = std::env::var("HOMESTEAD_LOG_FILE") {
+        use std::io::Write;
+        if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+            let _ = std::fs::rename(&path, format!("{path}.old"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{stamp} {line}");
+        }
+    }
     while buf.len() > TSTAT_LOG_CAP {
         buf.pop_front();
     }

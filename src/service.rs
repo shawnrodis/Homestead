@@ -1,0 +1,506 @@
+//! Server mode: optional Windows SYSTEM service, same exe.
+//!
+//! ONE app, ONE installer, ONE update path: the service is
+//! Homestead.exe itself launched by the Service Control Manager
+//! with `--service`. It runs as LocalSystem from boot, owns
+//! Companion's token-authorized LAN endpoint on port 18781, and
+//! answers status / identity / stats / processes / hibernate /
+//! sleep / reboot before sign-in. Stats sampling is on-demand
+//! (stats::note_demand): idle service does no sampling at all.
+//!
+//! Server mode defaults OFF everywhere, including existing
+//! installs (serde default). Shawn enables it himself in
+//! Settings -> Accounts; that asks once via UAC, writes the
+//! service config (pairing token, machine id, stats on/off) to
+//! %ProgramData%\Homestead with SYSTEM+Administrators ACLs,
+//! adds the firewall program rule, registers auto-start with
+//! restart-on-failure, starts it, and turns GUI autostart off.
+//! Turning it off uninstalls the service. Token resets / stats
+//! toggles sync to the running service over the endpoint.
+//! The Windows update helper stops/restarts the service around
+//! the installer swap, so updates stay one path.
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub const SERVICE_NAME: &str = "HomesteadService";
+pub const SERVICE_DISPLAY: &str = "Homestead Companion Service";
+pub const SERVICE_FIREWALL_RULE: &str = "Homestead Companion Service";
+
+pub fn program_data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Homestead")
+}
+pub fn service_config_path() -> PathBuf { program_data_dir().join("service.json") }
+pub fn service_log_path() -> PathBuf { program_data_dir().join("service.log") }
+pub fn service_phone_path() -> PathBuf { program_data_dir().join("phone.json") }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServiceState { NotInstalled, Stopped, Running, Unknown }
+impl ServiceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            ServiceState::NotInstalled => "not installed — Companion power/stats need Homestead running after sign-in",
+            ServiceState::Stopped => "installed but stopped",
+            ServiceState::Running => "running as SYSTEM — Companion works before sign-in",
+            ServiceState::Unknown => "state unknown",
+        }
+    }
+}
+
+/// Parse `sc.exe query` output (pure, unit-tested).
+pub fn parse_sc_state(text: &str) -> ServiceState {
+    if text.contains("1060") || text.to_lowercase().contains("does not exist") {
+        return ServiceState::NotInstalled;
+    }
+    if text.contains("RUNNING") { return ServiceState::Running; }
+    if text.contains("STOPPED") || text.contains("START_PENDING")
+        || text.contains("STOP_PENDING") || text.contains("PAUSED") {
+        return ServiceState::Stopped;
+    }
+    ServiceState::Unknown
+}
+
+#[cfg(target_os = "windows")]
+pub fn service_state() -> ServiceState {
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args(["query", SERVICE_NAME]);
+    crate::hide_console(&mut cmd);
+    match cmd.output() {
+        Ok(out) => parse_sc_state(&format!(
+            "{}{}", String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr))),
+        Err(_) => ServiceState::Unknown,
+    }
+}
+#[cfg(not(target_os = "windows"))]
+pub fn service_state() -> ServiceState { ServiceState::NotInstalled }
+
+/// Config handed to the elevated installer via a temp file in
+/// the user's profile (deleted right after; never on a command
+/// line, where any process could read the token).
+pub fn service_config_json(token: &str, machine_id: &str, stats_enabled: bool) -> Value {
+    json!({
+        "token": token,
+        "machine_id": machine_id,
+        "stats_enabled": stats_enabled,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// Run the bundled helper elevated (`--install-service <cfg>` /
+/// `--uninstall-service`) via PowerShell Start-Process -Verb
+/// RunAs, the same UAC path as the firewall rule. Blocking;
+/// call off the UI thread. Verifies the resulting state.
+#[cfg(target_os = "windows")]
+fn run_elevated(args: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // Same exe, elevated: --install-service / --uninstall-service
+    // are handled in main() before any GUI/single-instance work.
+    let helper = std::env::current_exe()
+        .map_err(|e| format!("Could not find Homestead.exe: {e}"))?;
+    let ps = format!(
+        "Start-Process -FilePath '{}' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{}'",
+        helper.display().to_string().replace('\'', "''"),
+        args.replace('\'', "''"));
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("Could not request admin: {e}"))?;
+    if out.status.success() { Ok(()) } else {
+        Err("Admin prompt declined or the helper failed — see the diagnostics log / service.log.".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_service(token: &str, machine_id: &str, stats_enabled: bool) -> Result<String, String> {
+    let cfg = service_config_json(token, machine_id, stats_enabled);
+    let tmp = std::env::temp_dir().join(format!(
+        "homestead-service-{}.json", std::process::id()));
+    std::fs::write(&tmp, cfg.to_string())
+        .map_err(|e| format!("Could not stage service config: {e}"))?;
+    let result = run_elevated(&format!("--install-service \"{}\"", tmp.display()));
+    let _ = std::fs::remove_file(&tmp);
+    result?;
+    // Verify rather than trust the elevation exit code. The
+    // service may sit in bind-retry while this desktop still
+    // owns 18781 — that is coexistence, not failure.
+    for _ in 0..20 {
+        if service_state() == ServiceState::Running {
+            crate::hap::tstat_log("service: installed and running (SYSTEM, auto-start)");
+            return Ok("Server mode on — service running as SYSTEM; Companion works before sign-in. GUI autostart is off; close Homestead and the service keeps answering.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("Service install did not verify (state: {:?}). Check {} and the diagnostics log.",
+        service_state(), service_log_path().display()))
+}
+
+#[cfg(target_os = "windows")]
+pub fn uninstall_service() -> Result<String, String> {
+    run_elevated("--uninstall-service")?;
+    for _ in 0..20 {
+        if service_state() == ServiceState::NotInstalled {
+            crate::hap::tstat_log("service: uninstalled");
+            return Ok("Server mode off — service removed. Desktop Homestead serves Companion again while it runs; restart Homestead if the endpoint was yielded to the service.".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err("Service uninstall did not verify — it may still be stopping; check again in a moment.".to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_service(_t: &str, _m: &str, _s: bool) -> Result<String, String> {
+    Err("The pre-login service is Windows-only.".to_string())
+}
+#[cfg(not(target_os = "windows"))]
+pub fn uninstall_service() -> Result<String, String> {
+    Err("The pre-login service is Windows-only.".to_string())
+}
+
+/// Push token/stats changes to the running service. Authorized
+/// by the *current* token, so call before rotating locally (or
+/// pass the old token). Best-effort: no service = quiet no-op.
+pub fn sync_service_config(current_token: &str, new_token: Option<&str>, stats_enabled: bool) {
+    if service_state() != ServiceState::Running { return; }
+    let body = json!({
+        "token": new_token.unwrap_or(current_token),
+        "stats_enabled": stats_enabled,
+    }).to_string();
+    let addr = format!("127.0.0.1:{}", crate::power::POWER_PORT);
+    let Ok(mut stream) = addr.parse()
+        .map_err(|_| ())
+        .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(800)).map_err(|_| ()))
+    else {
+        crate::hap::tstat_log("service: config sync skipped (endpoint unreachable — desktop may still own the port; reinstall/update the service to resync)");
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "POST /power/service-config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {current_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len());
+    if stream.write_all(req.as_bytes()).is_ok() {
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        let ok = resp.contains(" 200");
+        crate::hap::tstat_log(&format!("service: config sync {}", if ok { "ok" } else { "REFUSED" }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_sc_query() {
+        assert_eq!(parse_sc_state("STATE : 4  RUNNING"), ServiceState::Running);
+        assert_eq!(parse_sc_state("STATE : 1  STOPPED"), ServiceState::Stopped);
+        assert_eq!(parse_sc_state("[SC] EnumQueryServicesStatus:OpenService FAILED 1060"),
+            ServiceState::NotInstalled);
+        assert_eq!(parse_sc_state("garbage"), ServiceState::Unknown);
+    }
+    #[test]
+    fn config_carries_token_and_id() {
+        let v = service_config_json("tok", "mid", true);
+        assert_eq!(v["token"], "tok");
+        assert_eq!(v["machine_id"], "mid");
+        assert_eq!(v["stats_enabled"], true);
+    }
+}
+
+// ---- service runtime (same exe, --service) ----------------------
+
+/// Entry for --service / --install-service / --uninstall-service,
+/// called from main() before single-instance/GUI. None = not a
+/// service mode, continue with the GUI.
+pub fn main_mode(args: &[String]) -> Option<i32> {
+    match args.get(1).map(|s| s.as_str()) {
+        Some("--service") => Some(run_as_service()),
+        Some("--install-service") => Some(match args.get(2) {
+            Some(f) => match install_elevated(f) {
+                Ok(m) => { log(&format!("service: {m}")); 0 }
+                Err(e) => { log(&format!("service: install FAILED: {e}")); 1 }
+            },
+            None => { eprintln!("usage: Homestead.exe --install-service <config.json>"); 2 }
+        }),
+        Some("--uninstall-service") => Some(match uninstall_elevated() {
+            Ok(m) => { log(&format!("service: {m}")); 0 }
+            Err(e) => { log(&format!("service: uninstall FAILED: {e}")); 1 }
+        }),
+        _ => None,
+    }
+}
+
+fn log(line: &str) {
+    // Route through the shared diagnostics sink; in service mode
+    // HOMESTEAD_LOG_FILE points it at ProgramData\service.log.
+    crate::hap::tstat_log(line);
+    eprintln!("{line}");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_as_service() -> i32 { eprintln!("--service is Windows-only."); 2 }
+#[cfg(not(target_os = "windows"))]
+fn install_elevated(_f: &str) -> Result<String, String> { Err("Windows-only".into()) }
+#[cfg(not(target_os = "windows"))]
+fn uninstall_elevated() -> Result<String, String> { Err("Windows-only".into()) }
+
+#[cfg(target_os = "windows")]
+fn load_service_config() -> Result<Value, String> {
+    let path = service_config_path();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if v["token"].as_str().unwrap_or("").is_empty() {
+        return Err("service config has no token".into());
+    }
+    Ok(v)
+}
+
+#[cfg(target_os = "windows")]
+fn save_service_config(v: &Value) -> Result<(), String> {
+    let path = service_config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn start_endpoint() -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+    std::env::set_var("HOMESTEAD_LOG_FILE", service_log_path());
+    let cfg = load_service_config()?;
+    let token = Arc::new(RwLock::new(cfg["token"].as_str().unwrap_or("").to_string()));
+    let stats_enabled = Arc::new(AtomicBool::new(
+        cfg["stats_enabled"].as_bool().unwrap_or(true)));
+    let machine_id = cfg["machine_id"].as_str().unwrap_or("").to_string();
+    let phone: crate::power::PhoneAddr = Arc::new(RwLock::new(None));
+    // On-demand sampling: stats threads idle until Companion
+    // actually polls (stats::note_demand, 20 s window).
+    let stats = crate::stats::start_sampler(stats_enabled.clone());
+    let (tok_cb, flag_cb, mid_cb) =
+        (token.clone(), stats_enabled.clone(), machine_id.clone());
+    let ctx = crate::power::PowerContext {
+        service: true,
+        machine_id: (!machine_id.is_empty()).then(|| machine_id.clone()),
+        phone_file: Some(service_phone_path()),
+        stats_enabled: Some(stats_enabled.clone()),
+        on_service_config: Some(Arc::new(move |v: &Value| {
+            let new_token = v["token"].as_str().unwrap_or("");
+            if new_token.is_empty() { return Err("token required".into()); }
+            let enabled = v["stats_enabled"].as_bool().unwrap_or(true);
+            save_service_config(&json!({
+                "token": new_token,
+                "machine_id": mid_cb,
+                "stats_enabled": enabled,
+                "version": env!("CARGO_PKG_VERSION"),
+            }))?;
+            if let Ok(mut t) = tok_cb.write() { *t = new_token.to_string(); }
+            flag_cb.store(enabled, Ordering::Relaxed);
+            Ok(())
+        })),
+    };
+    // retry_bind: installed mid-session while desktop owns 18781,
+    // wait and take over when desktop exits.
+    crate::power::start_power_server_ctx(token, stats, phone, ctx, true);
+    log(&format!(
+        "service: endpoint starting (SYSTEM, port {}, stats {}, on-demand sampling)",
+        crate::power::POWER_PORT,
+        if stats_enabled.load(Ordering::Relaxed) { "on" } else { "off" }));
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod scm {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Services::*;
+
+    static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    fn set_status(state: u32, checkpoint: u32, wait_hint: u32) {
+        let Some(&handle) = STATUS_HANDLE.get() else { return };
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: if state == SERVICE_RUNNING {
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            } else { 0 },
+            dwWin32ExitCode: 0,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: checkpoint,
+            dwWaitHint: wait_hint,
+        };
+        unsafe { SetServiceStatus(handle as SERVICE_STATUS_HANDLE, &status); }
+    }
+
+    unsafe extern "system" fn control_handler(
+        control: u32, _event_type: u32, _event_data: *mut c_void, _ctx: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                set_status(SERVICE_STOP_PENDING, 1, 5000);
+                STOP.store(true, Ordering::SeqCst);
+                0
+            }
+            SERVICE_CONTROL_INTERROGATE => 0,
+            _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        std::env::set_var("HOMESTEAD_LOG_FILE", service_log_path());
+        let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+        let handle = RegisterServiceCtrlHandlerExW(
+            name.as_ptr(), Some(control_handler), std::ptr::null_mut());
+        if handle.is_null() {
+            log("service: RegisterServiceCtrlHandlerExW failed");
+            return;
+        }
+        let _ = STATUS_HANDLE.set(handle as usize);
+        set_status(SERVICE_START_PENDING, 1, 10_000);
+        match start_endpoint() {
+            Ok(()) => {
+                set_status(SERVICE_RUNNING, 0, 0);
+                log("service: running (pre-login endpoint live)");
+                while !STOP.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                log("service: stop requested, exiting");
+            }
+            Err(e) => log(&format!("service: FAILED to start: {e}")),
+        }
+        set_status(SERVICE_STOPPED, 0, 0);
+    }
+
+    pub fn run() -> i32 {
+        let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain([0]).collect();
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name.as_ptr() as *mut u16,
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: std::ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 {
+            log("service: StartServiceCtrlDispatcherW failed (not started by SCM?)");
+            1
+        } else { 0 }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_as_service() -> i32 { scm::run() }
+
+#[cfg(target_os = "windows")]
+fn run_cmd(program: &str, args: &[&str]) -> (bool, String) {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    crate::hide_console(&mut cmd);
+    match cmd.output() {
+        Ok(out) => (out.status.success(), format!(
+            "{}{}", String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim())),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_state(want: ServiceState, secs: u64) -> bool {
+    for _ in 0..secs * 2 {
+        if service_state() == want { return true; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    service_state() == want
+}
+
+/// Elevated half of install: this same exe, run as admin.
+/// Registers binPath = "<this exe> --service" — no copy, so the
+/// normal Homestead update replaces the service binary too
+/// (update helper stops/restarts the service around the swap).
+#[cfg(target_os = "windows")]
+fn install_elevated(cfg_file: &str) -> Result<String, String> {
+    std::env::set_var("HOMESTEAD_LOG_FILE", service_log_path());
+    let text = std::fs::read_to_string(cfg_file)
+        .map_err(|e| format!("read staged config: {e}"))?;
+    let cfg: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("parse staged config: {e}"))?;
+    if cfg["token"].as_str().unwrap_or("").is_empty() {
+        return Err("staged config has no token".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if service_state() != ServiceState::NotInstalled {
+        let _ = run_cmd("sc.exe", &["stop", SERVICE_NAME]);
+        let _ = wait_state(ServiceState::Stopped, 15);
+    }
+    save_service_config(&cfg)?;
+    let _ = run_cmd("icacls", &[
+        &program_data_dir().display().to_string(),
+        "/inheritance:r",
+        "/grant", "SYSTEM:(OI)(CI)F",
+        "/grant", "Administrators:(OI)(CI)F",
+    ]);
+    let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
+        &format!("name={SERVICE_FIREWALL_RULE}")]);
+    let (fw_ok, fw_out) = run_cmd("netsh", &[
+        "advfirewall", "firewall", "add", "rule",
+        &format!("name={SERVICE_FIREWALL_RULE}"),
+        "dir=in", "action=allow",
+        &format!("program={}", exe.display()),
+        "profile=any", "protocol=TCP", "enable=yes",
+    ]);
+    log(&format!("service: firewall rule added={fw_ok} {fw_out}"));
+    let bin = format!("\"{}\" --service", exe.display());
+    let verb = if service_state() == ServiceState::NotInstalled { "create" } else { "config" };
+    let (ok, out) = run_cmd("sc.exe", &[verb, SERVICE_NAME, "binPath=", &bin,
+        "start=", "auto", "obj=", "LocalSystem", "DisplayName=", SERVICE_DISPLAY]);
+    if !ok { return Err(format!("sc {verb} failed: {out}")); }
+    let _ = run_cmd("sc.exe", &["description", SERVICE_NAME,
+        "Homestead server mode: answers Companion (status, PC stats, sleep/hibernate/reboot) before sign-in. Token-authorized LAN endpoint on port 18781."]);
+    let _ = run_cmd("sc.exe", &["failure", SERVICE_NAME, "reset=", "86400",
+        "actions=", "restart/5000/restart/5000/restart/30000"]);
+    let (ok, out) = run_cmd("sc.exe", &["start", SERVICE_NAME]);
+    if !ok && service_state() != ServiceState::Running {
+        return Err(format!("sc start failed: {out}"));
+    }
+    if !wait_state(ServiceState::Running, 20) {
+        return Err("service did not reach RUNNING".into());
+    }
+    Ok("installed and running (same exe, --service)".into())
+}
+
+#[cfg(target_os = "windows")]
+fn uninstall_elevated() -> Result<String, String> {
+    std::env::set_var("HOMESTEAD_LOG_FILE", service_log_path());
+    if service_state() != ServiceState::NotInstalled {
+        let _ = run_cmd("sc.exe", &["stop", SERVICE_NAME]);
+        let _ = wait_state(ServiceState::Stopped, 15);
+        let (ok, out) = run_cmd("sc.exe", &["delete", SERVICE_NAME]);
+        if !ok && service_state() != ServiceState::NotInstalled {
+            return Err(format!("sc delete failed: {out}"));
+        }
+        let _ = wait_state(ServiceState::NotInstalled, 15);
+    }
+    let _ = run_cmd("netsh", &["advfirewall", "firewall", "delete", "rule",
+        &format!("name={SERVICE_FIREWALL_RULE}")]);
+    let _ = std::fs::remove_file(service_config_path());
+    let _ = std::fs::remove_file(service_phone_path());
+    Ok("uninstalled (log kept for diagnostics)".into())
+}
