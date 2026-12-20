@@ -100,6 +100,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion error banners stay on their
+  own tab. DroneMobile/Resideo errors show on Home and Accounts
+  only (not PCs or Widgets), PC power errors on PCs, capture
+  results on Widgets; the persistent car/thermostat errors also
+  appear inside their Accounts sign-in cards.
 - **Patched 2026-12-19:** Companion update-system audit. The
   version now comes from the build config (no duplicate constant
   to go stale); the whole release list is scanned and the

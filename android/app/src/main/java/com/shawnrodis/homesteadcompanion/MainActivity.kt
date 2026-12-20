@@ -113,6 +113,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var tab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
+    // Tabs the status/error banner belongs on (0 Home, 1 PCs,
+    // 2 Accounts, 3 Widgets). A DroneMobile error has no business
+    // sitting over the PCs tab.
+    var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<WolTarget?>(null) }
@@ -143,10 +147,25 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }.start()
     }
 
+    // Which tabs a status message belongs on: car/thermostat
+    // account errors live on Home + Accounts (where the cards and
+    // the sign-in fix are), update progress everywhere (its banner
+    // is global), everything else on the tab that started it.
+    fun statusScope(text: String, origin: Int): Set<Int> {
+        val t = text.lowercase()
+        return when {
+            "dronemobile" in t || "resideo" in t || "thermostat" in t ||
+                    " car" in t || "car " in t ->
+                setOf(0, 2)
+            "update" in t -> setOf(0, 1, 2, 3)
+            else -> setOf(origin)
+        }
+    }
+
     fun captureAll() {
         val activity = ctx as? android.app.Activity ?: return
         val startTab = tab
-        busy = true; status = "Capturing screens…"
+        busy = true; status = "Capturing screens…"; statusTabs = setOf(3)
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
@@ -157,21 +176,29 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 }
                 uris += Capture.widgets(ctx)
                 status = "Saved ${uris.size} screenshots to Pictures/HomesteadCompanion."
+                statusTabs = setOf(3)
                 Capture.share(ctx, uris)
             } catch (e: Exception) {
-                status = e.message ?: "Capture failed."
+                status = e.message ?: "Capture failed."; statusTabs = setOf(3)
             } finally {
                 tab = startTab; busy = false; refreshTick++
             }
         }
     }
 
-    fun run(label: String, block: () -> Unit) {
+    fun run(label: String, tabs: Set<Int>? = null, block: () -> Unit) {
+        val origin = tab
         busy = true; status = label
+        statusTabs = tabs ?: statusScope(label, origin)
         async({ block(); null }) { err ->
             busy = false
             if (err != null) DiagLog.log(ctx, "$label failed: $err")
             status = err
+            // Classify on label + error together: a bare network
+            // error from "Signing in to DroneMobile…" still belongs
+            // on Home/Accounts, not wherever the user wandered.
+            statusTabs = if (err == null) emptySet()
+                else tabs ?: statusScope("$label $err", origin)
             refreshTick++
         }
     }
@@ -251,7 +278,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             isRefreshing = busy,
             onRefresh = {
                 // Cached car status only — pull never wakes the car.
-                run("Refreshing…") {
+                run("Refreshing…", tabs = setOf(0, 2)) {
                     if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) { throw e }
                     if (Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
                 }
@@ -269,7 +296,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 }
                 if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
-            status?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            if (tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
             update?.let { u ->
                 CardBox {
                     Text(
@@ -291,7 +318,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             key(refreshTick) {
                 when (tab) {
                     0 -> HomeTab(
-                        run = { label, block -> run(label, block) },
+                        run = { label, block -> run(label, block = block) },
                         onCommand = { cmd -> puzzleFor = cmd to commandLabel(cmd) },
                         goAccounts = { tab = 2 },
                         carInterval = carInterval,
@@ -305,11 +332,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             Repo.schedule(ctx, replace = true)
                         },
                     )
-                    1 -> PcTab(run = { label, block -> run(label, block) }, goAccounts = { tab = 2 },
+                    1 -> PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 2 },
                         onPower = { target -> powerPuzzleFor = target })
-                    2 -> AccountsTab(run = { label, block -> run(label, block) })
+                    2 -> AccountsTab(run = { label, block -> run(label, block = block) })
                     else -> WidgetsTab(
-                        run = { label, block -> run(label, block) },
+                        run = { label, block -> run(label, block = block) },
                         onCheckUpdates = { checkUpdates() },
                         updateMsg = updateMsg,
                         onCaptureAll = { captureAll() },
@@ -331,7 +358,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             onCancel = { powerPuzzleFor = null },
             onConfirm = {
                 powerPuzzleFor = null
-                run("Hibernating ${target.name}…") {
+                run("Hibernating ${target.name}…", tabs = setOf(1)) {
                     Power.powerAction(ctx, "hibernate", Pcs.forTarget(ctx, target))
                     Power.recordAwake(ctx, target.id, false)
                     Widgets.updateAll(ctx)
@@ -339,7 +366,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             },
             onAlt = {
                 powerPuzzleFor = null
-                run("Sleeping ${target.name}…") {
+                run("Sleeping ${target.name}…", tabs = setOf(1)) {
                     Power.powerAction(ctx, "sleep", Pcs.forTarget(ctx, target))
                     Power.recordAwake(ctx, target.id, false)
                     Widgets.updateAll(ctx)
@@ -354,7 +381,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             onCancel = { puzzleFor = null },
             onConfirm = {
                 puzzleFor = null
-                run("Sending $label…") { Repo.carCommand(ctx, apiName) }
+                run("Sending $label…", tabs = setOf(0, 2)) { Repo.carCommand(ctx, apiName) }
             },
         )
     }
@@ -1073,6 +1100,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
 
     CardBox {
         Text("Car (DroneMobile)", fontWeight = FontWeight.Bold, color = Txt)
+        store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
         if (Repo.droneSignedIn(ctx)) {
             Text("Signed in as ${store.get("drone_email") ?: ""}", color = Green, fontSize = 13.sp)
             OutlinedButton(onClick = {
@@ -1131,6 +1159,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
 
     CardBox {
         Text("Thermostat (Resideo Connect)", fontWeight = FontWeight.Bold, color = Txt)
+        store.get("thermo_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
         if (Repo.resideoSignedIn(ctx)) {
             Text("Signed in as ${store.get("resideo_email") ?: ""}", color = Green, fontSize = 13.sp)
             OutlinedButton(onClick = {
