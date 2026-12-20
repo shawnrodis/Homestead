@@ -749,7 +749,7 @@ fun HomeTab(
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    car.voltage?.let { "%.1f V*".format(it) } ?: "Battery voltage unavailable",
+                    car.voltage?.let { "%.1f V".format(it) } ?: "Battery voltage unavailable",
                     fontSize = 26.sp, fontWeight = FontWeight.Bold,
                     color = if (car.lowBattery == true) Danger else Txt,
                 )
@@ -770,8 +770,6 @@ fun HomeTab(
                         fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
             }
-            Text("* module reading — true voltage is somewhat higher",
-                color = Dim, fontSize = 11.sp)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     carWeather?.describe()
@@ -871,6 +869,9 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
+    // Awake state per PC (from each stats card's poll), so the
+    // Wake chip can hide while a PC is already awake.
+    val awakeByPc = remember { mutableStateMapOf<String, Boolean?>() }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("PCs", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
@@ -900,9 +901,10 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     goAccounts = goAccounts, pc = pc, bare = true,
                     pollMs = if (pc.id == selectedId) 1000L else 5000L,
                     selected = pc.id == selectedId,
+                    onAwakeChange = { awakeByPc[pc.id] = it },
                 )
                 PcControls(
-                    run, pc, onPower,
+                    run, pc, onPower, awake = awakeByPc[pc.id],
                     selected = pc.id == selectedId,
                     onSelect = {
                         Pcs.select(ctx, pc.id); selectedId = pc.id
@@ -996,6 +998,7 @@ fun PcFallbackEditor(
 fun PcControls(
     run: (String, () -> Unit) -> Unit, pc: PairedPc,
     onPower: (WolTarget, String) -> Unit,
+    awake: Boolean? = null,
     selected: Boolean = false,
     onSelect: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
@@ -1008,7 +1011,8 @@ fun PcControls(
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (!selected) onSelect?.let { ActionChip("Select", onClick = it) }
-        ActionChip("Wake", filled = true) {
+        // No Wake chip while the PC is already awake.
+        if (awake != true) ActionChip("Wake", filled = true) {
             if (target == null) {
                 run("No Wake-on-LAN target for ${pc.name} — pair again so " +
                     "the desktop sends its MAC address.") {}
@@ -1059,6 +1063,7 @@ fun PcStatsCard(
     pollMs: Long = 1000L,
     selected: Boolean = false,
     bare: Boolean = false,
+    onAwakeChange: ((Boolean?) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val thisPc = pc ?: Pcs.selected(ctx)
@@ -1081,6 +1086,7 @@ fun PcStatsCard(
     }
     var stats by remember(thisPc?.id) { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx, thisPc)?.first) }
     var awake by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(awake) { onAwakeChange?.invoke(awake) }
     var lastOkMs by remember(thisPc?.id) { mutableLongStateOf(Power.cachedStats(ctx, thisPc)?.second ?: 0L) }
     var error by remember { mutableStateOf<String?>(null) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
@@ -1245,7 +1251,6 @@ fun PcStatsCard(
                         )
                     }
                 }
-                if (!bare) st.gpuName?.let { Text(it, color = Dim, fontSize = 11.sp) }
                 if (awake == false) {
                     Text("Showing last reading" +
                         (if (lastOkMs > 0) " from ${Gauges.ago(lastOkMs)}" else "") +
@@ -1801,9 +1806,10 @@ fun SettingsTab(
     }
 }
 
-/** Wake-on-LAN target manager (PCs tab): add/edit/delete machines
- *  and send a test wake with status feedback. Placed 1x1 widgets pick
- *  from the same list. */
+/** Wake-on-LAN target manager (PCs tab): machines that aren't
+ *  paired PCs (paired ones live on their PC card above — listing
+ *  them again here was pure duplication). Add/edit/delete and
+ *  send a test wake; placed 1x1 widgets pick from the full list. */
 @Composable
 fun WolManager(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
@@ -1811,14 +1817,16 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
     var editing by remember { mutableStateOf<WolTarget?>(null) }
     var adding by remember { mutableStateOf(false) }
     var wakeMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    Text("Wake-on-LAN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
-    if (targets.isEmpty() && !adding) {
-        CardBox {
-            Text("No machines yet.", color = Dim, fontSize = 13.sp)
-            ActionChip("Add", filled = true) { adding = true }
-        }
+    val paired = Pcs.list(ctx)
+    val shown = targets.filter { t ->
+        paired.none { it.id == t.pcId || (t.host.isNotEmpty() && it.host == t.host) }
     }
-    targets.forEach { target ->
+    Text("Wake-on-LAN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
+    if (shown.isEmpty() && !adding) {
+        Text("Other machines (not paired PCs) can be added here.",
+            color = Dim, fontSize = 12.sp)
+    }
+    shown.forEach { target ->
         if (editing?.id == target.id) {
             WolTargetForm(
                 initial = target,
@@ -1880,7 +1888,7 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
             },
             onCancel = { adding = false },
         )
-    } else if (targets.isNotEmpty()) {
+    } else {
         ActionChip("Add") { adding = true }
     }
     wakeMsg?.let { (msg, isError) ->

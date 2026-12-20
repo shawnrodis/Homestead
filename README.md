@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion declutter — no Wake chip on
+  a PC that's already awake, the Wake-on-LAN list under PCs only
+  shows machines that aren't paired PCs (no more duplicates of
+  the cards above), GPU model name is off the Home card too
+  (meters stay), and the car card drops the module-reading
+  footnote/asterisk and the location-source parenthetical.
 - **Patched 2026-12-19:** **Find My Phone widget** on the desktop
   dashboard — Ring / Stop / Show location with registration
   status and age, resizable like the other wide tiles,

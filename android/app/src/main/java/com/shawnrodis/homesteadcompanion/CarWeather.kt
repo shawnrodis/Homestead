@@ -48,9 +48,10 @@ data class CarWeatherReading(
         put("source", source); put("fetched", fetchedMs)
     }.toString()
 
-    /** One-line provenance for the car card. */
+    /** One-line outside temp for the car card (source stays in
+     *  the diag log; the parenthetical was clutter). */
     fun describe(): String =
-        "Outside %.0f°F · %s (%s)".format(tempF, place, source)
+        "Outside %.0f°F · %s".format(tempF, place)
 
     companion object {
         fun fromJson(s: String?): CarWeatherReading? {
