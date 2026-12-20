@@ -140,8 +140,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   beside Wake/Hibernate and puzzle-gated like them, through the
   desktop's token-authorized `POST /power/reboot`. Unsaved work is
   lost. It works at the Windows lock screen while Homestead runs
-  in the logged-in session; it cannot work logged out or before
-  sign-in, because Homestead is not running then.
+  in the logged-in session. Logged out or before sign-in it only
+  works with Server mode enabled on that PC; otherwise Homestead
+  is not running then.
 
 - **Patched 2026-12-19:** Companion thermostat edits now stage
   first — the temperature slider, Heat/Cool/Auto/Off pills,

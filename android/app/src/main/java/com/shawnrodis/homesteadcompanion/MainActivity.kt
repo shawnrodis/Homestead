@@ -484,8 +484,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             detail = if (reboot)
                 "Reboot ${target.name} via desktop Homestead? Unsaved work is lost. " +
                     "Works at the Windows lock screen while Homestead runs in the " +
-                    "logged-in session; it cannot work logged out or before sign-in, " +
-                    "because Homestead is not running then."
+                    "logged-in session. Logged out or before sign-in it only works " +
+                    "if Server mode is enabled on that PC — otherwise Homestead " +
+                    "is not running then."
             else
                 "Hibernate ${target.name} via desktop Homestead? Unsaved work stays " +
                     "in the hibernation file; wake it again from the widget. Sleep is the " +
