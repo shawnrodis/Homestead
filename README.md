@@ -110,6 +110,24 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   with unsaved fallback edits says to save first instead of
   silently testing the old address.
 
+- **Patched 2026-12-19:** the **Companion service** is now
+  separate from **Server mode** and on by default (Windows,
+  including existing installs). The same Homestead.exe runs
+  as a SYSTEM service from boot, so Companion status, PC
+  stats, and sleep/hibernate/reboot work before sign-in and
+  after logout whether Server mode is on or not. First launch
+  asks once for admin to install it; declining does not nag,
+  and Settings → Accounts has the service toggle plus
+  Install/repair and Check buttons. Turning the service off
+  uninstalls it. Server mode is now only low-power/no-GUI
+  behaviour (GUI autostart off, closing quits, hidden polling
+  pauses) and never installs or removes the service. The
+  service samples nothing while idle. Companion's Reboot
+  prompt says the same. Field gate: update desktop, approve
+  the one-time admin prompt, reboot and do **not** sign in;
+  from Companion check stats and puzzle-gated Reboot with
+  Server mode off. Not field-verified yet.
+
 - **Patched 2026-12-19:** removing a paired PC in Companion is
   puzzle-gated now, same as Hibernate/Reboot — the ✕ on the
   PCs tab and in Accounts → Paired PCs asks the math puzzle

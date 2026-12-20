@@ -547,10 +547,23 @@ struct Config {
     /// Automatic daily layout backups (keep last 7), default ON.
     #[serde(default = "default_diag_on")]
     auto_backup_enabled: bool,
-    /// Server mode (Windows): SYSTEM service answers Companion
-    /// pre-login, GUI autostart off, minimal polling. Default
-    /// OFF everywhere, including existing installs — enabling
-    /// is an explicit Settings toggle (UAC) by the user.
+    /// Companion service (Windows): the same exe as a SYSTEM
+    /// service answers Companion pre-login (status, stats,
+    /// sleep/hibernate/reboot) whether Server mode is on or
+    /// not. Default ON, including existing installs; first
+    /// launch asks once for admin to install it (declining
+    /// does not nag — Settings -> Accounts can install later).
+    /// Turning it off uninstalls the service.
+    #[serde(default = "default_true")]
+    service_enabled: bool,
+    /// The one-time service install prompt has been offered.
+    #[serde(default)]
+    service_prompted: bool,
+    /// Server mode (Windows): low-power / no-GUI behaviour
+    /// only — GUI autostart off, closing quits, hidden
+    /// background polling pauses, stats/camera on demand.
+    /// It does NOT install or remove the Companion service.
+    /// Default OFF everywhere, including existing installs.
     #[serde(default)]
     server_mode: bool,
 }
@@ -6188,7 +6201,7 @@ const WINDOWS_UPDATE_HELPER: &str = r#"
 param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile)
 $ErrorActionPreference = 'Continue'
 function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
-# Server mode: same exe is the SYSTEM service, so it locks the
+# Companion service: same exe is the SYSTEM service, so it locks the
 # file being replaced. If the service exists, this helper must
 # run elevated: stop it, install, start it again — one update
 # path, service included.
@@ -7473,7 +7486,9 @@ struct App {
     /// Windows SYSTEM service state + last install/uninstall
     /// result, refreshed off-thread (sc.exe query).
     service_status: Arc<Mutex<Option<String>>>,
-    service_result: Arc<Mutex<Option<Result<bool, String>>>>,
+    service_result: Arc<Mutex<Option<(bool, Result<bool, String>)>>>,
+    /// An install/uninstall thread is in flight (UAC pending).
+    service_busy: bool,
     /// Extra brands (v2.0.15) inputs + async results.
     hue_host_input: String,
     wemo_host_input: String,
@@ -7816,6 +7831,7 @@ impl App {
             find_phone_status: Arc::new(Mutex::new(None)),
             service_status: Arc::new(Mutex::new(None)),
             service_result: Arc::new(Mutex::new(None)),
+            service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),
@@ -7900,6 +7916,47 @@ impl App {
             None => {
                 crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
             }
+        }
+        // Companion service (Windows, default on): if it is not
+        // installed yet and we have never offered, ask once via
+        // UAC on this launch — pre-login reboot/stats must not
+        // depend on Server mode. Declining sets service_prompted
+        // (saved before spawning) so it never nags; Settings ->
+        // Accounts keeps an Install/repair button.
+        #[cfg(target_os = "windows")]
+        if app.cfg.service_enabled && !app.cfg.service_prompted {
+            app.cfg.service_prompted = true;
+            save_config(&app.cfg);
+            let token = app.cfg.companion_token.clone();
+            let stats_on = app.cfg.pc_stats_enabled;
+            let slot = app.service_status.clone();
+            let result_slot = app.service_result.clone();
+            app.service_busy = true;
+            if let Ok(mut g) = slot.lock() {
+                *g = Some("Installing the Companion service — approve the admin prompt so reboot/stats work before sign-in…".to_string());
+            }
+            std::thread::spawn(move || {
+                let state = crate::service::service_state();
+                if crate::service::service_auto_install(true, false, state) {
+                    let (msg, result) = match crate::service::install_service(
+                        &token, &crate::power::machine_id(), stats_on) {
+                        Ok(m) => (m, Ok(true)),
+                        Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
+                    };
+                    crate::hap::tstat_log(&format!("service: {msg}"));
+                    if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                    if let Ok(mut g) = result_slot.lock() { *g = Some((true, result)); }
+                } else {
+                    // Already running (or state unknown): nothing
+                    // to prompt for.
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(format!("Service: {}.", state.label()));
+                    }
+                    if let Ok(mut g) = result_slot.lock() {
+                        *g = Some((true, Ok(state == crate::service::ServiceState::Running)));
+                    }
+                }
+            });
         }
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -17967,76 +18024,119 @@ impl App {
                             }
                             #[cfg(target_os = "windows")]
                             {
-                                // Apply a finished install/uninstall.
-                                let pending = self.service_result.lock().ok()
-                                    .and_then(|mut g| g.take());
-                                if let Some(result) = pending {
-                                    match result {
-                                        Ok(true) => {
-                                            self.cfg.server_mode = true;
-                                            crate::stats::set_low_power(true);
-                                            self.cfg.prefs.start_with_windows = false;
-                                            apply_autostart(&self.cfg.prefs);
-                                            self.save();
-                                        }
-                                        Ok(false) => {
-                                            self.cfg.server_mode = false;
-                                            crate::stats::set_low_power(false);
-                                            self.save();
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
-                                let mut server_on = self.cfg.server_mode;
-                                if ui.checkbox(&mut server_on,
-                                    "Server mode: service answers Companion before sign-in; GUI does not autostart or idle")
+                                // Companion service: always-on by
+                                // default, independent of Server
+                                // mode. Install/uninstall results
+                                // are applied in ui() (the first-
+                                // launch prompt lands there too).
+                                ui.label(RichText::new("Companion service (pre-login)").size(14.0).strong());
+                                let mut service_on = self.cfg.service_enabled;
+                                if ui.add_enabled(!self.service_busy,
+                                    egui::Checkbox::new(&mut service_on,
+                                        "Run the Homestead service — reboot, hibernate and PC stats before sign-in"))
                                     .changed() {
+                                    self.cfg.service_enabled = service_on;
+                                    self.cfg.service_prompted = true;
+                                    self.save();
+                                    self.service_busy = true;
                                     let token = self.cfg.companion_token.clone();
                                     let stats_on = self.cfg.pc_stats_enabled;
                                     let slot = self.service_status.clone();
                                     let result_slot = self.service_result.clone();
                                     if let Ok(mut g) = slot.lock() {
-                                        *g = Some(if server_on {
-                                            "Enabling server mode \u{2014} approve the admin prompt\u{2026}".to_string()
+                                        *g = Some(if service_on {
+                                            "Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
                                         } else {
-                                            "Disabling server mode \u{2014} approve the admin prompt\u{2026}".to_string()
+                                            "Removing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
                                         });
                                     }
                                     std::thread::spawn(move || {
-                                        let (msg, result) = if server_on {
+                                        let (msg, result) = if service_on {
                                             match crate::service::install_service(&token, &crate::power::machine_id(), stats_on) {
                                                 Ok(m) => (m, Ok(true)),
-                                                Err(e) => (format!("Server mode failed: {e}"), Err(e)),
+                                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
                                             }
                                         } else {
                                             match crate::service::uninstall_service() {
                                                 Ok(m) => (m, Ok(false)),
-                                                Err(e) => (format!("Server mode off failed: {e}"), Err(e)),
+                                                Err(e) => (format!("Companion service removal failed: {e}"), Err(e)),
                                             }
                                         };
                                         crate::hap::tstat_log(&format!("service: {msg}"));
                                         if let Ok(mut g) = slot.lock() { *g = Some(msg); }
-                                        if let Ok(mut g) = result_slot.lock() { *g = Some(result); }
+                                        if let Ok(mut g) = result_slot.lock() { *g = Some((service_on, result)); }
                                     });
                                 }
                                 ui.label(RichText::new(
-                                    "Off by default. On: same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand PC stats, sleep/hibernate/reboot before sign-in; GUI autostart off, closing the window quits, background polling pauses while hidden. Off: current behaviour, no service. One admin prompt each way."
+                                    "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand PC stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle."
                                 ).size(11.5).color(pal.dim));
                                 if let Ok(slot) = self.service_status.lock() {
                                     if let Some(msg) = &*slot {
                                         ui.label(RichText::new(msg.clone()).size(12.0).color(pal.dim));
                                     }
                                 }
-                                if ui.add(Button::new("Check service")).clicked() {
-                                    let slot = self.service_status.clone();
-                                    std::thread::spawn(move || {
-                                        let state = crate::service::service_state();
-                                        let msg = format!("Service: {}. Log: {}", state.label(),
-                                            crate::service::service_log_path().display());
-                                        crate::hap::tstat_log(&format!("service: check -> {msg}"));
-                                        if let Ok(mut g) = slot.lock() { *g = Some(msg); }
-                                    });
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!self.service_busy,
+                                        Button::new("Install / repair service")).clicked() {
+                                        self.cfg.service_enabled = true;
+                                        self.cfg.service_prompted = true;
+                                        self.save();
+                                        self.service_busy = true;
+                                        let token = self.cfg.companion_token.clone();
+                                        let stats_on = self.cfg.pc_stats_enabled;
+                                        let slot = self.service_status.clone();
+                                        let result_slot = self.service_result.clone();
+                                        if let Ok(mut g) = slot.lock() {
+                                            *g = Some("Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string());
+                                        }
+                                        std::thread::spawn(move || {
+                                            let (msg, result) = match crate::service::install_service(&token, &crate::power::machine_id(), stats_on) {
+                                                Ok(m) => (m, Ok(true)),
+                                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
+                                            };
+                                            crate::hap::tstat_log(&format!("service: {msg}"));
+                                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                                            if let Ok(mut g) = result_slot.lock() { *g = Some((true, result)); }
+                                        });
+                                    }
+                                    if ui.add(Button::new("Check service")).clicked() {
+                                        let slot = self.service_status.clone();
+                                        std::thread::spawn(move || {
+                                            let state = crate::service::service_state();
+                                            let msg = format!("Service: {}. Log: {}", state.label(),
+                                                crate::service::service_log_path().display());
+                                            crate::hap::tstat_log(&format!("service: check -> {msg}"));
+                                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                                        });
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                // Server mode: low-power / no-GUI
+                                // only. Never installs or removes
+                                // the service above.
+                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
+                                let mut server_on = self.cfg.server_mode;
+                                if ui.checkbox(&mut server_on,
+                                    "Server mode: GUI does not autostart or idle; background polling pauses while hidden")
+                                    .changed() {
+                                    self.cfg.server_mode = server_on;
+                                    crate::stats::set_low_power(server_on);
+                                    if server_on {
+                                        self.cfg.prefs.start_with_windows = false;
+                                        apply_autostart(&self.cfg.prefs);
+                                    }
+                                    self.save();
+                                    crate::hap::tstat_log(&format!(
+                                        "server mode {} (low-power only; service untouched)",
+                                        if server_on { "on" } else { "off" }));
+                                }
+                                ui.label(RichText::new(
+                                    "Off by default. On: GUI autostart off, closing the window quits instead of tray-idle, hidden background polling pauses, camera/stats run on demand. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way."
+                                ).size(11.5).color(pal.dim));
+                                if self.cfg.server_mode && !self.cfg.service_enabled {
+                                    ui.label(RichText::new(
+                                        "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in or after Homestead closes."
+                                    ).size(11.5).color(pal.dim));
                                 }
                                 ui.add_space(6.0);
                             }
@@ -18722,7 +18822,7 @@ impl App {
                         match start_act {
                             Some(("toggle", v)) => {
                                 if self.cfg.server_mode && v == "true" {
-                                    self.toast("Server mode: GUI autostart stays off — the service answers Companion. Turn server mode off first.", true);
+                                    self.toast("Server mode: GUI autostart stays off. Turn Server mode off first.", true);
                                     self.cfg.prefs.start_with_windows = false;
                                     apply_autostart(&self.cfg.prefs);
                                     self.save();
@@ -20483,6 +20583,39 @@ impl eframe::App for App {
             self.spawn_update_check(false);
         }
         self.maybe_periodic_update_check(ui.ctx());
+        // Companion service install/uninstall result (may come
+        // from the first-launch prompt, before Settings opens).
+        if let Some((want_on, result)) = self.service_result.lock().ok()
+            .and_then(|mut g| g.take()) {
+            self.service_busy = false;
+            match result {
+                Ok(true) => {
+                    self.cfg.service_enabled = true;
+                    self.cfg.service_prompted = true;
+                    save_config(&self.cfg);
+                    self.toast("Companion service running — reboot, hibernate and PC stats work before sign-in.", false);
+                }
+                Ok(false) if !want_on => {
+                    self.cfg.service_enabled = false;
+                    save_config(&self.cfg);
+                    self.toast("Companion service removed — desktop Homestead serves Companion while it runs.", false);
+                }
+                Ok(false) => {
+                    // Startup check found the service state
+                    // unknown; leave the toggle as configured.
+                }
+                Err(e) => {
+                    // Install declined/failed: keep the toggle on
+                    // (Settings offers Install/repair). Uninstall
+                    // failed: the service is still there, so the
+                    // toggle goes back on.
+                    self.cfg.service_enabled = true;
+                    self.cfg.service_prompted = true;
+                    save_config(&self.cfg);
+                    self.toast(format!("Companion service: {e}"), true);
+                }
+            }
+        }
         if self.auto_backup_checked_at.elapsed() >= Duration::from_secs(3600) {
             self.maybe_auto_backup();
         }
@@ -21850,6 +21983,21 @@ mod tests {
         assert!(!Config::default().server_mode);
         let old: Config = serde_json::from_str("{}").unwrap();
         assert!(!old.server_mode, "configs predating the toggle stay off");
+    }
+
+    #[test]
+    fn service_defaults_on_independent_of_server_mode() {
+        // Pre-login reboot/stats must not depend on Server mode:
+        // service on by default (incl. old configs), Server mode
+        // off, prompt not yet offered.
+        let d = Config::default();
+        assert!(d.service_enabled && !d.service_prompted && !d.server_mode);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.service_enabled && !old.service_prompted);
+        // Explicit opt-out is preserved.
+        let off: Config = serde_json::from_str(
+            r#"{"service_enabled":false,"service_prompted":true}"#).unwrap();
+        assert!(!off.service_enabled && off.service_prompted);
     }
 
     #[test]
@@ -26159,6 +26307,7 @@ mod tests {
             find_phone_status: Arc::new(Mutex::new(None)),
             service_status: Arc::new(Mutex::new(None)),
             service_result: Arc::new(Mutex::new(None)),
+            service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),

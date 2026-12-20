@@ -542,10 +542,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             vehicle = target.name,
             detail = if (reboot)
                 "Reboot ${target.name} via desktop Homestead? Unsaved work is lost. " +
-                    "Works at the Windows lock screen while Homestead runs in the " +
-                    "logged-in session. Logged out or before sign-in it only works " +
-                    "if Server mode is enabled on that PC — otherwise Homestead " +
-                    "is not running then."
+                    "Works at the Windows lock screen, logged out, and before " +
+                    "sign-in through the Homestead service on that PC (installed " +
+                    "by default — if it is not there yet, open desktop Homestead " +
+                    "once and approve the admin prompt)."
             else
                 "Hibernate ${target.name} via desktop Homestead? Unsaved work stays " +
                     "in the hibernation file; wake it again from the widget. Sleep is the " +

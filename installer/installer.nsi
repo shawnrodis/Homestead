@@ -31,7 +31,7 @@ ShowInstDetails show
 
 Section "Homestead" SecApp
   SectionIn RO  ; required — cannot be unchecked
-  ; Server mode: same exe is the SYSTEM service and locks the
+  ; Companion service: same exe is the SYSTEM service and locks the
   ; file. Stop it (one admin prompt) before replacing, restart
   ; after — in-app updates do the same in their helper.
   nsExec::ExecToStack 'sc.exe query HomesteadService'
@@ -82,7 +82,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
-  ; Remove the server-mode service too (one admin prompt).
+  ; Remove the Companion service too (one admin prompt).
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1

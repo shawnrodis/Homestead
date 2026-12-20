@@ -1,24 +1,28 @@
-//! Server mode: optional Windows SYSTEM service, same exe.
+//! Companion service: always-on Windows SYSTEM service, same exe.
 //!
 //! ONE app, ONE installer, ONE update path: the service is
 //! Homestead.exe itself launched by the Service Control Manager
 //! with `--service`. It runs as LocalSystem from boot, owns
 //! Companion's token-authorized LAN endpoint on port 18781, and
 //! answers status / identity / stats / processes / hibernate /
-//! sleep / reboot before sign-in. Stats sampling is on-demand
+//! sleep / reboot before sign-in and after logout — whether
+//! Server mode is on or not. Server mode is only low-power /
+//! no-GUI behaviour in the desktop app; it never installs or
+//! removes this service. Stats sampling is on-demand
 //! (stats::note_demand): idle service does no sampling at all.
 //!
-//! Server mode defaults OFF everywhere, including existing
-//! installs (serde default). Shawn enables it himself in
-//! Settings -> Accounts; that asks once via UAC, writes the
-//! service config (pairing token, machine id, stats on/off) to
+//! The service is on by default, including existing installs.
+//! First launch asks once via UAC to install it (declining does
+//! not nag; Settings -> Accounts has the toggle plus an
+//! Install/repair button). Installing writes the service config
+//! (pairing token, machine id, stats on/off) to
 //! %ProgramData%\Homestead with SYSTEM+Administrators ACLs,
-//! adds the firewall program rule, registers auto-start with
-//! restart-on-failure, starts it, and turns GUI autostart off.
-//! Turning it off uninstalls the service. Token resets / stats
-//! toggles sync to the running service over the endpoint.
-//! The Windows update helper stops/restarts the service around
-//! the installer swap, so updates stay one path.
+//! adds the firewall program rule, and registers auto-start
+//! with restart-on-failure. Turning the service toggle off
+//! uninstalls it. Token resets / stats toggles sync to the
+//! running service over the endpoint. The Windows update
+//! helper stops/restarts the service around the installer
+//! swap, so updates stay one path.
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -81,6 +85,15 @@ pub fn service_state() -> ServiceState {
 #[cfg(not(target_os = "windows"))]
 pub fn service_state() -> ServiceState { ServiceState::NotInstalled }
 
+/// First-launch auto-install decision (pure, unit-tested):
+/// prompt once when the service is enabled, never offered, and
+/// not already running. Unknown state does not prompt — the
+/// Settings Install/repair button covers that.
+pub fn service_auto_install(enabled: bool, prompted: bool, state: ServiceState) -> bool {
+    enabled && !prompted
+        && matches!(state, ServiceState::NotInstalled | ServiceState::Stopped)
+}
+
 /// Config handed to the elevated installer via a temp file in
 /// the user's profile (deleted right after; never on a command
 /// line, where any process could read the token).
@@ -134,7 +147,7 @@ pub fn install_service(token: &str, machine_id: &str, stats_enabled: bool) -> Re
     for _ in 0..20 {
         if service_state() == ServiceState::Running {
             crate::hap::tstat_log("service: installed and running (SYSTEM, auto-start)");
-            return Ok("Server mode on — service running as SYSTEM; Companion works before sign-in. GUI autostart is off; close Homestead and the service keeps answering.".to_string());
+            return Ok("Companion service running as SYSTEM — Companion works before sign-in, Server mode or not. Close Homestead and the service keeps answering.".to_string());
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -148,7 +161,7 @@ pub fn uninstall_service() -> Result<String, String> {
     for _ in 0..20 {
         if service_state() == ServiceState::NotInstalled {
             crate::hap::tstat_log("service: uninstalled");
-            return Ok("Server mode off — service removed. Desktop Homestead serves Companion again while it runs; restart Homestead if the endpoint was yielded to the service.".to_string());
+            return Ok("Companion service removed. Desktop Homestead serves Companion again while it runs; restart Homestead if the endpoint was yielded to the service.".to_string());
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -203,6 +216,17 @@ mod tests {
         assert_eq!(parse_sc_state("[SC] EnumQueryServicesStatus:OpenService FAILED 1060"),
             ServiceState::NotInstalled);
         assert_eq!(parse_sc_state("garbage"), ServiceState::Unknown);
+    }
+    #[test]
+    fn auto_install_prompts_once_only_when_missing() {
+        assert!(service_auto_install(true, false, ServiceState::NotInstalled));
+        assert!(service_auto_install(true, false, ServiceState::Stopped));
+        assert!(!service_auto_install(true, false, ServiceState::Running));
+        assert!(!service_auto_install(true, false, ServiceState::Unknown));
+        assert!(!service_auto_install(true, true, ServiceState::NotInstalled),
+            "declined once = no nagging");
+        assert!(!service_auto_install(false, false, ServiceState::NotInstalled),
+            "explicit opt-out wins");
     }
     #[test]
     fn config_carries_token_and_id() {
@@ -474,7 +498,7 @@ fn install_elevated(cfg_file: &str) -> Result<String, String> {
         "start=", "auto", "obj=", "LocalSystem", "DisplayName=", SERVICE_DISPLAY]);
     if !ok { return Err(format!("sc {verb} failed: {out}")); }
     let _ = run_cmd("sc.exe", &["description", SERVICE_NAME,
-        "Homestead server mode: answers Companion (status, PC stats, sleep/hibernate/reboot) before sign-in. Token-authorized LAN endpoint on port 18781."]);
+        "Homestead Companion service: answers Companion (status, PC stats, sleep/hibernate/reboot) before sign-in. Token-authorized LAN endpoint on port 18781."]);
     let _ = run_cmd("sc.exe", &["failure", SERVICE_NAME, "reset=", "86400",
         "actions=", "restart/5000/restart/5000/restart/30000"]);
     let (ok, out) = run_cmd("sc.exe", &["start", SERVICE_NAME]);
