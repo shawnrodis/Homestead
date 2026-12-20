@@ -1169,10 +1169,14 @@ fn map_via_natpmp(gateway: Ipv4Addr, internal: Ipv4Addr, lifetime: u32) -> Resul
         let req = natpmp_map_request(tcp, crate::power::POWER_PORT, crate::power::POWER_PORT, lifetime);
         let resp = udp_exchange(&socket, gw, &req, 1200)
             .ok_or("NAT-PMP: mapping request unanswered")?;
-        let (result, lease, _internal, external) = natpmp_parse_response(&resp, tcp)
+        let (result, lease, internal_port, external) = natpmp_parse_response(&resp, tcp)
             .ok_or("NAT-PMP: unreadable mapping response")?;
         if result != 0 {
             return Err(format!("NAT-PMP: gateway refused mapping (code {result})"));
+        }
+        if internal_port != crate::power::POWER_PORT {
+            return Err(format!(
+                "NAT-PMP: gateway mapped to wrong internal port {internal_port}"));
         }
         if external == 18780 || external == 18782 || external == 0 {
             return Err(format!("NAT-PMP: gateway assigned unusable port {external}"));
@@ -1431,6 +1435,42 @@ fn map_via_upnp(internal: Ipv4Addr, lifetime: u32) -> Result<Mapping, String> {
             }
         }
         if ok {
+            // Verify the entry the router actually holds: a
+            // stale entry pointing at another host/port (the
+            // neighbour-port refusal seen in the field) must
+            // not be published in presence as if it worked.
+            match upnp_call_typed(&control, &service, "GetSpecificPortMappingEntry", &[
+                ("NewRemoteHost", String::new()),
+                ("NewExternalPort", external.to_string()),
+                ("NewProtocol", "TCP".into()),
+            ]) {
+                Ok(entry) => {
+                    let owner = xml_tag(&entry, "NewInternalClient")
+                        .unwrap_or_default();
+                    let inner = xml_tag(&entry, "NewInternalPort")
+                        .unwrap_or_default();
+                    let enabled = xml_tag(&entry, "NewEnabled")
+                        .unwrap_or_default();
+                    if owner != internal.to_string()
+                        || inner != crate::power::POWER_PORT.to_string()
+                        || !(enabled == "1" || enabled.eq_ignore_ascii_case("true"))
+                    {
+                        last_err = format!(
+                            "UPnP: mapping {external} verified wrong                              (internal {owner}:{inner}, enabled {enabled})");
+                        log(&format!("outside: {last_err}; trying next port"));
+                        continue;
+                    }
+                    log(&format!(
+                        "outside: UPnP mapping {external} verified -> {internal}:{}",
+                        crate::power::POWER_PORT));
+                }
+                Err(e) => {
+                    // Some IGDs add but won't report; the add
+                    // succeeded, so keep it and say so.
+                    log(&format!(
+                        "outside: UPnP mapping {external} added;                          verification query refused ({e})"));
+                }
+            }
             chosen = Some(external);
             break;
         }

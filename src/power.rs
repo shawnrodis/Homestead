@@ -658,14 +658,38 @@ fn dispatch_inner(
                 (404, json!({"error": "host required"}), None)
             } else {
                 let at = now_secs();
-                if let Ok(mut slot) = phone.write() {
-                    *slot = Some((host.clone(), port, Some(at)));
+                // Registration stability: a fresh home-LAN
+                // registration is not overwritten by a tunnel /
+                // 464XLAT / public address the phone happens to
+                // report while away — that flapped the record
+                // between networks and stranded Ring. The
+                // registration still proves pairing either way.
+                fn is_lan_host(h: &str) -> bool {
+                    h.parse::<std::net::Ipv4Addr>()
+                        .map(|ip| ip.is_private() && !ip.is_loopback())
+                        .unwrap_or(false)
                 }
-                save_phone_at(&ctx.phone_path(), &host, port, at);
+                let keep_existing = phone.read().ok()
+                    .and_then(|slot| slot.clone())
+                    .map(|(old_host, _, old_at)| {
+                        is_lan_host(&old_host) && !is_lan_host(&host) &&
+                            old_at.map(|t| at.saturating_sub(t) < 3600)
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if keep_existing {
+                    crate::hap::tstat_log(
+                        "find-phone: kept existing LAN registration;                          ignored non-LAN registration address");
+                } else {
+                    if let Ok(mut slot) = phone.write() {
+                        *slot = Some((host.clone(), port, Some(at)));
+                    }
+                    save_phone_at(&ctx.phone_path(), &host, port, at);
+                    crate::hap::tstat_log(&format!(
+                        "find-phone: phone registered at {host}:{port} via {}",
+                        if via_hs1 { "HS1" } else { "LAN" }));
+                }
                 ctx.outside.note_paired();
-                crate::hap::tstat_log(&format!(
-                    "find-phone: phone registered at {host}:{port} via {}",
-                    if via_hs1 { "HS1" } else { "LAN" }));
                 (200, json!({"ok": true, "host": host, "port": port}), None)
             }
         }
@@ -809,6 +833,7 @@ pub fn start_power_server_ctx(
         }
     }
     std::thread::spawn(move || {
+        let mut bind_attempts: u32 = 0;
         let listeners = loop {
             let mut bound: Vec<TcpListener> = Vec::new();
             if let Ok(l) = TcpListener::bind(("0.0.0.0", POWER_PORT)) {
@@ -820,12 +845,20 @@ pub fn start_power_server_ctx(
             if !bound.is_empty() {
                 break bound;
             }
-            crate::hap::tstat_log(&format!(
-                "power: bind {POWER_PORT} failed{}",
-                if retry_bind { " — desktop likely owns it; retrying" }
-                else { " — yielding to whoever owns it (service?)" }));
+            bind_attempts += 1;
+            // Log the first failure and then every ~5 minutes,
+            // not every retry: a service installed mid-session
+            // used to spam the log every 5 s for minutes.
+            if bind_attempts == 1 || bind_attempts % 60 == 0 {
+                crate::hap::tstat_log(&format!(
+                    "power: bind {POWER_PORT} failed (attempt {bind_attempts}){}",
+                    if retry_bind { " — desktop likely owns it; retrying" }
+                    else { " — yielding to whoever owns it (service?)" }));
+            }
             if !retry_bind { return; }
-            std::thread::sleep(Duration::from_secs(5));
+            // Fast takeover at first, then back off.
+            std::thread::sleep(Duration::from_secs(
+                if bind_attempts < 12 { 5 } else { 30 }));
         };
         crate::hap::tstat_log(&format!(
             "power: listening on {POWER_PORT} ({} listener(s), {})",
