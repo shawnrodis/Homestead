@@ -9,14 +9,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import android.util.Base64
 
-class ApiException(
-    message: String,
-    val needsSignIn: Boolean = false,
-    val transient: Boolean = false,
-    /** Server-side block (WAF / rate limit): back off, don't retry. */
-    val blocked: Boolean = false,
-    val status: Int? = null,
-) : Exception(message)
+class ApiException(message: String, val needsSignIn: Boolean = false, val transient: Boolean = false) : Exception(message)
 
 data class HttpResult(val status: Int, val body: String, val headers: Map<String, List<String>>) {
     fun header(name: String): String? =
@@ -88,10 +81,7 @@ object Drone {
     private const val COMMAND_URL = "https://api.dronemobile.com/api/v1/iot/command"
 
     sealed class SignIn {
-        data class Done(
-            val refreshToken: String, val idToken: String,
-            val deviceKey: String? = null, val idExpMs: Long = 0L,
-        ) : SignIn()
+        data class Done(val refreshToken: String, val idToken: String, val deviceKey: String? = null) : SignIn()
         data class Mfa(val challenge: String, val session: String, val username: String, val destination: String?) : SignIn()
     }
 
@@ -120,22 +110,10 @@ object Drone {
         val type = o.optString("__type")
         val msg = o.optString("message")
         return when {
-            // Cognito's WAF answers 403 with a plain message; treat
-            // it (and 429) as a block to back off from, never as a
-            // credential failure, and don't show the raw WAF text.
-            r.status == 403 || msg.contains("WAF", ignoreCase = true) ||
-                msg.contains("Request not allowed", ignoreCase = true) ->
-                ApiException(
-                    "DroneMobile sign-in is temporarily blocked (too many attempts).",
-                    transient = true, blocked = true, status = r.status,
-                )
             type.contains("CodeMismatch") -> ApiException("That verification code was incorrect. Try again.")
             type.contains("ExpiredCode") -> ApiException("That verification code expired. Sign in again for a new code.")
             type.contains("TooManyRequests") || type.contains("LimitExceeded") || r.status == 429 ->
-                ApiException(
-                    "DroneMobile is rate-limiting sign-in attempts.",
-                    transient = true, blocked = true, status = r.status,
-                )
+                ApiException("DroneMobile is rate-limiting sign-in attempts. Wait a few minutes and try again.", transient = true)
             type.contains("NotAuthorized") || type.contains("UserNotFound") ->
                 ApiException("DroneMobile rejected that email or password.", needsSignIn = true)
             msg.isNotEmpty() -> ApiException("DroneMobile sign-in failed: $msg")
@@ -165,19 +143,8 @@ object Drone {
                 try { rememberDevice(access, key, group) } catch (e: Exception) { /* keep key; refresh may still work */ }
             }
         }
-        return SignIn.Done(refresh, id, deviceKey, jwtExpMs(id))
+        return SignIn.Done(refresh, id, deviceKey)
     }
-
-    /** exp claim (ms) from a JWT, 0 if unreadable. No verification —
-     *  only used to decide whether the cached id token is reusable. */
-    fun jwtExpMs(token: String): Long = try {
-        val payload = token.split(".").getOrNull(1) ?: return 0L
-        val json = String(
-            Base64.decode(payload, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP),
-            Charsets.UTF_8,
-        )
-        JSONObject(json).optLong("exp", 0L) * 1000L
-    } catch (e: Exception) { 0L }
 
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
     private fun padHex(v: java.math.BigInteger): String {
@@ -310,7 +277,7 @@ object Drone {
                 if (e.needsSignIn) throw ApiException(
                     "DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
                 last = e
-                if (e.blocked || !e.transient || attempt == 1) throw e
+                if (!e.transient || attempt == 1) throw e
                 Thread.sleep(2000)
             }
         }
@@ -385,10 +352,7 @@ object Drone {
         }
         when (r.status) {
             401 -> throw ApiException("DroneMobile rejected the sign-in.", needsSignIn = true)
-            403, 429 -> throw ApiException(
-                "DroneMobile is temporarily blocking status checks.",
-                transient = true, blocked = true, status = r.status,
-            )
+            429 -> throw ApiException("DroneMobile is rate-limiting status checks. Try later.")
             in 500..599 -> throw ApiException("DroneMobile's status service is unavailable right now.")
             200 -> {}
             else -> throw ApiException("DroneMobile status check failed (HTTP ${r.status}).")
@@ -399,23 +363,8 @@ object Drone {
         return parseVehicle(results.getJSONObject(0))
     }
 
-    /** Cached status only (free). Returns car + auth (rotated tokens).
-     *  Reuses the cached id token while it is still valid — a
-     *  Cognito REFRESH_TOKEN_AUTH on every poll is what trips
-     *  DroneMobile's WAF. Only an expired/rejected id token pays
-     *  for a refresh. */
-    fun fetch(
-        refreshToken: String, deviceKey: String? = null,
-        cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> {
-        if (!cachedId.isNullOrEmpty() && cachedIdExpMs > System.currentTimeMillis() + 120_000L) {
-            try {
-                return getVehicle(cachedId) to
-                    SignIn.Done(refreshToken, cachedId, deviceKey, cachedIdExpMs)
-            } catch (e: ApiException) {
-                if (!e.needsSignIn) throw e // blocked/transient: no refresh attempt
-            }
-        }
+    /** Cached status only (free). Returns car + auth (rotated tokens). */
+    fun fetch(refreshToken: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> {
         val auth = refresh(refreshToken, deviceKey)
         return getVehicle(auth.idToken) to auth
     }
@@ -432,10 +381,6 @@ object Drone {
         }
         if (r.status == 200) return
         if (r.status == 401) throw ApiException("DroneMobile rejected the sign-in.", needsSignIn = true)
-        if (r.status == 403 || r.status == 429) throw ApiException(
-            "DroneMobile is temporarily blocking commands.",
-            transient = true, blocked = true, status = r.status,
-        )
         val o = r.json()
         val detail = o.optJSONObject("parsed")?.optString("detail")?.ifEmpty { null }
             ?: o.optString("detail").ifEmpty { null }
@@ -451,24 +396,16 @@ object Drone {
     }
 
     /** Wake (DEVICE_STATUS) then poll cached status until the car reports. */
-    fun wake(
-        refreshToken: String, deviceKey: String? = null,
-        cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> =
-        commandAndWait(refreshToken, null, deviceKey, cachedId, cachedIdExpMs)
+    fun wake(refreshToken: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> =
+        commandAndWait(refreshToken, null, deviceKey)
 
     /** Approved commands only: ARM/DISARM/REMOTE_START/REMOTE_STOP/TRUNK. */
-    fun sendCommand(
-        refreshToken: String, apiName: String, deviceKey: String? = null,
-        cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> =
-        commandAndWait(refreshToken, apiName, deviceKey, cachedId, cachedIdExpMs)
+    fun sendCommand(refreshToken: String, apiName: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> =
+        commandAndWait(refreshToken, apiName, deviceKey)
 
-    private fun commandAndWait(
-        refreshToken: String, apiName: String?, deviceKey: String? = null,
-        cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> {
-        var (car, auth) = fetch(refreshToken, deviceKey, cachedId, cachedIdExpMs)
+    private fun commandAndWait(refreshToken: String, apiName: String?, deviceKey: String? = null): Pair<CarState, SignIn.Done> {
+        var auth = refresh(refreshToken, deviceKey)
+        var car = getVehicle(auth.idToken)
         val deviceKey = car.deviceKey
             ?: throw ApiException("DroneMobile did not provide a device key for this vehicle, so it cannot be commanded.")
         val pre = car.updatedMs
@@ -479,13 +416,8 @@ object Drone {
         }
         repeat(12) {
             Thread.sleep(5000)
-            // Poll with the same id token; a Cognito refresh every
-            // 5s here is exactly the traffic the WAF blocks.
-            car = try { getVehicle(auth.idToken) } catch (e: ApiException) {
-                if (!e.needsSignIn) throw e
-                auth = refresh(auth.refreshToken, auth.deviceKey)
-                getVehicle(auth.idToken)
-            }
+            auth = refresh(auth.refreshToken, auth.deviceKey)
+            car = getVehicle(auth.idToken)
             val ts = car.updatedMs
             if (ts != null && (pre == null || ts > pre)) return car to auth
         }

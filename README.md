@@ -132,14 +132,6 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   launcher showed its "tap to open so your widget can refresh"
   placeholder. Widgets also fall back to a tappable tile (and log
   the failure) instead of blanking if an update ever throws.
-  DroneMobile sign-in stops hammering: widget updates no longer
-  loop into refreshes, polls reuse the cached sign-in token
-  instead of re-authenticating every time, a WAF/rate-limit block
-  backs off exponentially (15m up to 6h, persisted) with cached
-  car data and a "retrying at" note, and a credential rejection
-  parks auto sign-in entirely — one "sign-in needs attention"
-  state until you sign in again in Accounts, so retries can't
-  feed an account lockout.
 - **Patched 2026-12-20 (desktop v2.2.0 + Companion v0.4.0):**
   route-ladder field fixes. Two Homesteads behind one router
   share a public IP, and Companion keyed UDP sessions by peer
