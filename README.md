@@ -100,6 +100,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion Widgets cleanup — the tab is
+  just a compact widget catalog now. Wake-on-LAN moved to PCs,
+  Find My Phone to Accounts, and Updates/Screenshots/Diagnostics
+  to a new Settings tab. MAC/IP/port hide behind Edit/Address,
+  chips are smaller, explanatory text is trimmed, the duplicate
+  PC-stats card is gone from Widgets, and GPU model names no
+  longer show on the PCs tab (meters stay).
+
 - **Patched 2026-12-19:** Companion thermostat edits now stage
   first — the temperature slider, Heat/Cool/Auto/Off pills,
   the −/+ setpoint buttons, and the fan toggle change only a
