@@ -1,61 +1,81 @@
 # Homestead Companion (Android)
 
-A small widgets app for the two things the official apps don't
-widget: my thermostat (Resideo Connect), my car (DroneMobile —
-battery voltage especially), and my PC (Wake-on-LAN, stats,
-Find My Phone). Smart Life/Tapo already cover lights
-and cameras on mobile, so this deliberately doesn't.
+My phone companion for Homestead: the things the official apps
+don't widget. Thermostat (Resideo Connect), car (DroneMobile —
+battery voltage especially), and my PCs (live stats, Wake,
+Hibernate, Reboot, Find My Phone). Smart Life/Tapo already cover
+lights and cameras on mobile, so this deliberately doesn't.
+
+Tabs: **Home** (thermostat + car + selected PC), **PCs** (every
+paired PC, Wake-on-LAN machines), **Accounts** (pairing,
+sign-ins, Find My Phone), **Widgets** (widget catalog),
+**Settings** (updates, screenshots, diagnostics). Pull down on
+any tab to refresh everything on it.
+
+PCs: pair as many desktops as you like, no cap. Each keeps its
+own token, stats on/off state, and cached stats. The selected PC
+polls every second, the rest every 5. Stats are CPU, GPU core,
+VRAM, RAM, and Disk (active-time % like Task Manager, with
+read/write rates; the card follows the most active drive).
+Long-press any stat for the top apps using it on that PC.
+Wake/Hibernate/Sleep/Reboot and removing a PC are puzzle-gated.
+A PC can carry a public fallback address for when the LAN one is
+unreachable, with **Test both routes** to confirm both reach the
+same computer. That endpoint is plain HTTP, so a forwarded port
+is exposed and unencrypted — a VPN is safer where possible.
 
 Widgets, styled like the desktop tiles:
 
-- **Car voltage 1×1** — battery voltage with the segmented gauge
-- **Thermostat 1×1** — indoor temp, setpoint −/+
-- **Car status row (4×1)** — car diagram, voltage, lock/engine/doors/trunk
-- **Thermostat row (4×1)** — temp, gauge, mode, setpoint −/+
-- **Car card (4×2)** — voltage, cabin temp, status, and the
+- **Car voltage 1x1** — battery voltage with the segmented gauge
+- **Thermostat 1x1** — indoor temp, setpoint -/+
+- **Car status row (4x1)** — car diagram, voltage, lock/engine/doors/trunk
+- **Thermostat row (4x1)** — temp, gauge, mode, setpoint -/+
+- **Car card (4x2)** — voltage, cabin temp, status, and the
   puzzle-gated Lock/Unlock/Start/Stop/Trunk controls
-- **Thermostat card (3×2)** — mode buttons and setpoint
-- **Wake-on-LAN 1×1** — one-tap magic packet to a PC/server;
-  placing it asks which machine it wakes (name + MAC, optional
-  IP/host and UDP port). Add several machines in the Widgets
-  tab and give each its own button. Needs Wake-on-LAN enabled
-  on the target and the phone on the same network. Linked to
-  the paired desktop it shows awake (green) vs asleep, confirms
-  wakes via desktop Homestead, and tapping while awake offers
-  puzzle-gated hibernate (primary) / sleep.
-- **PC stats row (4×1)** — CPU/GPU/RAM gauges from desktop
-  Homestead. Widget refresh is Android-paced (~30 min); the
-  Home and Widgets-tab cards poll every 3 seconds for the live
-  view. PC stats are on by default on the desktop (toggle in
-  Settings → Accounts); the
-  card says so plainly while off.
+- **Thermostat card (3x2)** — mode buttons and setpoint
+- **Wake-on-LAN 1x1** — one-tap magic packet; placing it asks
+  which machine it wakes. Needs Wake-on-LAN enabled on the
+  target and the phone on the same network. Linked to a paired
+  desktop it shows awake vs asleep, and tapping while awake
+  offers puzzle-gated hibernate/sleep.
+- **PC stats row (4x1)** — CPU/GPU/VRAM/RAM/Disk gauges from
+  desktop Homestead. Widget refresh is Android-paced (~30 min);
+  the app polls live. PC stats are on by default on the desktop
+  (toggle in Settings → Accounts there).
 
-Find My Phone (Widgets tab): with listening on, desktop
-Homestead can ring this phone at alarm volume + vibrate +
-flash (through silent; DND bypass if you grant
-notification-policy access — the app guides you), stop it,
-and ask for GPS location over the LAN. Listening runs a
-foreground service with a permanent notification.
+Widgets refresh from cached state and never wake the car on
+their own — DroneMobile counts cellular wakes against a monthly
+allowance. Thermostat edits in the app stage first and only
+apply on Confirm; widget taps apply right away. At or below
+11.0 V the car card warns it likely needs a jump start, checked
+against the outside temperature where the car is (phone location
+by default, manual override on the card).
 
-The app itself is just sign-in and settings. Widgets refresh from
-cached cloud state about every 30 minutes; they never wake the car
-on their own (DroneMobile counts cellular wakes against a monthly
-allowance) — tap ↻ for a cached refresh, or use Wake in the app.
+Find My Phone (Accounts tab): on by default once paired, the
+listener stays up in the background so desktop Homestead can
+ring this phone at alarm volume + vibrate + flash through
+silent (DND bypass if you grant notification-policy access),
+stop it, and ask for GPS location over the LAN. It survives the
+app being closed or swiped away; force stop is the one
+exception, since Android won't restart any app after that until
+it's opened again. Accounts shows battery status with a one-tap
+unrestricted-battery request.
 
 Pairing: on desktop, Settings → Accounts → Pair phone, then scan
-the QR code here (Accounts tab). That brings over account emails
-and settings over your Wi-Fi — no passwords or sessions; sign in
-to each account on the phone. The phone vibrates on the result
-(two short pulses = paired, three longer buzzes = failed) and
-shows a checklist of everything connected; the desktop shows the
-same list plus phone registration.
+the QR code here, upload a screenshot of it, or paste the code.
+That brings over account emails and settings over your Wi-Fi —
+no passwords or sessions; sign in to each account on the phone.
+Resideo sign-in is browser-only: sign in on Resideo's own page
+and paste the redirect back, so your password never enters the
+app.
 
 Theme follows the Android system light/dark setting; dark is
 OLED true black.
 
-Updates: the app checks GitHub on open (once a day) and offers the
-new APK in-app, same as desktop. Companion releases are tagged
-`companion-vX.Y.Z` (prereleases, so the desktop updater never sees
-them) and version independently of desktop.
+Updates: the app checks GitHub on open and when Home opens, and
+a popup on Home offers a new or patched build in-app. Downloads
+are verified by SHA-256 before install. Companion releases are
+tagged `companion-vX.Y.Z` (prereleases, so the desktop updater
+never sees them) and version independently of desktop.
 
 Build: `./gradlew :app:assembleRelease` (JDK 17, Android SDK 35).
