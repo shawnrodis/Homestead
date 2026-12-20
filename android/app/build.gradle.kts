@@ -43,6 +43,12 @@ android {
     // buildConfig: Updater.VERSION reads versionName from here,
     // so the version lives in exactly one place.
     buildFeatures { compose = true; buildConfig = true }
+    packaging {
+        // Compress native libraries in the APK. The OpenVPN3
+        // engine ships four ABIs; stored uncompressed they added
+        // ~28 MB to the download for no benefit here.
+        jniLibs { useLegacyPackaging = true }
+    }
 }
 
 dependencies {
