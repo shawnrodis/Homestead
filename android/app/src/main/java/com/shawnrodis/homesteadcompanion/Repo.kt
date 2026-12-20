@@ -24,13 +24,17 @@ object Repo {
         val token = store.secret("drone_refresh")
             ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
         try {
-            val (car, rotated) = if (wake) Drone.wake(token) else Drone.fetch(token)
-            store.putSecret("drone_refresh", rotated)
+            val (car, auth) = if (wake) Drone.wake(token, store.secret("drone_device"))
+                else Drone.fetch(token, store.secret("drone_device"))
+            store.putSecret("drone_refresh", auth.refreshToken)
+            auth.deviceKey?.let { store.putSecret("drone_device", it) }
+            DiagLog.log(ctx, "drone: refresh ok (device=${if (auth.deviceKey != null) "remembered" else "none"})")
             store.car = car
             store.put("car_error", null)
             Widgets.updateAll(ctx)
             car
         } catch (e: ApiException) {
+            DiagLog.log(ctx, "drone: refresh failed needsSignIn=${e.needsSignIn} transient=${e.transient}: ${e.message}")
             store.put("car_error", e.message)
             Widgets.updateAll(ctx)
             throw e
@@ -42,13 +46,15 @@ object Repo {
         val token = store.secret("drone_refresh")
             ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
         try {
-            val (car, rotated) = Drone.sendCommand(token, apiName)
-            store.putSecret("drone_refresh", rotated)
+            val (car, auth) = Drone.sendCommand(token, apiName, store.secret("drone_device"))
+            store.putSecret("drone_refresh", auth.refreshToken)
+            auth.deviceKey?.let { store.putSecret("drone_device", it) }
             store.car = car
             store.put("car_error", null)
             Widgets.updateAll(ctx)
             car
         } catch (e: ApiException) {
+            DiagLog.log(ctx, "drone: refresh failed needsSignIn=${e.needsSignIn} transient=${e.transient}: ${e.message}")
             store.put("car_error", e.message)
             Widgets.updateAll(ctx)
             throw e

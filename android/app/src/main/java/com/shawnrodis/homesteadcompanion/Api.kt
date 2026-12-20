@@ -9,7 +9,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import android.util.Base64
 
-class ApiException(message: String, val needsSignIn: Boolean = false) : Exception(message)
+class ApiException(message: String, val needsSignIn: Boolean = false, val transient: Boolean = false) : Exception(message)
 
 data class HttpResult(val status: Int, val body: String, val headers: Map<String, List<String>>) {
     fun header(name: String): String? =
@@ -81,7 +81,7 @@ object Drone {
     private const val COMMAND_URL = "https://api.dronemobile.com/api/v1/iot/command"
 
     sealed class SignIn {
-        data class Done(val refreshToken: String, val idToken: String) : SignIn()
+        data class Done(val refreshToken: String, val idToken: String, val deviceKey: String? = null) : SignIn()
         data class Mfa(val challenge: String, val session: String, val username: String, val destination: String?) : SignIn()
     }
 
@@ -99,7 +99,7 @@ object Drone {
                 payload.toString(),
             )
         } catch (e: Exception) {
-            throw ApiException("Could not reach DroneMobile. Check the internet connection.")
+            throw ApiException("Could not reach DroneMobile. Check the internet connection.", transient = true)
         }
         if (r.status != 200) throw cognitoError(r)
         return r
@@ -113,7 +113,7 @@ object Drone {
             type.contains("CodeMismatch") -> ApiException("That verification code was incorrect. Try again.")
             type.contains("ExpiredCode") -> ApiException("That verification code expired. Sign in again for a new code.")
             type.contains("TooManyRequests") || type.contains("LimitExceeded") || r.status == 429 ->
-                ApiException("DroneMobile is rate-limiting sign-in attempts. Wait a few minutes and try again.")
+                ApiException("DroneMobile is rate-limiting sign-in attempts. Wait a few minutes and try again.", transient = true)
             type.contains("NotAuthorized") || type.contains("UserNotFound") ->
                 ApiException("DroneMobile rejected that email or password.", needsSignIn = true)
             msg.isNotEmpty() -> ApiException("DroneMobile sign-in failed: $msg")
@@ -128,8 +128,65 @@ object Drone {
         val refresh = res.optString("RefreshToken").ifEmpty { fallbackRefresh ?: "" }
         if (id.isEmpty() || refresh.isEmpty())
             throw ApiException("DroneMobile returned an incomplete sign-in response.")
-        return SignIn.Done(refresh, id)
+        // Cognito device tracking: without ConfirmDevice + DEVICE_KEY on
+        // refresh, the pool rejects REFRESH_TOKEN_AUTH (desktop drone.rs
+        // does both; Companion originally did neither, so every refresh
+        // read as "sign-in expired" right after a manual sign-in).
+        var deviceKey: String? = null
+        val meta = res.optJSONObject("NewDeviceMetadata")
+        val access = res.optString("AccessToken")
+        if (meta != null && access.isNotEmpty()) {
+            val key = meta.optString("DeviceKey")
+            val group = meta.optString("DeviceGroupKey")
+            if (key.isNotEmpty()) {
+                deviceKey = key
+                try { rememberDevice(access, key, group) } catch (e: Exception) { /* keep key; refresh may still work */ }
+            }
+        }
+        return SignIn.Done(refresh, id, deviceKey)
     }
+
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
+    private fun padHex(v: java.math.BigInteger): String {
+        var h = v.toString(16)
+        if (h.length % 2 == 1) h = "0$h"
+        if (h.isNotEmpty() && h[0] in "89abcdef") h = "00$h"
+        return h
+    }
+    private fun hexBytes(h: String) = ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    /** ConfirmDevice + remembered status, ported from desktop drone.rs. */
+    private fun rememberDevice(accessToken: String, deviceKey: String, deviceGroupKey: String) {
+        val rnd = SecureRandom()
+        val passwordRandom = ByteArray(40).also { rnd.nextBytes(it) }
+        val saltRandom = ByteArray(16).also { rnd.nextBytes(it) }
+        val devicePassword = Base64.encodeToString(passwordRandom, Base64.NO_WRAP)
+        val full = "$deviceGroupKey$deviceKey:$devicePassword"
+        val fullHash = hex(MessageDigest.getInstance("SHA-256").digest(full.toByteArray()))
+        val saltHex = padHex(java.math.BigInteger(1, saltRandom))
+        val xHex = hex(MessageDigest.getInstance("SHA-256").digest(hexBytes(saltHex + fullHash)))
+        val n = java.math.BigInteger(COGNITO_N_HEX, 16)
+        val verifier = java.math.BigInteger.valueOf(2).modPow(java.math.BigInteger(xHex, 16), n)
+        cognito("ConfirmDevice", JSONObject().apply {
+            put("AccessToken", accessToken); put("DeviceKey", deviceKey)
+            put("DeviceName", "Homestead Companion")
+            put("DeviceSecretVerifierConfig", JSONObject().apply {
+                put("PasswordVerifier", Base64.encodeToString(hexBytes(padHex(verifier)), Base64.NO_WRAP))
+                put("Salt", Base64.encodeToString(hexBytes(saltHex), Base64.NO_WRAP))
+            })
+        })
+        cognito("UpdateDeviceStatus", JSONObject().apply {
+            put("AccessToken", accessToken); put("DeviceKey", deviceKey)
+            put("DeviceRememberedStatus", "remembered")
+        })
+    }
+
+    private const val COGNITO_N_HEX =
+        "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D" +
+        "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64" +
+        "ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6B" +
+        "F12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB31" +
+        "43DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF"
 
     fun signIn(email: String, password: String): SignIn {
         var body = cognito(
@@ -193,23 +250,38 @@ object Drone {
         return parseAuth(body)
     }
 
-    private fun refresh(refreshToken: String): SignIn.Done {
+    private fun refresh(refreshToken: String, deviceKey: String? = null): SignIn.Done {
         if (refreshToken.isEmpty())
             throw ApiException("DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
-        val body = try {
-            cognito(
-                "InitiateAuth",
-                JSONObject().apply {
-                    put("AuthFlow", "REFRESH_TOKEN_AUTH"); put("ClientId", CLIENT_ID)
-                    put("AuthParameters", JSONObject().put("REFRESH_TOKEN", refreshToken))
-                },
-            ).json()
-        } catch (e: ApiException) {
-            throw ApiException("DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
+        var last: ApiException? = null
+        repeat(2) { attempt ->
+            try {
+                val params = JSONObject().put("REFRESH_TOKEN", refreshToken)
+                if (!deviceKey.isNullOrEmpty()) params.put("DEVICE_KEY", deviceKey)
+                val body = cognito(
+                    "InitiateAuth",
+                    JSONObject().apply {
+                        put("AuthFlow", "REFRESH_TOKEN_AUTH"); put("ClientId", CLIENT_ID)
+                        put("AuthParameters", params)
+                    },
+                ).json()
+                val challenge = body.optString("ChallengeName")
+                if (challenge.isNotEmpty())
+                    throw ApiException("DroneMobile needs a fresh sign-in ($challenge). Sign in again in Accounts.", needsSignIn = true)
+                val done = parseAuth(body, refreshToken)
+                return done.copy(deviceKey = done.deviceKey ?: deviceKey)
+            } catch (e: ApiException) {
+                // Only a genuine auth rejection means expired. Network,
+                // rate-limit and 5xx failures are transient: retry once,
+                // then surface them as-is instead of a false expiry banner.
+                if (e.needsSignIn) throw ApiException(
+                    "DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
+                last = e
+                if (!e.transient || attempt == 1) throw e
+                Thread.sleep(2000)
+            }
         }
-        if (body.optString("ChallengeName").isNotEmpty())
-            throw ApiException("DroneMobile needs a fresh sign-in. Sign in again in Accounts.", needsSignIn = true)
-        return parseAuth(body, refreshToken)
+        throw last ?: ApiException("DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
     }
 
     private fun parseVehicle(v: JSONObject): CarState {
@@ -267,7 +339,7 @@ object Drone {
         val r = try {
             Http.request("GET", VEHICLE_URL, mapOf("Authorization" to "Bearer $idToken", "Accept" to "application/json"))
         } catch (e: Exception) {
-            throw ApiException("Could not reach DroneMobile. Check the internet connection.")
+            throw ApiException("Could not reach DroneMobile. Check the internet connection.", transient = true)
         }
         when (r.status) {
             401 -> throw ApiException("DroneMobile rejected the sign-in.", needsSignIn = true)
@@ -282,10 +354,10 @@ object Drone {
         return parseVehicle(results.getJSONObject(0))
     }
 
-    /** Cached status only (free). Returns car + rotated refresh token. */
-    fun fetch(refreshToken: String): Pair<CarState, String> {
-        val auth = refresh(refreshToken)
-        return getVehicle(auth.idToken) to auth.refreshToken
+    /** Cached status only (free). Returns car + auth (rotated tokens). */
+    fun fetch(refreshToken: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> {
+        val auth = refresh(refreshToken, deviceKey)
+        return getVehicle(auth.idToken) to auth
     }
 
     private fun command(idToken: String, deviceKey: String, cmd: String, deviceType: String) {
@@ -296,7 +368,7 @@ object Drone {
                 JSONObject().put("device_key", deviceKey).put("command", cmd).put("device_type", deviceType).toString(),
             )
         } catch (e: Exception) {
-            throw ApiException("Could not reach DroneMobile. Check the internet connection.")
+            throw ApiException("Could not reach DroneMobile. Check the internet connection.", transient = true)
         }
         if (r.status == 200) return
         if (r.status == 401) throw ApiException("DroneMobile rejected the sign-in.", needsSignIn = true)
@@ -315,15 +387,15 @@ object Drone {
     }
 
     /** Wake (DEVICE_STATUS) then poll cached status until the car reports. */
-    fun wake(refreshToken: String): Pair<CarState, String> =
-        commandAndWait(refreshToken, null)
+    fun wake(refreshToken: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> =
+        commandAndWait(refreshToken, null, deviceKey)
 
     /** Approved commands only: ARM/DISARM/REMOTE_START/REMOTE_STOP/TRUNK. */
-    fun sendCommand(refreshToken: String, apiName: String): Pair<CarState, String> =
-        commandAndWait(refreshToken, apiName)
+    fun sendCommand(refreshToken: String, apiName: String, deviceKey: String? = null): Pair<CarState, SignIn.Done> =
+        commandAndWait(refreshToken, apiName, deviceKey)
 
-    private fun commandAndWait(refreshToken: String, apiName: String?): Pair<CarState, String> {
-        var auth = refresh(refreshToken)
+    private fun commandAndWait(refreshToken: String, apiName: String?, deviceKey: String? = null): Pair<CarState, SignIn.Done> {
+        var auth = refresh(refreshToken, deviceKey)
         var car = getVehicle(auth.idToken)
         val deviceKey = car.deviceKey
             ?: throw ApiException("DroneMobile did not provide a device key for this vehicle, so it cannot be commanded.")
@@ -335,12 +407,12 @@ object Drone {
         }
         repeat(12) {
             Thread.sleep(5000)
-            auth = refresh(auth.refreshToken)
+            auth = refresh(auth.refreshToken, auth.deviceKey)
             car = getVehicle(auth.idToken)
             val ts = car.updatedMs
-            if (ts != null && (pre == null || ts > pre)) return car to auth.refreshToken
+            if (ts != null && (pre == null || ts > pre)) return car to auth
         }
-        return car to auth.refreshToken
+        return car to auth
     }
 }
 

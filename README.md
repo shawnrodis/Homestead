@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion DroneMobile sign-in no longer
+  reads "expired" right after a manual sign-in. Companion now
+  confirms the Cognito remembered device and sends its device key
+  on token refresh (like desktop); network/rate-limit refresh
+  failures retry once and report as themselves instead of a false
+  expiry, and the stale banner clears on sign-in/sign-out.
 - **Patched 2026-12-19:** Companion VRAM gets its own meter row
   (percent + used/total GB) in Home, the PCs tab, and the PC stats
   widget, separate from GPU core.

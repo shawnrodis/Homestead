@@ -1012,7 +1012,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         if (Repo.droneSignedIn(ctx)) {
             Text("Signed in as ${store.get("drone_email") ?: ""}", color = Green, fontSize = 13.sp)
             OutlinedButton(onClick = {
-                store.putSecret("drone_refresh", null); store.car = null
+                store.putSecret("drone_refresh", null); store.putSecret("drone_device", null); store.put("car_error", null); store.car = null
                 Widgets.updateAll(ctx); run("Signed out.") {}
             }) { Text("Sign out", color = Txt) }
         } else {
@@ -1028,6 +1028,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             is Drone.SignIn.Done -> {
                                 store.put("drone_email", droneEmail.trim())
                                 store.putSecret("drone_refresh", r.refreshToken)
+                                r.deviceKey?.let { store.putSecret("drone_device", it) }
+                                store.put("car_error", null)
                                 Repo.refreshCar(ctx)
                             }
                             is Drone.SignIn.Mfa -> android.os.Handler(android.os.Looper.getMainLooper())
@@ -1051,6 +1053,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             val done = Drone.completeMfa(challenge, mfaCode)
                             store.put("drone_email", droneEmail.trim())
                             store.putSecret("drone_refresh", done.refreshToken)
+                            done.deviceKey?.let { store.putSecret("drone_device", it) }
+                            store.put("car_error", null)
                             android.os.Handler(android.os.Looper.getMainLooper()).post { mfa = null }
                             Repo.refreshCar(ctx)
                         }
