@@ -40,13 +40,28 @@ object FindPhone {
 
     fun setListening(ctx: Context, on: Boolean) {
         Store(ctx).put("find_listening", if (on) "1" else "0")
-        val intent = Intent(ctx, FindPhoneService::class.java)
-        if (on) {
+        if (on) ensureListening(ctx)
+        else ctx.stopService(Intent(ctx, FindPhoneService::class.java))
+    }
+
+    /** (Re)start the listener if it should be on. Android kills the
+     *  foreground service on every app update and reboot, and the
+     *  listening flag alone does not bring it back — that left Ring
+     *  connecting to a dead port while the toggle still said
+     *  Listening. Called on app open, boot, and package replace.
+     *  Returns an error line, or null. */
+    fun ensureListening(ctx: Context, registerToo: Boolean = true): String? {
+        if (!isListening(ctx)) return null
+        return try {
+            val intent = Intent(ctx, FindPhoneService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
             else ctx.startService(intent)
-            thread { register(ctx) }
-        } else {
-            ctx.stopService(intent)
+            DiagLog.log(ctx, "find-phone: listener (re)started")
+            if (registerToo) thread { register(ctx) }
+            null
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: listener start FAILED ${e.javaClass.simpleName}: ${e.message}")
+            "Find My Phone listener could not start (${e.javaClass.simpleName}) — open Companion and toggle listening off/on."
         }
     }
 
@@ -112,12 +127,38 @@ object FindPhone {
         )
     }
 
-    fun lanIp(): String? = try {
-        java.net.DatagramSocket().use { sock ->
-            sock.connect(java.net.InetAddress.getByName("8.8.8.8"), 80)
-            sock.localAddress.hostAddress
-        }
-    } catch (e: Exception) { null }
+    /** Address desktop should ring. Prefer the Wi-Fi IPv4: the UDP
+     *  default-route trick returns the VPN address when OpenVPN is
+     *  up (desktop often cannot route back to it) and the cellular
+     *  address off Wi-Fi, either of which strands registration. */
+    fun lanIp(): String? {
+        try {
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (iface in java.net.NetworkInterface.getNetworkInterfaces()) {
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("ppp") ||
+                    name.startsWith("rmnet") || name.startsWith("ccmni")) continue
+                for (addr in iface.inetAddresses) {
+                    if (addr !is java.net.Inet4Address || addr.isLoopbackAddress) continue
+                    val host = addr.hostAddress ?: continue
+                    val score = when {
+                        name.startsWith("wlan") -> 0
+                        addr.isSiteLocalAddress -> 1
+                        else -> 2
+                    }
+                    candidates += score to host
+                }
+            }
+            candidates.minByOrNull { it.first }?.let { return it.second }
+        } catch (e: Exception) {}
+        return try {
+            java.net.DatagramSocket().use { sock ->
+                sock.connect(java.net.InetAddress.getByName("8.8.8.8"), 80)
+                sock.localAddress.hostAddress
+            }
+        } catch (e: Exception) { null }
+    }
 }
 
 class FindPhoneService : Service() {
@@ -130,13 +171,50 @@ class FindPhoneService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private var netCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastRegisterMs = 0L
+
     override fun onCreate() {
         super.onCreate()
-        startForeground(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+        DiagLog.log(this, "find-phone: service created")
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID,
+                    notification("Listening for Find My Phone from desktop Homestead"),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+            }
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: startForeground FAILED ${e.javaClass.simpleName}: ${e.message}")
+            throw e
+        }
         thread(name = "find-phone-server") { serve() }
+        // Re-register when the network changes (Wi-Fi join, VPN up/down,
+        // DHCP move) so desktop never holds a stale address.
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) { maybeRegister("network available") }
+                override fun onLost(network: android.net.Network) { maybeRegister("network lost") }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: network callback failed ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun maybeRegister(why: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastRegisterMs < 5_000) return
+        lastRegisterMs = now
+        DiagLog.log(this, "find-phone: re-registering ($why)")
+        thread { FindPhone.register(this) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        DiagLog.log(this, "find-phone: onStartCommand action=${intent?.action} flags=$flags")
         when (intent?.action) {
             ACTION_STOP_RING -> stopRinging()
             ACTION_TEST_RING -> startRinging()
@@ -145,6 +223,11 @@ class FindPhoneService : Service() {
     }
 
     override fun onDestroy() {
+        DiagLog.log(this, "find-phone: service destroyed (listener down until next app open/boot)")
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            netCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (e: Exception) {}
         stopRinging()
         try { server?.close() } catch (e: Exception) {}
         super.onDestroy()
@@ -153,6 +236,7 @@ class FindPhoneService : Service() {
     private fun serve() {
         try {
             server = ServerSocket(FindPhone.PORT)
+            DiagLog.log(this, "find-phone: listening on port ${FindPhone.PORT} at ${FindPhone.lanIp()}")
             while (true) {
                 val client = server?.accept() ?: break
                 thread { handle(client) }
@@ -163,6 +247,20 @@ class FindPhoneService : Service() {
     }
 
     private fun handle(client: Socket) {
+        try { handleInner(client) } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: request handler FAILED ${e.javaClass.simpleName}: ${e.message}")
+            try {
+                val body = """{"error":"phone listener error"}"""
+                client.getOutputStream().write(
+                    ("HTTP/1.1 500 Error\r\nContent-Type: application/json\r\n" +
+                     "Content-Length: ${body.length}\r\nConnection: close\r\n\r\n$body")
+                        .toByteArray(Charsets.UTF_8))
+            } catch (ignored: Exception) {}
+            try { client.close() } catch (ignored: Exception) {}
+        }
+    }
+
+    private fun handleInner(client: Socket) {
         client.use { sock ->
             sock.soTimeout = 5000
             val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
@@ -241,8 +339,9 @@ class FindPhoneService : Service() {
     }
 
     private fun startRinging() {
-        if (ringing) return
+        if (ringing) { DiagLog.log(this, "find-phone: ring requested, already ringing"); return }
         ringing = true
+        DiagLog.log(this, "find-phone: RING start")
         // Bypass Do Not Disturb when the user granted policy access:
         // lift DND for the ring, restore it on stop. Without the
         // grant, the alarm stream still rings through silent mode
@@ -252,8 +351,13 @@ class FindPhoneService : Service() {
             if (nm.isNotificationPolicyAccessGranted) {
                 savedInterruptionFilter = nm.currentInterruptionFilter
                 nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                DiagLog.log(this, "find-phone: DND lifted (was filter $savedInterruptionFilter)")
+            } else {
+                DiagLog.log(this, "find-phone: DND bypass NOT granted, filter=${nm.currentInterruptionFilter} — alarm stream only")
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: DND lift failed ${e.javaClass.simpleName}: ${e.message}")
+        }
         // Alarm stream at max: rings through silent mode; DND depends
         // on the user's alarm exceptions, which the OS controls.
         try {
@@ -265,6 +369,8 @@ class FindPhoneService : Service() {
             )
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            DiagLog.log(this, "find-phone: alarm volume $savedAlarmVolume->${audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)} uri=$uri ringerMode=${audio.ringerMode}")
             ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
                 audioAttributes = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
@@ -273,7 +379,10 @@ class FindPhoneService : Service() {
                 if (Build.VERSION.SDK_INT >= 28) isLooping = true
                 play()
             }
-        } catch (e: Exception) {}
+            DiagLog.log(this, "find-phone: ringtone ${if (ringtone == null) "NULL (no sound!)" else "playing=${ringtone?.isPlaying}"}")
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: ringtone failed ${e.javaClass.simpleName}: ${e.message}")
+        }
         try {
             val vibrator = if (Build.VERSION.SDK_INT >= 31)
                 (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
@@ -281,7 +390,10 @@ class FindPhoneService : Service() {
             vibrator.vibrate(
                 VibrationEffect.createWaveform(longArrayOf(0, 600, 300, 600, 300), 0)
             )
-        } catch (e: Exception) {}
+            DiagLog.log(this, "find-phone: vibrating (hasVibrator=${vibrator.hasVibrator()})")
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: vibrate failed ${e.javaClass.simpleName}: ${e.message}")
+        }
         flashThread = thread(name = "find-phone-flash") {
             try {
                 val camera = getSystemService(CAMERA_SERVICE) as CameraManager
@@ -310,6 +422,7 @@ class FindPhoneService : Service() {
     private fun stopRinging() {
         if (!ringing) return
         ringing = false
+        DiagLog.log(this, "find-phone: ring stopped")
         try {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             savedInterruptionFilter?.let { nm.setInterruptionFilter(it) }
@@ -370,5 +483,14 @@ class FindPhoneService : Service() {
         private const val NOTIF_ID = 18782
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
         const val ACTION_TEST_RING = "com.shawnrodis.homesteadcompanion.TEST_RING"
+    }
+}
+
+/** Bring the listener back after reboot / app update (both kill the
+ *  foreground service; nothing restarted it before). */
+class FindPhoneBootReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        DiagLog.log(context, "find-phone: ${intent.action} received")
+        FindPhone.ensureListening(context)
     }
 }

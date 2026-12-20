@@ -100,6 +100,15 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Find My Phone reliability — Companion
+  restarts its listener on app open, boot, and app update (updates
+  and reboots killed it while the toggle still said Listening),
+  re-registers on network changes, and registers its Wi-Fi address
+  instead of a VPN/cellular one. Desktop Ring/Stop now show the
+  phone's actual answer or the exact failure (the result was
+  discarded, leaving "Ringing…" up), connect with a timeout, and
+  show the registered address and its age. Both ends log each step.
+
 - **Patched 2026-12-19:** camera panel cleanup — compact header, quality and frame-rate are aligned segmented controls (fixed label column, equal segments, one height) instead of mismatched bulky pills, uniform action buttons, tighter spacing; web edition matches. Feed stays contain-fit, never cropped.
 
 - **Patched 2026-12-19:** closing the desktop window minimizes

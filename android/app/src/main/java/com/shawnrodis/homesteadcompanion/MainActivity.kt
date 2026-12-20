@@ -74,9 +74,10 @@ class MainActivity : ComponentActivity() {
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
         Repo.schedule(this)
-        // Re-register Find My Phone on every open: phone IP changes
-        // and desktop restarts used to strand the registration.
-        if (FindPhone.isListening(this)) kotlin.concurrent.thread { FindPhone.register(this) }
+        // Restart + re-register Find My Phone on every open: app
+        // updates/reboots kill the listener service, and phone IP
+        // changes strand the registration.
+        FindPhone.ensureListening(this)
         setContent {
             val dark = androidx.compose.foundation.isSystemInDarkTheme()
             applySystemTheme(dark)
