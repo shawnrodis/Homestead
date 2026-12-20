@@ -6772,7 +6772,6 @@ use egui::{pos2, vec2, Ui};
 
 #[derive(PartialEq, Clone, Copy)]
 enum View {
-    Login,
     Dashboard,
     Settings,
 }
@@ -11913,7 +11912,7 @@ impl App {
                     let e = plain_auth_error(&e);
                     crate::hap::tstat_log(&format!("login failed: {e}"));
                     self.login_error = Some(e.clone());
-                    if self.view != View::Login {
+                    if self.view != View::Settings {
                         self.toast(e, true);
                     }
                 }
@@ -12264,28 +12263,14 @@ impl App {
         }
     }
 
-    fn view_login(&mut self, ui: &mut Ui) {
+    /// Smart Life / Tuya sign-in form, inline in Settings ->
+    /// Accounts. There is no login gate screen: the app opens
+    /// straight to the dashboard and Tuya sign-in is optional.
+    fn tuya_signin_form(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let accent = self.accent();
-        ui.vertical_centered(|ui| {
-            ui.add_space(36.0);
-            Frame::new()
-                .fill(pal.card)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(R_LOGIN))
-                .inner_margin(Margin { left: 28, right: 28, top: 30, bottom: 24 })
-                .show(ui, |ui| {
-                    ui.set_width(344.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("🏠").size(40.0));
-                        ui.label(RichText::new("Homestead").size(23.0).strong());
-                        ui.label(
-                            RichText::new("Sign in for your Smart Life / Tuya devices — optional. Weather, car, thermostat and other brands work without it.")
-                                .size(13.5)
-                                .color(pal.dim),
-                        );
-                    });
-                    ui.add_space(18.0);
+        ui.label(RichText::new("Sign in for your Smart Life / Tuya devices — optional. Weather, car, thermostat and other brands work without it.").size(12.5).color(pal.dim));
+        ui.add_space(10.0);
                     if let Some(err) = self.login_error.clone() {
                         Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(0xf4, 0x3f, 0x5e, 30))
@@ -12370,12 +12355,6 @@ impl App {
                     if clicked {
                         self.submit_login();
                     }
-                    ui.add_space(10.0);
-                    ui.vertical_centered(|ui| {
-                        if ui.add(Button::new("Continue without signing in")).clicked() {
-                            self.view = View::Dashboard;
-                        }
-                    });
                     ui.add_space(14.0);
                     ui.separator();
                     egui::CollapsingHeader::new("Connection / proxy settings").show(ui, |ui| {
@@ -12394,8 +12373,6 @@ impl App {
                             .size(12.0)
                             .color(pal.dim),
                     );
-                });
-        });
     }
 
     fn submit_login(&mut self) {
@@ -12450,7 +12427,7 @@ impl App {
                                 return;
                             }
                         } else if ui.add(Button::new("Sign in")).clicked() {
-                            self.view = View::Login;
+                            self.view = View::Settings;
                             return;
                         }
                         if ui.add(Button::new("⚙ Settings")).clicked() {
@@ -15270,7 +15247,7 @@ impl App {
                             );
                             ui.add_space(10.0);
                             if ui.add(Button::new("Sign in to Smart Life / Tuya")).clicked() {
-                                self.view = View::Login;
+                                self.view = View::Settings;
                             }
                         } else {
                             ui.label(
@@ -17455,12 +17432,16 @@ impl App {
                                         ui.label(RichText::new("not signed in (optional)").size(12.5).color(pal.dim));
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if ui.add(Button::new("Sign in")).clicked() {
-                                                self.view = View::Login;
+                                                self.view = View::Settings;
                                             }
                                         });
                                     }
                                 }
                             });
+                            if self.cfg.creds.is_none() && self.session.is_none() {
+                                self.tuya_signin_form(ui);
+                                ui.add_space(8.0);
+                            }
                             ui.horizontal(|ui| {
                                 match &self.cfg.resideo {
                                     Some(c) => {
@@ -20008,11 +19989,6 @@ impl eframe::App for App {
         // dashboard, in Settings, and on the login screen alike.
         self.update_banner(ui);
         match self.view {
-            View::Login => {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().fill(pal.bg))
-                    .show(ui, |ui| self.view_login(ui));
-            }
             View::Dashboard => {
                 self.header(ui);
                 egui::CentralPanel::default()

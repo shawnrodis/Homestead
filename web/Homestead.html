@@ -82,21 +82,9 @@
   .checkline{display:flex; align-items:center; gap:9px; font-size:13.5px; color:var(--text-dim); cursor:pointer; user-select:none}
   .checkline input{accent-color:var(--accent); width:16px; height:16px}
 
-  /* ============ Login ============ */
-  #view-login{min-height:100vh; display:flex; align-items:center; justify-content:center; padding:22px}
-  .login-card{
-    width:100%; max-width:400px; background:var(--card); border:1px solid var(--card-border);
-    border-radius:22px; padding:30px 28px 24px; box-shadow:var(--shadow);
-  }
-  .login-logo{font-size:40px; text-align:center}
-  .login-card h1{margin:8px 0 2px; text-align:center; font-size:23px; letter-spacing:-.01em}
-  .login-card .sub{text-align:center; color:var(--text-dim); font-size:13.5px; margin-bottom:22px}
-  .login-error{
-    background:rgba(244,63,94,.12); border:1px solid rgba(244,63,94,.4); color:#fb7185;
-    padding:9px 12px; border-radius:11px; font-size:13px; margin-bottom:14px;
-  }
+  /* Smart Life sign-in form (Settings -> Accounts; no login gate) */
+  .login-error{background:rgba(244,63,94,.12); border:1px solid rgba(244,63,94,.4); color:#fb7185; padding:9px 12px; border-radius:11px; font-size:13px; margin-bottom:14px}
   [data-theme="light"] .login-error{color:#be123c}
-  .login-card .btn.primary{width:100%; padding:12px; font-size:15px; border-radius:13px}
   details.conn{margin-top:16px; border-top:1px dashed var(--card-border); padding-top:12px}
   details.conn summary{cursor:pointer; font-size:13px; font-weight:600; color:var(--text-dim)}
   details.conn .field{margin-top:12px; margin-bottom:10px}
@@ -513,60 +501,6 @@
 </head>
 <body data-density="comfortable">
 
-  <!-- ================= LOGIN ================= -->
-  <div id="view-login">
-    <form class="login-card" id="login-form" autocomplete="on">
-      <div class="login-logo">🏠</div>
-      <h1>Homestead</h1>
-      <div class="sub">Sign in for your Smart Life / Tuya devices — optional. The rest of Homestead works without it.</div>
-      <div class="login-error hidden" id="login-error"></div>
-      <div class="field">
-        <label for="li-user">Smart Life / Tuya username</label>
-        <input type="text" id="li-user" autocomplete="username" placeholder="email or phone" required>
-      </div>
-      <div class="field">
-        <label for="li-pass">Password</label>
-        <input type="password" id="li-pass" autocomplete="current-password" placeholder="Your Smart Life password" required>
-      </div>
-      <div class="field">
-        <label for="li-region">Region (where your account was registered)</label>
-        <select id="li-region">
-          <option value="1" selected>United States (US)</option>
-          <option value="44">Europe (EU)</option>
-          <option value="86">China (CN)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="li-platform">App platform</label>
-        <select id="li-platform">
-          <option value="smart_life" selected>Smart Life</option>
-          <option value="tuya">Tuya Smart</option>
-        </select>
-      </div>
-      <label class="checkline" style="margin:4px 0 16px">
-        <input type="checkbox" id="li-keep" checked> Keep me logged in on this browser
-      </label>
-      <button type="submit" class="btn primary" id="li-submit">Log in</button>
-      <button type="button" class="btn" id="li-skip" style="width:100%;margin-top:10px">Continue without signing in</button>
-      <div class="spinner hidden" id="login-spinner"></div>
-      <details class="conn">
-        <summary>Connection / proxy settings</summary>
-        <div class="field">
-          <label for="li-proxy-preset">CORS proxy</label>
-          <select id="li-proxy-preset"></select>
-        </div>
-        <div class="field hidden" id="li-proxy-custom-wrap">
-          <label for="li-proxy-custom">Custom proxy prefix</label>
-          <input type="text" id="li-proxy-custom" placeholder="https://my-proxy.example/ or …?url={url}">
-        </div>
-        <p class="fineprint">Most regions connect directly. A proxy is only needed where Tuya's
-        servers don't accept direct browser calls (China region, some networks). See Help in Settings.</p>
-      </details>
-      <p class="fineprint">Your credentials are only sent to Tuya's own servers and are stored
-      only in this browser (and only if you tick “Keep me logged in”). Nothing is sent anywhere else.</p>
-    </form>
-  </div>
-
   <!-- ================= APP ================= -->
   <div id="view-app" class="hidden">
     <header class="app">
@@ -721,6 +655,53 @@
       <div class="panel" data-search="account sign in sign out login tuya smart life forget password credentials keep logged in">
         <h3>Accounts</h3>
         <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile, HomeKit, and the extra brands (Hue*, Kasa*, Wemo*, ecobee* — *untested, not hardware I own) live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets. Brand feedback: <a href="https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml" target="_blank" rel="noopener">GitHub issue template</a>.</p>
+    <form id="login-form" autocomplete="on">
+      <p class="hint">Sign in for your Smart Life / Tuya devices — optional. The rest of Homestead works without it.</p>
+      <div class="login-error hidden" id="login-error"></div>
+      <div class="field">
+        <label for="li-user">Smart Life / Tuya username</label>
+        <input type="text" id="li-user" autocomplete="username" placeholder="email or phone" required>
+      </div>
+      <div class="field">
+        <label for="li-pass">Password</label>
+        <input type="password" id="li-pass" autocomplete="current-password" placeholder="Your Smart Life password" required>
+      </div>
+      <div class="field">
+        <label for="li-region">Region (where your account was registered)</label>
+        <select id="li-region">
+          <option value="1" selected>United States (US)</option>
+          <option value="44">Europe (EU)</option>
+          <option value="86">China (CN)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="li-platform">App platform</label>
+        <select id="li-platform">
+          <option value="smart_life" selected>Smart Life</option>
+          <option value="tuya">Tuya Smart</option>
+        </select>
+      </div>
+      <label class="checkline" style="margin:4px 0 16px">
+        <input type="checkbox" id="li-keep" checked> Keep me logged in on this browser
+      </label>
+      <button type="submit" class="btn primary" id="li-submit">Log in</button>
+      <div class="spinner hidden" id="login-spinner"></div>
+      <details class="conn">
+        <summary>Connection / proxy settings</summary>
+        <div class="field">
+          <label for="li-proxy-preset">CORS proxy</label>
+          <select id="li-proxy-preset"></select>
+        </div>
+        <div class="field hidden" id="li-proxy-custom-wrap">
+          <label for="li-proxy-custom">Custom proxy prefix</label>
+          <input type="text" id="li-proxy-custom" placeholder="https://my-proxy.example/ or …?url={url}">
+        </div>
+        <p class="fineprint">Most regions connect directly. A proxy is only needed where Tuya's
+        servers don't accept direct browser calls (China region, some networks). See Help in Settings.</p>
+      </details>
+      <p class="fineprint">Your credentials are only sent to Tuya's own servers and are stored
+      only in this browser (and only if you tick “Keep me logged in”). Nothing is sent anywhere else.</p>
+    </form>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
       </div>
@@ -2096,7 +2077,7 @@ async function ensureSession(force) {
 function sessionExpired() {
   S.session = null;
   slcSet("session", null);
-  showLogin("Your session expired — please log in again.");
+  toast("Smart Life session expired — sign in again in Settings → Accounts if you want Tuya devices", true);
 }
 
 /* ---------------- Device fetching ---------------- */
@@ -4423,12 +4404,9 @@ function addGroup() {
 }
 
 /* ---------------- Views ---------------- */
+/* No login gate: sign-in lives in Settings -> Accounts. */
 function showLogin(msg) {
-  stopAutorefresh();
-  document.body.classList.remove("editing");
-  $("view-app").classList.add("hidden");
-  $("view-settings").classList.add("hidden");
-  $("view-login").classList.remove("hidden");
+  showSettings();
   var err = $("login-error");
   if (msg) { err.textContent = msg; err.classList.remove("hidden"); }
   else err.classList.add("hidden");
@@ -4441,12 +4419,10 @@ function showLogin(msg) {
   }
 }
 function showApp() {
-  $("view-login").classList.add("hidden");
   $("view-settings").classList.add("hidden");
   $("view-app").classList.remove("hidden");
 }
 function showSettings() {
-  $("view-login").classList.add("hidden");
   $("view-app").classList.add("hidden");
   $("view-settings").classList.remove("hidden");
   renderSettings();
@@ -4636,7 +4612,6 @@ function init() {
   $("inp-search").addEventListener("input", function (ev) { S.query = ev.target.value; renderAll(); });
   $("login-form").addEventListener("submit", submitLogin);
   $("btn-logout").addEventListener("click", doLogout);
-  var skip = $("li-skip"); if (skip) skip.addEventListener("click", function () { enterApp(); });
   refreshLoginCooldown(); setInterval(refreshLoginCooldown, 500);
   $("btn-edit").addEventListener("click", function () { setEditing(!isEditing()); });
   $("btn-doneedit").addEventListener("click", function () { setEditing(false); });

@@ -100,6 +100,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** no login gate — desktop and web open
+  straight to the dashboard; the Smart Life / Tuya sign-in form
+  lives in Settings → Accounts. Existing sessions are untouched.
+
 - **Patched 2026-12-19:** desktop Settings cleanup — search stays
   pinned above the scroll area, Accounts is one status line per
   account, Backup & restore and Stream gateway & cameras start
