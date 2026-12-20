@@ -146,7 +146,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   open; 30-minute-old candidates pointed at dead mappings)
   and presence heartbeats every 10 minutes. A leftover generic
   "This computer" duplicate now merges when its pairing token
-  matches another record, even while asleep.
+  matches another record, even while asleep. Port mapping got
+  harder to refuse: SSDP asks for IGD:1, IGD:2 and the WAN
+  services, SOAP uses the gateway's actual service type,
+  permanent-lease-only routers (error 725) are retried, a
+  failed mapping retries in 30 seconds instead of 5 minutes,
+  and the failing step (no SSDP answer, no WAN service, refusal
+  code) shows in desktop Settings, in presence, and in
+  Companion's Test routes reason. The copyable diagnostics now
+  include the Companion service log tail — the outside engine
+  runs in the SYSTEM service, so its mapping/presence/punch
+  lines were invisible in the GUI log before.
 
 ## What's new in 2.1.0
 

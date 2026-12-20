@@ -223,6 +223,29 @@ pub fn tstat_log(line: &str) {
     // also append to the file named by the environment.
     if let Ok(path) = std::env::var("HOMESTEAD_LOG_FILE") {
         use std::io::Write;
+        // The SYSTEM service owns this log under ProgramData
+        // (SYSTEM+Admins ACL); the desktop GUI must be able to
+        // read it back or the outside engine — which runs in
+        // the service — is invisible in copyable diagnostics.
+        // Lines are sanitized before writing, so Users read on
+        // this file alone is safe (same pattern as phone.json).
+        #[cfg(target_os = "windows")]
+        {
+            static GRANTED: std::sync::Once = std::sync::Once::new();
+            GRANTED.call_once(|| {
+                let mut cmd = std::process::Command::new("icacls");
+                cmd.args([path.clone(), "/grant".into(), "BUILTIN\\Users:R".into()]);
+                crate::hide_console(&mut cmd);
+                let _ = cmd.output();
+                if let Some(dir) = std::path::Path::new(&path).parent() {
+                    let mut cmd = std::process::Command::new("icacls");
+                    cmd.args([dir.display().to_string(), "/grant".into(),
+                              "BUILTIN\\Users:X".into()]);
+                    crate::hide_console(&mut cmd);
+                    let _ = cmd.output();
+                }
+            });
+        }
         if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
             let _ = std::fs::rename(&path, format!("{path}.old"));
         }
@@ -242,6 +265,27 @@ pub fn tstat_log_text() -> String {
         Ok(g) => join(&g),
         Err(p) => join(&p.into_inner()),
     }
+}
+
+/// Tail of the SYSTEM service's log (the outside engine,
+/// mapping, presence and punch run there when the service owns
+/// port 18781 — without this, GUI diagnostics show none of it).
+/// Empty when there is no service log or this process is the
+/// service itself. Lines were sanitized at write time.
+pub fn service_log_tail() -> String {
+    if std::env::var_os("HOMESTEAD_LOG_FILE").is_some() {
+        return String::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let path = crate::service::service_log_path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(300);
+            return lines[start..].join("\n");
+        }
+    }
+    String::new()
 }
 
 /// Drop every entry (Settings Clear button; tests).

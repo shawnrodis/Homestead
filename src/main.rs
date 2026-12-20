@@ -19547,7 +19547,12 @@ impl App {
                                 self.save();
                             }
                             let mut log_text = crate::hap::tstat_log_text();
-                            let full_log = format!("Homestead diagnostics\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text());
+                            let service_log = crate::hap::service_log_tail();
+                            let full_log = if service_log.is_empty() {
+                                format!("Homestead diagnostics\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+                            } else {
+                                format!("Homestead diagnostics\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+                            };
                             ui.horizontal(|ui| {
                                 if ui.add(Button::new("Copy log").small()).clicked() {
                                     ui.ctx().copy_text(full_log.clone());

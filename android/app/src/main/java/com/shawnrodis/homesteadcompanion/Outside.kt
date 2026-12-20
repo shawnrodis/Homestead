@@ -320,6 +320,7 @@ data class Candidates(
     val lanHost: String = "",
     val lanPort: Int = 0,
     val nat: String = "",
+    val mappingError: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ipv6", JSONArray(ipv6))
@@ -370,6 +371,7 @@ data class Candidates(
                 srflxHost = sh, srflxPort = sp,
                 lanHost = lh, lanPort = lp,
                 nat = v.optString("nat"),
+                mappingError = v.optString("mapping_error"),
             )
         }
     }
@@ -1258,7 +1260,10 @@ object Routes {
                 val cand = presence.first
                 if (cand.mappedHost.isEmpty())
                     throw RouteFailure(rung,
-                        "router did not map a port (UPnP/PCP/NAT-PMP unavailable or off)")
+                        "router did not map a port" +
+                            if (cand.mappingError.isNotEmpty())
+                                " — ${cand.mappingError.take(180)}"
+                            else " (UPnP/PCP/NAT-PMP unavailable or off)")
                 try {
                     return hs1Tcp(ctx, pc, token, cand.mappedHost, cand.mappedPort,
                         method, path, body, requestId, timeoutMs)

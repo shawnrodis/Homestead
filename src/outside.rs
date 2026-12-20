@@ -787,6 +787,7 @@ pub struct Candidates {
     pub srflx: Option<(String, u16)>,
     pub lan: Option<(String, u16)>,
     pub nat: String, // "cone" | "symmetric" | "unknown" | ""
+    pub mapping_error: String,
 }
 
 impl Candidates {
@@ -798,6 +799,7 @@ impl Candidates {
             "srflx": self.srflx.as_ref().map(|(h, p)| json!({"host": h, "port": p})),
             "lan": self.lan.as_ref().map(|(h, p)| json!({"host": h, "port": p})),
             "nat": self.nat,
+            "mapping_error": self.mapping_error,
         })
     }
     pub fn from_json(v: &Value) -> Candidates {
@@ -825,6 +827,7 @@ impl Candidates {
             srflx: pair("srflx"),
             lan: pair("lan"),
             nat: v["nat"].as_str().unwrap_or("").to_string(),
+            mapping_error: v["mapping_error"].as_str().unwrap_or("").to_string(),
         }
     }
     /// UDP punch targets, best first.
@@ -1012,6 +1015,7 @@ pub struct Mapping {
     gateway: Ipv4Addr,
     internal: Ipv4Addr,
     upnp_control: Option<String>,
+    upnp_service: String,
 }
 
 fn v4_mapped(ip: Ipv4Addr) -> [u8; 16] {
@@ -1141,6 +1145,7 @@ fn map_via_pcp(gateway: Ipv4Addr, internal: Ipv4Addr, lifetime: u32) -> Result<M
         gateway,
         internal,
         upnp_control: None,
+        upnp_service: String::new(),
     })
 }
 
@@ -1184,13 +1189,20 @@ fn map_via_natpmp(gateway: Ipv4Addr, internal: Ipv4Addr, lifetime: u32) -> Resul
         gateway,
         internal,
         upnp_control: None,
+        upnp_service: String::new(),
     })
 }
 
 // UPnP IGD: SSDP discovery + SOAP, hand-rolled.
 
 pub fn ssdp_search() -> Vec<u8> {
-    b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n".to_vec()
+    ssdp_search_st("urn:schemas-upnp-org:device:InternetGatewayDevice:1")
+}
+
+pub fn ssdp_search_st(st: &str) -> Vec<u8> {
+    format!(
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {st}\r\n\r\n"
+    ).into_bytes()
 }
 
 pub fn parse_ssdp_location(text: &str) -> Option<String> {
@@ -1220,12 +1232,19 @@ pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
 /// Find the WAN connection service control URL in an IGD
 /// description, resolved against the description URL.
 pub fn upnp_control_url(desc_url: &str, xml: &str) -> Option<String> {
+    upnp_service(desc_url, xml).map(|(url, _)| url)
+}
+
+/// (control URL, serviceType) of the WAN connection service.
+/// The type matters: SOAP to a WANPPPConnection or :2 service
+/// with a WANIPConnection:1 namespace is refused by strict IGDs.
+pub fn upnp_service(desc_url: &str, xml: &str) -> Option<(String, String)> {
     for service in xml.split("<service>").skip(1) {
         let block = service.split("</service>").next().unwrap_or("");
         let kind = xml_tag(block, "serviceType").unwrap_or_default();
         if kind.contains("WANIPConnection") || kind.contains("WANPPPConnection") {
             let control = xml_tag(block, "controlURL")?;
-            return Some(resolve_url(desc_url, &control));
+            return Some((resolve_url(desc_url, &control), kind));
         }
     }
     None
@@ -1248,16 +1267,26 @@ fn resolve_url(base: &str, rel: &str) -> String {
 }
 
 pub fn soap_body(action: &str, args: &[(&str, String)]) -> String {
+    soap_body_typed("urn:schemas-upnp-org:service:WANIPConnection:1", action, args)
+}
+
+pub fn soap_body_typed(service: &str, action: &str, args: &[(&str, String)]) -> String {
     let mut inner = String::new();
     for (name, value) in args {
         inner.push_str(&format!("<{name}>{value}</{name}>"));
     }
     format!(
-        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">{inner}</u:{action}></s:Body></s:Envelope>"
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{service}\">{inner}</u:{action}></s:Body></s:Envelope>"
     )
 }
 
 fn upnp_call(control: &str, action: &str, args: &[(&str, String)]) -> Result<String, String> {
+    upnp_call_typed(control, "urn:schemas-upnp-org:service:WANIPConnection:1", action, args)
+}
+
+fn upnp_call_typed(
+    control: &str, service: &str, action: &str, args: &[(&str, String)],
+) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
@@ -1267,9 +1296,9 @@ fn upnp_call(control: &str, action: &str, args: &[(&str, String)]) -> Result<Str
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
         .header(
             "SOAPAction",
-            format!("\"urn:schemas-upnp-org:service:WANIPConnection:1#{action}\""),
+            format!("\"{service}#{action}\""),
         )
-        .body(soap_body(action, args))
+        .body(soap_body_typed(service, action, args))
         .send()
         .map_err(|e| format!("UPnP {action}: {e}"))?;
     let status = resp.status();
@@ -1284,35 +1313,65 @@ fn upnp_call(control: &str, action: &str, args: &[(&str, String)]) -> Result<Str
 }
 
 fn map_via_upnp(internal: Ipv4Addr, lifetime: u32) -> Result<Mapping, String> {
-    // SSDP multicast from the LAN interface.
+    // SSDP multicast from the LAN interface, several search
+    // targets: some IGDs answer only IGD:2 or only the WAN
+    // service ST. Collect every description URL and try each
+    // until one carries a WAN connection service.
     let socket = UdpSocket::bind((internal, 0)).map_err(|e| e.to_string())?;
     let target: SocketAddr = "239.255.255.250:1900".parse().unwrap();
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(2500)));
-    socket.send_to(&ssdp_search(), target).map_err(|e| format!("UPnP SSDP: {e}"))?;
-    let mut desc_url: Option<String> = None;
-    let deadline = Instant::now() + Duration::from_millis(2500);
+    for st in [
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+        "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    ] {
+        let _ = socket.send_to(&ssdp_search_st(st), target);
+    }
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(600)));
+    let mut desc_urls: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(3000);
     let mut buf = [0u8; 4096];
-    while Instant::now() < deadline && desc_url.is_none() {
+    while Instant::now() < deadline {
         match socket.recv_from(&mut buf) {
             Ok((n, _)) => {
-                desc_url = parse_ssdp_location(&String::from_utf8_lossy(&buf[..n]));
+                if let Some(url) = parse_ssdp_location(&String::from_utf8_lossy(&buf[..n])) {
+                    if !desc_urls.contains(&url) {
+                        desc_urls.push(url);
+                    }
+                }
             }
-            Err(_) => break,
+            Err(_) => {
+                if !desc_urls.is_empty() {
+                    break;
+                }
+            }
         }
     }
-    let desc_url = desc_url.ok_or("UPnP: no gateway answered SSDP discovery")?;
+    if desc_urls.is_empty() {
+        return Err("UPnP: no gateway answered SSDP discovery (UPnP off on the router?)".into());
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(6))
         .build()
         .map_err(|e| e.to_string())?;
-    let xml = client
-        .get(&desc_url)
-        .send()
-        .and_then(|r| r.text())
-        .map_err(|e| format!("UPnP description fetch: {e}"))?;
-    let control = upnp_control_url(&desc_url, &xml)
-        .ok_or("UPnP: gateway has no WANIPConnection service")?;
-    let external_host = upnp_call(&control, "GetExternalIPAddress", &[])
+    let mut found: Option<(String, String)> = None;
+    let mut fetch_err = String::new();
+    for desc_url in &desc_urls {
+        match client.get(desc_url).send().and_then(|r| r.text()) {
+            Ok(xml) => {
+                if let Some(svc) = upnp_service(desc_url, &xml) {
+                    found = Some(svc);
+                    break;
+                }
+                fetch_err = "gateway description has no WANIP/WANPPPConnection service".into();
+            }
+            Err(e) => fetch_err = format!("description fetch failed ({e})"),
+        }
+    }
+    let (control, service) = found
+        .ok_or_else(|| format!("UPnP: {fetch_err}"))?;
+    log(&format!("outside: UPnP IGD service {service} found"));
+    let external_host = upnp_call_typed(&control, &service, "GetExternalIPAddress", &[])
         .ok()
         .and_then(|x| xml_tag(&x, "NewExternalIPAddress"))
         .unwrap_or_default();
@@ -1327,7 +1386,7 @@ fn map_via_upnp(internal: Ipv4Addr, lifetime: u32) -> Result<Mapping, String> {
     for external in MAP_EXTERNAL_CANDIDATES {
         // Conflict check: an existing entry pointing elsewhere
         // means the port is taken; do not overwrite it.
-        if let Ok(existing) = upnp_call(&control, "GetSpecificPortMappingEntry", &[
+        if let Ok(existing) = upnp_call_typed(&control, &service, "GetSpecificPortMappingEntry", &[
             ("NewRemoteHost", String::new()),
             ("NewExternalPort", external.to_string()),
             ("NewProtocol", "TCP".into()),
@@ -1341,22 +1400,34 @@ fn map_via_upnp(internal: Ipv4Addr, lifetime: u32) -> Result<Mapping, String> {
         }
         let mut ok = true;
         for proto in ["TCP", "UDP"] {
-            match upnp_call(&control, "AddPortMapping", &[
-                ("NewRemoteHost", String::new()),
-                ("NewExternalPort", external.to_string()),
-                ("NewProtocol", proto.into()),
-                ("NewInternalPort", crate::power::POWER_PORT.to_string()),
-                ("NewInternalClient", internal.to_string()),
-                ("NewEnabled", "1".into()),
-                ("NewPortMappingDescription", "Homestead Companion".into()),
-                ("NewLeaseDuration", lifetime.to_string()),
-            ]) {
-                Ok(_) => {}
-                Err(e) => {
-                    last_err = e;
-                    ok = false;
-                    break;
+            // Some IGDs accept only permanent leases (error 725);
+            // retry once with lease 0. Renewal/delete still run
+            // on toggle-off and at half-life either way.
+            let mut lease = lifetime;
+            loop {
+                match upnp_call_typed(&control, &service, "AddPortMapping", &[
+                    ("NewRemoteHost", String::new()),
+                    ("NewExternalPort", external.to_string()),
+                    ("NewProtocol", proto.into()),
+                    ("NewInternalPort", crate::power::POWER_PORT.to_string()),
+                    ("NewInternalClient", internal.to_string()),
+                    ("NewEnabled", "1".into()),
+                    ("NewPortMappingDescription", "Homestead Companion".into()),
+                    ("NewLeaseDuration", lease.to_string()),
+                ]) {
+                    Ok(_) => break,
+                    Err(e) if lease != 0 && e.contains("725") => {
+                        lease = 0;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        ok = false;
+                        break;
+                    }
                 }
+            }
+            if !ok {
+                break;
             }
         }
         if ok {
@@ -1374,6 +1445,7 @@ fn map_via_upnp(internal: Ipv4Addr, lifetime: u32) -> Result<Mapping, String> {
         gateway: Ipv4Addr::UNSPECIFIED,
         internal,
         upnp_control: Some(control),
+        upnp_service: service,
     })
 }
 
@@ -1429,7 +1501,7 @@ pub fn delete_mapping(m: &Mapping) {
         "UPnP" => {
             if let Some(control) = &m.upnp_control {
                 for proto in ["TCP", "UDP"] {
-                    let _ = upnp_call(control, "DeletePortMapping", &[
+                    let _ = upnp_call_typed(control, &m.upnp_service, "DeletePortMapping", &[
                         ("NewRemoteHost", String::new()),
                         ("NewExternalPort", m.tcp_port.to_string()),
                         ("NewProtocol", proto.into()),
@@ -1685,7 +1757,10 @@ fn manager_loop(manager: Arc<Manager>) {
                         *manager.mapping_error.lock().unwrap() = e;
                         cand.mapped = None;
                         cand.mapped_udp_port = None;
-                        mapping_due = Instant::now() + Duration::from_secs(300);
+                        // Prompt retry: toggling UPnP on the
+                        // router must take effect in seconds,
+                        // not after a 5-minute timer.
+                        mapping_due = Instant::now() + Duration::from_secs(30);
                     }
                 },
                 None => {
@@ -1714,6 +1789,7 @@ fn manager_loop(manager: Arc<Manager>) {
             }
             stun_due = Instant::now() + Duration::from_secs(60);
         }
+        cand.mapping_error = manager.mapping_error.lock().unwrap().clone();
         *manager.candidates.lock().unwrap() = cand.clone();
         // Status line for Settings.
         let mut parts: Vec<String> = Vec::new();
@@ -1725,7 +1801,7 @@ fn manager_loop(manager: Arc<Manager>) {
             _ => {
                 let err = manager.mapping_error.lock().unwrap().clone();
                 if !err.is_empty() {
-                    parts.push("router did not map a port".into());
+                    parts.push(format!("router did not map a port ({err})"));
                 }
             }
         }
@@ -2966,6 +3042,7 @@ mod tests {
             srflx: Some(("203.0.113.9".into(), 40000)),
             lan: Some(("192.168.1.20".into(), 18781)),
             nat: "cone".into(),
+            mapping_error: String::new(),
         };
         let back = Candidates::from_json(&cand.to_json());
         assert_eq!(back.ipv6, cand.ipv6);
