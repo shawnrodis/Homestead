@@ -100,6 +100,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** closing the desktop window minimizes
+  to the tray/menu bar by default on fresh installs (and configs
+  predating the setting); a saved explicit off stays off. Quit
+  remains on the tray icon menu.
+
 - **Patched 2026-12-19:** Companion can now confirm a PC's LAN
   address and its public fallback address reach the same
   computer. Desktop Homestead serves a stable machine id at

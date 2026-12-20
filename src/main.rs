@@ -423,8 +423,9 @@ struct Prefs {
     #[serde(default)]
     last_monitor_orientation: String,
     /// Keep running in the system tray when the window is closed
-    /// (v1.2.1) instead of quitting.
-    #[serde(default)]
+    /// (v1.2.1) instead of quitting. Default ON; a stored
+    /// explicit off always wins.
+    #[serde(default = "default_true")]
     close_to_tray: bool,
     /// The one-time "still running in the tray" balloon has shown.
     #[serde(default)]
@@ -469,7 +470,7 @@ impl Default for Prefs {
             last_monitor_device: String::new(),
             last_monitor_name: String::new(),
             last_monitor_orientation: String::new(),
-            close_to_tray: false,
+            close_to_tray: true,
             tray_notice_shown: false,
         }
     }
@@ -25210,6 +25211,17 @@ mod tests {
 
     #[test]
     fn close_action_logic() {
+        // Fresh installs minimize to the tray on close by default;
+        // an explicitly stored off is preserved.
+        assert!(Prefs::default().close_to_tray);
+        let missing: Config = serde_json::from_str(
+            "{\"prefs\":{\"theme\":\"black\",\"accent\":\"#6366f1\",\"density\":\"comfortable\",\"interval\":30,\"proxy_preset\":\"auto\",\"proxy_custom\":\"\"}}",
+        ).unwrap();
+        assert!(missing.prefs.close_to_tray);
+        let explicit_off: Config = serde_json::from_str(
+            "{\"prefs\":{\"theme\":\"black\",\"accent\":\"#6366f1\",\"density\":\"comfortable\",\"interval\":30,\"proxy_preset\":\"auto\",\"proxy_custom\":\"\",\"close_to_tray\":false}}",
+        ).unwrap();
+        assert!(!explicit_off.prefs.close_to_tray);
         assert_eq!(close_action(false, false), CloseAction::Quit);
         assert_eq!(close_action(true, false), CloseAction::HideToTray);
         // A real Quit (tray menu / installer) always wins over
