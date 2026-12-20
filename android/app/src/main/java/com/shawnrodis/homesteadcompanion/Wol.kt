@@ -210,7 +210,8 @@ object Power {
     // doesn't pay the LAN timeout every second. In-memory only;
     // a fresh app start tries LAN first again.
     private val preferredRoute = java.util.concurrent.ConcurrentHashMap<String, String>()
-    data class Drive(val name: String, val readMbps: Double, val writeMbps: Double) {
+    data class Drive(val name: String, val readMbps: Double, val writeMbps: Double,
+                     val activePct: Double? = null) {
         val totalMbps get() = readMbps + writeMbps
     }
     data class Stats(
@@ -221,6 +222,7 @@ object Power {
         val gpuUtilSource: String? = null,
         val enabled: Boolean? = null, val sampledMs: Long? = null,
         val diskReadMbps: Double? = null, val diskWriteMbps: Double? = null,
+        val diskActivePct: Double? = null,
         val diskDrives: List<Drive> = emptyList(),
     )
 
@@ -322,6 +324,7 @@ object Power {
             enabled = if (o.has("enabled") && !o.isNull("enabled")) o.optBoolean("enabled") else null,
             sampledMs = o.optLong("sampled_ms").takeIf { it > 0 },
             diskReadMbps = d("disk_read_mbps"), diskWriteMbps = d("disk_write_mbps"),
+            diskActivePct = d("disk_active_pct"),
             diskDrives = parseDrives(o),
         )
     }
@@ -334,6 +337,7 @@ object Power {
         val processes: List<TopProcess>,
         val drives: List<Drive> = emptyList(),
         val diskReadMbps: Double? = null, val diskWriteMbps: Double? = null,
+        val diskActivePct: Double? = null,
     )
 
     private fun parseDrives(o: org.json.JSONObject): List<Drive> {
@@ -343,7 +347,9 @@ object Power {
         for (i in 0 until arr.length()) {
             val d = arr.optJSONObject(i) ?: continue
             list += Drive(d.optString("name", "?"),
-                d.optDouble("read_mbps", 0.0), d.optDouble("write_mbps", 0.0))
+                d.optDouble("read_mbps", 0.0), d.optDouble("write_mbps", 0.0),
+                if (d.has("active_pct") && !d.isNull("active_pct"))
+                    d.getDouble("active_pct") else null)
         }
         return list
     }
@@ -376,6 +382,8 @@ object Power {
                 o.getDouble("disk_read_mbps") else null,
             diskWriteMbps = if (o.has("disk_write_mbps") && !o.isNull("disk_write_mbps"))
                 o.getDouble("disk_write_mbps") else null,
+            diskActivePct = if (o.has("disk_active_pct") && !o.isNull("disk_active_pct"))
+                o.getDouble("disk_active_pct") else null,
         )
     }
 
@@ -392,11 +400,13 @@ object Power {
         stats.sampledMs?.let { o.put("sampled_ms", it) }
         stats.diskReadMbps?.let { o.put("disk_read", it) }
         stats.diskWriteMbps?.let { o.put("disk_write", it) }
+        stats.diskActivePct?.let { o.put("disk_active", it) }
         if (stats.diskDrives.isNotEmpty()) {
             val arr = org.json.JSONArray()
             stats.diskDrives.forEach { d -> arr.put(org.json.JSONObject()
                 .put("name", d.name).put("read_mbps", d.readMbps)
-                .put("write_mbps", d.writeMbps)) }
+                .put("write_mbps", d.writeMbps)
+                .apply { d.activePct?.let { put("active_pct", it) } }) }
             o.put("disk_drives", arr)
         }
         o.put("ms", System.currentTimeMillis())
@@ -416,7 +426,8 @@ object Power {
                 cleanStr(o, "gpu_name"), cleanStr(o, "gpu_util_source"),
                 if (o.has("enabled")) o.optBoolean("enabled") else null,
                 o.optLong("sampled_ms").takeIf { it > 0 },
-                d("disk_read"), d("disk_write"), parseDrives(o)) to o.optLong("ms")
+                d("disk_read"), d("disk_write"), d("disk_active"),
+                parseDrives(o)) to o.optLong("ms")
         } catch (e: Exception) { null }
     }
 }

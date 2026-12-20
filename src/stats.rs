@@ -30,8 +30,10 @@ pub struct PcStats {
     pub gpu_util_source: Option<String>,
     pub disk_read_mbps: Option<f64>,
     pub disk_write_mbps: Option<f64>,
-    /// (drive label, read MB/s, write MB/s) per physical disk.
-    pub disk_drives: Vec<(String, f64, f64)>,
+    /// Task Manager-style active time % (busiest/_Total disk).
+    pub disk_active_pct: Option<f64>,
+    /// (drive label, read MB/s, write MB/s, active %) per disk.
+    pub disk_drives: Vec<(String, f64, f64, Option<f64>)>,
     pub sampled_ms: u64,
     pub enabled: bool,
 }
@@ -56,8 +58,10 @@ impl PcStats {
             "gpu_name": self.gpu_name,
             "disk_read_mbps": self.disk_read_mbps,
             "disk_write_mbps": self.disk_write_mbps,
-            "disk_drives": self.disk_drives.iter().map(|(n, r, w)| json!({
+            "disk_active_pct": self.disk_active_pct,
+            "disk_drives": self.disk_drives.iter().map(|(n, r, w, a)| json!({
                 "name": n, "read_mbps": r, "write_mbps": w,
+                "active_pct": a,
             })).collect::<Vec<_>>(),
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
@@ -806,10 +810,11 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
             let mut disk = disk::DiskSampler::new();
             loop {
                 if enabled.load(Ordering::Relaxed) {
-                    if let Some((read, write, drives)) = disk.sample() {
+                    if let Some((read, write, active, drives)) = disk.sample() {
                         if let Ok(mut slot) = shared.write() {
                             slot.disk_read_mbps = Some(read);
                             slot.disk_write_mbps = Some(write);
+                            slot.disk_active_pct = active;
                             slot.disk_drives = drives;
                         }
                     }
@@ -843,6 +848,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_util_source = slot.gpu_util_source.clone();
                 stats.disk_read_mbps = slot.disk_read_mbps;
                 stats.disk_write_mbps = slot.disk_write_mbps;
+                stats.disk_active_pct = slot.disk_active_pct;
                 stats.disk_drives = slot.disk_drives.clone();
                 *slot = stats;
             }
@@ -868,38 +874,45 @@ pub fn drive_label(instance: &str) -> String {
     rest.trim().to_string()
 }
 
-/// Combine read/write counter items into (total read, total
-/// write, per-drive) in MB/s.
+/// Combine read/write/idle counter items into (total read,
+/// total write, active %, per-drive). Active % is Task
+/// Manager's disk active time: 100 - % Idle Time, clamped
+/// 0..100 (raw % Disk Time can exceed 100 on multi-queue
+/// drives, so idle-inverted is the honest meter).
 pub fn combine_disk(
     reads: &[(String, f64)],
     writes: &[(String, f64)],
-) -> (f64, f64, Vec<(String, f64, f64)>) {
+    idles: &[(String, f64)],
+) -> (f64, f64, Option<f64>, Vec<(String, f64, f64, Option<f64>)>) {
     let mb = |b: f64| (b.max(0.0) / 1_048_576.0 * 100.0).round() / 100.0;
-    let mut drives: Vec<(String, f64, f64)> = Vec::new();
-    let mut total_r = 0.0;
-    let mut total_w = 0.0;
+    let act = |idle: f64| ((100.0 - idle).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+    let mut drives: Vec<(String, f64, f64, Option<f64>)> = Vec::new();
+    let (mut total_r, mut total_w) = (0.0, 0.0);
+    let mut total_active: Option<f64> = None;
     for (name, v) in reads {
-        if name == "_Total" {
-            total_r = mb(*v);
-        } else {
-            drives.push((drive_label(name), mb(*v), 0.0));
-        }
+        if name == "_Total" { total_r = mb(*v); }
+        else { drives.push((drive_label(name), mb(*v), 0.0, None)); }
     }
     for (name, v) in writes {
-        if name == "_Total" {
-            total_w = mb(*v);
-        } else if let Some(d) = drives.iter_mut().find(|d| d.0 == drive_label(name)) {
-            d.2 = mb(*v);
-        } else {
-            drives.push((drive_label(name), 0.0, mb(*v)));
-        }
+        if name == "_Total" { total_w = mb(*v); }
+        else if let Some(d) = drives.iter_mut().find(|d| d.0 == drive_label(name)) { d.2 = mb(*v); }
+        else { drives.push((drive_label(name), 0.0, mb(*v), None)); }
+    }
+    for (name, v) in idles {
+        if name == "_Total" { total_active = Some(act(*v)); }
+        else if let Some(d) = drives.iter_mut().find(|d| d.0 == drive_label(name)) { d.3 = Some(act(*v)); }
+        else { drives.push((drive_label(name), 0.0, 0.0, Some(act(*v)))); }
     }
     if total_r == 0.0 && total_w == 0.0 {
         total_r = drives.iter().map(|d| d.1).sum();
         total_w = drives.iter().map(|d| d.2).sum();
     }
+    if total_active.is_none() {
+        total_active = drives.iter().filter_map(|d| d.3)
+            .fold(None, |m: Option<f64>, a| Some(m.map_or(a, |m| m.max(a))));
+    }
     drives.sort_by(|a, b| a.0.cmp(&b.0));
-    (total_r, total_w, drives)
+    (total_r, total_w, total_active, drives)
 }
 
 #[cfg(target_os = "windows")]
@@ -908,6 +921,7 @@ mod disk {
         query: isize,
         read: isize,
         write: isize,
+        idle: isize,
     }
     #[repr(C)]
     struct FmtValue { status: u32, _pad: u32, value: f64 }
@@ -924,7 +938,7 @@ mod disk {
     }
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
     impl DiskSampler {
-        pub fn new() -> Self { DiskSampler { query: 0, read: 0, write: 0 } }
+        pub fn new() -> Self { DiskSampler { query: 0, read: 0, write: 0, idle: 0 } }
         fn items(&self, counter: isize) -> Vec<(String, f64)> {
             if counter == 0 { return Vec::new(); }
             unsafe {
@@ -950,7 +964,7 @@ mod disk {
                     .collect()
             }
         }
-        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> {
+        pub fn sample(&mut self) -> Option<(f64, f64, Option<f64>, Vec<(String, f64, f64, Option<f64>)>)> {
             unsafe {
                 if self.query == 0 {
                     let mut q: isize = 0;
@@ -964,6 +978,7 @@ mod disk {
                     };
                     self.read = add(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
                     self.write = add(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
+                    self.idle = add(r"\PhysicalDisk(*)\% Idle Time");
                     self.query = q;
                     PdhCollectQueryData(self.query); // rate baseline
                     return None;
@@ -972,8 +987,9 @@ mod disk {
             }
             let reads = self.items(self.read);
             let writes = self.items(self.write);
+            let idles = self.items(self.idle);
             if reads.is_empty() && writes.is_empty() { return None; }
-            Some(super::combine_disk(&reads, &writes))
+            Some(super::combine_disk(&reads, &writes, &idles))
         }
     }
 }
@@ -982,18 +998,19 @@ mod disk {
 mod disk {
     use std::collections::HashMap;
     pub struct DiskSampler {
-        prev: HashMap<String, (u64, u64)>,
+        prev: HashMap<String, (u64, u64, u64)>,
         prev_at: Option<std::time::Instant>,
     }
     impl DiskSampler {
         pub fn new() -> Self { DiskSampler { prev: HashMap::new(), prev_at: None } }
-        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> {
+        pub fn sample(&mut self) -> Option<(f64, f64, Option<f64>, Vec<(String, f64, f64, Option<f64>)>)> {
             let text = std::fs::read_to_string("/proc/diskstats").ok()?;
             let now = std::time::Instant::now();
             let elapsed = self.prev_at.map(|t| now.duration_since(t).as_secs_f64());
             let mut cur = HashMap::new();
             let mut drives = Vec::new();
             let (mut tr, mut tw) = (0.0, 0.0);
+            let mut t_active: Option<f64> = None;
             for line in text.lines() {
                 let f: Vec<&str> = line.split_whitespace().collect();
                 if f.len() < 14 { continue; }
@@ -1006,21 +1023,27 @@ mod disk {
                 if !whole { continue; }
                 let read_sectors: u64 = f[5].parse().unwrap_or(0);
                 let write_sectors: u64 = f[9].parse().unwrap_or(0);
-                cur.insert(name.to_string(), (read_sectors, write_sectors));
-                if let (Some(&(pr, pw)), Some(dt)) = (self.prev.get(name), elapsed) {
+                // Field 13: ms spent doing I/O — active time.
+                let io_ms: u64 = f[12].parse().unwrap_or(0);
+                cur.insert(name.to_string(), (read_sectors, write_sectors, io_ms));
+                if let (Some(&(pr, pw, pio)), Some(dt)) = (self.prev.get(name), elapsed) {
                     if dt > 0.0 {
                         let r = read_sectors.saturating_sub(pr) as f64 * 512.0 / dt / 1_048_576.0;
                         let w = write_sectors.saturating_sub(pw) as f64 * 512.0 / dt / 1_048_576.0;
                         tr += r; tw += w;
+                        let active = ((io_ms.saturating_sub(pio) as f64
+                            / (dt * 1000.0) * 100.0).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+                        t_active = Some(t_active.map_or(active, |m: f64| m.max(active)));
                         drives.push((name.to_string(),
-                            (r * 100.0).round() / 100.0, (w * 100.0).round() / 100.0));
+                            (r * 100.0).round() / 100.0, (w * 100.0).round() / 100.0,
+                            Some(active)));
                     }
                 }
             }
             let had_prev = self.prev_at.is_some();
             self.prev = cur;
             self.prev_at = Some(now);
-            if had_prev { Some((tr, tw, drives)) } else { None }
+            if had_prev { Some((tr, tw, t_active, drives)) } else { None }
         }
     }
 }
@@ -1030,7 +1053,7 @@ mod disk {
     pub struct DiskSampler;
     impl DiskSampler {
         pub fn new() -> Self { DiskSampler }
-        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> { None }
+        pub fn sample(&mut self) -> Option<(f64, f64, Option<f64>, Vec<(String, f64, f64, Option<f64>)>)> { None }
     }
 }
 
@@ -1053,9 +1076,17 @@ mod tests {
     fn combines_disk_drives() {
         let reads = vec![("_Total".into(), 3_145_728.0), ("0 C:".into(), 2_097_152.0), ("1 D:".into(), 1_048_576.0)];
         let writes = vec![("_Total".into(), 1_048_576.0), ("0 C:".into(), 524_288.0), ("1 D:".into(), 524_288.0)];
-        let (r, w, drives) = combine_disk(&reads, &writes);
+        let idles = vec![("_Total".into(), 60.0), ("0 C:".into(), 55.0), ("1 D:".into(), 90.0)];
+        let (r, w, active, drives) = combine_disk(&reads, &writes, &idles);
         assert_eq!((r, w), (3.0, 1.0));
-        assert_eq!(drives, vec![("C:".into(), 2.0, 0.5), ("D:".into(), 1.0, 0.5)]);
+        assert_eq!(active, Some(40.0));
+        assert_eq!(drives, vec![
+            ("C:".into(), 2.0, 0.5, Some(45.0)),
+            ("D:".into(), 1.0, 0.5, Some(10.0)),
+        ]);
+        // Idle over 100 clamps active to 0; no _Total -> busiest.
+        let (_, _, a2, _) = combine_disk(&[], &[], &[("0 C:".into(), 130.0)]);
+        assert_eq!(a2, Some(0.0));
         assert_eq!(drive_label("1 D: E:"), "D: E:");
     }
 

@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion's Disk row is now a meter
+  like Task Manager's: active-time % for the most active drive
+  (100 − % Idle Time on Windows, I/O-time share on Linux),
+  with read/write MB/s beside it. Long-press shows overall and
+  per-drive active % too, and the shown drive follows the
+  highest active % (same anti-flap hysteresis).
 - **Companion v0.3.4 (2026-12-19):** long-press any PC stat
   (CPU, GPU core, VRAM, RAM, Disk) in Companion for the top apps
   using it on that PC, grouped by executable and refreshed every

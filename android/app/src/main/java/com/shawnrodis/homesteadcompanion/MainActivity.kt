@@ -886,12 +886,18 @@ fun PcStatsCard(
     LaunchedEffect(stats?.diskDrives) {
         val drives = stats?.diskDrives ?: return@LaunchedEffect
         if (drives.isEmpty()) return@LaunchedEffect
-        val candidate = drives.maxByOrNull { it.totalMbps } ?: return@LaunchedEffect
+        // Most active = highest active-time % (Task Manager);
+        // MB/s only when a desktop doesn't report active %.
+        val byActive = drives.any { it.activePct != null }
+        val score = { d: Power.Drive ->
+            if (byActive) d.activePct ?: 0.0 else d.totalMbps }
+        val candidate = drives.maxByOrNull(score) ?: return@LaunchedEffect
         val current = drives.firstOrNull { it.name == shownDrive }
         when {
             current == null -> { shownDrive = candidate.name; challengerStreak = 0 }
             candidate.name == current.name -> challengerStreak = 0
-            candidate.totalMbps > current.totalMbps * 1.25 + 1.0 -> {
+            score(candidate) > score(current) * 1.25 +
+                if (byActive) 5.0 else 1.0 -> {
                 challengerStreak++
                 if (challengerStreak >= 3) {
                     shownDrive = candidate.name; challengerStreak = 0
@@ -999,13 +1005,17 @@ fun PcStatsCard(
                 statRow("RAM", st.ramPct,
                     if (st.ramUsedGb != null && st.ramTotalGb != null)
                         " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "", "ram")
-                // Disk: most active drive (hysteresis above); overall
-                // + every drive + top apps on long-press.
+                // Disk: active-time % meter (Task Manager style)
+                // for the most active drive (hysteresis above),
+                // read/write rates beside it; overall + every
+                // drive + top apps on long-press.
                 val drive = st.diskDrives.firstOrNull { it.name == shownDrive }
-                    ?: st.diskDrives.maxByOrNull { it.totalMbps }
-                if (drive != null || st.diskReadMbps != null) {
+                    ?: st.diskDrives.maxByOrNull { it.activePct ?: it.totalMbps }
+                if (drive != null || st.diskReadMbps != null ||
+                    st.diskActivePct != null) {
                     val read = drive?.readMbps ?: st.diskReadMbps ?: 0.0
                     val write = drive?.writeMbps ?: st.diskWriteMbps ?: 0.0
+                    val active = drive?.activePct ?: st.diskActivePct
                     @OptIn(ExperimentalFoundationApi::class)
                     Row(verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
@@ -1015,11 +1025,18 @@ fun PcStatsCard(
                         Text("Disk" + (drive?.let { " ${it.name}" } ?: ""),
                             color = Dim, fontSize = if (detailed) 14.sp else 13.sp,
                             modifier = Modifier.width(72.dp))
-                        Spacer(Modifier.weight(1f))
+                        Box(Modifier.weight(1f)) {
+                            GaugeImage(Draw.pctGauge(active),
+                                Modifier.height(if (detailed) 24.dp else 18.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            "\u2193 %.1f  \u2191 %.1f MB/s".format(read, write),
+                            (active?.let { "%.0f%%".format(it) } ?: "--%") +
+                                " \u00b7 \u2193%.1f \u2191%.1f".format(read, write),
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            modifier = Modifier.width(if (detailed) 150.dp else 132.dp),
                         )
                     }
                 }
@@ -1086,7 +1103,9 @@ fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
                     val r = result!!
                     if (metric == "disk") {
                         if (r.diskReadMbps != null || r.diskWriteMbps != null) {
-                            Text("Overall  \u2193 %.1f  \u2191 %.1f MB/s".format(
+                            Text("Overall" +
+                                (r.diskActivePct?.let { "  %.0f%% active".format(it) } ?: "") +
+                                "  \u2193 %.1f  \u2191 %.1f MB/s".format(
                                 r.diskReadMbps ?: 0.0, r.diskWriteMbps ?: 0.0),
                                 color = Txt, fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold)
@@ -1095,7 +1114,8 @@ fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
                             Row(Modifier.fillMaxWidth()) {
                                 Text(d.name, color = Dim, fontSize = 13.sp,
                                     modifier = Modifier.weight(1f))
-                                Text("\u2193 %.1f  \u2191 %.1f MB/s".format(
+                                Text((d.activePct?.let { "%.0f%%  ".format(it) } ?: "") +
+                                    "\u2193 %.1f  \u2191 %.1f MB/s".format(
                                     d.readMbps, d.writeMbps),
                                     color = Txt, fontSize = 13.sp)
                             }

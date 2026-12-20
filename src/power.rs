@@ -272,11 +272,13 @@ fn handle(
         if metric == "disk" {
             // Per-drive breakdown rides along with top apps.
             if let Ok(slot) = stats.read() {
-                body["drives"] = json!(slot.disk_drives.iter().map(|(n, r, w)| json!({
+                body["drives"] = json!(slot.disk_drives.iter().map(|(n, r, w, a)| json!({
                     "name": n, "read_mbps": r, "write_mbps": w,
+                    "active_pct": a,
                 })).collect::<Vec<_>>());
                 body["disk_read_mbps"] = json!(slot.disk_read_mbps);
                 body["disk_write_mbps"] = json!(slot.disk_write_mbps);
+                body["disk_active_pct"] = json!(slot.disk_active_pct);
             }
         }
         reply(&mut stream, 200, &body);
