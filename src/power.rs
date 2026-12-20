@@ -226,7 +226,16 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
     let _ = stream.flush();
 }
 
-pub type PhoneAddr = Arc<RwLock<Option<(String, u16)>>>;
+/// (host, port, registered-at unix seconds if known). Age matters:
+/// a stale address (phone moved networks, VPN address registered
+/// from away) is the usual reason Ring cannot reach the phone.
+pub type PhoneAddr = Arc<RwLock<Option<(String, u16, Option<u64>)>>>;
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
 
 /// Registered phone survives desktop restarts (it used to live
 /// only in memory, so Find My Phone silently died on relaunch).
@@ -242,14 +251,16 @@ fn phone_file() -> std::path::PathBuf {
     }.unwrap_or_else(|| std::path::PathBuf::from("."));
     base.join("Homestead").join("phone.json")
 }
-fn load_phone() -> Option<(String, u16)> {
+fn load_phone() -> Option<(String, u16, Option<u64>)> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(phone_file()).ok()?).ok()?;
-    Some((v["host"].as_str()?.to_string(), v["port"].as_u64()? as u16))
+    Some((v["host"].as_str()?.to_string(), v["port"].as_u64()? as u16,
+          v["registered_at"].as_u64()))
 }
-fn save_phone(host: &str, port: u16) {
+fn save_phone(host: &str, port: u16, registered_at: u64) {
     let f = phone_file();
     if let Some(dir) = f.parent() { let _ = std::fs::create_dir_all(dir); }
-    let _ = std::fs::write(f, json!({"host": host, "port": port}).to_string());
+    let _ = std::fs::write(f, json!({"host": host, "port": port,
+        "registered_at": registered_at}).to_string());
 }
 
 fn handle(
@@ -358,6 +369,7 @@ fn handle(
             });
         }
         ("POST", "/power/register-phone") => {
+            let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             // Companion tells us where its Find My Phone listener is.
             let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
             let host = parsed["host"].as_str().unwrap_or("").to_string();
@@ -365,11 +377,12 @@ fn handle(
             if host.is_empty() {
                 reply(&mut stream, 404, &json!({"error": "host required"}));
             } else {
+                let at = now_secs();
                 if let Ok(mut slot) = phone.write() {
-                    *slot = Some((host.clone(), port));
+                    *slot = Some((host.clone(), port, Some(at)));
                 }
-                save_phone(&host, port);
-                crate::hap::tstat_log(&format!("find-phone: phone registered at {host}:{port}"));
+                save_phone(&host, port, at);
+                crate::hap::tstat_log(&format!("find-phone: phone registered at {host}:{port} (request from {peer})"));
                 reply(&mut stream, 200, &json!({"ok": true, "host": host, "port": port}));
             }
         }
@@ -466,64 +479,105 @@ mod tests {
     }
 }
 
+fn registered(phone: &PhoneAddr) -> Option<(String, u16, Option<u64>)> {
+    phone.read().ok().and_then(|slot| slot.clone())
+}
+
+fn age_hint(at: Option<u64>) -> String {
+    match at {
+        Some(at) => {
+            let age = now_secs().saturating_sub(at);
+            if age < 120 { format!(" Registered {}s ago.", age) }
+            else if age < 7200 { format!(" Registered {} min ago — if the phone changed networks since, open Companion once to re-register.", age / 60) }
+            else { format!(" Registered {}h ago — open Companion once to re-register its current address.", age / 3600) }
+        }
+        None => " Registration time unknown (registered by an older build) — open Companion once to re-register.".to_string(),
+    }
+}
+
+/// Connect with a hard timeout (plain connect() can hang ~20s+ on a
+/// stale address, which read as "Ring does nothing").
+fn connect_phone(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = (host, port).to_socket_addrs()
+        .map_err(|e| format!("Could not resolve phone address {host}:{port}: {e}"))?
+        .collect();
+    let mut last = String::new();
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
+                 read_timeout: Duration) -> Result<(u16, String), String> {
+    let (host, port, at) = registered(phone)
+        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening (and pair with this desktop).")?;
+    let started = std::time::Instant::now();
+    crate::hap::tstat_log(&format!("find-phone: {method} {path} -> {host}:{port}{}", age_hint(at)));
+    let mut stream = connect_phone(&host, port, Duration::from_secs(4)).map_err(|e| {
+        crate::hap::tstat_log(&format!("find-phone: connect {host}:{port} FAILED after {:?}: {e}", started.elapsed()));
+        format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi/VPN? Is Companion's Find My Phone listening on (Widgets tab)?{}",
+                age_hint(at))
+    })?;
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| {
+        crate::hap::tstat_log(&format!("find-phone: send FAILED: {e}"));
+        format!("Could not send to the phone: {e}")
+    })?;
+    let mut resp = String::new();
+    let read = stream.read_to_string(&mut resp);
+    let status: u16 = resp.split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    crate::hap::tstat_log(&format!(
+        "find-phone: {method} {path} <- HTTP {status} in {:?}{}",
+        started.elapsed(),
+        if read.is_err() { " (read error)" } else { "" }));
+    if status == 0 {
+        return Err("Phone listener accepted the connection but sent no reply — open Companion, check Find My Phone listening, and update Companion.".to_string());
+    }
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    Ok((status, body))
+}
+
 /// Send a Find My Phone ring/stop to the registered phone.
 /// Blocking; call off the UI thread. Returns a status line.
 pub fn find_phone(phone: &PhoneAddr, token: &str, action: &str) -> Result<String, String> {
-    let (host, port) = phone
-        .read()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening (and pair with this desktop).")?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi? Listener on?"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let req = format!(
-        "POST /find/{action} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("Could not send to the phone: {e}"))?;
-    let mut resp = String::new();
-    let _ = stream.read_to_string(&mut resp);
-    if resp.contains(" 200") {
-        Ok(if action == "ring" {
-            "Phone is ringing — stop it from its notification, the app, or here.".to_string()
+    let (status, _) = phone_request(phone, token, "POST", &format!("/find/{action}"),
+                                    Duration::from_secs(5))?;
+    match status {
+        200 => Ok(if action == "ring" {
+            "Phone confirmed ringing — stop it from its notification, the app, or here.".to_string()
         } else {
             "Ringing stopped.".to_string()
-        })
-    } else if resp.contains(" 401") {
-        Err("Phone refused the token — pair with desktop again in Companion.".to_string())
-    } else {
-        Err("Phone answered unexpectedly — is Companion up to date?".to_string())
+        }),
+        401 => Err("Phone refused the token — pair with desktop again in Companion.".to_string()),
+        other => Err(format!("Phone answered HTTP {other} — is Companion up to date?")),
     }
 }
 
 /// Ask the registered phone for its GPS location (LAN + token only).
 /// Blocking; call off the UI thread. Returns (lat, lon, accuracy_m, time_ms).
 pub fn phone_location(phone: &PhoneAddr, token: &str) -> Result<(f64, f64, f64, u64), String> {
-    let (host, port) = phone
-        .read()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .ok_or("No phone registered yet — in Companion, Widgets tab, turn on Find My Phone listening.")?;
-    let mut stream = TcpStream::connect((host.as_str(), port))
-        .map_err(|e| format!("Could not reach the phone at {host}:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let req = format!(
-        "GET /find/location HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
-    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
-    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    if resp.contains(" 200") {
+    let (status, body) = phone_request(phone, token, "GET", "/find/location",
+                                       Duration::from_secs(12))?;
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if status == 200 {
         Ok((
             v["lat"].as_f64().unwrap_or(0.0),
             v["lon"].as_f64().unwrap_or(0.0),
             v["accuracy_m"].as_f64().unwrap_or(0.0),
             v["time_ms"].as_u64().unwrap_or(0),
         ))
+    } else if status == 401 {
+        Err("Phone refused the token — pair with desktop again in Companion.".to_string())
     } else {
         Err(v["error"].as_str().unwrap_or("Location unavailable.").to_string())
     }

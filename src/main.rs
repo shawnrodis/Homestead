@@ -6974,6 +6974,51 @@ fn status_text(d: &Device) -> String {
     parts.join(" · ")
 }
 
+/// Segmented control: equal-width segments in one track, selected
+/// segment filled accent. Replaces mismatched pill buttons so rows
+/// (camera quality / frame rate) align at one height and width.
+/// Returns the clicked segment index, if any.
+fn segmented_control(
+    ui: &mut Ui,
+    labels: &[&str],
+    active: usize,
+    accent: Color32,
+    track: Color32,
+    text: Color32,
+    height: f32,
+) -> Option<usize> {
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(rect, CornerRadius::same(8), track);
+    let n = labels.len().max(1) as f32;
+    let seg_w = (rect.width() - 4.0) / n;
+    let mut clicked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let seg = egui::Rect::from_min_size(
+            pos2(rect.left() + 2.0 + seg_w * i as f32, rect.top() + 2.0),
+            vec2(seg_w, rect.height() - 4.0),
+        );
+        let resp = ui.interact(seg, egui::Id::new(("segmented", rect.min.x as i32, rect.min.y as i32, i)), Sense::click());
+        if i == active {
+            p.rect_filled(seg, CornerRadius::same(6), accent);
+        } else if resp.hovered() {
+            p.rect_filled(seg, CornerRadius::same(6), Color32::from_white_alpha(18));
+        }
+        p.text(
+            seg.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            FontId::proportional(12.5),
+            if i == active { Color32::WHITE } else { text },
+        );
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
 /// Custom toggle switch — 48×27, same geometry as the web edition's switch.
 fn toggle_switch(ui: &mut Ui, on: bool, enabled: bool, accent: Color32, track: Color32) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -7351,7 +7396,10 @@ struct App {
     /// Registered Companion phone (Find My Phone), filled by the
     /// phone over the power endpoint.
     phone_addr: crate::power::PhoneAddr,
-    find_phone_status: Option<String>,
+    /// Shared with the ring/stop worker threads so their result
+    /// (confirmed ringing, or the exact failure) reaches the UI —
+    /// it used to be discarded, leaving "Ringing…" up forever.
+    find_phone_status: Arc<Mutex<Option<String>>>,
     /// Extra brands (v2.0.15) inputs + async results.
     hue_host_input: String,
     wemo_host_input: String,
@@ -7691,7 +7739,7 @@ impl App {
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
-            find_phone_status: None,
+            find_phone_status: Arc::new(Mutex::new(None)),
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),
@@ -14943,7 +14991,7 @@ impl App {
                         // fetching, so this flips to \u{2713}
                         // while the popup is open.
                         let (mark, color, text) = match &phone {
-                            Some((host, port)) => ("\u{2713}", OK_GREEN, format!(
+                            Some((host, port, _at)) => ("\u{2713}", OK_GREEN, format!(
                                 "Phone registered for Find My Phone at {host}:{port} \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
                             None => ("\u{2717}", DANGER,
                                 "Phone not registered for Find My Phone yet \u{2014} in Companion, Widgets tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
@@ -16633,7 +16681,7 @@ impl App {
         // small buttons, combined edit rows, no secondary
         // text — and is clipped to the card as a backstop.
         let ultra_controls = side_controls && video_h < 300.0;
-        let cspace = if ultra_controls { 2.0 } else if short_controls { 4.0 } else { 10.0 };
+        let cspace = if ultra_controls { 2.0 } else if short_controls { 4.0 } else { 6.0 };
         let editing = self.editing;
         let frame_resp = Frame::new()
             .fill(pal.card)
@@ -16848,7 +16896,7 @@ impl App {
                     if self.editing {
                         ui.label(RichText::new("⠿").color(pal.dim).size(16.0));
                     }
-                    let icon_size = if short_controls { 20.0 } else if compact { 32.0 } else { 36.0 };
+                    let icon_size = if short_controls { 20.0 } else if compact { 28.0 } else { 30.0 };
                     if !show_video {
                         Frame::new()
                             .fill(pal.track)
@@ -16955,64 +17003,40 @@ impl App {
                         });
                     });
                 }
-                // ---------- quality (Tapo templates) ----------
+                // ---------- quality + frame rate ----------
+                // Aligned rows: fixed label column, equal segmented
+                // control filling the rest — same height/width both
+                // rows, no mismatched pills (2026-12-19 cleanup).
+                let seg_h = if ultra_controls { 24.0 } else { 28.0 };
                 if cam.template == "tapo1" || cam.template == "tapo2" {
                     ui.add_space(cspace);
-                    ui.horizontal_wrapped(|ui| {
-                        for (tpl, label) in [("tapo1", "Stream 1 · HD"), ("tapo2", "Stream 2 · SD")] {
-                            let active = cam.template == tpl;
-                            let btn = if active {
-                                Button::new(RichText::new(label).color(Color32::WHITE)).fill(accent)
-                            } else {
-                                Button::new(label)
-                            };
-                            let btn = if ultra_controls { btn.small() } else { btn };
-                            if ui.add(btn).clicked() && !active {
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(vec2(72.0, seg_h), Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(RichText::new("Quality").size(12.5).color(pal.dim));
+                        });
+                        let active = if cam.template == "tapo2" { 1 } else { 0 };
+                        if let Some(i) = segmented_control(ui, &["Stream 1 · HD", "Stream 2 · SD"], active, accent, pal.track, pal.text, seg_h) {
+                            if i != active {
                                 if let Some(ci2) = self.camera_index(id) {
-                                    self.cfg.cameras[ci2].template = tpl.to_string();
+                                    self.cfg.cameras[ci2].template = if i == 0 { "tapo1" } else { "tapo2" }.to_string();
                                     self.save();
                                 }
                             }
                         }
                     });
                 }
-                // ---------- frame rate (v2.0.7) ----------
-                // Segmented like the quality switch above, but for
-                // every camera: the tile preview at 12 fps (light)
-                // or at the stream's native frame rate (smoother,
-                // more CPU). The choice is stored on the camera
-                // record, so it survives restarts; flipping it
-                // restarts the tile's pump via the source key.
                 ui.add_space(cspace);
-                ui.horizontal_wrapped(|ui| {
-                    if !ultra_controls {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(72.0, seg_h), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new("Frame rate").size(12.5).color(pal.dim));
-                    }
-                    for (mode, label, tip) in [
-                        (
-                            "low",
-                            "12 fps",
-                            "Tile preview at 12 fps — light on CPU",
-                        ),
-                        (
-                            "native",
-                            "Native",
-                            "Tile preview at the camera's own frame rate — smoother, more CPU",
-                        ),
-                    ] {
-                        let active = cam.fps_mode == mode;
-                        let btn = if active {
-                            Button::new(RichText::new(label).color(Color32::WHITE))
-                                .fill(accent)
-                                .small()
-                        } else {
-                            Button::new(label).small()
-                        };
-                        if ui.add(btn).on_hover_text(tip).clicked() && !active {
-                            if let Some(ci2) = self.camera_index(id) {
-                                self.cfg.cameras[ci2].fps_mode = mode.to_string();
-                                self.save();
-                            }
+                    });
+                    let active = if cam.fps_mode == "native" { 1 } else { 0 };
+                    if let Some(i) = segmented_control(ui, &["12 fps", "Native"], active, accent, pal.track, pal.text, seg_h)
+                        .filter(|&i| i != active)
+                    {
+                        if let Some(ci2) = self.camera_index(id) {
+                            self.cfg.cameras[ci2].fps_mode = if i == 0 { "low" } else { "native" }.to_string();
+                            self.save();
                         }
                     }
                 });
@@ -17024,12 +17048,12 @@ impl App {
                     )
                     .fill(accent);
                     let watch = if ultra_controls { watch.small() } else { watch };
-                    if ui.add(watch).clicked() {
+                    if ui.add_sized(vec2(92.0, 28.0), watch).clicked() {
                         self.watch_camera(id);
                     }
                     let copy_btn = Button::new("Copy URL");
                     let copy_btn = if ultra_controls { copy_btn.small() } else { copy_btn };
-                    if ui.add(copy_btn).clicked() {
+                    if ui.add_sized(vec2(92.0, 28.0), copy_btn).clicked() {
                         ui.ctx().copy_text(build_rtsp_url(&cam));
                         self.toast("Stream URL copied", false);
                     }
@@ -17068,7 +17092,7 @@ impl App {
                             // Painter record button: red dot
                             // centered with the label.
                             let (rect, resp) = ui.allocate_exact_size(
-                                vec2(86.0, 26.0),
+                                vec2(92.0, 28.0),
                                 Sense::click(),
                             );
                             let painter = ui.painter().clone();
@@ -17689,21 +17713,51 @@ impl App {
                                 "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Widgets tab → Find My Phone listening on. Stop from the phone's notification, the app, or here."
                             ).size(12.5).color(pal.dim));
                             ui.horizontal(|ui| {
+                                // Registered address + age, so a stale
+                                // registration is visible before ringing.
+                                match self.phone_addr.read().ok().and_then(|s| s.clone()) {
+                                    Some((host, port, at)) => {
+                                        let age = at.map(|at| {
+                                            let secs = crate::power::now_secs().saturating_sub(at);
+                                            if secs < 120 { format!("{secs}s ago") }
+                                            else if secs < 7200 { format!("{} min ago", secs / 60) }
+                                            else { format!("{}h ago", secs / 3600) }
+                                        }).unwrap_or_else(|| "time unknown".to_string());
+                                        ui.label(RichText::new(format!(
+                                            "Phone registered at {host}:{port} ({age}). If it changed networks since, open Companion once to re-register."
+                                        )).size(12.0).color(pal.dim));
+                                    }
+                                    None => {
+                                        ui.label(RichText::new(
+                                            "No phone registered yet — open Companion with Find My Phone listening on."
+                                        ).size(12.0).color(DANGER));
+                                    }
+                                }
                                 if ui.add(Button::new("Ring my phone")).clicked() {
                                     let phone = self.phone_addr.clone();
                                     let token = self.cfg.companion_token.clone();
-                                    self.find_phone_status = Some("Ringing…".to_string());
+                                    let status = self.find_phone_status.clone();
+                                    if let Ok(mut s) = status.lock() { *s = Some("Contacting phone…".to_string()); }
                                     std::thread::spawn(move || {
-                                        let _ = crate::power::find_phone(&phone, &token, "ring");
+                                        let msg = match crate::power::find_phone(&phone, &token, "ring") {
+                                            Ok(m) => m,
+                                            Err(e) => format!("Ring failed: {e}"),
+                                        };
+                                        if let Ok(mut s) = status.lock() { *s = Some(msg); }
                                     });
                                 }
                                 if ui.add(Button::new("Stop ringing")).clicked() {
                                     let phone = self.phone_addr.clone();
                                     let token = self.cfg.companion_token.clone();
+                                    let status = self.find_phone_status.clone();
+                                    if let Ok(mut s) = status.lock() { *s = Some("Stopping…".to_string()); }
                                     std::thread::spawn(move || {
-                                        let _ = crate::power::find_phone(&phone, &token, "stop");
+                                        let msg = match crate::power::find_phone(&phone, &token, "stop") {
+                                            Ok(m) => m,
+                                            Err(e) => format!("Stop failed: {e}"),
+                                        };
+                                        if let Ok(mut s) = status.lock() { *s = Some(msg); }
                                     });
-                                    self.find_phone_status = Some("Stop sent.".to_string());
                                 }
                             });
                             ui.horizontal(|ui| {
@@ -17712,7 +17766,7 @@ impl App {
                                     let token = self.cfg.companion_token.clone();
                                     let slot = self.phone_location.clone();
                                     if let Ok(mut s) = slot.lock() { *s = None; }
-                                    self.find_phone_status = Some("Asking phone for location…".to_string());
+                                    if let Ok(mut s) = self.find_phone_status.lock() { *s = Some("Asking phone for location…".to_string()); }
                                     std::thread::spawn(move || {
                                         let result = crate::power::phone_location(&phone, &token);
                                         if let Ok(mut s) = slot.lock() { *s = Some(result); }
@@ -17737,8 +17791,12 @@ impl App {
                                     }
                                 }
                             }
-                            if let Some(status) = &self.find_phone_status {
-                                ui.label(RichText::new(status.clone()).size(12.0).color(pal.dim));
+                            if let Ok(slot) = self.find_phone_status.lock() {
+                                if let Some(status) = &*slot {
+                                    let failed = status.contains("failed") || status.contains("Could not");
+                                    ui.label(RichText::new(status.clone()).size(12.0)
+                                        .color(if failed { DANGER } else { pal.dim }));
+                                }
                             }
                             if let Some(session) = &self.pairing {
                                 // Success/failure indicator, plain why.
@@ -25649,7 +25707,7 @@ mod tests {
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
-            find_phone_status: None,
+            find_phone_status: Arc::new(Mutex::new(None)),
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
             ecobee_key_input: String::new(),
