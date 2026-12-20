@@ -100,6 +100,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Companion update prompt is hard to
+  miss now — a popup on the Home tab when an update or patched
+  build is ready (once per build per session; Later leaves the
+  banner up), a bigger accent-bordered banner, and a re-check
+  whenever Home is opened so updates landing while the app
+  sits open still surface.
 - **Patched 2026-12-19:** car name trimmed on desktop and
   Companion — a vehicle named "Honda Accord" now reads just
   "2022 Honda Accord" instead of repeating itself in

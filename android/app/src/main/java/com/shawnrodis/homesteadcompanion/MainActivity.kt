@@ -125,6 +125,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
+    // Fingerprint whose Home popup was waved off this session;
+    // the banner stays until Update now or its own Later.
+    var updatePopupSnoozed by remember { mutableStateOf<String?>(null) }
     var carInterval by remember { mutableIntStateOf(Store(ctx).carIntervalMin) }
     var thermoInterval by remember { mutableIntStateOf(Store(ctx).thermoIntervalMin) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
@@ -348,6 +351,15 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
         }.start()
     }
+    // Re-check (throttled/cached inside Updater) whenever Home
+    // is opened, so an update that lands while the app sits
+    // open still pops up there instead of waiting for a reopen.
+    LaunchedEffect(tab) {
+        if (tab == 0) Thread {
+            val found = try { Updater.check(ctx, force = false) } catch (e: Exception) { null }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
+        }.start()
+    }
 
     // Auto-refresh while open at the chosen intervals (desktop options).
     LaunchedEffect(carInterval) {
@@ -410,12 +422,22 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
             if (tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
             update?.let { u ->
-                CardBox {
-                    Text(
-                        if (u.patched) "Patched build available (v${u.version})"
-                        else "Update available: v${u.version}",
-                        fontWeight = FontWeight.Bold, color = Txt,
-                    )
+                CardBox(borderColor = Accent) {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Filled.SystemUpdate, null, tint = Accent,
+                            modifier = Modifier.size(28.dp))
+                        Column {
+                            Text(
+                                if (u.patched) "Patched build available (v${u.version})"
+                                else "Update available: v${u.version}",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold, color = Txt,
+                            )
+                            Text("You're on v${Updater.VERSION}.",
+                                fontSize = 12.sp, color = Dim)
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { run("Downloading update…") { Updater.downloadAndInstall(ctx, u) } },
@@ -458,6 +480,43 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
         }
         }
+    }
+
+    // Update popup on Home: once per build per session. Later
+    // only waves the popup off — the banner above stays until
+    // it's updated or dismissed there.
+    update?.takeIf { tab == 0 && updatePopupSnoozed != it.fingerprint }?.let { u ->
+        AlertDialog(
+            onDismissRequest = { updatePopupSnoozed = u.fingerprint },
+            icon = { Icon(Icons.Filled.SystemUpdate, null, tint = Accent) },
+            title = { Text("Update available", color = Txt) },
+            text = {
+                Text(
+                    if (u.patched)
+                        "A patched build of v${u.version} is ready " +
+                            "(you're on v${Updater.VERSION})."
+                    else
+                        "Homestead Companion v${u.version} is ready " +
+                            "(you're on v${Updater.VERSION}).",
+                    color = Txt,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        updatePopupSnoozed = u.fingerprint
+                        run("Downloading update…") { Updater.downloadAndInstall(ctx, u) }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
+                ) { Text("Update now") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { updatePopupSnoozed = u.fingerprint }) {
+                    Text("Later", color = Txt)
+                }
+            },
+            containerColor = Card,
+        )
     }
 
     powerPuzzleFor?.let { (target, action) ->
