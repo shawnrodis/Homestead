@@ -931,6 +931,9 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
+    // Removing a paired PC is puzzle-gated like Hibernate —
+    // one stray tap on ✕ shouldn't cost a re-pair.
+    var removePuzzleFor by remember { mutableStateOf<PairedPc?>(null) }
     // Awake state per PC (from each stats card's poll), so the
     // Wake chip can hide while a PC is already awake.
     val awakeByPc = remember { mutableStateMapOf<String, Boolean?>() }
@@ -972,11 +975,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                         Pcs.select(ctx, pc.id); selectedId = pc.id
                         Widgets.updateAll(ctx); run("Selected ${pc.name}.") {}
                     },
-                    onRemove = {
-                        Pcs.remove(ctx, pc.id)
-                        pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
-                        Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
-                    },
+                    onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
                 )
                 if (showFallback)
@@ -985,6 +984,18 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
         }
     }
     WolManager(run)
+    removePuzzleFor?.let { pc ->
+        RemovePcPuzzleDialog(
+            pc = pc,
+            onCancel = { removePuzzleFor = null },
+            onConfirm = {
+                removePuzzleFor = null
+                Pcs.remove(ctx, pc.id)
+                pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
+                Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
+            },
+        )
+    }
 }
 
 /** Manual public IP/hostname fallback for one paired PC: tried
@@ -1469,6 +1480,25 @@ fun SetpointRow(label: String, onDelta: (Double) -> Unit) {
     }
 }
 
+/** Puzzle gate for removing a paired PC (PCs tab and Accounts
+ *  ✕), same deliberate friction as Hibernate/Reboot: removal
+ *  drops the pairing token, so getting the PC back means
+ *  pairing again from the desktop. */
+@Composable
+fun RemovePcPuzzleDialog(pc: PairedPc, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    PuzzleDialog(
+        label = "Remove",
+        vehicle = pc.name,
+        detail = "This unpairs ${pc.name} from Companion — its stats, " +
+            "Wake/Hibernate/Reboot controls, and fallback address go with it. " +
+            "Getting it back means pairing again from desktop Homestead. " +
+            "Solve the puzzle to confirm — deliberate friction against " +
+            "accidental presses.",
+        onCancel = onCancel,
+        onConfirm = onConfirm,
+    )
+}
+
 @Composable
 fun PuzzleDialog(
     label: String, vehicle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
@@ -1501,7 +1531,7 @@ fun PuzzleDialog(
                 if (input.isNotEmpty() && !correct) {
                     TextButton(onClick = {
                         puzzle = newPuzzle(); input = ""
-                        error = "Wrong answer — new puzzle, nothing sent."
+                        error = "Wrong answer — new puzzle, nothing done."
                     }) { Text("Check answer", color = Accent) }
                 }
             }
@@ -1541,6 +1571,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     var mfaCode by remember { mutableStateOf("") }
     var browserReq by remember { mutableStateOf<Resideo.AuthorizeRequest?>(null) }
     var pasted by remember { mutableStateOf("") }
+    // Same puzzle gate as the PCs tab ✕.
+    var removePuzzleFor by remember { mutableStateOf<PairedPc?>(null) }
 
     Text("Accounts", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
 
@@ -1672,13 +1704,22 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                         }
                         Spacer(Modifier.width(6.dp))
                     }
-                    ActionChip("✕", color = Danger) {
-                        Pcs.remove(ctx, pc.id); Widgets.updateAll(ctx)
-                        run("Removed ${pc.name}.") {}
-                    }
+                    ActionChip("✕", color = Danger) { removePuzzleFor = pc }
                 }
             }
         }
+    }
+
+    removePuzzleFor?.let { pc ->
+        RemovePcPuzzleDialog(
+            pc = pc,
+            onCancel = { removePuzzleFor = null },
+            onConfirm = {
+                removePuzzleFor = null
+                Pcs.remove(ctx, pc.id); Widgets.updateAll(ctx)
+                run("Removed ${pc.name}.") {}
+            },
+        )
     }
 
     CardBox {

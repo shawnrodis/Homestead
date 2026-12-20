@@ -100,6 +100,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** removing a paired PC in Companion is
+  puzzle-gated now, same as Hibernate/Reboot — the ✕ on the
+  PCs tab and in Accounts → Paired PCs asks the math puzzle
+  first, since removal drops the pairing and getting the PC
+  back means pairing again from the desktop.
 - **Patched 2026-12-19:** Companion PC stats meters line up —
   the disk row's value column was wider than the others, which
   squeezed its gauge segments smaller; every row now shares one
