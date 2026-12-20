@@ -160,6 +160,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   instead of a raw socket dump. Punch names which side's
   symmetric NAT blocks it, and background punch no longer
   blocks polling for the full test window.
+- **Patched 2026-12-20 (desktop v2.2.0, Mac):** clicking the
+  Dock icon brings Homestead back after closing its window —
+  the app stays in the Dock with its running dot and no
+  minimized thumbnail, and now a Dock click (or Cmd-Tab back
+  to it) reopens the window instead of doing nothing; only
+  the menu-bar Open worked before. The menu-bar menu also
+  gains the Server mode toggle (Open Homestead / Server mode
+  / Quit, checkmark shows the state), and Settings → Accounts
+  gains the matching Server mode checkbox on Mac — both run
+  the same low-power menu-bar shell behaviour as on Windows.
 - **Patched 2026-12-20 (desktop v2.2.0):** UPnP mappings are
   verified against the entry the router actually holds
   (internal client/port/enabled) before being published in

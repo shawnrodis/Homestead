@@ -40,6 +40,16 @@ pub(super) struct AppState {
     start_time: Cell<Option<Instant>>,
     wait_timeout: Cell<Option<Instant>>,
     pending_redraw: RefCell<Vec<WindowId>>,
+    /// Whether the app has become active at least once. The first
+    /// activation is launch itself, when a window may legitimately
+    /// start hidden (minimized-to-tray launch); later activations
+    /// with no visible window are the user coming back (Cmd-Tab),
+    /// and the window should reappear. Homestead patch.
+    has_been_active: Cell<bool>,
+    /// When `applicationDidFinishLaunching:` ran, so a second
+    /// activation arriving during launch itself can't un-hide a
+    /// minimized launch. Homestead patch.
+    launched_at: Cell<Option<Instant>>,
     // NOTE: This is strongly referenced by our `NSWindowDelegate` and our `NSView` subclass, and
     // as such should be careful to not add fields that, in turn, strongly reference those.
 }
@@ -70,6 +80,49 @@ declare_class!(
         fn app_will_terminate(&self, notification: &NSNotification) {
             self.will_terminate(notification)
         }
+
+        // Homestead patch: upstream winit implements no reopen
+        // handler, so an ordered-out (close-to-tray) window could
+        // never come back from a Dock click. Handle it here: with
+        // no visible windows, unhide and order the key-capable
+        // windows front (deminiaturizing first), and report the
+        // reopen handled. With visible windows, keep AppKit's
+        // default handling.
+        #[method(applicationShouldHandleReopen:hasVisibleWindows:)]
+        fn app_should_handle_reopen(
+            &self,
+            sender: &NSApplication,
+            has_visible_windows: bool,
+        ) -> bool {
+            if has_visible_windows {
+                return true;
+            }
+            !show_hidden_windows(sender)
+        }
+
+        // Homestead patch: Cmd-Tab back to an app whose window is
+        // ordered out sends no reopen event, only activation.
+        // Show the hidden window then — except on the very first
+        // activation, which is launch (a minimized launch must
+        // stay hidden until the user actually asks for it).
+        #[method(applicationDidBecomeActive:)]
+        fn app_did_become_active(&self, _notification: &NSNotification) {
+            if !self.ivars().has_been_active.replace(true) {
+                return;
+            }
+            // Nor in the first moments after launch: activation
+            // can arrive more than once while the app is still
+            // starting, and a minimized launch must stay hidden.
+            match self.ivars().launched_at.get() {
+                Some(at) if at.elapsed() > std::time::Duration::from_secs(2) => {}
+                _ => return,
+            }
+            let mtm = MainThreadMarker::from(self);
+            let app = NSApplication::sharedApplication(mtm);
+            if !app.windows().into_iter().any(|w| w.isVisible()) {
+                show_hidden_windows(&app);
+            }
+        }
     }
 );
 
@@ -98,6 +151,8 @@ impl ApplicationDelegate {
             start_time: Cell::new(None),
             wait_timeout: Cell::new(None),
             pending_redraw: RefCell::new(vec![]),
+            has_been_active: Cell::new(false),
+            launched_at: Cell::new(None),
         });
         unsafe { msg_send_id![super(this), init] }
     }
@@ -107,6 +162,7 @@ impl ApplicationDelegate {
     fn did_finish_launching(&self, _notification: &NSNotification) {
         trace_scope!("applicationDidFinishLaunching:");
         self.ivars().is_launched.set(true);
+        self.ivars().launched_at.set(Some(Instant::now()));
 
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
@@ -443,4 +499,32 @@ fn window_activation_hack(app: &NSApplication) {
             tracing::trace!("Skipping activating invisible window");
         }
     })
+}
+
+/// Homestead patch: bring back windows that were ordered out
+/// (close-to-tray) or miniaturized, for Dock-click reopen and
+/// Cmd-Tab activation. Only key-capable windows are touched, so
+/// status-item/menu helper windows stay out of it. Returns true
+/// if at least one window was shown.
+fn show_hidden_windows(app: &NSApplication) -> bool {
+    // SAFETY: called on the main thread from app-delegate methods;
+    // unhide/deminiaturize/canBecomeKeyWindow are plain AppKit calls.
+    unsafe {
+        if app.isHidden() {
+            app.unhide(None);
+        }
+    }
+    let mut shown = false;
+    for window in app.windows() {
+        // SAFETY: main thread, as above.
+        if unsafe { window.canBecomeKeyWindow() } {
+            if window.isMiniaturized() {
+                // SAFETY: main thread, as above.
+                unsafe { window.deminiaturize(None) };
+            }
+            window.makeKeyAndOrderFront(None);
+            shown = true;
+        }
+    }
+    shown
 }

@@ -2230,7 +2230,7 @@ const CLOSE_TO_TRAY_LABEL: &str =
 const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. The “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. With “Keep running in the system tray” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the tray icon's right-click menu. The tray icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
-const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. With “Keep running in the Dock” on, closing the window hides it instead of quitting — no minimized thumbnail in the Dock — device refresh and camera previews keep running in the background, and Quit lives on the menu-bar icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. With “Keep running in the Dock” on, closing the window hides it instead of quitting — no minimized thumbnail in the Dock — device refresh and camera previews keep running in the background, and Quit and the Server mode toggle live on the menu-bar icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
 
 // ---------------------------------------------------------------------------
 // Snap to monitor (v1.3.0; mechanism replaced in v1.3.1): a
@@ -3085,6 +3085,22 @@ fn sync_hidden_with_focus(window_hidden: bool, focused: Option<bool>) -> bool {
     }
 }
 
+/// Whether a real key-focus event ends a Minimized launch hold.
+/// On macOS a Dock click / Cmd-Tab now re-orders the window front
+/// (vendored winit reopen/activation handlers) and the window
+/// becomes key — that is a real Show, so the hold must end or the
+/// next frame would hide it again. But focus can also flicker
+/// during startup itself, before the hold first hides the window;
+/// that must not end the hold, or a minimized autostart would
+/// stick open. The first seconds after launch don't count.
+fn launch_hold_clears_on_focus(
+    launch_hidden_pending: bool,
+    focused: Option<bool>,
+    secs_since_launch: u64,
+) -> bool {
+    launch_hidden_pending && focused == Some(true) && secs_since_launch >= 3
+}
+
 // ---------------------------------------------------------------------------
 // Single instance (v1.2.2, Windows) — v1.2.1 had NO instance guard:
 // closing to the tray hid the process, and every later Start Menu /
@@ -3774,9 +3790,11 @@ enum TrayAction {
 fn build_tray(server_mode: bool) -> Option<TrayState> {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     let open_item = MenuItem::new("Open Homestead", true, None);
-    // Server mode is a Windows feature (the Companion service
-    // is Windows-only); on macOS the item exists only so the
-    // shared tray plumbing has an id, and stays off the menu.
+    // Server mode rides the tray/menu-bar menu on both
+    // platforms (Windows tray, Mac menu bar): checkmark shows
+    // the state, toggling runs the same set_server_mode as the
+    // Settings checkbox. The Companion service it mentions is
+    // Windows-only, but the low-power tray shell is not.
     let server_item = CheckMenuItem::new("Server mode", true, server_mode, None);
     let quit_item = MenuItem::new("Quit", true, None);
     let open_id = open_item.id().clone();
@@ -3784,7 +3802,6 @@ fn build_tray(server_mode: bool) -> Option<TrayState> {
     let quit_id = quit_item.id().clone();
     let menu = Menu::new();
     menu.append(&open_item).ok()?;
-    #[cfg(target_os = "windows")]
     menu.append(&server_item).ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
     menu.append(&quit_item).ok()?;
@@ -7381,6 +7398,11 @@ struct App {
     /// (show_from_tray), so an arg-less autostart/restartable-app
     /// relaunch can neither flash nor stick open.
     launch_hidden_pending: bool,
+    /// When this App was created, so a focus event in the first
+    /// moments of a minimized launch can't clear the launch hold
+    /// (only a later, real reopen — Dock click, Cmd-Tab, tray
+    /// Open — does). See launch_hold_clears_on_focus.
+    launch_started_at: Instant,
     /// In-flight snap-to-monitor job (v1.3.1): created by a
     /// Monitor-menu click — or, silently, by the maximized-launch
     /// monitor restore (v1.5.0) — advanced one step per frame by
@@ -7833,6 +7855,7 @@ impl App {
             arg_launch_mode: LaunchMode::Normal,
             launch_mode: LaunchMode::Normal,
             launch_hidden_pending: false,
+            launch_started_at: Instant::now(),
             snap_job: None,
             startup_monitor_checked: false,
             last_seen_monitor: 0,
@@ -10094,6 +10117,28 @@ impl App {
                 TrayAction::Quit => self.quit_now(ctx),
             }
         }
+        // Focus first: a Dock click / Cmd-Tab reopen on macOS
+        // orders the window front outside any frame, and the
+        // resulting key-focus event is the only signal it
+        // happened. It must clear the hidden flag AND a pending
+        // launch hold before the hold re-asserts invisibility
+        // below, or the reopened window would hide again.
+        let focused_opt = ctx.input(|i| i.viewport().focused);
+        let focused = focused_opt.unwrap_or(true);
+        if focused && !self.prev_focused {
+            self.kick_all_backoff();
+        }
+        self.prev_focused = focused;
+        self.window_hidden = sync_hidden_with_focus(self.window_hidden, focused_opt);
+        if launch_hold_clears_on_focus(
+            self.launch_hidden_pending,
+            focused_opt,
+            self.launch_started_at.elapsed().as_secs(),
+        ) {
+            self.launch_hidden_pending = false;
+            self.window_hidden = false;
+            self.kick_all_backoff();
+        }
         // Launch hold (v1.2.4): after this frame's Show signals
         // have had their chance, a still-pending Minimized launch
         // re-asserts its invisibility.
@@ -10118,19 +10163,6 @@ impl App {
         // past the launch window, never against a user move.
         #[cfg(target_os = "windows")]
         self.startup_monitor_self_check(ctx, frame);
-        // Focus regained (clicking back into the window) is a
-        // backoff reset trigger for camera feeds (v1.2.2).
-        let focused_opt = ctx.input(|i| i.viewport().focused);
-        let focused = focused_opt.unwrap_or(true);
-        if focused && !self.prev_focused {
-            self.kick_all_backoff();
-        }
-        self.prev_focused = focused;
-        // A real key-focus event means the window is visible:
-        // this clears the hidden flag after a Dock restore on
-        // macOS (which sends no app-level event). Unknown focus
-        // never clears, so launch-hidden state is untouched.
-        self.window_hidden = sync_hidden_with_focus(self.window_hidden, focused_opt);
         if ctx.input(|i| i.viewport().close_requested()) {
             if close_action(
                 close_to_tray_effective(
@@ -10143,10 +10175,11 @@ impl App {
             {
                 self.ensure_tray();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                // macOS: minimize, not order-out — a Dock click
-                // restores a minimized window automatically,
-                // while an ordered-out window stays hidden (and
-                // winit has no reopen handler to restore it).
+                // Order out on every platform: on macOS the app
+                // stays in the Dock with its running dot and no
+                // minimized thumbnail, and a Dock click / Cmd-Tab
+                // brings the window back (vendored winit now
+                // implements the reopen/activation handlers).
                 ctx.send_viewport_cmd(hide_command_for_close_to_tray(cfg!(
                     target_os = "macos"
                 )));
@@ -18392,6 +18425,26 @@ impl App {
                                 }
                                 ui.add_space(6.0);
                             }
+                            #[cfg(target_os = "macos")]
+                            {
+                                // Server mode on Mac: the same
+                                // low-power menu-bar shell as
+                                // Windows, minus the Windows-only
+                                // Companion service above. Same
+                                // set_server_mode as the menu-bar
+                                // toggle, so the two never disagree.
+                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
+                                let mut server_on = self.cfg.server_mode;
+                                if ui.checkbox(&mut server_on,
+                                    "Server mode: menu-bar icon at login, background polling pauses while hidden")
+                                    .changed() {
+                                    self.set_server_mode(server_on);
+                                }
+                                ui.label(RichText::new(
+                                    "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off."
+                                ).size(11.5).color(pal.dim));
+                                ui.add_space(6.0);
+                            }
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {
                                 if ui.add(Button::new("Pair phone")).clicked() {
@@ -26420,6 +26473,20 @@ mod tests {
     }
 
     #[test]
+    fn launch_hold_clears_only_on_late_real_focus() {
+        // Dock/Cmd-Tab reopen well after launch: hold ends.
+        assert!(launch_hold_clears_on_focus(true, Some(true), 30));
+        // Startup focus flicker: hold survives.
+        assert!(!launch_hold_clears_on_focus(true, Some(true), 0));
+        assert!(!launch_hold_clears_on_focus(true, Some(true), 2));
+        // No focus / unknown focus never clears.
+        assert!(!launch_hold_clears_on_focus(true, Some(false), 30));
+        assert!(!launch_hold_clears_on_focus(true, None, 30));
+        // No hold pending: nothing to clear.
+        assert!(!launch_hold_clears_on_focus(false, Some(true), 30));
+    }
+
+    #[test]
     fn tray_queue_is_fifo_and_drains_empty() {
         // The queue is process-global; keep this test's traffic
         // self-contained (push two, drain two, drain empty).
@@ -26540,6 +26607,7 @@ mod tests {
             arg_launch_mode: LaunchMode::Normal,
             launch_mode: LaunchMode::Normal,
             launch_hidden_pending: false,
+            launch_started_at: Instant::now(),
             snap_job: None,
             startup_monitor_checked: false,
             last_seen_monitor: 0,
