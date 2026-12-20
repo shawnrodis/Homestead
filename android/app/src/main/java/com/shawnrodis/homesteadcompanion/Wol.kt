@@ -193,34 +193,77 @@ object Wol {
  *  CPU/GPU/RAM stats, sleep/hibernate. Token-authorized; the token
  *  lives in the Keystore-encrypted secret store. */
 object Power {
-    data class Endpoint(val host: String, val port: Int, val hostname: String)
+    data class Endpoint(
+        val host: String, val port: Int, val hostname: String,
+        val fallbackHost: String = "", val fallbackPort: Int = 0,
+    ) {
+        /** LAN first, then the manual public fallback if set. */
+        val routes: List<Pair<String, Int>>
+            get() = listOf(host to port) +
+                if (fallbackHost.isNotEmpty() && fallbackHost != host)
+                    listOf(fallbackHost to
+                        if (fallbackPort in 1..65535) fallbackPort else port)
+                else emptyList()
+    }
+
+    // Last route that answered per PC, so polling away from home
+    // doesn't pay the LAN timeout every second. In-memory only;
+    // a fresh app start tries LAN first again.
+    private val preferredRoute = java.util.concurrent.ConcurrentHashMap<String, String>()
     data class Stats(
         val hostname: String, val cpuPct: Double?, val ramPct: Double?,
         val ramUsedGb: Double?, val ramTotalGb: Double?,
         val gpuPct: Double?, val gpuMemUsedGb: Double?,
         val gpuMemTotalGb: Double?, val gpuName: String?,
+        val gpuUtilSource: String? = null,
         val enabled: Boolean? = null, val sampledMs: Long? = null,
     )
 
     /** Endpoint for [pc], or the selected paired PC by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
         if (pc == null || Pcs.token(ctx, pc) == null) return null
-        return Endpoint(pc.host, pc.port, pc.name)
+        return Endpoint(pc.host, pc.port, pc.name, pc.fallbackHost, pc.fallbackPort)
     }
 
     private fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
                      pc: PairedPc? = Pcs.selected(ctx)): org.json.JSONObject {
         val ep = endpoint(ctx, pc) ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
         val token = pc?.let { Pcs.token(ctx, it) } ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
-        val r = try {
-            Http.request(method, "http://${ep.host}:${ep.port}$path",
-                headers = mapOf("Authorization" to "Bearer $token"), timeoutMs = timeoutMs)
-        } catch (e: Exception) {
-            throw ApiException("${ep.hostname} unreachable — asleep, off, or Homestead not running.")
+        // LAN first, manual public fallback when LAN is unreachable
+        // (network error only — an HTTP answer means we reached the
+        // right PC, so 401 etc. never fall through). Whichever route
+        // answered last is tried first next time.
+        val routes = ep.routes.sortedByDescending {
+            pc != null && preferredRoute[pc.id] == "${it.first}:${it.second}"
         }
-        if (r.status == 401) throw ApiException("${ep.hostname} refused the power token — pair with it again.")
-        if (r.status != 200) throw ApiException("${ep.hostname} power endpoint error (HTTP ${r.status}).")
-        return r.json()
+        var r: HttpResult? = null
+        var lastError: Exception? = null
+        for ((index, route) in routes.withIndex()) {
+            val (host, port) = route
+            val attemptMs = if (index < routes.lastIndex)
+                minOf(timeoutMs, 1500) else timeoutMs
+            try {
+                val urlHost = if (host.contains(':')) "[$host]" else host
+                r = Http.request(method, "http://$urlHost:$port$path",
+                    headers = mapOf("Authorization" to "Bearer $token"),
+                    timeoutMs = attemptMs)
+                if (pc != null) preferredRoute[pc.id] = "$host:$port"
+                if (index > 0 || host != ep.host) {
+                    DiagLog.log(ctx, "power: ${ep.hostname} reached via fallback route")
+                }
+                break
+            } catch (e: Exception) {
+                lastError = e
+                if (pc != null && preferredRoute[pc.id] == "$host:$port")
+                    preferredRoute.remove(pc.id)
+            }
+        }
+        val response = r ?: throw ApiException(
+            "${ep.hostname} unreachable — asleep, off, or Homestead not running." +
+                if (ep.fallbackHost.isNotEmpty()) " (LAN and fallback both failed.)" else "")
+        if (response.status == 401) throw ApiException("${ep.hostname} refused the power token — pair with it again.")
+        if (response.status != 200) throw ApiException("${ep.hostname} power endpoint error (HTTP ${response.status}).")
+        return response.json()
     }
 
     /** True = that PC answered (awake), false = unreachable. Blocking. */
@@ -255,6 +298,11 @@ object Power {
         return body.optString("hostname", pc?.name ?: "Desktop")
     }
 
+    // org.json optString returns the literal "null" for JSON null;
+    // that string was showing as the GPU name on integrated PCs.
+    private fun cleanStr(o: org.json.JSONObject, k: String): String? =
+        o.optString(k).takeIf { it.isNotEmpty() && it != "null" }
+
     fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
         val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
@@ -264,7 +312,8 @@ object Power {
             ramUsedGb = d("ram_used_gb"), ramTotalGb = d("ram_total_gb"),
             gpuPct = d("gpu_pct"), gpuMemUsedGb = d("gpu_mem_used_gb"),
             gpuMemTotalGb = d("gpu_mem_total_gb"),
-            gpuName = o.optString("gpu_name").ifEmpty { null },
+            gpuName = cleanStr(o, "gpu_name"),
+            gpuUtilSource = cleanStr(o, "gpu_util_source"),
             enabled = if (o.has("enabled") && !o.isNull("enabled")) o.optBoolean("enabled") else null,
             sampledMs = o.optLong("sampled_ms").takeIf { it > 0 },
         )
@@ -278,6 +327,7 @@ object Power {
         stats.gpuPct?.let { o.put("gpu", it) }
         stats.gpuMemUsedGb?.let { o.put("gpu_used", it) }; stats.gpuMemTotalGb?.let { o.put("gpu_total", it) }
         stats.gpuName?.let { o.put("gpu_name", it) }
+        stats.gpuUtilSource?.let { o.put("gpu_util_source", it) }
         stats.enabled?.let { o.put("enabled", it) }
         stats.sampledMs?.let { o.put("sampled_ms", it) }
         o.put("ms", System.currentTimeMillis())
@@ -294,7 +344,7 @@ object Power {
             fun d(k: String) = if (o.has(k)) o.getDouble(k) else null
             Stats(o.optString("hostname", pc?.name ?: "Desktop"), d("cpu"), d("ram"), d("ram_used"),
                 d("ram_total"), d("gpu"), d("gpu_used"), d("gpu_total"),
-                o.optString("gpu_name").ifEmpty { null },
+                cleanStr(o, "gpu_name"), cleanStr(o, "gpu_util_source"),
                 if (o.has("enabled")) o.optBoolean("enabled") else null,
                 o.optLong("sampled_ms").takeIf { it > 0 }) to o.optLong("ms")
         } catch (e: Exception) { null }

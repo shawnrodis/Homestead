@@ -655,6 +655,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                 },
             )
             PcControls(run, pc, onPower)
+            PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
         }
     }
     // Wake-on-LAN machines that are not paired PCs still get
@@ -685,6 +686,62 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     ) { Text("Wake") }
                 }
             }
+        }
+    }
+}
+
+/** Manual public IP/hostname fallback for one paired PC: tried
+ *  when its LAN address is unreachable (away from home, no VPN).
+ *  Needs the power port reachable at that address (port forward /
+ *  DDNS); the endpoint is plain HTTP, so the warning is explicit. */
+@Composable
+fun PcFallbackEditor(
+    run: (String, () -> Unit) -> Unit, pc: PairedPc, onSaved: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    var value by remember(pc.id, pc.fallbackDisplay) {
+        mutableStateOf(pc.fallbackDisplay)
+    }
+    CardBox {
+        Text("Fallback address — ${pc.name}", color = Txt,
+            fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Public IP or hostname (e.g. your DDNS name), tried when " +
+                "${pc.host} is unreachable. Add :port if the forwarded " +
+                "port differs from ${pc.port}. Leave empty for none. " +
+                "Warning: the power endpoint is plain HTTP — anyone who " +
+                "can reach a forwarded port can try the token, and " +
+                "traffic is unencrypted. A VPN is safer where possible.",
+            color = Dim, fontSize = 11.sp,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value, { value = it },
+                label = { Text("Public IP / hostname[:port]") },
+                singleLine = true, modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    try {
+                        val saved = Pcs.setFallback(ctx, pc.id, value)
+                        value = saved
+                        onSaved()
+                        run(
+                            if (saved.isEmpty())
+                                "Fallback cleared for ${pc.name}."
+                            else "Fallback for ${pc.name}: $saved"
+                        ) {}
+                    } catch (e: Exception) {
+                        run(e.message ?: "That address doesn't look right.") {}
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Accent),
+            ) { Text("Save") }
+        }
+        if (pc.fallbackHost.isNotEmpty()) {
+            Text("LAN ${pc.host}:${pc.port} → fallback ${pc.fallbackDisplay}",
+                color = Dim, fontSize = 11.sp)
         }
     }
 }
@@ -784,7 +841,7 @@ fun PcStatsCard(
     var awake by remember { mutableStateOf<Boolean?>(null) }
     var lastOkMs by remember(thisPc?.id) { mutableLongStateOf(Power.cachedStats(ctx, thisPc)?.second ?: 0L) }
     var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(endpoint.host, endpoint.port) {
+    LaunchedEffect(endpoint.host, endpoint.port, endpoint.fallbackHost, endpoint.fallbackPort) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -873,7 +930,11 @@ fun PcStatsCard(
                         " \u2014 desktop not answering now.",
                         color = Orange, fontSize = 11.sp)
                 } else if (detailed) {
-                    Text("Updating every second \u00b7 GPU core is nvidia-smi utilization.gpu, the metric NVIDIA overlay reports; CPU/RAM sample every 3s.",
+                    Text(
+                        if (st.gpuUtilSource?.contains("windows") == true)
+                            "Updating every second \u00b7 GPU core from Windows GPU Engine counters, the metric Task Manager reports; CPU/RAM sample every 3s."
+                        else
+                            "Updating every second \u00b7 GPU core is nvidia-smi utilization.gpu, the metric NVIDIA overlay reports; CPU/RAM sample every 3s.",
                         color = Dim, fontSize = 11.sp)
                 }
             }
@@ -890,7 +951,10 @@ fun PcStatsCard(
             onRemove?.let {
                 OutlinedButton(onClick = it) { Text("Remove", color = Danger) }
             }
-            Text("${endpoint.host}:${endpoint.port}", color = Dim, fontSize = 11.sp,
+            Text("${endpoint.host}:${endpoint.port}" +
+                if (endpoint.fallbackHost.isNotEmpty())
+                    " → ${thisPc?.fallbackDisplay ?: endpoint.fallbackHost}" else "",
+                color = Dim, fontSize = 11.sp,
                 modifier = Modifier.align(Alignment.CenterVertically))
         }
     }
@@ -1140,6 +1204,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                         Text(pc.name + if (pc.id == Pcs.selected(ctx)?.id) " · selected" else "",
                             color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         Text("${pc.host}:${pc.port}" +
+                            (if (pc.fallbackHost.isNotEmpty())
+                                " → ${pc.fallbackDisplay}" else "") +
                             if (pc.statsEnabled) " · stats on" else " · stats off",
                             color = Dim, fontSize = 11.sp)
                     }

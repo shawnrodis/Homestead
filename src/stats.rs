@@ -6,8 +6,11 @@
 //!
 //! No new dependencies: OS counters directly where cheap
 //! (GetSystemTimes/GlobalMemoryStatusEx on Windows, /proc on Linux),
-//! `top`/`vm_stat` on macOS, and `nvidia-smi` for GPU where present
-//! (null GPU fields when it isn't — e.g. macOS, integrated-only).
+//! `top`/`vm_stat` on macOS, and `nvidia-smi` for GPU where present.
+//! On Windows without NVIDIA (integrated graphics, AMD), GPU core /
+//! memory come from the Windows GPU Engine + GPU Adapter Memory
+//! performance counters and the adapter name/memory sizes from DXGI
+//! — the same sources Task Manager uses.
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +27,7 @@ pub struct PcStats {
     pub gpu_mem_used_gb: Option<f64>,
     pub gpu_mem_total_gb: Option<f64>,
     pub gpu_name: Option<String>,
+    pub gpu_util_source: Option<String>,
     pub sampled_ms: u64,
     pub enabled: bool,
 }
@@ -39,9 +43,10 @@ impl PcStats {
             "ram_used_gb": self.ram_used_gb,
             "ram_total_gb": self.ram_total_gb,
             "gpu_pct": self.gpu_pct,
-            // nvidia-smi utilization.gpu: GPU core utilization,
-            // the metric NVIDIA overlay reports as GPU usage.
-            "gpu_util_source": "utilization.gpu",
+            // "nvidia-smi utilization.gpu" (the metric NVIDIA
+            // overlay reports) or "windows gpu engine counters"
+            // (Task Manager's metric) on integrated/AMD graphics.
+            "gpu_util_source": self.gpu_util_source,
             "gpu_mem_used_gb": self.gpu_mem_used_gb,
             "gpu_mem_total_gb": self.gpu_mem_total_gb,
             "gpu_name": self.gpu_name,
@@ -73,15 +78,117 @@ pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64)> {
     ))
 }
 
-fn sample_gpu(stats: &mut PcStats) {
+/// LUID embedded in a GPU performance-counter instance name, e.g.
+/// `pid_1234_luid_0x00000000_0x0000abcd_phys_0_eng_0_engtype_3D`
+/// or `luid_0x00000000_0x0000abcd_phys_0`. Returns (low, high).
+pub fn parse_instance_luid(name: &str) -> Option<(u32, i32)> {
+    let rest = name.split("luid_").nth(1)?;
+    let mut parts = rest.split('_');
+    let high = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+    let low = u32::from_str_radix(parts.next()?.trim_start_matches("0x"), 16).ok()?;
+    Some((low, high as i32))
+}
+
+/// Task Manager's GPU %: sum Utilization Percentage per engine type
+/// (3D, Copy, VideoDecode, …) across processes for one adapter,
+/// cap each type at 100, report the busiest type. Instances for
+/// other adapters are ignored when the target LUID matches any.
+pub fn aggregate_engine_util(
+    items: &[(String, f64)],
+    luid: Option<(u32, i32)>,
+) -> Option<f64> {
+    let matched: Vec<&(String, f64)> = match luid {
+        Some(l) => {
+            let m: Vec<_> = items
+                .iter()
+                .filter(|(n, _)| parse_instance_luid(n) == Some(l))
+                .collect();
+            if m.is_empty() {
+                items.iter().collect()
+            } else {
+                m
+            }
+        }
+        None => items.iter().collect(),
+    };
+    let mut by_type: std::collections::HashMap<&str, f64> = Default::default();
+    for (name, value) in matched {
+        if !value.is_finite() || *value < 0.0 {
+            continue;
+        }
+        let kind = name.split("engtype_").nth(1).unwrap_or("all");
+        *by_type.entry(kind).or_default() += value;
+    }
+    by_type
+        .values()
+        .map(|v| v.min(100.0))
+        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))))
+}
+
+/// Dedicated + shared GPU memory in use (GB) for one adapter from
+/// GPU Adapter Memory counter instances (values are bytes).
+pub fn adapter_memory_used_gb(
+    dedicated: &[(String, f64)],
+    shared: &[(String, f64)],
+    luid: Option<(u32, i32)>,
+) -> Option<f64> {
+    let sum = |items: &[(String, f64)]| -> Option<f64> {
+        let matched: Vec<f64> = match luid {
+            Some(l) => {
+                let m: Vec<f64> = items
+                    .iter()
+                    .filter(|(n, _)| parse_instance_luid(n) == Some(l))
+                    .map(|(_, v)| *v)
+                    .collect();
+                if m.is_empty() {
+                    items.iter().map(|(_, v)| *v).collect()
+                } else {
+                    m
+                }
+            }
+            None => items.iter().map(|(_, v)| *v).collect(),
+        };
+        let vals: Vec<f64> = matched
+            .into_iter()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
+        if vals.is_empty() {
+            None
+        } else {
+            Some(vals.iter().sum())
+        }
+    };
+    match (sum(dedicated), sum(shared)) {
+        (None, None) => None,
+        (d, s) => Some((d.unwrap_or(0.0) + s.unwrap_or(0.0)) / 1_073_741_824.0),
+    }
+}
+
+/// Stateful GPU sampler: the Windows performance-counter query must
+/// stay open between 1s samples for the rate counter to mean
+/// anything (first sample after opening has no baseline).
+pub struct GpuSampler {
+    #[cfg(target_os = "windows")]
+    win: gpu_win::WinGpu,
+}
+
+impl GpuSampler {
+    pub fn new() -> Self {
+        GpuSampler {
+            #[cfg(target_os = "windows")]
+            win: gpu_win::WinGpu::new(),
+        }
+    }
+}
+
+fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=name,utilization.gpu,memory.used,memory.total",
         "--format=csv,noheader,nounits",
     ]);
     crate::hide_console(&mut cmd);
-    let out = cmd.output();
-    if let Ok(out) = out {
+    if let Ok(out) = cmd.output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some((name, util, used, total)) =
@@ -91,12 +198,352 @@ fn sample_gpu(stats: &mut PcStats) {
                 stats.gpu_pct = Some(util);
                 stats.gpu_mem_used_gb = Some(used);
                 stats.gpu_mem_total_gb = Some(total);
+                stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
                 return;
             }
         }
     }
+    // No NVIDIA: clear stale fields, then Windows counters + DXGI
+    // (integrated graphics / AMD). Other OSes report null GPU.
     stats.gpu_pct = None;
+    stats.gpu_mem_used_gb = None;
+    stats.gpu_mem_total_gb = None;
+    stats.gpu_name = None;
+    stats.gpu_util_source = None;
+    #[cfg(target_os = "windows")]
+    sampler.win.sample(stats);
+    #[cfg(not(target_os = "windows"))]
+    let _ = sampler;
 }
+
+#[cfg(target_os = "windows")]
+mod gpu_win {
+    //! Integrated/AMD GPU via PDH counters + DXGI adapter info,
+    //! hand-rolled FFI (no new dependencies), same style as the
+    //! GetSystemTimes sampler below.
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    // IID_IDXGIFactory1
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770aae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Luid {
+        low: u32,
+        high: i32,
+    }
+
+    #[repr(C)]
+    struct AdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    #[link(name = "dxgi")]
+    extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
+        fn PdhAddEnglishCounterW(
+            query: isize,
+            full_counter_path: *const u16,
+            user_data: usize,
+            counter: *mut isize,
+        ) -> u32;
+        fn PdhCollectQueryData(query: isize) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            counter: isize,
+            format: u32,
+            buffer_size: *mut u32,
+            item_count: *mut u32,
+            item_buffer: *mut FmtItem,
+        ) -> u32;
+        fn PdhCloseQuery(query: isize) -> u32;
+    }
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07d2;
+
+    #[repr(C)]
+    struct FmtValue {
+        status: u32,
+        _pad: u32,
+        value: f64,
+    }
+    #[repr(C)]
+    struct FmtItem {
+        name: *const u16,
+        value: FmtValue,
+    }
+
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    unsafe fn vtable_fn<T>(obj: *mut c_void, index: usize) -> T {
+        let vtable = *(obj as *mut *mut usize);
+        std::mem::transmute_copy(&*vtable.add(index))
+    }
+
+    unsafe fn release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let f: ReleaseFn = vtable_fn(obj, 2);
+            f(obj);
+        }
+    }
+
+    pub struct Adapter {
+        name: String,
+        total_gb: Option<f64>,
+        luid: (u32, i32),
+    }
+
+    /// Best hardware adapter from DXGI: name (e.g. "Intel(R) UHD
+    /// Graphics 730"), total GPU memory (dedicated + shared — for
+    /// integrated graphics the shared pool is the usable VRAM), and
+    /// LUID to match performance-counter instances.
+    fn dxgi_adapter() -> Option<Adapter> {
+        unsafe {
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            if CreateDXGIFactory1(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+            // IDXGIFactory1::EnumAdapters1 is vtable slot 12.
+            type EnumAdapters1 =
+                unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+            let enum_adapters: EnumAdapters1 = vtable_fn(factory, 12);
+            let mut best: Option<(usize, Adapter)> = None;
+            for i in 0..16u32 {
+                let mut adapter: *mut c_void = std::null_mut();
+                if enum_adapters(factory, i, &mut adapter) < 0 || adapter.is_null() {
+                    break;
+                }
+                // IDXGIAdapter1::GetDesc1 is vtable slot 10.
+                type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32;
+                let get_desc: GetDesc1 = vtable_fn(adapter, 10);
+                let mut desc = AdapterDesc1 {
+                    description: [0; 128],
+                    vendor_id: 0,
+                    device_id: 0,
+                    sub_sys_id: 0,
+                    revision: 0,
+                    dedicated_video_memory: 0,
+                    dedicated_system_memory: 0,
+                    shared_system_memory: 0,
+                    adapter_luid: Luid::default(),
+                    flags: 0,
+                };
+                let hr = get_desc(adapter, &mut desc);
+                release(adapter);
+                if hr < 0 {
+                    continue;
+                }
+                // DXGI_ADAPTER_FLAG_SOFTWARE = 2 (WARP / Basic Render).
+                if desc.flags & 2 != 0 {
+                    continue;
+                }
+                let end = desc
+                    .description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.description.len());
+                let name = String::from_utf16_lossy(&desc.description[..end])
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let total_bytes =
+                    desc.dedicated_video_memory + desc.shared_system_memory;
+                let cand = Adapter {
+                    name,
+                    total_gb: (total_bytes > 0)
+                        .then(|| total_bytes as f64 / 1_073_741_824.0),
+                    luid: (desc.adapter_luid.low, desc.adapter_luid.high),
+                };
+                // Prefer the adapter with the most dedicated VRAM
+                // (a real dGPU over the iGPU when both exist).
+                let score = desc.dedicated_video_memory;
+                if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                    best = Some((score, cand));
+                }
+            }
+            release(factory);
+            best.map(|(_, a)| a)
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct WinGpu {
+        query: isize,
+        engine: isize,
+        dedicated: isize,
+        shared: isize,
+    }
+
+    impl WinGpu {
+        pub fn new() -> Self {
+            WinGpu {
+                query: 0,
+                engine: 0,
+                dedicated: 0,
+                shared: 0,
+            }
+        }
+
+        fn ensure_query(&mut self) -> bool {
+            if self.query != 0 {
+                return true;
+            }
+            unsafe {
+                let mut query: isize = 0;
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                    return false;
+                }
+                let add = |path: &str| -> isize {
+                    let mut counter: isize = 0;
+                    let p = wide(path);
+                    if PdhAddEnglishCounterW(query, p.as_ptr(), 0, &mut counter) != 0 {
+                        0
+                    } else {
+                        counter
+                    }
+                };
+                self.engine = add(r"\GPU Engine(*)\Utilization Percentage");
+                self.dedicated = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
+                self.shared = add(r"\GPU Adapter Memory(*)\Shared Usage");
+                if self.engine == 0 && self.dedicated == 0 && self.shared == 0 {
+                    PdhCloseQuery(query);
+                    return false;
+                }
+                self.query = query;
+                // Baseline collect: the rate counter needs a prior
+                // sample before Utilization Percentage is valid.
+                PdhCollectQueryData(self.query);
+                true
+            }
+        }
+
+        fn counter_items(&self, counter: isize) -> Vec<(String, f64)> {
+            if counter == 0 {
+                return Vec::new();
+            }
+            unsafe {
+                let mut buffer_size: u32 = 0;
+                let mut item_count: u32 = 0;
+                let status = PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buffer_size,
+                    &mut item_count,
+                    std::ptr::null_mut(),
+                );
+                if status != PDH_MORE_DATA || buffer_size == 0 {
+                    return Vec::new();
+                }
+                // u64 backing store keeps FmtItem alignment.
+                let mut buffer = vec![0u64; (buffer_size as usize).div_ceil(8)];
+                let status = PdhGetFormattedCounterArrayW(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buffer_size,
+                    &mut item_count,
+                    buffer.as_mut_ptr() as *mut FmtItem,
+                );
+                if status != 0 {
+                    return Vec::new();
+                }
+                let items = std::slice::from_raw_parts(
+                    buffer.as_ptr() as *const FmtItem,
+                    item_count as usize,
+                );
+                items
+                    .iter()
+                    .filter(|it| it.value.status <= 1 && !it.name.is_null())
+                    .map(|it| {
+                        let mut len = 0usize;
+                        while len < 1024 && *it.name.add(len) != 0 {
+                            len += 1;
+                        }
+                        (
+                            String::from_utf16_lossy(std::slice::from_raw_parts(
+                                it.name, len,
+                            )),
+                            it.value.value,
+                        )
+                    })
+                    .collect()
+            }
+        }
+
+        pub fn sample(&mut self, stats: &mut super::PcStats) {
+            let adapter = dxgi_adapter();
+            if let Some(a) = &adapter {
+                stats.gpu_name = Some(a.name.clone());
+                stats.gpu_mem_total_gb = a.total_gb;
+            }
+            if !self.ensure_query() {
+                return;
+            }
+            unsafe {
+                if PdhCollectQueryData(self.query) != 0 {
+                    return;
+                }
+            }
+            let luid = adapter.as_ref().map(|a| a.luid);
+            let engine = self.counter_items(self.engine);
+            if let Some(pct) = super::aggregate_engine_util(&engine, luid) {
+                stats.gpu_pct = Some(pct);
+                stats.gpu_util_source = Some("windows gpu engine counters".into());
+                if stats.gpu_name.is_none() {
+                    stats.gpu_name = Some("GPU".into());
+                }
+            }
+            let dedicated = self.counter_items(self.dedicated);
+            let shared = self.counter_items(self.shared);
+            if let Some(used) = super::adapter_memory_used_gb(&dedicated, &shared, luid) {
+                stats.gpu_mem_used_gb = Some(match stats.gpu_mem_total_gb {
+                    Some(total) if total > 0.0 => used.min(total),
+                    _ => used,
+                });
+            }
+        }
+    }
+
+    impl Drop for WinGpu {
+        fn drop(&mut self) {
+            if self.query != 0 {
+                unsafe {
+                    PdhCloseQuery(self.query);
+                }
+            }
+        }
+    }
+}
+
 
 // ---- CPU / RAM per OS -------------------------------------------------
 
@@ -322,18 +769,22 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     {
         let shared = cache.clone();
         let enabled = enabled.clone();
-        std::thread::spawn(move || loop {
-            if enabled.load(Ordering::Relaxed) {
-                let mut gpu = PcStats::default();
-                sample_gpu(&mut gpu);
-                if let Ok(mut slot) = shared.write() {
-                    slot.gpu_pct = gpu.gpu_pct;
-                    slot.gpu_mem_used_gb = gpu.gpu_mem_used_gb;
-                    slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
-                    slot.gpu_name = gpu.gpu_name;
+        std::thread::spawn(move || {
+            let mut gpu_sampler = GpuSampler::new();
+            loop {
+                if enabled.load(Ordering::Relaxed) {
+                    let mut gpu = PcStats::default();
+                    sample_gpu(&mut gpu, &mut gpu_sampler);
+                    if let Ok(mut slot) = shared.write() {
+                        slot.gpu_pct = gpu.gpu_pct;
+                        slot.gpu_mem_used_gb = gpu.gpu_mem_used_gb;
+                        slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
+                        slot.gpu_name = gpu.gpu_name;
+                        slot.gpu_util_source = gpu.gpu_util_source;
+                    }
                 }
+                std::thread::sleep(Duration::from_millis(1000));
             }
-            std::thread::sleep(Duration::from_millis(1000));
         });
     }
     let shared = cache.clone();
@@ -358,6 +809,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_mem_used_gb = slot.gpu_mem_used_gb;
                 stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
                 stats.gpu_name = slot.gpu_name.clone();
+                stats.gpu_util_source = slot.gpu_util_source.clone();
                 *slot = stats;
             }
             std::thread::sleep(Duration::from_millis(3000));
@@ -379,5 +831,53 @@ mod tests {
         assert_eq!(used, 5.0);
         assert_eq!(total, 12.0);
         assert!(parse_nvidia_smi("garbage").is_none());
+    }
+
+    #[test]
+    fn parses_counter_instance_luid() {
+        assert_eq!(
+            parse_instance_luid(
+                "pid_1234_luid_0x00000000_0x0000abcd_phys_0_eng_0_engtype_3D"
+            ),
+            Some((0xabcd, 0))
+        );
+        assert_eq!(
+            parse_instance_luid("luid_0x00000001_0x00000002_phys_0"),
+            Some((2, 1))
+        );
+        assert_eq!(parse_instance_luid("pid_1_eng_0"), None);
+    }
+
+    #[test]
+    fn aggregates_engine_util_like_task_manager() {
+        let items = vec![
+            ("pid_1_luid_0x0_0x2a_phys_0_eng_0_engtype_3D".into(), 30.0),
+            ("pid_2_luid_0x0_0x2a_phys_0_eng_0_engtype_3D".into(), 25.0),
+            ("pid_1_luid_0x0_0x2a_phys_0_eng_1_engtype_Copy".into(), 80.0),
+            // Other adapter: ignored when the LUID matches.
+            ("pid_9_luid_0x0_0x99_phys_0_eng_0_engtype_3D".into(), 100.0),
+        ];
+        assert_eq!(aggregate_engine_util(&items, Some((0x2a, 0))), Some(80.0));
+        // Per-type sums cap at 100.
+        let hot = vec![
+            ("pid_1_luid_0x0_0x2a_phys_0_eng_0_engtype_3D".into(), 70.0),
+            ("pid_2_luid_0x0_0x2a_phys_0_eng_0_engtype_3D".into(), 70.0),
+        ];
+        assert_eq!(aggregate_engine_util(&hot, Some((0x2a, 0))), Some(100.0));
+        assert_eq!(aggregate_engine_util(&[], Some((0x2a, 0))), None);
+    }
+
+    #[test]
+    fn sums_adapter_memory_for_luid() {
+        let dedicated = vec![("luid_0x0_0x2a_phys_0".into(), 536_870_912.0)];
+        let shared = vec![
+            ("luid_0x0_0x2a_phys_0".into(), 536_870_912.0),
+            ("luid_0x0_0x99_phys_0".into(), 9_999_999_999.0),
+        ];
+        assert_eq!(
+            adapter_memory_used_gb(&dedicated, &shared, Some((0x2a, 0))),
+            Some(1.0)
+        );
+        assert_eq!(adapter_memory_used_gb(&[], &[], Some((0x2a, 0))), None);
     }
 }

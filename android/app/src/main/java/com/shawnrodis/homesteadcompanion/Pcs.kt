@@ -15,10 +15,28 @@ data class PairedPc(
     val host: String,
     val port: Int = 18781,
     val statsEnabled: Boolean = false,
+    /** Manual public IP/hostname fallback (DDNS etc.), tried when
+     *  the LAN address is unreachable. Empty = none. Port 0 = same
+     *  port as the LAN endpoint. */
+    val fallbackHost: String = "",
+    val fallbackPort: Int = 0,
 ) {
+    val fallbackDisplay: String
+        get() = when {
+            fallbackHost.isEmpty() -> ""
+            fallbackPort in 1..65535 && fallbackPort != port ->
+                if (fallbackHost.contains(':')) "[$fallbackHost]:$fallbackPort"
+                else "$fallbackHost:$fallbackPort"
+            else -> fallbackHost
+        }
+
     fun toJson() = JSONObject().apply {
         put("id", id); put("name", name); put("host", host)
         put("port", port); put("stats", statsEnabled)
+        if (fallbackHost.isNotEmpty()) {
+            put("fallback_host", fallbackHost)
+            put("fallback_port", fallbackPort)
+        }
     }
 
     companion object {
@@ -28,6 +46,10 @@ data class PairedPc(
             host = o.optString("host"),
             port = o.optInt("port", 18781).takeIf { it in 1..65535 } ?: 18781,
             statsEnabled = o.optBoolean("stats"),
+            fallbackHost = o.optString("fallback_host")
+                .takeIf { it.isNotEmpty() && it != "null" } ?: "",
+            fallbackPort = o.optInt("fallback_port", 0)
+                .takeIf { it in 1..65535 } ?: 0,
         )
     }
 }
@@ -132,6 +154,54 @@ object Pcs {
         return list.firstOrNull { it.id == target.pcId }
             ?: list.firstOrNull { it.host == target.host && target.host.isNotEmpty() }
             ?: selected(ctx)
+    }
+
+    /** Set/clear one PC's manual public IP/hostname fallback.
+     *  Accepts "host", "host:port", "[ipv6]:port", with an optional
+     *  http:// prefix; empty clears. Returns the stored display
+     *  form ("" when cleared). Throws on garbage input. */
+    fun setFallback(ctx: Context, id: String, raw: String): String {
+        var input = raw.trim()
+            .removePrefix("http://").removePrefix("https://")
+            .substringBefore('/').trim()
+        var host = ""
+        var port = 0
+        if (input.isNotEmpty()) {
+            if (input.startsWith("[")) {
+                val close = input.indexOf(']')
+                require(close > 1) { "Use host, host:port, or [ipv6]:port." }
+                host = input.substring(1, close)
+                val rest = input.substring(close + 1)
+                if (rest.isNotEmpty()) {
+                    require(rest.startsWith(":")) { "Use host, host:port, or [ipv6]:port." }
+                    port = rest.drop(1).toIntOrNull()
+                        ?.takeIf { it in 1..65535 }
+                        ?: throw IllegalArgumentException("Port must be 1-65535.")
+                }
+            } else {
+                val parts = input.split(':')
+                require(parts.size <= 2) {
+                    "Use host or host:port (bracket IPv6: [addr]:port)."
+                }
+                host = parts[0].trim()
+                if (parts.size == 2) {
+                    port = parts[1].trim().toIntOrNull()
+                        ?.takeIf { it in 1..65535 }
+                        ?: throw IllegalArgumentException("Port must be 1-65535.")
+                }
+            }
+            require(host.isNotEmpty() && host.none { it.isWhitespace() }) {
+                "Enter a public IP address or hostname, or leave empty to clear."
+            }
+        }
+        val list = list(ctx).map {
+            if (it.id == id) it.copy(fallbackHost = host, fallbackPort = port) else it
+        }
+        save(ctx, list)
+        val pc = list.firstOrNull { it.id == id }
+        DiagLog.log(ctx, "pcs: fallback for ${pc?.name ?: id} " +
+            if (host.isEmpty()) "cleared" else "set")
+        return pc?.fallbackDisplay ?: ""
     }
 
     fun setStatsEnabled(ctx: Context, id: String, on: Boolean) {

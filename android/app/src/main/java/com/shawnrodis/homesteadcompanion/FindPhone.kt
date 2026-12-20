@@ -63,18 +63,33 @@ object FindPhone {
             val token = Pcs.token(ctx, pc)
             if (token == null) { lastError = "No token for ${pc.name} — pair with it again."; continue }
             try {
-                val r = Http.request(
-                    "POST", "http://${pc.host}:${pc.port}/power/register-phone",
-                    headers = mapOf(
-                        "Authorization" to "Bearer $token",
-                        "Content-Type" to "application/json",
-                    ),
-                    body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
-                    timeoutMs = 5000,
-                )
-                DiagLog.log(ctx, "find-phone: register $host:$PORT -> ${pc.name} ${pc.host}:${pc.port} HTTP ${r.status}")
-                if (r.status == 200) ok++
-                else lastError = "${pc.name} refused registration (HTTP ${r.status}) — pair again."
+                // LAN first, manual public fallback when unreachable.
+                val routes = Power.endpoint(ctx, pc)?.routes
+                    ?: listOf(pc.host to pc.port)
+                var r: HttpResult? = null
+                var routeError: Exception? = null
+                for ((index, route) in routes.withIndex()) {
+                    val (routeHost, routePort) = route
+                    try {
+                        val urlHost = if (routeHost.contains(':')) "[$routeHost]" else routeHost
+                        r = Http.request(
+                            "POST", "http://$urlHost:$routePort/power/register-phone",
+                            headers = mapOf(
+                                "Authorization" to "Bearer $token",
+                                "Content-Type" to "application/json",
+                            ),
+                            body = org.json.JSONObject().put("host", host).put("port", PORT).toString(),
+                            timeoutMs = if (index < routes.lastIndex) 2000 else 5000,
+                        )
+                        if (routeHost != pc.host)
+                            DiagLog.log(ctx, "find-phone: registered with ${pc.name} via fallback route")
+                        break
+                    } catch (e: Exception) { routeError = e }
+                }
+                val response = r ?: throw (routeError ?: Exception("unreachable"))
+                DiagLog.log(ctx, "find-phone: register $host:$PORT -> ${pc.name} HTTP ${response.status}")
+                if (response.status == 200) ok++
+                else lastError = "${pc.name} refused registration (HTTP ${response.status}) — pair again."
             } catch (e: Exception) {
                 DiagLog.log(ctx, "find-phone: register with ${pc.name} failed ${e.javaClass.simpleName}: ${e.message}")
                 lastError = "Could not reach ${pc.name} to register — is Homestead running?"

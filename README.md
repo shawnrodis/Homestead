@@ -110,6 +110,20 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   install permission is asked before downloading; and a cancelled
   installer no longer marks a patch as installed — it is offered
   again until the install actually lands.
+- **Patched 2026-12-19:** PC stats read integrated graphics on
+  Windows PCs without NVIDIA (e.g. the server): GPU core from the
+  Windows GPU Engine performance counters (Task Manager's metric),
+  GPU memory used from GPU Adapter Memory counters, and the real
+  adapter name + memory size from DXGI instead of `--%` and a
+  literal "null" name in Companion. NVIDIA PCs still use
+  nvidia-smi `utilization.gpu`; Companion's stats note now says
+  which source a PC is using. Companion also gains a per-PC
+  manual public IP/hostname fallback (PCs tab, optional `:port`):
+  when a PC's LAN address is unreachable, stats/power/Find My
+  Phone registration retry at the fallback address, and whichever
+  route answered last is tried first. The editor warns that the
+  endpoint is plain HTTP, so a forwarded port is exposed and
+  unencrypted — VPN remains the safer path.
 - **Patched 2026-12-19:** Companion DroneMobile sign-in no longer
   reads "expired" right after a manual sign-in. Companion now
   confirms the Cognito remembered device and sends its device key
