@@ -113,8 +113,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   declining doesn't nag, and Settings → Accounts has the toggle
   plus Install/repair and Check. Server mode (off by default
   everywhere) is only low-power behaviour now: a lightweight
-  tray shell at sign-in, closing hides to the tray, background
-  polling pauses while hidden, and camera/stats stay on demand.
+  tray shell at sign-in, closing hides to the tray, and the
+  tray menu can open Homestead, toggle Server mode, or quit
+  the shell. Background polling pauses while hidden, the
+  dashboard is not rendered, and camera/stats stay on demand.
   It never installs or removes the service, and my Startup &
   background choices come back when it turns off.
 - **Patched 2026-12-19:** **Find My Phone widget** on the
