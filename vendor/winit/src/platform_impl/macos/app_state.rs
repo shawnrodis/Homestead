@@ -95,9 +95,9 @@ declare_class!(
             has_visible_windows: bool,
         ) -> bool {
             if has_visible_windows {
-                return true;
+                return true.into();
             }
-            !show_hidden_windows(sender)
+            (!show_hidden_windows(sender)).into()
         }
 
         // Homestead patch: Cmd-Tab back to an app whose window is
