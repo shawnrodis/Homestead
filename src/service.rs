@@ -6,9 +6,9 @@
 //! Companion's token-authorized LAN endpoint on port 18781, and
 //! answers status / identity / stats / processes / hibernate /
 //! sleep / reboot before sign-in and after logout — whether
-//! Server mode is on or not. Server mode is only low-power /
-//! no-GUI behaviour in the desktop app; it never installs or
-//! removes this service. Stats sampling is on-demand
+//! Server mode is on or not. Server mode is only low-power
+//! tray-shell behaviour in the desktop app; it never installs
+//! or removes this service. Stats sampling is on-demand
 //! (stats::note_demand): idle service does no sampling at all.
 //!
 //! The service is on by default, including existing installs.

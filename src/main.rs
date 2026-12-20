@@ -559,11 +559,14 @@ struct Config {
     /// The one-time service install prompt has been offered.
     #[serde(default)]
     service_prompted: bool,
-    /// Server mode (Windows): low-power / no-GUI behaviour
-    /// only — GUI autostart off, closing quits, hidden
-    /// background polling pauses, stats/camera on demand.
-    /// It does NOT install or remove the Companion service.
-    /// Default OFF everywhere, including existing installs.
+    /// Server mode (Windows): low-power tray behaviour only —
+    /// at sign-in the GUI starts hidden in the tray, closing
+    /// hides back to the tray, hidden background polling
+    /// pauses, and stats/camera run on demand. The tray menu
+    /// can open Homestead, toggle Server mode, or quit the
+    /// tray shell. It does NOT install or remove the
+    /// Companion service. Default OFF everywhere, including
+    /// existing installs.
     #[serde(default)]
     server_mode: bool,
 }
@@ -2176,6 +2179,19 @@ fn desired_autostart(prefs: &Prefs, exe: &Path) -> Option<String> {
     }
 }
 
+/// Effective autostart for the whole config. Server mode keeps
+/// a lightweight tray shell after sign-in, so it forces the
+/// minimized-to-tray entry without overwriting the user's own
+/// Start-with-Windows / launch-mode prefs underneath; turning
+/// Server mode off restores exactly those prefs.
+fn desired_autostart_for(cfg: &Config, exe: &Path) -> Option<String> {
+    if cfg.server_mode {
+        Some(autostart_command(exe, LaunchMode::Minimized))
+    } else {
+        desired_autostart(&cfg.prefs, exe)
+    }
+}
+
 /// Startup & background panel wording (v1.4.0): the feature is
 /// the same on both desktop platforms; the OS nouns are not.
 #[cfg(target_os = "windows")]
@@ -2191,7 +2207,7 @@ const CLOSE_TO_TRAY_LABEL: &str =
     "Keep running in the menu bar when the window is closed";
 
 #[cfg(not(target_os = "macos"))]
-const AUTOSTART_HELP: &str = "Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. The “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. With “Keep running in the system tray” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the tray icon's right-click menu. The tray icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. The “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. With “Keep running in the system tray” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the tray icon's right-click menu. The tray icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
 const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the menu bar at the top of the screen, and clicking the icon (or “Open” on its menu) brings the window back. With “Keep running in the menu bar” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
@@ -2998,6 +3014,13 @@ enum CloseAction {
     HideToTray,
 }
 
+/// Effective close-to-tray: the user's pref, or Server mode
+/// (its tray shell is the point — closing must not kill it;
+/// Quit on the tray menu is the way out).
+fn close_to_tray_effective(prefs_close_to_tray: bool, server_mode: bool) -> bool {
+    prefs_close_to_tray || server_mode
+}
+
 fn close_action(close_to_tray: bool, quitting: bool) -> CloseAction {
     if close_to_tray && !quitting {
         CloseAction::HideToTray
@@ -3160,10 +3183,13 @@ fn win32_show_main_window(restore: bool) {
 fn tray_action_for_menu(
     id: &tray_icon::menu::MenuId,
     open_id: &tray_icon::menu::MenuId,
+    server_id: &tray_icon::menu::MenuId,
     quit_id: &tray_icon::menu::MenuId,
 ) -> Option<TrayAction> {
     if id == open_id {
         Some(TrayAction::Show)
+    } else if id == server_id {
+        Some(TrayAction::ToggleServerMode)
     } else if id == quit_id {
         Some(TrayAction::Quit)
     } else {
@@ -3198,7 +3224,14 @@ fn dispatch_tray_action(a: TrayAction) {
             ctx.request_repaint();
         }
     }
-    win32_show_main_window(matches!(a, TrayAction::Show));
+    match a {
+        TrayAction::Show => win32_show_main_window(true),
+        TrayAction::Quit => win32_show_main_window(false),
+        // Toggling Server mode from the tray must not pop the
+        // window open. The queue + repaint poke above are the
+        // wake-up; the hidden heartbeat is the backstop.
+        TrayAction::ToggleServerMode => {}
+    }
 }
 
 /// Spawn the dedicated tray thread exactly once (v1.2.3): it owns
@@ -3207,7 +3240,11 @@ fn dispatch_tray_action(a: TrayAction) {
 /// receivers; the loop blocks briefly on the menu channel and
 /// drains the icon channel each pass.
 #[cfg(target_os = "windows")]
-fn spawn_tray_thread(open_id: tray_icon::menu::MenuId, quit_id: tray_icon::menu::MenuId) {
+fn spawn_tray_thread(
+    open_id: tray_icon::menu::MenuId,
+    server_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+) {
     use std::sync::atomic::AtomicBool as AB;
     static SPAWNED: AB = AB::new(false);
     if SPAWNED.swap(true, Ordering::SeqCst) {
@@ -3249,7 +3286,7 @@ fn spawn_tray_thread(open_id: tray_icon::menu::MenuId, quit_id: tray_icon::menu:
                 .ok();
             let menu_rx = tray_icon::menu::MenuEvent::receiver();
             while let Ok(ev) = menu_rx.recv() {
-                if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &quit_id) {
+                if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &server_id, &quit_id) {
                     dispatch_tray_action(a);
                 }
             }
@@ -3259,7 +3296,11 @@ fn spawn_tray_thread(open_id: tray_icon::menu::MenuId, quit_id: tray_icon::menu:
 
 #[cfg(target_os = "windows")]
 fn maybe_spawn_tray_thread(tray: &TrayState) {
-    spawn_tray_thread(tray.open_id.clone(), tray.quit_id.clone());
+    spawn_tray_thread(
+        tray.open_id.clone(),
+        tray.server_id.clone(),
+        tray.quit_id.clone(),
+    );
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3639,8 +3680,9 @@ fn reg_set_run_value(_cmdline: Option<&str>) -> bool {
     false
 }
 
-/// Startup reconciliation: the OS autostart STORE is the truth
-/// for "Start with Windows / at login". An existing entry wins —
+/// Startup reconciliation: outside Server mode, the OS
+/// autostart STORE is the truth for "Start with Windows / at
+/// login". An existing entry wins —
 /// the toggle shows ON, its flag sets the stored launch mode, and
 /// a stale command (an old exe path after a move, say) is
 /// rewritten canonically for the current exe. No entry → the
@@ -3648,6 +3690,18 @@ fn reg_set_run_value(_cmdline: Option<&str>) -> bool {
 /// switch never lies.
 fn reconcile_autostart(cfg: &mut Config) {
     let Ok(exe) = std::env::current_exe() else { return };
+    if cfg.server_mode {
+        // The tray shell is part of Server mode: make sure the
+        // minimized entry exists (including installs where the
+        // old no-GUI Server mode removed it), but do not let
+        // that forced entry rewrite the user's own startup
+        // prefs underneath.
+        let want = autostart_command(&exe, LaunchMode::Minimized);
+        if reg_run_value().as_deref() != Some(want.as_str()) {
+            reg_set_run_value(Some(&want));
+        }
+        return;
+    }
     match reg_run_value() {
         Some(existing) => {
             cfg.prefs.start_with_windows = true;
@@ -3664,14 +3718,14 @@ fn reconcile_autostart(cfg: &mut Config) {
     }
 }
 
-/// Apply the Start-with-Windows prefs to the OS autostart store;
-/// true when the store afterwards holds exactly what the prefs
-/// intend.
-fn apply_autostart(prefs: &Prefs) -> bool {
+/// Apply the effective autostart (Server-mode tray entry, or
+/// the Start-with-Windows prefs) to the OS autostart store;
+/// true when the store afterwards holds exactly that.
+fn apply_autostart(cfg: &Config) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let want = desired_autostart(prefs, &exe);
+    let want = desired_autostart_for(cfg, &exe);
     let _ = reg_set_run_value(want.as_deref());
     reg_run_value() == want
 }
@@ -3681,9 +3735,13 @@ fn apply_autostart(prefs: &Prefs) -> bool {
 /// in the App for the whole session once created.
 struct TrayState {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    _icon: tray_icon::TrayIcon,
+    icon: tray_icon::TrayIcon,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     open_id: tray_icon::menu::MenuId,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    server_id: tray_icon::menu::MenuId,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    server_item: tray_icon::menu::CheckMenuItem,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     quit_id: tray_icon::menu::MenuId,
 }
@@ -3692,18 +3750,26 @@ struct TrayState {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum TrayAction {
     Show,
+    ToggleServerMode,
     Quit,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn build_tray() -> Option<TrayState> {
-    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+fn build_tray(server_mode: bool) -> Option<TrayState> {
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     let open_item = MenuItem::new("Open Homestead", true, None);
+    // Server mode is a Windows feature (the Companion service
+    // is Windows-only); on macOS the item exists only so the
+    // shared tray plumbing has an id, and stays off the menu.
+    let server_item = CheckMenuItem::new("Server mode", true, server_mode, None);
     let quit_item = MenuItem::new("Quit", true, None);
     let open_id = open_item.id().clone();
+    let server_id = server_item.id().clone();
     let quit_id = quit_item.id().clone();
     let menu = Menu::new();
     menu.append(&open_item).ok()?;
+    #[cfg(target_os = "windows")]
+    menu.append(&server_item).ok()?;
     menu.append(&PredefinedMenuItem::separator()).ok()?;
     menu.append(&quit_item).ok()?;
     let icon = tray_icon::Icon::from_rgba(
@@ -3719,14 +3785,16 @@ fn build_tray() -> Option<TrayState> {
         .build()
         .ok()?;
     Some(TrayState {
-        _icon: tray,
+        icon: tray,
         open_id,
+        server_id,
+        server_item,
         quit_id,
     })
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn build_tray() -> Option<TrayState> {
+fn build_tray(_server_mode: bool) -> Option<TrayState> {
     None
 }
 
@@ -7980,7 +8048,7 @@ impl App {
         );
         app.window_hidden = app.launch_mode == LaunchMode::Minimized;
         app.launch_hidden_pending = app.window_hidden;
-        if app.window_hidden || app.cfg.prefs.close_to_tray {
+        if app.window_hidden || app.cfg.prefs.close_to_tray || app.cfg.server_mode {
             app.ensure_tray();
         }
         app.apply_style(&cc.egui_ctx);
@@ -9393,7 +9461,7 @@ impl App {
     /// documents.
     fn ensure_tray(&mut self) {
         if self.tray.is_none() {
-            self.tray = build_tray();
+            self.tray = build_tray(self.cfg.server_mode);
             // v1.2.3: the moment the icon exists, its events are
             // owned by the dedicated tray thread — never by the
             // frame loop (see the Bug C note at TRAY_QUEUE).
@@ -9401,6 +9469,44 @@ impl App {
                 maybe_spawn_tray_thread(tray);
             }
         }
+        self.sync_tray_server_mode();
+    }
+
+    /// Keep the tray menu's Server-mode check mark honest,
+    /// whichever surface flipped it (Settings or the tray —
+    /// muda also auto-toggles the check on click, so this is
+    /// the reconciliation, not the only update).
+    fn sync_tray_server_mode(&self) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(tray) = &self.tray {
+            tray.server_item.set_checked(self.cfg.server_mode);
+            let _ = tray.icon.set_tooltip(Some(if self.cfg.server_mode {
+                "Homestead — Server mode (tray shell; service runs separately)"
+            } else {
+                "Homestead"
+            }));
+        }
+    }
+
+    /// The one Server-mode switch, shared by Settings and the
+    /// tray menu. On: low-power stats/camera/polling gates, a
+    /// tray icon now and at every sign-in (minimized entry),
+    /// close hides to the tray. Off: the user's own startup
+    /// prefs are restored to the autostart store exactly.
+    /// Never installs or removes the Companion service.
+    fn set_server_mode(&mut self, on: bool) {
+        self.cfg.server_mode = on;
+        crate::stats::set_low_power(on);
+        if on {
+            self.ensure_tray();
+        }
+        apply_autostart(&self.cfg);
+        self.sync_tray_server_mode();
+        self.save();
+        crate::hap::tstat_log(&format!(
+            "server mode {} (tray shell {}; service untouched)",
+            if on { "on" } else { "off" },
+            if on { "kept" } else { "startup prefs restored" }));
     }
 
     /// macOS tray events (v1.4.0): drain both of tray-icon's
@@ -9411,10 +9517,14 @@ impl App {
     #[cfg(target_os = "macos")]
     fn poll_tray_events_macos(&mut self) {
         let Some(tray) = &self.tray else { return };
-        let (open_id, quit_id) = (tray.open_id.clone(), tray.quit_id.clone());
+        let (open_id, server_id, quit_id) = (
+            tray.open_id.clone(),
+            tray.server_id.clone(),
+            tray.quit_id.clone(),
+        );
         let menu_rx = tray_icon::menu::MenuEvent::receiver();
         while let Ok(ev) = menu_rx.try_recv() {
-            if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &quit_id) {
+            if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &server_id, &quit_id) {
                 push_tray_action(a);
             }
         }
@@ -9934,6 +10044,10 @@ impl App {
         for action in drain_tray_actions() {
             match action {
                 TrayAction::Show => self.show_from_tray(ctx),
+                TrayAction::ToggleServerMode => {
+                    let on = !self.cfg.server_mode;
+                    self.set_server_mode(on);
+                }
                 TrayAction::Quit => self.quit_now(ctx),
             }
         }
@@ -9975,9 +10089,16 @@ impl App {
         // never clears, so launch-hidden state is untouched.
         self.window_hidden = sync_hidden_with_focus(self.window_hidden, focused_opt);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if close_action(self.cfg.prefs.close_to_tray && !self.cfg.server_mode, self.quitting)
+            if close_action(
+                close_to_tray_effective(
+                    self.cfg.prefs.close_to_tray,
+                    self.cfg.server_mode,
+                ),
+                self.quitting,
+            )
                 == CloseAction::HideToTray
             {
+                self.ensure_tray();
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 // macOS: minimize, not order-out — a Dock click
                 // restores a minimized window automatically,
@@ -9987,7 +10108,6 @@ impl App {
                     target_os = "macos"
                 )));
                 self.window_hidden = true;
-                self.ensure_tray();
                 if !self.cfg.prefs.tray_notice_shown {
                     self.cfg.prefs.tray_notice_shown = true;
                     self.save();
@@ -9998,7 +10118,15 @@ impl App {
             }
         }
         if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            // Server mode's tray shell is meant to sit there
+            // cheaply: tray actions arrive on their own thread
+            // and poke a repaint, so the hidden heartbeat only
+            // needs to be a slow backstop, not 5 frames/s.
+            ctx.request_repaint_after(if self.cfg.server_mode {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(200)
+            });
         }
     }
 
@@ -13102,6 +13230,11 @@ impl App {
 
     /// Configured cadence (default 30 min) while dashboard is up.
     fn maybe_weather(&mut self, ctx: &egui::Context) {
+        // Server mode: no background polling while hidden.
+        if self.cfg.server_mode && !window_on_screen(ctx, self.window_hidden) {
+            ctx.request_repaint_after(Duration::from_secs(60));
+            return;
+        }
         if !self.cfg.weather.enabled || self.view != View::Dashboard {
             return;
         }
@@ -18112,31 +18245,22 @@ impl App {
                                     }
                                 });
                                 ui.add_space(6.0);
-                                // Server mode: low-power / no-GUI
-                                // only. Never installs or removes
-                                // the service above.
+                                // Server mode: low-power tray
+                                // shell only. Never installs or
+                                // removes the service above.
                                 ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
                                 let mut server_on = self.cfg.server_mode;
                                 if ui.checkbox(&mut server_on,
-                                    "Server mode: GUI does not autostart or idle; background polling pauses while hidden")
+                                    "Server mode: tray icon at sign-in, background polling pauses while hidden")
                                     .changed() {
-                                    self.cfg.server_mode = server_on;
-                                    crate::stats::set_low_power(server_on);
-                                    if server_on {
-                                        self.cfg.prefs.start_with_windows = false;
-                                        apply_autostart(&self.cfg.prefs);
-                                    }
-                                    self.save();
-                                    crate::hap::tstat_log(&format!(
-                                        "server mode {} (low-power only; service untouched)",
-                                        if server_on { "on" } else { "off" }));
+                                    self.set_server_mode(server_on);
                                 }
                                 ui.label(RichText::new(
-                                    "Off by default. On: GUI autostart off, closing the window quits instead of tray-idle, hidden background polling pauses, camera/stats run on demand. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way."
+                                    "Off by default. On: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray \u{2014} the tray menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so the tray shell sits cheaply while the service answers Companion. Your Startup & background choices are kept underneath and restored when Server mode turns off. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way."
                                 ).size(11.5).color(pal.dim));
                                 if self.cfg.server_mode && !self.cfg.service_enabled {
                                     ui.label(RichText::new(
-                                        "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in or after Homestead closes."
+                                        "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in; after sign-in the tray shell serves it while it runs."
                                     ).size(11.5).color(pal.dim));
                                 }
                                 ui.add_space(6.0);
@@ -18781,14 +18905,28 @@ impl App {
                         // ---- Startup & background (native editions) ----
                         let mut start_act: Option<(&'static str, String)> = None;
                         Self::settings_panel(ui, &pal, "Startup & background", &sq, accent, sq_first == Some("Startup & background"), |ui| {
-                            let mut on = self.cfg.prefs.start_with_windows;
-                            if ui.checkbox(&mut on, AUTOSTART_LABEL).changed() {
+                            // Server mode forces the tray shell
+                            // (autostart minimized + close to
+                            // tray); show the effective state
+                            // and keep the prefs underneath
+                            // untouched until it turns off.
+                            let server = self.cfg.server_mode;
+                            let mut on = server || self.cfg.prefs.start_with_windows;
+                            if ui.add_enabled(!server,
+                                egui::Checkbox::new(&mut on, AUTOSTART_LABEL)).changed() {
                                 start_act = Some(("toggle", on.to_string()));
+                            }
+                            if server {
+                                ui.label(RichText::new("Server mode keeps the tray icon at sign-in; these choices return when it turns off.").size(12.5).color(pal.dim));
                             }
                             if on {
                                 ui.add_space(6.0);
                                 Self::field_label(ui, &pal, "Launch as");
-                                let cur = LaunchMode::parse(&self.cfg.prefs.launch_mode);
+                                let cur = if server {
+                                    LaunchMode::Minimized
+                                } else {
+                                    LaunchMode::parse(&self.cfg.prefs.launch_mode)
+                                };
                                 ui.horizontal(|ui| {
                                     for (m, label) in [
                                         (LaunchMode::Normal, "Normal window"),
@@ -18804,7 +18942,7 @@ impl App {
                                         } else {
                                             Button::new(label)
                                         };
-                                        if ui.add(btn).clicked() && !active {
+                                        if ui.add_enabled(!server, btn).clicked() && !active {
                                             start_act =
                                                 Some(("mode", m.as_str().to_string()));
                                         }
@@ -18812,24 +18950,23 @@ impl App {
                                 });
                             }
                             ui.add_space(10.0);
-                            let mut ctt = self.cfg.prefs.close_to_tray;
-                            if ui.checkbox(&mut ctt, CLOSE_TO_TRAY_LABEL).changed() {
+                            let mut ctt = server || self.cfg.prefs.close_to_tray;
+                            if ui.add_enabled(!server,
+                                egui::Checkbox::new(&mut ctt, CLOSE_TO_TRAY_LABEL)).changed() {
                                 start_act = Some(("tray", ctt.to_string()));
                             }
                             ui.add_space(10.0);
-                            ui.label(RichText::new("“Launch as” applies to every launch; minimized/close-to-tray keeps refresh and camera previews running in the background.").size(12.5).color(pal.dim));
+                            ui.label(RichText::new(if server {
+                                "While hidden in Server mode, background polling pauses and camera/stats run on demand."
+                            } else {
+                                "“Launch as” applies to every launch; minimized/close-to-tray keeps refresh and camera previews running in the background."
+                            }).size(12.5).color(pal.dim));
                             self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
                         });
                         match start_act {
                             Some(("toggle", v)) => {
-                                if self.cfg.server_mode && v == "true" {
-                                    self.toast("Server mode: GUI autostart stays off. Turn Server mode off first.", true);
-                                    self.cfg.prefs.start_with_windows = false;
-                                    apply_autostart(&self.cfg.prefs);
-                                    self.save();
-                                } else {
                                 self.cfg.prefs.start_with_windows = v == "true";
-                                if apply_autostart(&self.cfg.prefs) {
+                                if apply_autostart(&self.cfg) {
                                     self.toast(
                                         if self.cfg.prefs.start_with_windows {
                                             format!("{}: on", AUTOSTART_LABEL)
@@ -18848,12 +18985,11 @@ impl App {
                                     );
                                 }
                                 self.save();
-                                }
                             }
                             Some(("mode", m)) => {
                                 self.cfg.prefs.launch_mode = m;
                                 if self.cfg.prefs.start_with_windows {
-                                    apply_autostart(&self.cfg.prefs);
+                                    apply_autostart(&self.cfg);
                                 }
                                 self.save();
                             }
@@ -20731,6 +20867,15 @@ impl eframe::App for App {
                     }
                 }
             }
+        }
+        // Server-mode tray shell: while off screen, do not
+        // render the invisible dashboard or run its pollers.
+        // Tray actions, bridge/Picket snapshot, camera demand
+        // and update-launch handling above still ran; the slow
+        // heartbeat plus tray/bridge wake pokes bring us back.
+        if self.cfg.server_mode && !window_on_screen(ui.ctx(), self.window_hidden) {
+            ui.ctx().request_repaint_after(Duration::from_secs(5));
+            return;
         }
         let pal = self.pal();
         // Above the view match, so the banner shows on the
@@ -25285,6 +25430,41 @@ mod tests {
     }
 
     #[test]
+    fn server_mode_forces_tray_autostart_and_restores_prefs() {
+        let exe = Path::new("C:\\Users\\Shawn\\AppData\\Local\\Homestead\\Homestead.exe");
+        // User prefs underneath: autostart OFF, maximized.
+        let mut cfg = Config::default();
+        cfg.prefs.start_with_windows = false;
+        cfg.prefs.launch_mode = "maximized".into();
+        assert_eq!(desired_autostart_for(&cfg, exe), None);
+        // Server mode on: minimized tray entry, prefs untouched.
+        cfg.server_mode = true;
+        assert_eq!(
+            desired_autostart_for(&cfg, exe).as_deref(),
+            Some("\"C:\\Users\\Shawn\\AppData\\Local\\Homestead\\Homestead.exe\" --minimized")
+        );
+        assert!(!cfg.prefs.start_with_windows);
+        assert_eq!(cfg.prefs.launch_mode, "maximized");
+        // Off again: exactly the old prefs.
+        cfg.server_mode = false;
+        assert_eq!(desired_autostart_for(&cfg, exe), None);
+        cfg.prefs.start_with_windows = true;
+        assert!(desired_autostart_for(&cfg, exe).unwrap().ends_with("--maximized"));
+        // Closing hides to the tray in Server mode even when
+        // the pref is off; Quit still wins.
+        assert!(close_to_tray_effective(false, true));
+        assert!(!close_to_tray_effective(false, false));
+        assert_eq!(
+            close_action(close_to_tray_effective(false, true), false),
+            CloseAction::HideToTray
+        );
+        assert_eq!(
+            close_action(close_to_tray_effective(false, true), true),
+            CloseAction::Quit
+        );
+    }
+
+    #[test]
     fn launch_flag_parsing() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
         assert_eq!(launch_mode_from_args(&args(&["app.exe"])), LaunchMode::Normal);
@@ -26130,11 +26310,13 @@ mod tests {
         // anywhere in the mapping (Bug C: actions must be
         // unconditional).
         let open = tray_icon::menu::MenuId::new("test-open");
+        let server = tray_icon::menu::MenuId::new("test-server");
         let quit = tray_icon::menu::MenuId::new("test-quit");
         let other = tray_icon::menu::MenuId::new("test-other");
-        assert_eq!(tray_action_for_menu(&open, &open, &quit), Some(TrayAction::Show));
-        assert_eq!(tray_action_for_menu(&quit, &open, &quit), Some(TrayAction::Quit));
-        assert_eq!(tray_action_for_menu(&other, &open, &quit), None);
+        assert_eq!(tray_action_for_menu(&open, &open, &server, &quit), Some(TrayAction::Show));
+        assert_eq!(tray_action_for_menu(&server, &open, &server, &quit), Some(TrayAction::ToggleServerMode));
+        assert_eq!(tray_action_for_menu(&quit, &open, &server, &quit), Some(TrayAction::Quit));
+        assert_eq!(tray_action_for_menu(&other, &open, &server, &quit), None);
     }
 
     #[cfg(target_os = "windows")]

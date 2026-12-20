@@ -100,6 +100,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** Server mode keeps a tray icon now.
+  It starts hidden in the tray at sign-in, closing the window
+  hides back to the tray, and the tray menu can open
+  Homestead, toggle Server mode, or quit the tray shell.
+  While hidden, background polling pauses, the dashboard is
+  not rendered, and camera/stats stay on demand; the
+  Companion service still runs separately from boot. My
+  Startup & background choices are kept underneath and come
+  back when Server mode turns off.
+
 - **Patched 2026-12-19:** Companion Find My Phone listener is
   persistent now — on by default once paired (explicit off
   stays off), foreground service survives Companion being
