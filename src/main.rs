@@ -543,6 +543,9 @@ struct Config {
     /// Diagnostics logging toggle, default ON.
     #[serde(default = "default_diag_on")]
     diag_log_enabled: bool,
+    /// Automatic daily layout backups (keep last 7), default ON.
+    #[serde(default = "default_diag_on")]
+    auto_backup_enabled: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -590,6 +593,7 @@ fn backup_json(cfg: &Config) -> Value {
             "location_override": cfg.weather.location_override,
             "refresh_interval_min": cfg.weather.refresh_interval_min,
         },
+        "auto_backup_enabled": cfg.auto_backup_enabled,
         "car_poll_interval_min": cfg.car_poll_interval_min,
         "car_auto_wake_hours": cfg.car_auto_wake_hours,
         "accounts": {
@@ -683,6 +687,9 @@ fn apply_backup(cfg: &mut Config, v: &Value) -> Result<String, String> {
         cfg.weather.refresh_interval_min = weather_interval_min(
             w.get("refresh_interval_min").and_then(|x| x.as_u64()).unwrap_or(30));
         parts.push("weather".to_string());
+    }
+    if let Some(on) = v.get("auto_backup_enabled").and_then(|x| x.as_bool()) {
+        cfg.auto_backup_enabled = on;
     }
     if let Some(n) = v.get("car_poll_interval_min").and_then(|x| x.as_u64()) {
         cfg.car_poll_interval_min = car_poll_interval_min(n);
@@ -847,7 +854,7 @@ const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Connection", "tuya proxy cors autorefresh refresh interval region endpoint china direct"),
     ("Stream gateway & cameras", "rtsp ffmpeg vlc go2rtc mediamtx preview gateway player camera stream"),
     ("Accounts", "account sign in sign out login tuya smart life resideo dronemobile homekit pair phone companion qr forget password credentials"),
-    ("Backup & restore", "backup export import restore layout settings reset json file"),
+    ("Backup & restore", "backup export import restore layout settings reset json file automatic daily history"),
     ("Thermostat", "homekit resideo connect cloud pairing pair setup code diagnostics log fan heat cool temperature"),
     ("Car (DroneMobile)", "dronemobile vehicle wake automatic stale allowance battery lock unlock remote start trunk sign in mfa"),
     ("Hidden devices", "unhide hidden camera device restore"),
@@ -926,8 +933,8 @@ fn config_path() -> PathBuf {
 }
 
 /// The directory holding config.json — sibling files (the macOS
-/// single-instance lock, the show-request signal) live here too.
-#[cfg(any(target_os = "macos", test))]
+/// single-instance lock, the show-request signal, automatic
+/// backups) live here too.
 fn config_dir() -> PathBuf {
     config_path()
         .parent()
@@ -961,6 +968,69 @@ fn save_config(cfg: &Config) {
     if let Ok(text) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(&path, text);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic daily layout backups: one layout-YYYY-MM-DD.json per
+// day beside config.json (Backups/), newest 7 kept — same scheme
+// as Picket. Contents are exactly backup_json: no passwords, no
+// tokens, restoring never signs anyone out.
+// ---------------------------------------------------------------------------
+
+const AUTO_BACKUP_KEEP: usize = 7;
+
+fn auto_backup_dir() -> PathBuf {
+    config_dir().join("Backups")
+}
+
+/// Date label from a backup file name, if it is one of ours:
+/// "layout-2026-12-19.json" -> "2026-12-19".
+fn auto_backup_date(name: &str) -> Option<&str> {
+    let date = name.strip_prefix("layout-")?.strip_suffix(".json")?;
+    let b = date.as_bytes();
+    let digits = |r: std::ops::Range<usize>| r.into_iter().all(|i| b[i].is_ascii_digit());
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-'
+        && digits(0..4) && digits(5..7) && digits(8..10)
+    {
+        Some(date)
+    } else {
+        None
+    }
+}
+
+/// Automatic backups in `dir`, newest first: (date, path).
+/// Anything not matching our naming is ignored, never touched.
+fn list_auto_backups(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(date) = auto_backup_date(&name) {
+                out.push((date.to_string(), e.path()));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+/// Write today's automatic backup if it does not exist yet, then
+/// prune to the newest AUTO_BACKUP_KEEP. Ok(true) = written.
+fn write_auto_backup(dir: &std::path::Path, cfg: &Config, today: &str)
+    -> std::io::Result<bool>
+{
+    let path = dir.join(format!("layout-{today}.json"));
+    if path.exists() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir)?;
+    let text = serde_json::to_string_pretty(&backup_json(cfg))
+        .unwrap_or_default();
+    std::fs::write(&path, text)?;
+    for (_, old) in list_auto_backups(dir).into_iter().skip(AUTO_BACKUP_KEEP) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -7262,6 +7332,9 @@ struct App {
     /// Backup & restore (v2.0.13): file path field + last result.
     backup_path: String,
     backup_status: Option<String>,
+    /// Last automatic-backup check; re-checked hourly so a
+    /// Homestead left running across midnight still backs up.
+    auto_backup_checked_at: Instant,
     /// Companion QR pairing (v2.0.13): live one-shot session + QR texture.
     pairing: Option<crate::pairing::PairingSession>,
     pairing_qr: Option<egui::TextureHandle>,
@@ -7609,6 +7682,7 @@ impl App {
                 .map(|d| d.join("Homestead-backup.json").to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Homestead-backup.json".to_string()),
             backup_status: None,
+            auto_backup_checked_at: Instant::now(),
             pairing: None,
             pairing_qr: None,
             pairing_sent: Vec::new(),
@@ -7683,6 +7757,7 @@ impl App {
         }
         app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
         crate::hap::DIAG_ENABLED.store(app.cfg.diag_log_enabled, std::sync::atomic::Ordering::Relaxed);
+        app.maybe_auto_backup();
         crate::power::start_power_server(app.power_token.clone(), crate::stats::start_sampler(app.pc_stats_enabled.clone()), app.phone_addr.clone());
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -7837,6 +7912,24 @@ impl App {
 
     fn save(&self) {
         save_config(&self.cfg);
+    }
+
+    /// Write today's automatic layout backup if due (toggle on,
+    /// none yet today). Called on startup, hourly while running,
+    /// and when the toggle is switched on.
+    fn maybe_auto_backup(&mut self) {
+        self.auto_backup_checked_at = Instant::now();
+        if !self.cfg.auto_backup_enabled {
+            return;
+        }
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        match write_auto_backup(&auto_backup_dir(), &self.cfg, &today) {
+            Ok(true) => crate::hap::tstat_log(&format!(
+                "automatic layout backup written: layout-{today}.json")),
+            Ok(false) => {}
+            Err(e) => crate::hap::tstat_log(&format!(
+                "automatic layout backup failed: {e}")),
+        }
     }
 
     fn creds_for_net(&self) -> Option<(Creds, String)> {
@@ -17910,6 +18003,49 @@ impl App {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(status).size(12.5));
                             }
+                            ui.add_space(12.0);
+                            let mut auto_on = self.cfg.auto_backup_enabled;
+                            if ui.checkbox(&mut auto_on,
+                                "Automatic daily backups (keep the last 7)").changed()
+                            {
+                                self.cfg.auto_backup_enabled = auto_on;
+                                self.save();
+                                if auto_on {
+                                    self.maybe_auto_backup();
+                                }
+                            }
+                            ui.label(RichText::new(format!(
+                                "One backup a day in {}, written on open (and at midnight while running).",
+                                auto_backup_dir().display()
+                            )).size(12.5).color(pal.dim));
+                            let autos = list_auto_backups(&auto_backup_dir());
+                            if autos.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(
+                                    "No automatic backups yet.").size(12.5).color(pal.dim));
+                            }
+                            for (date, path) in autos {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&date).size(13.0));
+                                    if ui.add(Button::new("Restore").small()).clicked() {
+                                        let result = std::fs::read_to_string(&path)
+                                            .map_err(|e| format!("Could not read that backup: {e}"))
+                                            .and_then(|text| serde_json::from_str::<Value>(&text)
+                                                .map_err(|_| "That backup is not valid JSON.".to_string()))
+                                            .and_then(|v| apply_backup(&mut self.cfg, &v));
+                                        match result {
+                                            Ok(summary) => {
+                                                self.save();
+                                                self.backup_status = Some(format!(
+                                                    "Automatic backup {date}: {summary}"));
+                                                self.toast("Backup restored", false);
+                                            }
+                                            Err(e) => { self.backup_status = Some(e); }
+                                        }
+                                    }
+                                });
+                            }
                         });
                         // ---- Appearance ----
                         Self::settings_panel(ui, &pal, "Appearance", &sq, accent, sq_first == Some("Appearance"), |ui| {
@@ -19883,6 +20019,9 @@ impl eframe::App for App {
             self.spawn_update_check(false);
         }
         self.maybe_periodic_update_check(ui.ctx());
+        if self.auto_backup_checked_at.elapsed() >= Duration::from_secs(3600) {
+            self.maybe_auto_backup();
+        }
         self.poll_net();
         self.poll_screenshot(ui.ctx());
         self.poll_recordings(ui.ctx());
@@ -23392,6 +23531,40 @@ mod tests {
     }
 
     #[test]
+    fn auto_backup_daily_write_prune_and_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "homestead-auto-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config::default();
+        assert!(cfg.auto_backup_enabled);
+        // Ten days of backups: only the newest seven survive.
+        for day in 1..=10 {
+            let date = format!("2026-12-{day:02}");
+            assert!(write_auto_backup(&dir, &cfg, &date).unwrap());
+        }
+        // Same day again: no rewrite.
+        assert!(!write_auto_backup(&dir, &cfg, "2026-12-10").unwrap());
+        // Foreign files are neither listed nor pruned.
+        std::fs::write(dir.join("keep-me.txt"), "x").unwrap();
+        std::fs::write(dir.join("layout-notadate.json"), "x").unwrap();
+        let listed = list_auto_backups(&dir);
+        assert_eq!(listed.len(), AUTO_BACKUP_KEEP);
+        assert_eq!(listed[0].0, "2026-12-10");
+        assert_eq!(listed[6].0, "2026-12-04");
+        assert!(dir.join("keep-me.txt").exists());
+        assert!(dir.join("layout-notadate.json").exists());
+        // A listed backup restores through the normal path.
+        let text = std::fs::read_to_string(&listed[0].1).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let mut fresh = Config::default();
+        assert!(apply_backup(&mut fresh, &v).is_ok());
+        assert_eq!(auto_backup_date("layout-2026-12-19.json"), Some("2026-12-19"));
+        assert_eq!(auto_backup_date("layout-2026-1-9.json"), None);
+        assert_eq!(auto_backup_date("other.json"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn settings_search_matching() {
         assert!(settings_matches("", "Appearance"));
         assert!(settings_matches("  ", "Weather"));
@@ -25467,6 +25640,7 @@ mod tests {
             settings_search_scroll: false,
             backup_path: "Homestead-backup.json".to_string(),
             backup_status: None,
+            auto_backup_checked_at: Instant::now(),
             pairing: None,
             pairing_qr: None,
             pairing_sent: Vec::new(),

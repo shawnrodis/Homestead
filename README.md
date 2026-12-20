@@ -105,6 +105,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   predating the setting); a saved explicit off stays off. Quit
   remains on the tray icon menu.
 
+- **Patched 2026-12-19:** automatic daily layout backups on
+  desktop, like Picket: one `layout-YYYY-MM-DD.json` a day in a
+  `Backups` folder beside the config, newest 7 kept, written on
+  open (and at midnight while running). Settings → Backup &
+  restore lists them with a Restore button each and a toggle
+  (on by default). Same contents as a manual export — never
+  passwords or tokens, and restoring never signs anyone out.
+
 - **Patched 2026-12-19:** "Share PC stats" is on by default on
   fresh desktop installs (and configs predating the setting);
   a saved explicit off stays off. While off, nothing is sampled.
