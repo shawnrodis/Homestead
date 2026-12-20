@@ -123,7 +123,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
-    var powerPuzzleFor by remember { mutableStateOf<WolTarget?>(null) }
+    var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
     var carInterval by remember { mutableIntStateOf(Store(ctx).carIntervalMin) }
     var thermoInterval by remember { mutableIntStateOf(Store(ctx).thermoIntervalMin) }
@@ -326,7 +326,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     }
     LaunchedEffect(pendingPower) {
         pendingPower?.let { id ->
-            Wol.targets(ctx).firstOrNull { it.id == id }?.let { powerPuzzleFor = it }
+            Wol.targets(ctx).firstOrNull { it.id == id }?.let { powerPuzzleFor = it to "hibernate" }
             clearPower()
         }
     }
@@ -445,7 +445,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         },
                     )
                     1 -> PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 2 },
-                        onPower = { target -> powerPuzzleFor = target })
+                        onPower = { target, action -> powerPuzzleFor = target to action })
                     2 -> AccountsTab(run = { label, block -> run(label, block = block) })
                     3 -> WidgetsTab()
                     else -> SettingsTab(
@@ -460,30 +460,42 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }
     }
 
-    powerPuzzleFor?.let { target ->
+    powerPuzzleFor?.let { (target, action) ->
+        val reboot = action == "reboot"
+        fun send(act: String, verb: String) {
+            powerPuzzleFor = null
+            run("$verb ${target.name}…", tabs = setOf(1)) {
+                try {
+                    Power.powerAction(ctx, act, Pcs.forTarget(ctx, target))
+                } catch (e: Exception) {
+                    // Older desktop Homestead has no /power/reboot.
+                    if (act == "reboot" && e.message?.contains("404") == true)
+                        throw Exception("${target.name}'s Homestead is too old for " +
+                            "reboot — update it on that PC first.")
+                    throw e
+                }
+                Power.recordAwake(ctx, target.id, false)
+                Widgets.updateAll(ctx)
+            }
+        }
         PuzzleDialog(
-            label = "Hibernate",
+            label = if (reboot) "Reboot" else "Hibernate",
             vehicle = target.name,
-            detail = "Hibernate ${target.name} via desktop Homestead? Unsaved work stays " +
-                "in the hibernation file; wake it again from the widget. Sleep is the " +
-                "lighter alternative.",
-            altLabel = "Sleep instead",
+            detail = if (reboot)
+                "Reboot ${target.name} via desktop Homestead? Unsaved work is lost. " +
+                    "Works at the Windows lock screen while Homestead runs in the " +
+                    "logged-in session; it cannot work logged out or before sign-in, " +
+                    "because Homestead is not running then."
+            else
+                "Hibernate ${target.name} via desktop Homestead? Unsaved work stays " +
+                    "in the hibernation file; wake it again from the widget. Sleep is the " +
+                    "lighter alternative.",
+            altLabel = if (reboot) "Hibernate instead" else "Sleep instead",
             onCancel = { powerPuzzleFor = null },
-            onConfirm = {
-                powerPuzzleFor = null
-                run("Hibernating ${target.name}…", tabs = setOf(1)) {
-                    Power.powerAction(ctx, "hibernate", Pcs.forTarget(ctx, target))
-                    Power.recordAwake(ctx, target.id, false)
-                    Widgets.updateAll(ctx)
-                }
-            },
+            onConfirm = { send(action, if (reboot) "Rebooting" else "Hibernating") },
             onAlt = {
-                powerPuzzleFor = null
-                run("Sleeping ${target.name}…", tabs = setOf(1)) {
-                    Power.powerAction(ctx, "sleep", Pcs.forTarget(ctx, target))
-                    Power.recordAwake(ctx, target.id, false)
-                    Widgets.updateAll(ctx)
-                }
+                if (reboot) send("hibernate", "Hibernating")
+                else send("sleep", "Sleeping")
             },
         )
     }
@@ -854,7 +866,7 @@ fun HomeTab(
  *  Selected polls every second, the rest every 5 seconds. */
 @Composable
 fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
-          onPower: (WolTarget) -> Unit = {}) {
+          onPower: (WolTarget, String) -> Unit = { _, _ -> }) {
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
@@ -978,11 +990,11 @@ fun PcFallbackEditor(
 
 /** In-app equivalent of the Wake-on-LAN widget for one paired PC:
  *  Wake (magic packet to its WoL target), and puzzle-gated
- *  Hibernate/Sleep through that PC's own power endpoint. */
+ *  Hibernate/Sleep/Reboot through that PC's own power endpoint. */
 @Composable
 fun PcControls(
     run: (String, () -> Unit) -> Unit, pc: PairedPc,
-    onPower: (WolTarget) -> Unit,
+    onPower: (WolTarget, String) -> Unit,
     selected: Boolean = false,
     onSelect: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
@@ -1014,11 +1026,11 @@ fun PcControls(
                 Widgets.updateAll(ctx)
             }
         }
-        ActionChip("Hibernate") {
-            onPower(target ?: WolTarget(
-                id = "pc-${pc.id}", name = pc.name, mac = "",
-                host = pc.host, power = true, pcId = pc.id))
-        }
+        val powerTarget = target ?: WolTarget(
+            id = "pc-${pc.id}", name = pc.name, mac = "",
+            host = pc.host, power = true, pcId = pc.id)
+        ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
+        ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
         onFallback?.let { ActionChip("Address", color = Dim, onClick = it) }
         Spacer(Modifier.weight(1f))
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }

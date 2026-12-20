@@ -108,6 +108,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   PC-stats card is gone from Widgets, and GPU model names no
   longer show on the PCs tab (meters stay).
 
+- **Patched 2026-12-19:** per-PC **Reboot** in Companion's PCs tab,
+  beside Wake/Hibernate and puzzle-gated like them, through the
+  desktop's token-authorized `POST /power/reboot`. Unsaved work is
+  lost. It works at the Windows lock screen while Homestead runs
+  in the logged-in session; it cannot work logged out or before
+  sign-in, because Homestead is not running then.
+
 - **Patched 2026-12-19:** Companion thermostat edits now stage
   first — the temperature slider, Heat/Cool/Auto/Off pills,
   the −/+ setpoint buttons, and the fan toggle change only a

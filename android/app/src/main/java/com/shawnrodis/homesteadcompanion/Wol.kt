@@ -373,7 +373,10 @@ object Power {
         return awake
     }
 
-    /** "hibernate" (primary) or "sleep" on [pc] (selected default). */
+    /** "hibernate" (primary), "sleep" or "reboot" on [pc]
+     *  (selected default). Reboot reaches the desktop only while
+     *  Homestead is running in a logged-in session — the Windows
+     *  lock screen is fine, logged out / pre-login is not. */
     fun powerAction(ctx: Context, action: String, pc: PairedPc? = Pcs.selected(ctx)): String {
         val body = call(ctx, "POST", "/power/$action", timeoutMs = 6000, pc = pc)
         return body.optString("hostname", pc?.name ?: "Desktop")

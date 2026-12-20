@@ -16,10 +16,14 @@
 //!     addresses reach this same computer)
 //!   POST /power/hibernate -> hibernate this computer (primary)
 //!   POST /power/sleep     -> sleep this computer
+//!   POST /power/reboot    -> reboot this computer
 //!
-//! Hibernate/sleep reply first, then act after a short delay so the
-//! phone sees the confirmation. macOS has no distinct hibernate, so
-//! both endpoints sleep there.
+//! Actions reply first, then act after a short delay so the phone
+//! sees the confirmation. macOS has no distinct hibernate, so
+//! hibernate/sleep both sleep there. Reboot works at the Windows
+//! lock screen: Homestead runs in the logged-in session and locking
+//! does not stop it. It cannot work logged out / pre-login, because
+//! Homestead is not running then and nothing answers the endpoint.
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -190,8 +194,18 @@ pub fn power_command(action: &str, os: &str) -> Option<(&'static str, Vec<&'stat
         )),
         // macOS: no user-facing hibernate distinct from sleep.
         ("hibernate" | "sleep", "macos") => Some(("pmset", vec!["sleepnow"])),
+        // /f: a remote reboot must not stall on an unseen
+        // "unsaved changes" prompt (incl. at the lock screen);
+        // the phone's puzzle warns unsaved work is lost.
+        ("reboot", "windows") => Some(("shutdown", vec!["/r", "/f", "/t", "5"])),
+        // No sudo needed; System Events restarts the session.
+        ("reboot", "macos") => Some((
+            "osascript",
+            vec!["-e", "tell application \"System Events\" to restart"],
+        )),
         ("hibernate", _) => Some(("systemctl", vec!["hibernate"])),
         ("sleep", _) => Some(("systemctl", vec!["suspend"])),
+        ("reboot", _) => Some(("systemctl", vec!["reboot"])),
         _ => None,
     }
 }
@@ -345,6 +359,7 @@ fn handle(
                 "os": std::env::consts::OS,
                 "version": env!("CARGO_PKG_VERSION"),
                 "hibernate": std::env::consts::OS != "macos",
+                "reboot": true,
             }),
         ),
         ("GET", "/power/identity") => reply(&mut stream, 200, &identity_json()),
@@ -352,7 +367,7 @@ fn handle(
             let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             reply(&mut stream, 200, &body);
         }
-        ("POST", "/power/hibernate") | ("POST", "/power/sleep") => {
+        ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
             let action = path.trim_start_matches("/power/").to_string();
             reply(
                 &mut stream,
@@ -451,7 +466,11 @@ mod tests {
         assert_eq!(power_command("sleep", "windows").unwrap().0, "rundll32");
         assert_eq!(power_command("hibernate", "macos").unwrap().1, vec!["sleepnow"]);
         assert_eq!(power_command("sleep", "linux").unwrap().1, vec!["suspend"]);
-        assert!(power_command("reboot", "windows").is_none());
+        assert_eq!(power_command("reboot", "windows").unwrap(),
+                   ("shutdown", vec!["/r", "/f", "/t", "5"]));
+        assert_eq!(power_command("reboot", "macos").unwrap().0, "osascript");
+        assert_eq!(power_command("reboot", "linux").unwrap().1, vec!["reboot"]);
+        assert!(power_command("shutdown", "windows").is_none());
     }
 
     #[test]
