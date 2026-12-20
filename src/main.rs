@@ -15768,6 +15768,7 @@ impl App {
                         matches!(
                             s.kind,
                             SectionKind::Thermostat | SectionKind::Weather | SectionKind::Car
+                            | SectionKind::FindPhone
                         )
                     })
                 {
@@ -24656,6 +24657,7 @@ mod tests {
             // still render for layout assertions.
             app.ffmpeg_cache = Some((String::new(),
                 Some(std::path::PathBuf::from("/bin/true"))));
+            app.cfg.layout.hidden_widgets.push("find-phone".into());
             app.editing = true;
             app.cfg.cameras = vec![Camera {
                 id: "test".into(), name: "Parking Lot".into(),
@@ -24778,6 +24780,7 @@ mod tests {
         let mut app = test_app(Vec::new());
         app.ffmpeg_cache = Some((String::new(),
             Some(std::path::PathBuf::from("/bin/true"))));
+        app.cfg.layout.hidden_widgets.push("find-phone".into());
         app.editing = true;
         app.cfg.cameras = vec![Camera {
             id: "test".into(), name: "Parking Lot".into(),
