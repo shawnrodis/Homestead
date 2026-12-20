@@ -28,6 +28,10 @@ pub struct PcStats {
     pub gpu_mem_total_gb: Option<f64>,
     pub gpu_name: Option<String>,
     pub gpu_util_source: Option<String>,
+    pub disk_read_mbps: Option<f64>,
+    pub disk_write_mbps: Option<f64>,
+    /// (drive label, read MB/s, write MB/s) per physical disk.
+    pub disk_drives: Vec<(String, f64, f64)>,
     pub sampled_ms: u64,
     pub enabled: bool,
 }
@@ -50,6 +54,11 @@ impl PcStats {
             "gpu_mem_used_gb": self.gpu_mem_used_gb,
             "gpu_mem_total_gb": self.gpu_mem_total_gb,
             "gpu_name": self.gpu_name,
+            "disk_read_mbps": self.disk_read_mbps,
+            "disk_write_mbps": self.disk_write_mbps,
+            "disk_drives": self.disk_drives.iter().map(|(n, r, w)| json!({
+                "name": n, "read_mbps": r, "write_mbps": w,
+            })).collect::<Vec<_>>(),
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
         })
@@ -334,7 +343,7 @@ mod gpu_win {
             let enum_adapters: EnumAdapters1 = vtable_fn(factory, 12);
             let mut best: Option<(usize, Adapter)> = None;
             for i in 0..16u32 {
-                let mut adapter: *mut c_void = std::null_mut();
+                let mut adapter: *mut c_void = std::ptr::null_mut();
                 if enum_adapters(factory, i, &mut adapter) < 0 || adapter.is_null() {
                     break;
                 }
@@ -787,6 +796,28 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
             }
         });
     }
+    // Disk read/write (overall + per-drive) on its own 1s thread:
+    // PDH PhysicalDisk rate counters on Windows, /proc/diskstats
+    // deltas on Linux. Only while stats are enabled.
+    {
+        let shared = cache.clone();
+        let enabled = enabled.clone();
+        std::thread::spawn(move || {
+            let mut disk = disk::DiskSampler::new();
+            loop {
+                if enabled.load(Ordering::Relaxed) {
+                    if let Some((read, write, drives)) = disk.sample() {
+                        if let Ok(mut slot) = shared.write() {
+                            slot.disk_read_mbps = Some(read);
+                            slot.disk_write_mbps = Some(write);
+                            slot.disk_drives = drives;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+        });
+    }
     let shared = cache.clone();
     std::thread::spawn(move || {
         let mut sampler = os::Sampler::new();
@@ -810,12 +841,197 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
                 stats.gpu_name = slot.gpu_name.clone();
                 stats.gpu_util_source = slot.gpu_util_source.clone();
+                stats.disk_read_mbps = slot.disk_read_mbps;
+                stats.disk_write_mbps = slot.disk_write_mbps;
+                stats.disk_drives = slot.disk_drives.clone();
                 *slot = stats;
             }
             std::thread::sleep(Duration::from_millis(3000));
         }
     });
     cache
+}
+
+// ---- Disk read/write -------------------------------------------------
+// Overall + per-drive MB/s. Windows: PDH \PhysicalDisk(*)\Disk
+// Read/Write Bytes/sec (instances "_Total", "0 C:", "1 D: E:", …).
+// Linux: /proc/diskstats sector deltas per whole disk.
+
+/// Friendly drive label from a PhysicalDisk instance name:
+/// "0 C:" -> "C:", "1 D: E:" -> "D: E:", "_Total" stays.
+pub fn drive_label(instance: &str) -> String {
+    let rest = instance
+        .split_once(' ')
+        .filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
+        .map(|(_, r)| r)
+        .unwrap_or(instance);
+    rest.trim().to_string()
+}
+
+/// Combine read/write counter items into (total read, total
+/// write, per-drive) in MB/s.
+pub fn combine_disk(
+    reads: &[(String, f64)],
+    writes: &[(String, f64)],
+) -> (f64, f64, Vec<(String, f64, f64)>) {
+    let mb = |b: f64| (b.max(0.0) / 1_048_576.0 * 100.0).round() / 100.0;
+    let mut drives: Vec<(String, f64, f64)> = Vec::new();
+    let mut total_r = 0.0;
+    let mut total_w = 0.0;
+    for (name, v) in reads {
+        if name == "_Total" {
+            total_r = mb(*v);
+        } else {
+            drives.push((drive_label(name), mb(*v), 0.0));
+        }
+    }
+    for (name, v) in writes {
+        if name == "_Total" {
+            total_w = mb(*v);
+        } else if let Some(d) = drives.iter_mut().find(|d| d.0 == drive_label(name)) {
+            d.2 = mb(*v);
+        } else {
+            drives.push((drive_label(name), 0.0, mb(*v)));
+        }
+    }
+    if total_r == 0.0 && total_w == 0.0 {
+        total_r = drives.iter().map(|d| d.1).sum();
+        total_w = drives.iter().map(|d| d.2).sum();
+    }
+    drives.sort_by(|a, b| a.0.cmp(&b.0));
+    (total_r, total_w, drives)
+}
+
+#[cfg(target_os = "windows")]
+mod disk {
+    pub struct DiskSampler {
+        query: isize,
+        read: isize,
+        write: isize,
+    }
+    #[repr(C)]
+    struct FmtValue { status: u32, _pad: u32, value: f64 }
+    #[repr(C)]
+    struct FmtItem { name: *const u16, value: FmtValue }
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(s: *const u16, u: usize, q: *mut isize) -> u32;
+        fn PdhAddEnglishCounterW(q: isize, p: *const u16, u: usize, c: *mut isize) -> u32;
+        fn PdhCollectQueryData(q: isize) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            c: isize, f: u32, bs: *mut u32, ic: *mut u32, buf: *mut FmtItem,
+        ) -> u32;
+    }
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+    impl DiskSampler {
+        pub fn new() -> Self { DiskSampler { query: 0, read: 0, write: 0 } }
+        fn items(&self, counter: isize) -> Vec<(String, f64)> {
+            if counter == 0 { return Vec::new(); }
+            unsafe {
+                let (mut bs, mut ic) = (0u32, 0u32);
+                if PdhGetFormattedCounterArrayW(counter, 0x200, &mut bs, &mut ic,
+                    std::ptr::null_mut()) != 0x8000_07d2 || bs == 0 {
+                    return Vec::new();
+                }
+                let mut buffer = vec![0u64; (bs as usize).div_ceil(8)];
+                if PdhGetFormattedCounterArrayW(counter, 0x200, &mut bs, &mut ic,
+                    buffer.as_mut_ptr() as *mut FmtItem) != 0 {
+                    return Vec::new();
+                }
+                std::slice::from_raw_parts(buffer.as_ptr() as *const FmtItem, ic as usize)
+                    .iter()
+                    .filter(|it| it.value.status <= 1 && !it.name.is_null())
+                    .map(|it| {
+                        let mut len = 0usize;
+                        while len < 1024 && *it.name.add(len) != 0 { len += 1; }
+                        (String::from_utf16_lossy(
+                            std::slice::from_raw_parts(it.name, len)), it.value.value)
+                    })
+                    .collect()
+            }
+        }
+        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> {
+            unsafe {
+                if self.query == 0 {
+                    let mut q: isize = 0;
+                    if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 || q == 0 {
+                        return None;
+                    }
+                    let add = |path: &str| -> isize {
+                        let mut c: isize = 0;
+                        let p = wide(path);
+                        if PdhAddEnglishCounterW(q, p.as_ptr(), 0, &mut c) != 0 { 0 } else { c }
+                    };
+                    self.read = add(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
+                    self.write = add(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
+                    self.query = q;
+                    PdhCollectQueryData(self.query); // rate baseline
+                    return None;
+                }
+                if PdhCollectQueryData(self.query) != 0 { return None; }
+            }
+            let reads = self.items(self.read);
+            let writes = self.items(self.write);
+            if reads.is_empty() && writes.is_empty() { return None; }
+            Some(super::combine_disk(&reads, &writes))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod disk {
+    use std::collections::HashMap;
+    pub struct DiskSampler {
+        prev: HashMap<String, (u64, u64)>,
+        prev_at: Option<std::time::Instant>,
+    }
+    impl DiskSampler {
+        pub fn new() -> Self { DiskSampler { prev: HashMap::new(), prev_at: None } }
+        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> {
+            let text = std::fs::read_to_string("/proc/diskstats").ok()?;
+            let now = std::time::Instant::now();
+            let elapsed = self.prev_at.map(|t| now.duration_since(t).as_secs_f64());
+            let mut cur = HashMap::new();
+            let mut drives = Vec::new();
+            let (mut tr, mut tw) = (0.0, 0.0);
+            for line in text.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() < 14 { continue; }
+                let name = f[2];
+                // Whole disks only, not partitions/loop/ram.
+                let whole = (name.starts_with("sd") && name.len() == 3)
+                    || (name.starts_with("nvme") && !name.contains('p'))
+                    || (name.starts_with("vd") && name.len() == 3)
+                    || name.starts_with("mmcblk") && !name.contains('p');
+                if !whole { continue; }
+                let read_sectors: u64 = f[5].parse().unwrap_or(0);
+                let write_sectors: u64 = f[9].parse().unwrap_or(0);
+                cur.insert(name.to_string(), (read_sectors, write_sectors));
+                if let (Some(&(pr, pw)), Some(dt)) = (self.prev.get(name), elapsed) {
+                    if dt > 0.0 {
+                        let r = read_sectors.saturating_sub(pr) as f64 * 512.0 / dt / 1_048_576.0;
+                        let w = write_sectors.saturating_sub(pw) as f64 * 512.0 / dt / 1_048_576.0;
+                        tr += r; tw += w;
+                        drives.push((name.to_string(),
+                            (r * 100.0).round() / 100.0, (w * 100.0).round() / 100.0));
+                    }
+                }
+            }
+            let had_prev = self.prev_at.is_some();
+            self.prev = cur;
+            self.prev_at = Some(now);
+            if had_prev { Some((tr, tw, drives)) } else { None }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod disk {
+    pub struct DiskSampler;
+    impl DiskSampler {
+        pub fn new() -> Self { DiskSampler }
+        pub fn sample(&mut self) -> Option<(f64, f64, Vec<(String, f64, f64)>)> { None }
+    }
 }
 
 #[cfg(test)]
@@ -831,6 +1047,16 @@ mod tests {
         assert_eq!(used, 5.0);
         assert_eq!(total, 12.0);
         assert!(parse_nvidia_smi("garbage").is_none());
+    }
+
+    #[test]
+    fn combines_disk_drives() {
+        let reads = vec![("_Total".into(), 3_145_728.0), ("0 C:".into(), 2_097_152.0), ("1 D:".into(), 1_048_576.0)];
+        let writes = vec![("_Total".into(), 1_048_576.0), ("0 C:".into(), 524_288.0), ("1 D:".into(), 524_288.0)];
+        let (r, w, drives) = combine_disk(&reads, &writes);
+        assert_eq!((r, w), (3.0, 1.0));
+        assert_eq!(drives, vec![("C:".into(), 2.0, 0.5), ("D:".into(), 1.0, 0.5)]);
+        assert_eq!(drive_label("1 D: E:"), "D: E:");
     }
 
     #[test]
