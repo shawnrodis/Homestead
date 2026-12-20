@@ -153,14 +153,31 @@ impl VehicleStatus {
             } else {
                 self.name.trim().to_string()
             }
-        } else if self.name.trim().is_empty()
-            || parts
-                .join(" ")
-                .eq_ignore_ascii_case(self.name.trim())
-        {
+        } else if self.name.trim().is_empty() {
             parts.join(" ")
         } else {
-            format!("{} ({})", self.name.trim(), parts.join(" "))
+            // Drop the redundant half when one already contains the
+            // other: a vehicle named "Honda Accord" with year/make/
+            // model "2022 Honda Accord" reads just "2022 Honda
+            // Accord", not "Honda Accord (2022 Honda Accord)".
+            // A distinct custom name ("Daily") keeps both halves.
+            let name_tokens: Vec<String> = self
+                .name
+                .split_whitespace()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let part_tokens: Vec<String> = parts
+                .join(" ")
+                .split_whitespace()
+                .map(|t| t.to_lowercase())
+                .collect();
+            if name_tokens.iter().all(|t| part_tokens.contains(t)) {
+                parts.join(" ")
+            } else if part_tokens.iter().all(|t| name_tokens.contains(t)) {
+                self.name.trim().to_string()
+            } else {
+                format!("{} ({})", self.name.trim(), parts.join(" "))
+            }
         }
     }
 
@@ -1783,6 +1800,18 @@ mod tests {
         assert_eq!(v.armed, Some(true));
         assert_eq!(v.hood_open, Some(true));
         assert_eq!(cabin_temp_f(v.cabin_temp_c.unwrap()), 77.0);
+    }
+
+    #[test]
+    fn display_name_drops_redundant_vehicle_name() {
+        let v = VehicleStatus {
+            name: "Honda Accord".to_string(),
+            year: Some(2022),
+            make: Some("Honda".to_string()),
+            model: Some("Accord".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(v.display_name(), "2022 Honda Accord");
     }
 
 

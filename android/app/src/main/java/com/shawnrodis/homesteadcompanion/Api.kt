@@ -305,9 +305,18 @@ object Drone {
         val model = v.optString("vehicle_model").ifEmpty { v.optString("model") }
         val name = v.optString("vehicle_name").ifEmpty { v.optString("name") }
         val parts = listOf(year, make, model).filter { it.isNotBlank() }
+        // Drop the redundant half when one already contains the
+        // other: "Honda Accord" + "2022 Honda Accord" reads just
+        // "2022 Honda Accord". A distinct custom name keeps both.
+        val nameTokens = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            .map { it.lowercase() }
+        val partTokens = parts.joinToString(" ").split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }.map { it.lowercase() }
         val display = when {
             parts.isEmpty() -> name.ifBlank { "Vehicle" }
-            name.isBlank() || parts.joinToString(" ").equals(name, true) -> parts.joinToString(" ")
+            name.isBlank() -> parts.joinToString(" ")
+            nameTokens.all { it in partTokens } -> parts.joinToString(" ")
+            partTokens.all { it in nameTokens } -> name.trim()
             else -> "$name (${parts.joinToString(" ")})"
         }
         val voltage = d(c, "main_battery_voltage")

@@ -100,6 +100,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.1.0
 
+- **Patched 2026-12-19:** car name trimmed on desktop and
+  Companion — a vehicle named "Honda Accord" now reads just
+  "2022 Honda Accord" instead of repeating itself in
+  parentheses. A distinct custom name still shows both.
 - **Patched 2026-12-19:** Companion declutter — no Wake chip on
   a PC that's already awake, the Wake-on-LAN list under PCs only
   shows machines that aren't paired PCs (no more duplicates of
