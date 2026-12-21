@@ -121,22 +121,22 @@ jobs:
           chmod +x "$APP/Contents/MacOS/Homestead"
           cp dist/ffmpeg/ffmpeg-arm64 dist/ffmpeg/ffmpeg-x86_64 "$APP/Contents/Resources/"
 
-          # AppIcon.icns from assets/icon2-mac.png: the icon artwork
+          # AppIcon.icns from assets/icon3-mac.png: the icon artwork
           # inset to Apple's template (824x824 body, 100px padding on a
           # 1024 canvas) so it matches neighbouring Dock icons instead
           # of sitting taller. Windows keeps full-bleed icon3.png.
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "$ICONSET"
-          sips -z 16 16     assets/icon2-mac.png --out "$ICONSET/icon_16x16.png"      >/dev/null
-          sips -z 32 32     assets/icon2-mac.png --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
-          sips -z 32 32     assets/icon2-mac.png --out "$ICONSET/icon_32x32.png"      >/dev/null
-          sips -z 64 64     assets/icon2-mac.png --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
-          sips -z 128 128   assets/icon2-mac.png --out "$ICONSET/icon_128x128.png"    >/dev/null
-          sips -z 256 256   assets/icon2-mac.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
-          sips -z 256 256   assets/icon2-mac.png --out "$ICONSET/icon_256x256.png"    >/dev/null
-          sips -z 512 512   assets/icon2-mac.png --out "$ICONSET/icon_256x256@2x.png" >/dev/null
-          sips -z 512 512   assets/icon2-mac.png --out "$ICONSET/icon_512x512.png"    >/dev/null
-          sips -z 1024 1024 assets/icon2-mac.png --out "$ICONSET/icon_512x512@2x.png" >/dev/null
+          sips -z 16 16     assets/icon3-mac.png --out "$ICONSET/icon_16x16.png"      >/dev/null
+          sips -z 32 32     assets/icon3-mac.png --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
+          sips -z 32 32     assets/icon3-mac.png --out "$ICONSET/icon_32x32.png"      >/dev/null
+          sips -z 64 64     assets/icon3-mac.png --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
+          sips -z 128 128   assets/icon3-mac.png --out "$ICONSET/icon_128x128.png"    >/dev/null
+          sips -z 256 256   assets/icon3-mac.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   assets/icon3-mac.png --out "$ICONSET/icon_256x256.png"    >/dev/null
+          sips -z 512 512   assets/icon3-mac.png --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   assets/icon3-mac.png --out "$ICONSET/icon_512x512.png"    >/dev/null
+          sips -z 1024 1024 assets/icon3-mac.png --out "$ICONSET/icon_512x512@2x.png" >/dev/null
           iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
           cat > "$APP/Contents/Info.plist" <<PLIST
