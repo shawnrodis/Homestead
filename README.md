@@ -105,6 +105,20 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 ## What's new in 2.3.0
 
 - **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):**
+  Find My Phone reverse channel no longer needs mailbox
+  presence to find the desktop: authenticated status/identity/
+  registration/stats responses carry the desktop's outside
+  candidates, Companion caches them per computer and tries the
+  cached mapped/IPv6 route first from 5G with the app closed,
+  refreshing the cache on every contact. Presence publishes
+  only on real mapped/IPv6 changes, staggered per machine so
+  desktops sharing one public address stop tripping ntfy rate
+  limits together. Companion update checks throttle at
+  30 minutes instead of 6 hours, so same-version patches are
+  actually offered. Reverse-channel attempts and results are
+  logged on both ends.
+
+- **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):**
   Find My Phone ring/stop/location no longer depend on a
   mailbox publish. Companion's background listener holds a
   persistent outbound HS1 session to each paired computer and

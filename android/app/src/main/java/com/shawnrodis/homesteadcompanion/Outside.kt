@@ -1333,24 +1333,58 @@ object Routes {
             DiagLog.log(ctx, "routes: ${pc.name} now reached via ${rung.label}")
     }
 
-    /** Desktop presence (candidates) from the mailbox, cached.
-     *  Returns candidates + presence timestamp, or null. */
+    /** Cache desktop candidates learned over an authenticated
+     *  contact (status/identity/register/stats response). This
+     *  is what lets the reverse channel find BOSS MAC / the
+     *  server from 5G without a mailbox presence publish —
+     *  ntfy 429s starved presence while mapped HS1 worked. */
+    fun cacheCandidates(ctx: Context, pc: PairedPc, body: JSONObject?) {
+        val candJson = body?.optJSONObject("outside")
+            ?.optJSONObject("candidates") ?: return
+        val cand = Candidates.fromJson(candJson)
+        if (cand.mappedHost.isEmpty() && cand.ipv6.isEmpty()) return
+        val prev = presenceCache[pc.id]?.first
+        val ts = nowSecs()
+        presenceCache[pc.id] = cand to ts
+        Store(ctx).put("presence_${pc.id}", JSONObject()
+            .put("candidates", cand.toJson()).put("ts", ts).toString())
+        if (prev == null || prev.mappedHost != cand.mappedHost ||
+            prev.mappedPort != cand.mappedPort || prev.ipv6 != cand.ipv6)
+            DiagLog.log(ctx, "routes: cached outside candidates for " +
+                "${pc.name} from direct contact (mapped=" +
+                "${cand.mappedHost.isNotEmpty()} ipv6=${cand.ipv6.size})")
+    }
+
+    private fun persistedPresence(ctx: Context, pc: PairedPc):
+            Pair<Candidates, Long>? {
+        presenceCache[pc.id]?.let { return it }
+        val raw = Store(ctx).get("presence_${pc.id}") ?: return null
+        return try {
+            val o = JSONObject(raw)
+            val cand = Candidates.fromJson(o.optJSONObject("candidates"))
+            val ts = o.optLong("ts")
+            presenceCache[pc.id] = cand to ts
+            cand to ts
+        } catch (e: Exception) { null }
+    }
+
+    /** Desktop presence (candidates), cached. Persisted/direct-
+     *  contact candidates return immediately; the mailbox is
+     *  only polled when nothing is cached, it is forced, or the
+     *  cache is over 2 hours old. Returns candidates + ts. */
     fun presence(ctx: Context, pc: PairedPc, force: Boolean = false): Pair<Candidates, Long>? {
         val token = Pcs.token(ctx, pc) ?: return null
         val now = System.currentTimeMillis()
         val fetched = presenceFetchedAt[pc.id] ?: 0
+        val cached = persistedPresence(ctx, pc)
+        if (!force && cached != null &&
+            (cached.first.mappedHost.isNotEmpty() ||
+             cached.first.ipv6.isNotEmpty()) &&
+            nowSecs() - cached.second < 2 * 3600) {
+            return cached
+        }
         if (!force && now - fetched < 10 * 60_000) {
-            presenceCache[pc.id]?.let { return it }
-            // Restore the persisted copy once.
-            Store(ctx).get("presence_${pc.id}")?.let { raw ->
-                try {
-                    val o = JSONObject(raw)
-                    val cand = Candidates.fromJson(o.optJSONObject("candidates"))
-                    val ts = o.optLong("ts")
-                    presenceCache[pc.id] = cand to ts
-                    return cand to ts
-                } catch (e: Exception) { /* stale shape */ }
-            }
+            if (cached != null) return cached
             if (fetched != 0L) return null
         }
         presenceFetchedAt[pc.id] = now
@@ -1803,6 +1837,7 @@ object Routes {
                         body, requestId, budget)
                     rungFailedAt.remove("${pc.id}|$rung")
                     noteRoute(ctx, pc, rung)
+                    cacheCandidates(ctx, pc, result)
                     return result
                 } catch (e: RouteFailure) {
                     rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
@@ -2203,10 +2238,13 @@ object ReverseChannel {
                 "(desktop can push find requests; no mailbox needed)")
             try {
                 while (running.containsKey(pcId) && !session.isClosed()) {
-                    Thread.sleep(45_000)
                     if (!running.containsKey(pcId)) break
-                    session.request(UUID.randomUUID().toString(),
-                        "GET", "/power/status", null, 10_000)
+                    val (_, respBody) = session.request(
+                        UUID.randomUUID().toString(),
+                        "GET", "/power/status",
+                        JSONObject().put("reverse_channel", true), 10_000)
+                    Routes.cacheCandidates(ctx, pc, respBody)
+                    Thread.sleep(45_000)
                 }
             } catch (e: Exception) {
                 DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
@@ -2219,21 +2257,34 @@ object ReverseChannel {
     }
 
     private fun connect(ctx: Context, pc: PairedPc, token: String): TcpHs1Session? {
-        val targets = mutableListOf<Pair<String, Int>>()
-        // Mapped/IPv6 first when away: the LAN address times
-        // out on cellular and would delay every reconnect.
+        // (kind, host, port) — kind only in logs, never the IP.
+        val targets = mutableListOf<Triple<String, String, Int>>()
+        // Cached mapped/IPv6 first when away: the LAN address
+        // times out on cellular and would delay every reconnect.
+        // Candidates come from direct-contact cache / persisted
+        // presence — no mailbox publish needed.
         val cand = try { Routes.presence(ctx, pc)?.first } catch (e: Exception) { null }
         if (cand != null) {
-            cand.ipv6.forEach { targets += it to pc.port }
+            cand.ipv6.forEach { targets += Triple("ipv6", it, pc.port) }
             if (cand.mappedHost.isNotEmpty())
-                targets += cand.mappedHost to cand.mappedPort
+                targets += Triple("mapped", cand.mappedHost, cand.mappedPort)
         }
-        targets += pc.host to pc.port
-        for ((host, port) in targets.distinct()) {
+        targets += Triple("lan", pc.host, pc.port)
+        val distinct = targets.distinctBy { it.second to it.third }
+        DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
+            "trying ${distinct.joinToString(",") { it.first }}" +
+            if (cand == null) " (no cached candidates)" else "")
+        for ((kind, host, port) in distinct) {
             try {
-                return TcpHs1Session.connect(ctx, host, port, token,
+                val session = TcpHs1Session.connect(ctx, host, port, token,
                     pc.machineId, 4_000)
-            } catch (e: Exception) { /* next candidate */ }
+                DiagLog.log(ctx, "outside: reverse channel to " +
+                    "${pc.name} connected via $kind")
+                return session
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "outside: reverse channel to " +
+                    "${pc.name} $kind failed (${e.javaClass.simpleName})")
+            }
         }
         return null
     }

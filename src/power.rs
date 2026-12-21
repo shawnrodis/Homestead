@@ -231,6 +231,11 @@ fn outside_json(ctx: &PowerContext) -> Value {
         "status": ctx.outside.status(),
         "ipv6": cand.as_ref().map(|c| c.ipv6.clone()).unwrap_or_default(),
         "mapped": cand.as_ref().map(|c| c.mapped.is_some()).unwrap_or(false),
+        // Full candidates over this authenticated contact, so
+        // Companion caches the mapped/IPv6 route during LAN
+        // pairing/registration/stats and the reverse channel
+        // never depends on a rate-limited mailbox presence.
+        "candidates": cand.as_ref().map(|c| c.to_json()),
         "nat": cand.as_ref().map(|c| c.nat.clone()).unwrap_or_default(),
     })
 }
@@ -587,7 +592,12 @@ fn dispatch_inner(
         return (200, body, None);
     }
     match (method, path) {
-        ("GET", "/power/status") => (200, json!({
+        ("GET", "/power/status") => {
+            if body["reverse_channel"].as_bool() == Some(true) {
+                crate::hap::tstat_log(
+                    "outside: reverse channel connected (phone holds HS1 session; find requests push down it)");
+            }
+            (200, json!({
             "awake": true,
             "machine_id": ctx.machine_id(),
             "hostname": hostname(),
@@ -598,11 +608,15 @@ fn dispatch_inner(
             "service": ctx.service,
             "pre_login": ctx.service,
             "outside": outside_json(ctx),
-        }), None),
+            }), None)
+        }
         ("GET", "/power/identity") => (200, identity_json(ctx), None),
         ("GET", "/power/stats") => {
             crate::stats::note_demand();
-            let body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
+            let mut body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
+            if let Some(o) = body.as_object_mut() {
+                o.insert("outside".into(), outside_json(ctx));
+            }
             (200, body, None)
         }
         ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
@@ -725,7 +739,7 @@ fn dispatch_inner(
                         if via_hs1 { "HS1" } else { "LAN" }));
                 }
                 ctx.outside.note_paired();
-                (200, json!({"ok": true, "host": host, "port": port}), None)
+                (200, json!({"ok": true, "host": host, "port": port, "outside": outside_json(ctx)}), None)
             }
         }
         ("GET" | "POST", _) => (404, json!({"error": "not found"}), None),
@@ -1010,6 +1024,9 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["outside"]["enabled"], false); // unpaired: no exposure
         assert_eq!(body["outside"]["paired"], false);
+        // Candidates ride authenticated contact so Companion can
+        // cache the mapped/IPv6 route without mailbox presence.
+        assert!(body["outside"].get("candidates").is_some());
     }
 
     #[test]

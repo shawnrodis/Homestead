@@ -1954,7 +1954,11 @@ fn manager_loop(manager: Arc<Manager>) {
     let mut last_published_json = String::new();
     let mut mapping_due = Instant::now();
     let mut stun_due = Instant::now();
-    let mut publish_due = Instant::now();
+    // Stagger desktops sharing one public IP (ntfy limits are
+    // per-IP): first presence waits a machine-derived offset.
+    let stagger = manager.machine_id.bytes()
+        .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64)) % 120;
+    let mut publish_due = Instant::now() + Duration::from_secs(stagger);
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let effective = manager.state.effective();
@@ -2101,6 +2105,11 @@ fn manager_loop(manager: Arc<Manager>) {
                     .and_then(|c| c.as_object_mut()) {
                     c.remove("nat");
                     c.remove("mapping_error");
+                    // srflx/LAN flap and are not needed to find
+                    // us (mapped/IPv6 are); publishing on them
+                    // burned quota across three desktops.
+                    c.remove("srflx");
+                    c.remove("lan");
                 }
             }
             p.to_string()

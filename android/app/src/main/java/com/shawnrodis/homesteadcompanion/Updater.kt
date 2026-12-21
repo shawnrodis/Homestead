@@ -40,7 +40,10 @@ object Updater {
     val VERSION: String = BuildConfig.VERSION_NAME
     private const val RELEASES =
         "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=100"
-    private const val THROTTLE_MS = 6L * 60 * 60 * 1000
+    // 30 min, not 6 h: a same-version patch shipped an hour after
+    // install was never offered because the open-check was still
+    // throttled with an empty cache (field, 2026-12-21).
+    private const val THROTTLE_MS = 30L * 60 * 1000
     private const val PENDING_GRACE_MS = 10L * 60 * 1000
 
     data class Update(val version: String, val url: String, val fingerprint: String, val patched: Boolean)
