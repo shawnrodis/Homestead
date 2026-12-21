@@ -117,6 +117,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   inside the safe zone over a full-bleed dark charcoal background,
   so launchers mask it rounded or round like other apps instead
   of showing the square tile. Legacy and round icons included.
+
 - **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):**
   Find My Phone reverse channel no longer needs mailbox
   presence to find the desktop: authenticated status/identity/
