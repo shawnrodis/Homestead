@@ -2191,15 +2191,9 @@ fun SettingsTab(
     }
     CardBox {
         Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
-        var logOn by remember { mutableStateOf(DiagLog.enabled(ctx)) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = logOn, onCheckedChange = { on ->
-                logOn = on; DiagLog.setEnabled(ctx, on)
-            })
-            Text("Enable diagnostics log", color = Txt, fontSize = 13.sp)
-        }
+        Text("Always on — copy it if something misbehaves.", color = Dim, fontSize = 12.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ActionChip("Copy") { DiagLog.copy(ctx); run("Diagnostics log copied.") {} }
+            ActionChip("Copy diagnostics") { DiagLog.copy(ctx); run("Diagnostics log copied.") {} }
             ActionChip("Share") { DiagLog.share(ctx) }
             ActionChip("Clear", color = Danger) {
                 DiagLog.clear(ctx); run("Diagnostics log cleared.") {}

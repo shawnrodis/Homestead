@@ -642,6 +642,7 @@
           <label class="checkline"><input type="checkbox" id="set-previews"> Live camera previews</label>
           <p class="hint">Gateway feed inside each tile; off keeps tiles compact.</p>
         </div>
+        <details><summary>Advanced</summary>
         <div class="field">
           <label for="set-gw-url">Stream gateway address (optional)</label>
           <input type="text" id="set-gw-url" placeholder="http://192.168.1.10:1984 (go2rtc) · http://192.168.1.10:8889 (MediaMTX)">
@@ -653,6 +654,7 @@
             <option value="mediamtx">MediaMTX (HLS)</option>
           </select>
         </div>
+        </details>
       </div>
 
       <div class="panel" data-search="account sign in sign out login tuya smart life forget password credentials keep logged in">
@@ -685,7 +687,6 @@
         </select>
       </div>
       <label class="checkline" style="margin:4px 0 16px">
-        <input type="checkbox" id="li-keep" checked> Keep me logged in on this browser
       </label>
       <button type="submit" class="btn primary" id="li-submit">Log in</button>
       <div class="spinner hidden" id="login-spinner"></div>
@@ -703,7 +704,7 @@
         servers don't accept direct browser calls (China region, some networks). See Help in Settings.</p>
       </details>
       <p class="fineprint">Your credentials are only sent to Tuya's own servers and are stored
-      only in this browser (and only if you tick “Keep me logged in”). Nothing is sent anywhere else.</p>
+      only in this browser (you stay logged in on this browser). Nothing is sent anywhere else.</p>
     </form>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
@@ -712,9 +713,8 @@
       <div class="panel" data-search="diagnostics log copy share debug">
         <h3>Diagnostics log</h3>
         <p class="hint">Records sign-in and sync errors (never passwords or tokens) so problems can be diagnosed from the log instead of screenshots.</p>
-        <label class="checkline"><input type="checkbox" id="diag-enabled" checked> Enable diagnostics log</label>
         <div style="margin-top:8px">
-          <button class="btn" id="btn-diag-copy">Copy log</button>
+          <button class="btn" id="btn-diag-copy">Copy diagnostics</button>
           <button class="btn" id="btn-diag-share">Share log</button>
           <button class="btn" id="btn-diag-clear">Clear</button>
         </div>
@@ -734,9 +734,7 @@
 
       <div class="panel" data-search="location city zip coordinates ip tile show forecast">
         <h3>Weather</h3>
-        <div class="field">
-          <label class="checkline"><input type="checkbox" id="set-weather-enabled"> Show the Weather tile on the dashboard</label>
-        </div>
+        <p class="hint">Add or remove the Weather tile from the dashboard (✎ Edit).</p>
         <div class="field">
           <label for="set-weather-loc">Location (optional)</label>
           <input type="text" id="set-weather-loc" placeholder="City, ZIP code, or lat, lon — blank = locate by IP">
@@ -768,7 +766,7 @@
         was registered</b> (the country you chose when you created the account in the app); the wrong region
         is the most common cause of “login failed”.</p></details>
         <details><summary>Your credentials</summary><p>Your username and password go directly to Tuya's servers
-        (<code>px1.tuya*.com</code>) over HTTPS. If you tick “Keep me logged in”, they are kept in this
+        (<code>px1.tuya*.com</code>) over HTTPS. They are kept in this
         browser's local storage so the app can silently sign back in when the session token expires —
         use it only on your own devices, and use “Forget saved login” above to erase them.</p></details>
         <details><summary>The proxy</summary><p>Browsers block some cross-site calls. The US and EU Tuya endpoints allow
@@ -1989,7 +1987,7 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function diagEnabled() { try { return localStorage.getItem("homestead_diag_enabled") !== "0"; } catch (e) { return true; } }
+function diagEnabled() { return true; }
 function diagLog(msg) {
   if (!diagEnabled()) return;
   try {
@@ -4423,7 +4421,6 @@ function showLogin(msg) {
     $("li-user").value = creds.userName;
     $("li-region").value = String(creds.countryCode);
     $("li-platform").value = creds.platform;
-    $("li-keep").checked = true;
   }
 }
 function showApp() {
@@ -4475,7 +4472,7 @@ async function submitLogin(ev) {
     countryCode: $("li-region").value,
     platform: $("li-platform").value
   };
-  var keep = $("li-keep").checked;
+  var keep = true;
   $("login-error").classList.add("hidden");
   $("li-submit").disabled = true;
   $("login-spinner").classList.remove("hidden");
@@ -4569,7 +4566,6 @@ function renderSettings() {
   $("set-gw-url").value = S.prefs.gatewayUrl;
   $("set-gw-type").value = S.prefs.gatewayType;
   $("set-previews").checked = S.prefs.previews !== false;
-  $("set-weather-enabled").checked = WEATHER.enabled;
   $("set-weather-loc").value = WEATHER.loc;
   $("weather-status").textContent = WEATHER.cached
     ? "Showing weather for " + WEATHER.cached.place + " (" + Math.round(WEATHER.cached.temp) + "°F, " +
@@ -4661,10 +4657,6 @@ function init() {
   $("set-previews").addEventListener("change", function (ev) {
     S.prefs.previews = ev.target.checked; savePrefs(); renderAll();
   });
-  $("set-weather-enabled").addEventListener("change", function (ev) {
-    WEATHER.enabled = ev.target.checked; saveWeather(); renderAll();
-    if (WEATHER.enabled) weatherRefresh();
-  });
   $("btn-weather-apply").addEventListener("click", function () {
     WEATHER.loc = $("set-weather-loc").value.trim(); saveWeather();
     weatherRefresh(); toast("Weather location updated");
@@ -4736,14 +4728,6 @@ function init() {
       ev.target.value = "";
     });
   });
-  var diagBox = $("diag-enabled");
-  if (diagBox) {
-    diagBox.checked = diagEnabled();
-    diagBox.addEventListener("change", function () {
-      try { localStorage.setItem("homestead_diag_enabled", diagBox.checked ? "1" : "0"); } catch (e) {}
-      if (diagBox.checked) diagLog("diagnostics log enabled");
-    });
-  }
   var dc = $("btn-diag-copy");
   if (dc) dc.addEventListener("click", function () {
     if (navigator.clipboard) navigator.clipboard.writeText(diagText());

@@ -184,7 +184,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   address stays in Advanced until the mapped route passes a
   clean cellular field test. The web edition's wording
   matches — closing a browser tab just closes the page.
-  Companion v0.6.0 is patched in place for its share.
+  Diagnostics logging and automatic daily backups are always on (no checkboxes), the Weather tile is controlled from the dashboard only, and the stream-gateway fields sit in an Advanced fold. Companion v0.6.0 is patched in place for its share.
 - **Patched 2026-12-20 (desktop v2.2.0, Mac):** clicking the
   Dock icon brings Homestead back after closing its window —
   the app stays in the Dock with its running dot and no

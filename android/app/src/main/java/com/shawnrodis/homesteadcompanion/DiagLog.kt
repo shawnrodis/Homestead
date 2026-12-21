@@ -9,14 +9,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Diagnostics log: toggle (default on), copy, share. No secrets. */
+/** Diagnostics log: always on, copy, share. No secrets. */
 object DiagLog {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("companion", Context.MODE_PRIVATE)
-    fun enabled(ctx: Context) = prefs(ctx).getBoolean("diag_log_enabled", true)
-    fun setEnabled(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean("diag_log_enabled", on).apply()
-        if (on) log(ctx, "diagnostics log enabled")
-    }
+    fun enabled(ctx: Context) = true
     private fun file(ctx: Context) = File(ctx.filesDir, "diagnostics.log")
 
     @Synchronized

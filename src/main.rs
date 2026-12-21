@@ -8129,7 +8129,9 @@ impl App {
             app.outside_state.note_paired();
         }
         crate::stats::set_low_power(app.cfg.server_mode);
-        crate::hap::DIAG_ENABLED.store(app.cfg.diag_log_enabled, std::sync::atomic::Ordering::Relaxed);
+        app.cfg.diag_log_enabled = true;
+        app.cfg.auto_backup_enabled = true;
+        crate::hap::DIAG_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
         app.maybe_auto_backup();
         // Port coexistence: if the SYSTEM service already owns
         // 18781 (it starts at boot, before sign-in), desktop
@@ -18890,16 +18892,9 @@ impl App {
                                 ui.label(RichText::new(status).size(12.5));
                             }
                             ui.add_space(12.0);
-                            let mut auto_on = self.cfg.auto_backup_enabled;
-                            if ui.checkbox(&mut auto_on,
-                                "Automatic daily backups (keep the last 7)").changed()
-                            {
-                                self.cfg.auto_backup_enabled = auto_on;
-                                self.save();
-                                if auto_on {
-                                    self.maybe_auto_backup();
-                                }
-                            }
+                            ui.label(RichText::new(
+                                "Automatic daily backups are always on (keep the last 7)."
+                            ).size(12.5).color(pal.dim));
                             ui.label(RichText::new(format!(
                                 "One backup a day in {}, written on open (and at midnight while running).",
                                 auto_backup_dir().display()
@@ -19221,6 +19216,10 @@ impl App {
                                     .color(pal.dim),
                             );
                             ui.add_space(10.0);
+                            egui::CollapsingHeader::new(RichText::new("Advanced").size(13.0).strong())
+                                .id_salt("gw_advanced")
+                                .default_open(self.screenshot_job.is_some() || !sq.trim().is_empty())
+                                .show(ui, |ui| {
                             Self::field_label(ui, &pal, "ffmpeg path (optional override)");
                             let mut ff = self.cfg.prefs.ffmpeg_path.clone();
                             if ui
@@ -19284,6 +19283,7 @@ impl App {
                             }
                             ui.add_space(4.0);
                             self.settings_details(ui, &pal, "player_help", "The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.");
+                                });
                         });
                         // ---- Saved login ----
                         // ---- Thermostat (HomeKit) ----
@@ -19600,12 +19600,6 @@ impl App {
                                     .size(12.5)
                                     .color(pal.dim),
                             );
-                            let mut diag_on = self.cfg.diag_log_enabled;
-                            if ui.checkbox(&mut diag_on, "Enable diagnostics log").changed() {
-                                self.cfg.diag_log_enabled = diag_on;
-                                crate::hap::DIAG_ENABLED.store(diag_on, std::sync::atomic::Ordering::Relaxed);
-                                self.save();
-                            }
                             let mut log_text = crate::hap::tstat_log_text();
                             let service_log = crate::hap::service_log_tail();
                             let full_log = if service_log.is_empty() {
@@ -19895,17 +19889,9 @@ impl App {
                         });
                         // ---- Weather ----
                         Self::settings_panel(ui, &pal, "Weather", &sq, accent, sq_first == Some("Weather"), |ui| {
-                            let mut enabled = self.cfg.weather.enabled;
-                            if ui
-                                .checkbox(&mut enabled, "Show the Weather tile on the dashboard")
-                                .changed()
-                            {
-                                self.cfg.weather.enabled = enabled;
-                                self.save();
-                                if enabled {
-                                    self.spawn_weather();
-                                }
-                            }
+                            ui.label(RichText::new(
+                                "Add or remove the Weather tile from the dashboard (\u{270e} Edit)."
+                            ).size(12.5).color(pal.dim));
                             ui.add_space(8.0);
                             Self::field_label(ui, &pal, "Location (optional)");
                             ui.horizontal(|ui| {
@@ -19951,13 +19937,13 @@ impl App {
                         Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
                             let paras = [
                                 "How login works. This app signs in to Tuya's cloud with the same account you use in the Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands — the same approach as the classic Smart Life web dashboards. Pick the region where your account was registered; the wrong region is the most common cause of “login failed”.",
-                                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. If you tick “Keep me logged in”, they are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Forget saved login” above to erase them.",
+                                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. They are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Forget saved login” above to erase them.",
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
                                 "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
                                 "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
-                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can turn the tile off or pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
+                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
                                 "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
                             ];
                             for (i, p) in paras.iter().enumerate() {
