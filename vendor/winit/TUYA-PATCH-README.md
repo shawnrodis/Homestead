@@ -25,7 +25,11 @@ above is Homestead's own (2026-12-20), not upstream.
   thumbnail). Reopen with no visible windows unhides and orders
   key-capable windows front (deminiaturizing first); activation
   does the same except during launch itself, so a minimized
-  launch stays hidden until the user asks for it.
+  launch stays hidden until the user asks for it. The same
+  delegate also implements `applicationShouldTerminate:`:
+  Cmd-Q / Dock Quit cancel and hide the window (quit lives on
+  the menu-bar menu only), while shutdown/restart/logoff quit
+  reasons in the Apple event terminate normally.
 
 DROP THIS VENDORED COPY once an upstream winit release ships the fix and
 eframe moves to it — then remove the `[patch.crates-io]` entry in Cargo.toml

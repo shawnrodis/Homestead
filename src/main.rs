@@ -396,8 +396,9 @@ struct Prefs {
     /// at startup (see reconcile_autostart).
     #[serde(default)]
     start_with_windows: bool,
-    /// How autostart launches the app: "normal" | "minimized" |
-    /// "maximized" — carried as a flag in the Run command.
+    /// How the app presents at launch: "normal" | "minimized" |
+    /// "maximized" — carried as a flag in the autostart command
+    /// and honoured for manual launches too. Default minimized.
     #[serde(default = "default_launch_mode")]
     launch_mode: String,
     /// Monitor the window was last on (v1.5.0): the OS device
@@ -439,7 +440,11 @@ fn default_true() -> bool {
 }
 
 fn default_launch_mode() -> String {
-    "normal".to_string()
+    // Default presentation on every platform: start minimized/
+    // hidden (Windows tray, Mac Dock dot + menu-bar icon). The
+    // Settings "Launch as" choice can still change it; a stored
+    // explicit choice is preserved, this only fills a missing one.
+    "minimized".to_string()
 }
 
 fn default_gateway_type() -> String {
@@ -2221,16 +2226,16 @@ const AUTOSTART_LABEL: &str = "Start at login";
 
 #[cfg(target_os = "windows")]
 const CLOSE_TO_TRAY_LABEL: &str =
-    "Keep running in the system tray when the window is closed";
+    "Closing the window always hides Homestead — quit from the tray/menu-bar icon's Quit.";
 #[cfg(not(target_os = "windows"))]
 const CLOSE_TO_TRAY_LABEL: &str =
-    "Keep running in the Dock when the window is closed";
+    "Closing the window always hides Homestead — quit from the tray/menu-bar icon's Quit.";
 
 #[cfg(not(target_os = "macos"))]
-const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. The “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. With “Keep running in the system tray” on, closing the window hides it instead of quitting — device refresh and camera previews keep running in the background — and Quit lives on the tray icon's right-click menu. The tray icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh and camera previews keep running in the background — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
-const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. The “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. With “Keep running in the Dock” on, closing the window hides it instead of quitting — no minimized thumbnail in the Dock — device refresh and camera previews keep running in the background, and Quit and the Server mode toggle live on the menu-bar icon's menu. The icon appears when the app starts minimized or while close-to-tray is on, and then stays for the session. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh and camera previews keep running in the background, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
 
 // ---------------------------------------------------------------------------
 // Snap to monitor (v1.3.0; mechanism replaced in v1.3.1): a
@@ -3034,11 +3039,15 @@ enum CloseAction {
     HideToTray,
 }
 
-/// Effective close-to-tray: the user's pref, or Server mode
-/// (its tray shell is the point — closing must not kill it;
-/// Quit on the tray menu is the way out).
-fn close_to_tray_effective(prefs_close_to_tray: bool, server_mode: bool) -> bool {
-    prefs_close_to_tray || server_mode
+/// Effective close-to-tray: always. Closing the window hides
+/// Homestead (Mac: ordered out, Dock dot, no thumbnail;
+/// Windows: to the tray) and never quits — the only way out
+/// is Quit on the tray/menu-bar menu. There is no setting for
+/// this anymore; a stored explicit-off from older versions is
+/// ignored. The parameters stay so call sites and tests keep
+/// naming the inputs that no longer matter.
+fn close_to_tray_effective(_prefs_close_to_tray: bool, _server_mode: bool) -> bool {
+    true
 }
 
 fn close_action(close_to_tray: bool, quitting: bool) -> CloseAction {
@@ -3122,10 +3131,11 @@ const SHOW_WINDOW_EVENT: &str = "Homestead.ShowWindow";
 /// it to show its window; consumed by handle_window_chrome.
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// The egui context, registered by App::new (Windows builds) so the
-/// waiter thread can poke the event loop awake — a bare flag could
-/// otherwise wait for a frame a sleeping hidden window never runs.
-#[cfg(target_os = "windows")]
+/// The egui context, registered by App::new so background threads
+/// (single-instance waiter, tray thread) can poke the event loop
+/// awake — a bare flag could otherwise wait for a frame a sleeping
+/// hidden window never runs.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 static WAKE_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
 /// v1.2.3 (Bug C) tray architecture. Field report on v1.2.2: with
@@ -3245,11 +3255,12 @@ fn tray_action_for_icon_parts(double_click: bool, left_button: bool, button_up: 
 }
 
 /// Hand an action to the UI thread AND do the part a sleeping
-/// frame loop can't be trusted with (v1.2.3): wake + direct
-/// Win32. Called only from background threads (tray thread,
+/// frame loop can't be trusted with (v1.2.3): wake + direct OS
+/// window show. Called only from background threads (tray thread,
 /// single-instance waiter).
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn dispatch_tray_action(a: TrayAction) {
+    crate::hap::tstat_log(&format!("tray action received: {a:?}"));
     push_tray_action(a);
     if let Ok(slot) = WAKE_CTX.lock() {
         if let Some(ctx) = &*slot {
@@ -3257,12 +3268,100 @@ fn dispatch_tray_action(a: TrayAction) {
         }
     }
     match a {
-        TrayAction::Show => win32_show_main_window(true),
-        TrayAction::Quit => win32_show_main_window(false),
+        TrayAction::Show => {
+            #[cfg(target_os = "windows")]
+            win32_show_main_window(true);
+            #[cfg(target_os = "macos")]
+            macos_show_main_window();
+        }
+        TrayAction::Quit => {
+            // Wake the frame pipeline so the UI thread runs the
+            // real quit path from the queue.
+            #[cfg(target_os = "windows")]
+            win32_show_main_window(false);
+            #[cfg(target_os = "macos")]
+            macos_show_main_window();
+        }
         // Toggling Server mode from the tray must not pop the
         // window open. The queue + repaint poke above are the
         // wake-up; the hidden heartbeat is the backstop.
         TrayAction::ToggleServerMode => {}
+    }
+}
+
+/// Direct AppKit window show, callable from the tray thread:
+/// hops to the main queue, unhides the app, activates it, and
+/// orders key-capable windows front (deminiaturizing first) —
+/// the same show the vendored-winit Dock-reopen handler does.
+/// Needed because a close-to-tray window is ordered OUT on
+/// macOS now, and an ordered-out window runs no frames, so a
+/// menu-bar Open drained only from update() starved exactly
+/// like Windows Bug C did. Raw objc_msgSend: the app crate has
+/// no objc2 dependency and this is six plain AppKit calls.
+#[cfg(target_os = "macos")]
+fn macos_show_main_window() {
+    use std::ffi::c_void;
+    extern "C" {
+        fn dispatch_get_main_queue() -> *mut c_void;
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+    extern "C" fn work(_ctx: *mut c_void) {
+        use std::ffi::{c_char, c_void};
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+        // SAFETY: main queue (AppKit's thread); every selector
+        // below is a plain NSApplication/NSWindow/NSArray call
+        // with the exact signature transmuted for it.
+        unsafe {
+            type Id = *mut c_void;
+            let send_id: extern "C" fn(Id, Id) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_bool: extern "C" fn(Id, Id) -> bool =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_void_id: extern "C" fn(Id, Id, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_void_bool: extern "C" fn(Id, Id, bool) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_count: extern "C" fn(Id, Id) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_at: extern "C" fn(Id, Id, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let sel = |name: &str| {
+                let c = std::ffi::CString::new(name).unwrap();
+                sel_registerName(c.as_ptr())
+            };
+            let nil: Id = std::ptr::null_mut();
+            let cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
+            let app = send_id(cls, sel("sharedApplication"));
+            if send_bool(app, sel("isHidden")) {
+                send_void_id(app, sel("unhide:"), nil);
+            }
+            send_void_bool(app, sel("activateIgnoringOtherApps:"), true);
+            let windows = send_id(app, sel("windows"));
+            let count = send_count(windows, sel("count"));
+            for i in 0..count {
+                let w = send_at(windows, sel("objectAtIndex:"), i);
+                if !send_bool(w, sel("canBecomeKeyWindow")) {
+                    continue;
+                }
+                if send_bool(w, sel("isMiniaturized")) {
+                    send_void_id(w, sel("deminiaturize:"), nil);
+                }
+                send_void_id(w, sel("makeKeyAndOrderFront:"), nil);
+            }
+        }
+    }
+    // SAFETY: dispatch_async_f with a plain fn pointer and no
+    // context; libSystem is always linked on macOS.
+    unsafe {
+        dispatch_async_f(dispatch_get_main_queue(), std::ptr::null_mut(), work);
     }
 }
 
@@ -3271,7 +3370,7 @@ fn dispatch_tray_action(a: TrayAction) {
 /// egui frame ever runs. The receivers are 'static crossbeam
 /// receivers; the loop blocks briefly on the menu channel and
 /// drains the icon channel each pass.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn spawn_tray_thread(
     open_id: tray_icon::menu::MenuId,
     server_id: tray_icon::menu::MenuId,
@@ -3326,7 +3425,7 @@ fn spawn_tray_thread(
         .ok();
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn maybe_spawn_tray_thread(tray: &TrayState) {
     spawn_tray_thread(
         tray.open_id.clone(),
@@ -3335,7 +3434,7 @@ fn maybe_spawn_tray_thread(tray: &TrayState) {
     );
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn maybe_spawn_tray_thread(_tray: &TrayState) {}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -3840,13 +3939,13 @@ fn build_tray(_server_mode: bool) -> Option<TrayState> {
 /// window ran no frames, which is exactly when tray actions
 /// matter (see the Bug C note at TRAY_QUEUE).
 ///
-/// macOS (v1.4.0) deliberately uses the simpler pre-v1.2.3
-/// pattern — App::poll_tray_events_macos drains both receivers
-/// into the same TRAY_QUEUE from handle_window_chrome. The
-/// starvation was a Windows/winit quirk (an invisible window
-/// never turns request_redraw into a frame); on macOS the
-/// run loop keeps delivering the 200 ms hidden heartbeat, so
-/// frames — and therefore polls — keep happening while hidden.
+/// macOS used the simpler in-frame poll until close-to-tray
+/// started ordering the window OUT instead of minimizing it
+/// (Dock dot, no thumbnail): an ordered-out window runs no
+/// frames, so menu-bar Open starved in the receiver exactly
+/// like Windows Bug C, while Dock click (handled AppKit-side
+/// in vendored winit) worked. macOS now uses the same tray
+/// thread + direct-show dispatch as Windows.
 
 /// The main window's HWND, for the one-time tray balloon.
 #[cfg(target_os = "windows")]
@@ -7790,7 +7889,7 @@ impl App {
         install_fonts(&cc.egui_ctx);
         // Let the single-instance waiter thread poke this context
         // awake when a secondary launch asks us to show (v1.2.2).
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Ok(mut slot) = WAKE_CTX.lock() {
             *slot = Some(cc.egui_ctx.clone());
         }
@@ -8127,7 +8226,7 @@ impl App {
         );
         app.window_hidden = app.launch_mode == LaunchMode::Minimized;
         app.launch_hidden_pending = app.window_hidden;
-        if app.window_hidden || app.cfg.prefs.close_to_tray || app.cfg.server_mode {
+        if true { // tray/menu-bar icon always present: Quit lives there
             app.ensure_tray();
         }
         app.apply_style(&cc.egui_ctx);
@@ -9575,49 +9674,6 @@ impl App {
             if on { "kept" } else { "startup prefs restored" }));
     }
 
-    /// macOS tray events (v1.4.0): drain both of tray-icon's
-    /// receivers into TRAY_QUEUE, mapped through the same pure
-    /// functions the Windows tray thread uses. Called from
-    /// handle_window_chrome just before the queue drain, so a
-    /// mapped action lands in the same frame it was polled.
-    #[cfg(target_os = "macos")]
-    fn poll_tray_events_macos(&mut self) {
-        let Some(tray) = &self.tray else { return };
-        let (open_id, server_id, quit_id) = (
-            tray.open_id.clone(),
-            tray.server_id.clone(),
-            tray.quit_id.clone(),
-        );
-        let menu_rx = tray_icon::menu::MenuEvent::receiver();
-        while let Ok(ev) = menu_rx.try_recv() {
-            if let Some(a) = tray_action_for_menu(ev.id(), &open_id, &server_id, &quit_id) {
-                push_tray_action(a);
-            }
-        }
-        let icon_rx = tray_icon::TrayIconEvent::receiver();
-        while let Ok(ev) = icon_rx.try_recv() {
-            use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-            let (dbl, left, up) = match &ev {
-                TrayIconEvent::DoubleClick { button, .. } => {
-                    (true, *button == MouseButton::Left, false)
-                }
-                TrayIconEvent::Click {
-                    button,
-                    button_state,
-                    ..
-                } => (
-                    false,
-                    *button == MouseButton::Left,
-                    *button_state == MouseButtonState::Up,
-                ),
-                _ => (false, false, false),
-            };
-            if let Some(a) = tray_action_for_icon_parts(dbl, left, up) {
-                push_tray_action(a);
-            }
-        }
-    }
-
     /// The real quit path (v1.2.3, extracted unchanged from the
     /// tray-Quit arm): drop the icon FIRST so no phantom icon is
     /// left behind, stop the pumps, save, and REALLY exit — the
@@ -9639,6 +9695,7 @@ impl App {
     /// Restoring also kicks backed-off camera pumps: the user is
     /// looking again, so feeds retry immediately.
     fn show_from_tray(&mut self, ctx: &egui::Context) {
+        crate::hap::tstat_log("reopen via tray/menu-bar (show_from_tray)");
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -10084,11 +10141,11 @@ impl App {
         if SHOW_REQUESTED.swap(false, Ordering::SeqCst) {
             self.show_from_tray(ctx);
         }
-        // macOS (v1.4.0): tray events are polled here, into the
-        // same queue the drain below consumes (no tray thread —
-        // see the note at build_tray).
-        #[cfg(target_os = "macos")]
-        self.poll_tray_events_macos();
+        // Tray/menu-bar events arrive via TRAY_QUEUE on both
+        // platforms (dedicated tray thread owns the receivers —
+        // see the Bug C note at TRAY_QUEUE; macOS joined it when
+        // close-to-tray started ordering the window out, which
+        // starved the old in-frame macOS poll the same way).
         // macOS single instance (v1.4.0): a secondary launch
         // signals by file (no kernel event to wait on). Poll for
         // it throttled — the hidden heartbeat keeps frames coming
@@ -10129,6 +10186,9 @@ impl App {
             self.kick_all_backoff();
         }
         self.prev_focused = focused;
+        if self.window_hidden && focused_opt == Some(true) {
+            crate::hap::tstat_log("reopen via dock/cmd-tab (window became key)");
+        }
         self.window_hidden = sync_hidden_with_focus(self.window_hidden, focused_opt);
         if launch_hold_clears_on_focus(
             self.launch_hidden_pending,
@@ -19094,7 +19154,7 @@ impl App {
                             if server {
                                 ui.label(RichText::new("Server mode keeps the tray icon at sign-in; these choices return when it turns off.").size(12.5).color(pal.dim));
                             }
-                            if on {
+                            {
                                 ui.add_space(6.0);
                                 Self::field_label(ui, &pal, "Launch as");
                                 let cur = if server {
@@ -19125,16 +19185,12 @@ impl App {
                                 });
                             }
                             ui.add_space(10.0);
-                            let mut ctt = server || self.cfg.prefs.close_to_tray;
-                            if ui.add_enabled(!server,
-                                egui::Checkbox::new(&mut ctt, CLOSE_TO_TRAY_LABEL)).changed() {
-                                start_act = Some(("tray", ctt.to_string()));
-                            }
+                            ui.label(RichText::new(CLOSE_TO_TRAY_LABEL).size(12.5).color(pal.dim));
                             ui.add_space(10.0);
                             ui.label(RichText::new(if server {
                                 "While hidden in Server mode, background polling pauses and camera/stats run on demand."
                             } else {
-                                "“Launch as” applies to every launch; minimized/close-to-tray keeps refresh and camera previews running in the background."
+                                "“Launch as” applies to every launch; minimized/hidden keeps refresh and camera previews running in the background."
                             }).size(12.5).color(pal.dim));
                             self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
                         });
@@ -19165,13 +19221,6 @@ impl App {
                                 self.cfg.prefs.launch_mode = m;
                                 if self.cfg.prefs.start_with_windows {
                                     apply_autostart(&self.cfg);
-                                }
-                                self.save();
-                            }
-                            Some(("tray", v)) => {
-                                self.cfg.prefs.close_to_tray = v == "true";
-                                if self.cfg.prefs.close_to_tray {
-                                    self.ensure_tray();
                                 }
                                 self.save();
                             }
@@ -25633,7 +25682,7 @@ mod tests {
         // Closing hides to the tray in Server mode even when
         // the pref is off; Quit still wins.
         assert!(close_to_tray_effective(false, true));
-        assert!(!close_to_tray_effective(false, false));
+        assert!(close_to_tray_effective(false, false));
         assert_eq!(
             close_action(close_to_tray_effective(false, true), false),
             CloseAction::HideToTray
@@ -26418,9 +26467,11 @@ mod tests {
 
     #[test]
     fn close_action_logic() {
-        // Fresh installs minimize to the tray on close by default;
-        // an explicitly stored off is preserved.
+        // Closing always hides now; an explicitly stored off
+        // from older versions is preserved in the file but
+        // ignored by close_to_tray_effective.
         assert!(Prefs::default().close_to_tray);
+        assert_eq!(Prefs::default().launch_mode, "minimized");
         let missing: Config = serde_json::from_str(
             "{\"prefs\":{\"theme\":\"black\",\"accent\":\"#6366f1\",\"density\":\"comfortable\",\"interval\":30,\"proxy_preset\":\"auto\",\"proxy_custom\":\"\"}}",
         ).unwrap();
@@ -26429,6 +26480,11 @@ mod tests {
             "{\"prefs\":{\"theme\":\"black\",\"accent\":\"#6366f1\",\"density\":\"comfortable\",\"interval\":30,\"proxy_preset\":\"auto\",\"proxy_custom\":\"\",\"close_to_tray\":false}}",
         ).unwrap();
         assert!(!explicit_off.prefs.close_to_tray);
+        // ...but the stored off is ignored: closing always hides.
+        assert!(close_to_tray_effective(
+            explicit_off.prefs.close_to_tray,
+            false
+        ));
         assert_eq!(close_action(false, false), CloseAction::Quit);
         assert_eq!(close_action(true, false), CloseAction::HideToTray);
         // A real Quit (tray menu / installer) always wins over

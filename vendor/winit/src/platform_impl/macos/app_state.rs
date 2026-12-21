@@ -6,7 +6,8 @@ use std::time::Instant;
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSRunningApplication,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSRunningApplication,
 };
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
@@ -105,6 +106,35 @@ declare_class!(
         // Show the hidden window then — except on the very first
         // activation, which is launch (a minimized launch must
         // stay hidden until the user actually asks for it).
+        // Homestead patch: the only way to quit is Quit on the
+        // menu-bar menu. Cmd-Q / Dock Quit / Activity Monitor
+        // Quit land here as a terminate request — cancel it and
+        // hide the window instead, exactly like closing it.
+        // System shutdown/restart/logoff carry a quit reason in
+        // the Apple event and must never be blocked, so those
+        // terminate normally. (Force Quit cannot be intercepted
+        // by any app; the tray Quit and the self-updater quit
+        // through the window-close path, not terminate, so they
+        // are unaffected.)
+        #[method(applicationShouldTerminate:)]
+        fn app_should_terminate(
+            &self,
+            sender: &NSApplication,
+        ) -> NSApplicationTerminateReply {
+            if quit_reason_is_system() {
+                return NSApplicationTerminateReply::NSTerminateNow;
+            }
+            for window in sender.windows() {
+                // SAFETY: main thread, plain AppKit calls.
+                unsafe {
+                    if window.canBecomeKeyWindow() {
+                        window.orderOut(None);
+                    }
+                }
+            }
+            NSApplicationTerminateReply::NSTerminateCancel
+        }
+
         #[method(applicationDidBecomeActive:)]
         fn app_did_become_active(&self, _notification: &NSNotification) {
             if !self.ivars().has_been_active.replace(true) {
@@ -527,4 +557,52 @@ fn show_hidden_windows(app: &NSApplication) -> bool {
         }
     }
     shown
+}
+
+/// Homestead patch: whether the current quit Apple event is a
+/// system shutdown/restart/logoff (which must never be blocked)
+/// rather than a user Cmd-Q / Dock Quit. The reason rides the
+/// event's 'why?' attribute (kAEQuitReason) as an enum code:
+/// 'shut' shutdown, 'rest' restart, 'logo' log out, 'rlgo'
+/// really log out. No event / no reason = user quit. Raw
+/// objc_msgSend: NSAppleEventManager isn't in this crate's
+/// objc2-foundation feature set and this is four plain calls.
+fn quit_reason_is_system() -> bool {
+    use std::ffi::{c_char, c_void};
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    // SAFETY: called on the main thread from the app delegate;
+    // every selector is a plain NSAppleEventManager/Descriptor
+    // call with the exact signature transmuted for it, and nil
+    // receivers answer nil/0 harmlessly in Objective-C.
+    unsafe {
+        type Id = *mut c_void;
+        let send_id: extern "C" fn(Id, Id) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_desc: extern "C" fn(Id, Id, u32) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        let send_enum: extern "C" fn(Id, Id) -> u32 =
+            std::mem::transmute(objc_msgSend as *const ());
+        let sel = |name: &str| {
+            let c = std::ffi::CString::new(name).unwrap();
+            sel_registerName(c.as_ptr())
+        };
+        let cls = objc_getClass(b"NSAppleEventManager\0".as_ptr() as *const c_char);
+        let manager = send_id(cls, sel("sharedAppleEventManager"));
+        let event = send_id(manager, sel("currentAppleEvent"));
+        if event.is_null() {
+            return false;
+        }
+        // kAEQuitReason = 'why?'
+        let desc = send_desc(event, sel("attributeDescriptorForKeyword:"), 0x7768_793f);
+        if desc.is_null() {
+            return false;
+        }
+        let reason = send_enum(desc, sel("enumCodeValue"));
+        // 'shut' | 'rest' | 'logo' | 'rlgo'
+        matches!(reason, 0x7368_7574 | 0x7265_7374 | 0x6c6f_676f | 0x726c_676f)
+    }
 }

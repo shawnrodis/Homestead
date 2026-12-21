@@ -160,6 +160,21 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   instead of a raw socket dump. Punch names which side's
   symmetric NAT blocks it, and background punch no longer
   blocks polling for the full test window.
+- **Patched 2026-12-20 (desktop v2.2.0, Windows + Mac + web):**
+  menu-bar Open works again on Mac — tray/menu-bar events are
+  now handled off the frame loop like Windows, so Open
+  Homestead brings the window back even while it's hidden
+  (Dock click and Cmd-Tab already worked). Closing the window
+  now always hides Homestead on both platforms — there is no
+  setting for it anymore, and a stored off from older versions
+  is ignored; the only way to quit is Quit on the
+  tray/menu-bar menu (Mac Cmd-Q and Dock Quit just hide it;
+  shutdown/restart/logoff still quit normally). Homestead
+  also starts minimized/hidden by default now (the Settings
+  "Launch as" choice can still change that; a stored choice
+  is kept). The web edition's wording matches — closing a
+  browser tab just closes the page. Companion has no such
+  setting and is unchanged.
 - **Patched 2026-12-20 (desktop v2.2.0, Mac):** clicking the
   Dock icon brings Homestead back after closing its window —
   the app stays in the Dock with its running dot and no
