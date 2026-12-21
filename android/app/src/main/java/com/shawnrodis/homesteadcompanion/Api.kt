@@ -54,10 +54,33 @@ object Http {
     fun form(fields: List<Pair<String, String>>): String =
         fields.joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
 
-    fun download(url: String, file: java.io.File) {
+    /** Download over the underlying Wi-Fi/cellular network,
+     *  bypassing Companion's own OpenVPN tunnel (Shawn
+     *  2026-12-20: the tunnel slows update downloads). Same
+     *  technique as the public outside-route sockets; the
+     *  tunnel stays up for stats and everything else. If the
+     *  bound download fails, one retry on default routing so
+     *  the update still lands. */
+    fun download(ctx: android.content.Context, url: String, file: java.io.File) {
+        val net = UnderlyingNetwork.network(ctx)
+        if (net != null) {
+            DiagLog.log(ctx, "update: downloading over the underlying network (VPN bypass)")
+            try {
+                downloadOn(url, file) { u -> net.openConnection(URL(u)) as HttpURLConnection }
+                return
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "update: underlying-network download failed " +
+                    "(${e.javaClass.simpleName}); retrying on default routing")
+            }
+        }
+        downloadOn(url, file) { u -> URL(u).openConnection() as HttpURLConnection }
+    }
+
+    private fun downloadOn(url: String, file: java.io.File,
+                           open: (String) -> HttpURLConnection) {
         var current = url
         repeat(5) {
-            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+            val conn = open(current).apply {
                 connectTimeout = 30000; readTimeout = 120000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "HomesteadCompanion/${Updater.VERSION}")

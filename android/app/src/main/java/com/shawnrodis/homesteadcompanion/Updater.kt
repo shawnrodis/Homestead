@@ -205,7 +205,7 @@ object Updater {
         dir.listFiles()?.forEach { it.delete() } // no stale APKs pile up
         val file = File(dir, "Homestead-Companion-v${update.version}.apk")
         try {
-            Http.download(update.url, file)
+            Http.download(ctx, update.url, file)
             val parts = update.fingerprint.split("|")
             val expectedSize = parts.getOrNull(1)?.toLongOrNull()
             val expectedDigest = parts.getOrNull(3)
