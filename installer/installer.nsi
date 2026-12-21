@@ -16,8 +16,8 @@ ShowInstDetails show
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\assets\Homestead2.ico"
-!define MUI_UNICON "..\assets\Homestead2.ico"
+!define MUI_ICON "..\assets\Homestead3.ico"
+!define MUI_UNICON "..\assets\Homestead3.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
@@ -42,6 +42,11 @@ Section "Homestead" SecApp
     Sleep 2000
   SetOutPath "$INSTDIR"
   File "Homestead.exe"
+  ; Icon file beside the exe (2026-12-21 icon patch): shortcuts
+  ; and DisplayIcon point at this newly-named .ico instead of the
+  ; exe, so Windows drops the shell-cached old icon (grey square
+  ; corners) instead of keeping it for the same exe path.
+  File "..\assets\Homestead3.ico"
   ; Bundled FFmpeg 7.1.1 (gyan.dev essentials build, GPL v3 — see the
   ; licenses folder): installed NEXT TO the app exe, which is where
   ; the app looks for it first, so live camera previews just work.
@@ -58,12 +63,12 @@ Section "Homestead" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "DisplayIcon" "$INSTDIR\Homestead.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "DisplayIcon" "$INSTDIR\Homestead3.ico"
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "EstimatedSize" 104923
 
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\Homestead"
-  CreateShortcut "$SMPROGRAMS\Homestead\Homestead.lnk" "$INSTDIR\Homestead.exe"
+  CreateShortcut "$SMPROGRAMS\Homestead\Homestead.lnk" "$INSTDIR\Homestead.exe" "" "$INSTDIR\Homestead3.ico" 0
   CreateShortcut "$SMPROGRAMS\Homestead\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
@@ -73,7 +78,7 @@ Section "Homestead" SecApp
 SectionEnd
 
 Section "Desktop Icon" SecDesktop
-  CreateShortcut "$DESKTOP\Homestead.lnk" "$INSTDIR\Homestead.exe"
+  CreateShortcut "$DESKTOP\Homestead.lnk" "$INSTDIR\Homestead.exe" "" "$INSTDIR\Homestead3.ico" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -90,6 +95,7 @@ Section "Uninstall"
     ExecShellWait "runas" "$INSTDIR\Homestead.exe" "--uninstall-service" SW_HIDE
     Sleep 2000
   Delete "$INSTDIR\Homestead.exe"
+  Delete "$INSTDIR\Homestead3.ico"
   Delete "$INSTDIR\ffmpeg.exe"
   Delete "$INSTDIR\licenses\FFmpeg-LICENSE.txt"
   Delete "$INSTDIR\licenses\LICENSE"

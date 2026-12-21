@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon2.png" alt="Homestead icon" width="120">
+  <img src="assets/icon3.png" alt="Homestead icon" width="120">
 </p>
 
 # Homestead
@@ -104,6 +104,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.3.0
 
+- **Patched 2026-12-21 (desktop v2.3.0, Windows + web):** icon
+  corners fixed — the new icon's rounded corners now have
+  transparent corners instead of flat grey squares on the
+  Windows exe, installer, shortcuts, tray, and web favicon.
+  Shortcuts point at a new Homestead3.ico beside the exe so
+  Windows drops the cached icon. The Mac icon was already
+  padded and masked correctly, so the DMG is unchanged.
+
+- **Patched 2026-12-21 (Companion v0.7.0):** the launcher icon
+  is a proper Android adaptive icon now — the house artwork sits
+  inside the safe zone over a full-bleed dark charcoal background,
+  so launchers mask it rounded or round like other apps instead
+  of showing the square tile. Legacy and round icons included.
 - **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):**
   Find My Phone reverse channel no longer needs mailbox
   presence to find the desktop: authenticated status/identity/

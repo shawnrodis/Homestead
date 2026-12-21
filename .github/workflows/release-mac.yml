@@ -121,10 +121,10 @@ jobs:
           chmod +x "$APP/Contents/MacOS/Homestead"
           cp dist/ffmpeg/ffmpeg-arm64 dist/ffmpeg/ffmpeg-x86_64 "$APP/Contents/Resources/"
 
-          # AppIcon.icns from assets/icon2-mac.png: the icon2.png artwork
+          # AppIcon.icns from assets/icon2-mac.png: the icon artwork
           # inset to Apple's template (824x824 body, 100px padding on a
           # 1024 canvas) so it matches neighbouring Dock icons instead
-          # of sitting taller. Windows keeps full-bleed icon2.png.
+          # of sitting taller. Windows keeps full-bleed icon3.png.
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "$ICONSET"
           sips -z 16 16     assets/icon2-mac.png --out "$ICONSET/icon_16x16.png"      >/dev/null
