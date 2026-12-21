@@ -147,7 +147,7 @@ jobs:
           XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           if [ -n "$XCODE" ]; then export DEVELOPER_DIR="$XCODE/Contents/Developer"; fi
           echo "actool: $(xcrun actool --version 2>/dev/null || echo none)"
-          ACTOOL_VER=$(xcrun actool --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          ACTOOL_VER=$(xcrun actool --version 2>/dev/null | grep -A1 short-bundle-version | grep -oE '[0-9]+' | head -1)
           if [ "${ACTOOL_VER:-0}" -ge 26 ]; then
             mkdir -p dist/iconcar
             xcrun actool assets/AppIcon.icon --compile dist/iconcar \
