@@ -15669,7 +15669,7 @@ impl App {
                         // while the popup is open.
                         let (mark, color, text) = match &phone {
                             Some((_host, _port, _at)) => ("\u{2713}", OK_GREEN, format!(
-                                "Phone registered for Find My Phone \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
+                                "Phone registered for Find My Phone \u{2014} Ring, vibrate/flash and location work from the dashboard Find My Phone widget.")),
                             None => ("\u{2717}", DANGER,
                                 "Phone not registered for Find My Phone yet \u{2014} in Companion, Accounts tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
                         };
@@ -18216,7 +18216,8 @@ impl App {
                         // existing sessions are preserved exactly — nothing
                         // here signs anyone out unless its button is pressed.
                         Self::settings_panel(ui, &pal, "Accounts", &sq, accent, sq_first == Some("Accounts"), |ui| {
-                            ui.label(RichText::new("Desktop widgets: Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.").size(12.5).color(pal.dim));
+                            ui.label(RichText::new("Desktop widgets via Picket (Windows).").size(12.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "picket_widgets", "Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.");
                             ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
                             ui.add_space(12.0);
                             ui.label(RichText::new("Connected accounts").size(12.0).strong().color(accent));
@@ -18320,12 +18321,9 @@ impl App {
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
-                                "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions."
+                                "Pair Companion by QR over Wi-Fi."
                             ).size(12.5).color(pal.dim));
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(
-                                "Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop."
-                            ).size(11.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "pairing_help", "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions. Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop.");
                             ui.add_space(6.0);
                             // Outside-network access (v2.2.0): route
                             // ladder LAN -> IPv6 -> router mapping ->
@@ -18334,8 +18332,9 @@ impl App {
                             // exposure before pairing.
                             ui.label(RichText::new("Outside-network access").size(14.0).strong());
                             ui.label(RichText::new(
-                                "On once a phone is paired; nothing is exposed before pairing. Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch."
+                                "On once a phone is paired; nothing is exposed before pairing."
                             ).size(11.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "outside_help", "Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch.");
                             {
                                 // Status from whoever owns 18781
                                 // (service manager pre-login, else
@@ -18424,9 +18423,7 @@ impl App {
                                         if let Ok(mut g) = result_slot.lock() { *g = Some((service_on, result)); }
                                     });
                                 }
-                                ui.label(RichText::new(
-                                    "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand Computer stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle."
-                                ).size(11.5).color(pal.dim));
+                                self.settings_details(ui, &pal, "service_help", "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand Computer stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle.");
                                 if let Ok(slot) = self.service_status.lock() {
                                     if let Some(msg) = &*slot {
                                         ui.label(RichText::new(msg.clone()).size(12.0).color(pal.dim));
@@ -18480,9 +18477,7 @@ impl App {
                                     .changed() {
                                     self.set_server_mode(server_on);
                                 }
-                                ui.label(RichText::new(
-                                    "Off by default. On: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray \u{2014} the tray menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so the tray shell sits cheaply while the service answers Companion. Your Startup & background choices are kept underneath and restored when Server mode turns off. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way."
-                                ).size(11.5).color(pal.dim));
+                                self.settings_details(ui, &pal, "server_help_win", "Off by default. On: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray \u{2014} the tray menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so the tray shell sits cheaply while the service answers Companion. Your Startup & background choices are kept underneath and restored when Server mode turns off. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way.");
                                 if self.cfg.server_mode && !self.cfg.service_enabled {
                                     ui.label(RichText::new(
                                         "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in; after sign-in the tray shell serves it while it runs."
@@ -18505,9 +18500,7 @@ impl App {
                                     .changed() {
                                     self.set_server_mode(server_on);
                                 }
-                                ui.label(RichText::new(
-                                    "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off."
-                                ).size(11.5).color(pal.dim));
+                                self.settings_details(ui, &pal, "server_help_mac", "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off.");
                                 ui.add_space(6.0);
                             }
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
@@ -18544,9 +18537,7 @@ impl App {
                                 }
                             }
                             ui.add_space(6.0);
-                            ui.label(RichText::new(
-                                "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again."
-                            ).size(11.5).color(pal.dim));
+                            self.settings_details(ui, &pal, "phone_power_help", "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again.");
                             if ui.add(Button::new("Reset phone power token")).clicked() {
                                 let old_token = self.cfg.companion_token.clone();
                                 self.cfg.companion_token = crate::power::fresh_token();
@@ -18566,98 +18557,30 @@ impl App {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Find My Phone").size(14.0).strong());
                             ui.label(RichText::new(
-                                "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Accounts tab → Find My Phone listening on. Stop from the phone's notification, the app, or here."
+                                "Ring, stop and location live on the dashboard Find My Phone widget."
                             ).size(12.5).color(pal.dim));
-                            ui.horizontal(|ui| {
-                                // Registered address + age, so a stale
-                                // registration is visible before ringing.
-                                crate::power::refresh_phone_registration(&self.phone_addr);
-                                match self.phone_addr.read().ok().and_then(|s| s.clone()) {
-                                    Some((_host, _port, at)) => {
-                                        let age = at.map(|at| {
-                                            let secs = crate::power::now_secs().saturating_sub(at);
-                                            if secs < 120 { format!("{secs}s ago") }
-                                            else if secs < 7200 { format!("{} min ago", secs / 60) }
-                                            else { format!("{}h ago", secs / 3600) }
-                                        }).unwrap_or_else(|| "time unknown".to_string());
-                                        ui.label(RichText::new(format!(
-                                            "Phone registered ({age}). Background listener linked — ring and location work away from home too."
-                                        )).size(12.0).color(pal.dim));
-                                    }
-                                    None => {
-                                        ui.label(RichText::new(
-                                            "No phone registered yet — open Companion with Find My Phone listening on."
-                                        ).size(12.0).color(DANGER));
-                                    }
+                            // Registration status only here; the
+                            // actions themselves are on the widget.
+                            crate::power::refresh_phone_registration(&self.phone_addr);
+                            match self.phone_addr.read().ok().and_then(|s| s.clone()) {
+                                Some((_host, _port, at)) => {
+                                    let age = at.map(|at| {
+                                        let secs = crate::power::now_secs().saturating_sub(at);
+                                        if secs < 120 { format!("{secs}s ago") }
+                                        else if secs < 7200 { format!("{} min ago", secs / 60) }
+                                        else { format!("{}h ago", secs / 3600) }
+                                    }).unwrap_or_else(|| "time unknown".to_string());
+                                    ui.label(RichText::new(format!(
+                                        "Phone registered ({age}). Background listener linked — ring and location work away from home too."
+                                    )).size(12.0).color(pal.dim));
                                 }
-                                if ui.add(Button::new("Ring my phone")).clicked() {
-                                    let phone = self.phone_addr.clone();
-                                    let token = self.cfg.companion_token.clone();
-                                    let status = self.find_phone_status.clone();
-                                    if let Ok(mut s) = status.lock() { *s = Some("Contacting phone…".to_string()); }
-                                    std::thread::spawn(move || {
-                                        let msg = match crate::power::find_via_owner(&token, "ring")
-                                            .unwrap_or_else(|| crate::power::find_phone(&phone, &token, "ring")) {
-                                            Ok(m) => m,
-                                            Err(e) => format!("Ring failed: {e}"),
-                                        };
-                                        if let Ok(mut s) = status.lock() { *s = Some(msg); }
-                                    });
-                                }
-                                if ui.add(Button::new("Stop ringing")).clicked() {
-                                    let phone = self.phone_addr.clone();
-                                    let token = self.cfg.companion_token.clone();
-                                    let status = self.find_phone_status.clone();
-                                    if let Ok(mut s) = status.lock() { *s = Some("Stopping…".to_string()); }
-                                    std::thread::spawn(move || {
-                                        let msg = match crate::power::find_via_owner(&token, "stop")
-                                            .unwrap_or_else(|| crate::power::find_phone(&phone, &token, "stop")) {
-                                            Ok(m) => m,
-                                            Err(e) => format!("Stop failed: {e}"),
-                                        };
-                                        if let Ok(mut s) = status.lock() { *s = Some(msg); }
-                                    });
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.add(Button::new("Show phone location")).clicked() {
-                                    let phone = self.phone_addr.clone();
-                                    let token = self.cfg.companion_token.clone();
-                                    let slot = self.phone_location.clone();
-                                    if let Ok(mut s) = slot.lock() { *s = None; }
-                                    if let Ok(mut s) = self.find_phone_status.lock() { *s = Some("Asking phone for location…".to_string()); }
-                                    std::thread::spawn(move || {
-                                        let result = crate::power::location_via_owner(&token)
-                                            .unwrap_or_else(|| crate::power::phone_location(&phone, &token));
-                                        if let Ok(mut s) = slot.lock() { *s = Some(result); }
-                                    });
-                                }
-                            });
-                            if let Ok(slot) = self.phone_location.lock() {
-                                if let Some(result) = &*slot {
-                                    match result {
-                                        Ok((lat, lon, acc, _time)) => {
-                                            ui.label(RichText::new(format!(
-                                                "Phone location: {lat:.6}, {lon:.6} (±{acc:.0} m)"
-                                            )).size(12.5));
-                                            ui.hyperlink_to(
-                                                "Open in maps",
-                                                format!("https://www.google.com/maps?q={lat},{lon}"),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            ui.label(RichText::new(e.clone()).size(12.0).color(DANGER));
-                                        }
-                                    }
+                                None => {
+                                    ui.label(RichText::new(
+                                        "No phone registered yet — open Companion with Find My Phone listening on."
+                                    ).size(12.0).color(DANGER));
                                 }
                             }
-                            if let Ok(slot) = self.find_phone_status.lock() {
-                                if let Some(status) = &*slot {
-                                    let failed = status.contains("failed") || status.contains("Could not");
-                                    ui.label(RichText::new(status.clone()).size(12.0)
-                                        .color(if failed { DANGER } else { pal.dim }));
-                                }
-                            }
+                            self.settings_details(ui, &pal, "find_phone_help", "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Accounts tab \u{2192} Find My Phone listening on. Stop from the phone's notification or the app.");
                             if let Some(session) = &self.pairing {
                                 // Success/failure indicator, plain why.
                                 let (mark, color) = match session.outcome() {
@@ -18690,7 +18613,8 @@ impl App {
                             ui.add_space(16.0);
                             ui.separator();
                             ui.label(RichText::new("More brands *").size(14.0).strong());
-                            ui.label(RichText::new("* Untested: I don't own this hardware, so I can't officially support it. Built from each brand's documented/local protocol — if something misbehaves, use the per-brand feedback link and attach brands.log lines if you can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.").size(12.0).color(pal.dim));
+                            ui.label(RichText::new("* Untested — I don't own this hardware, so I can't officially support it.").size(12.0).color(pal.dim));
+                            self.settings_details(ui, &pal, "brands_help", "Built from each brand's documented/local protocol — if something misbehaves, use the per-brand feedback link and attach brands.log lines if you can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.");
                             // Hue
                             ui.add_space(10.0);
                             ui.group(|ui| {
@@ -18771,7 +18695,8 @@ impl App {
                             ui.group(|ui| {
                             ui.label(RichText::new("ecobee * (cloud, your API key)").size(13.0).strong());
                             ui.hyperlink_to("Report ecobee feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5Becobee%5D+");
-                            ui.label(RichText::new("Create a free app at ecobee.com → Developer, paste its API key, get a PIN, enter it at ecobee.com → My Apps → Add Application, then finish here.").size(12.0).color(pal.dim));
+                            ui.label(RichText::new("Needs your own free ecobee API key.").size(12.0).color(pal.dim));
+                            self.settings_details(ui, &pal, "ecobee_help", "Create a free app at ecobee.com \u{2192} Developer, paste its API key, get a PIN, enter it at ecobee.com \u{2192} My Apps \u{2192} Add Application, then finish here.");
                             ui.horizontal(|ui| {
                                 if self.ecobee_key_input.is_empty() && !self.cfg.brands.ecobee_api_key.is_empty() {
                                     self.ecobee_key_input = self.cfg.brands.ecobee_api_key.clone();
