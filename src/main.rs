@@ -3302,14 +3302,23 @@ fn dispatch_tray_action(a: TrayAction) {
 fn macos_show_main_window() {
     use std::ffi::c_void;
     extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+        // dispatch_get_main_queue() is a C inline for
+        // (dispatch_queue_t)&_dispatch_main_q — take the address
+        // of the exported data symbol directly. The previous
+        // dlsym(NULL, ...) never resolved it: macOS
+        // RTLD_DEFAULT is (void*)-2, not NULL, so the show
+        // silently never fired and menu-bar Open starved.
+        static _dispatch_main_q: u8; // address only, never read
         fn dispatch_async_f(
             queue: *mut c_void,
             context: *mut c_void,
             work: extern "C" fn(*mut c_void),
         );
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopWakeUp(rl: *mut c_void);
     }
     extern "C" fn work(_ctx: *mut c_void) {
+        crate::hap::tstat_log("tray-diag: mac show callback entered (main thread)");
         use std::ffi::{c_char, c_void};
         extern "C" {
             fn objc_getClass(name: *const c_char) -> *mut c_void;
@@ -3346,6 +3355,9 @@ fn macos_show_main_window() {
             send_void_bool(app, sel("activateIgnoringOtherApps:"), true);
             let windows = send_id(app, sel("windows"));
             let count = send_count(windows, sel("count"));
+            let mut shown = 0usize;
+            let mut visible = false;
+            let mut key = false;
             for i in 0..count {
                 let w = send_at(windows, sel("objectAtIndex:"), i);
                 if !send_bool(w, sel("canBecomeKeyWindow")) {
@@ -3355,25 +3367,30 @@ fn macos_show_main_window() {
                     send_void_id(w, sel("deminiaturize:"), nil);
                 }
                 send_void_id(w, sel("makeKeyAndOrderFront:"), nil);
+                shown += 1;
+                visible |= send_bool(w, sel("isVisible"));
+                key |= send_bool(w, sel("isKeyWindow"));
             }
+            crate::hap::tstat_log(&format!(
+                "tray-diag: mac show done shown={shown} appActive={} windowVisible={visible} windowKey={key}",
+                send_bool(app, sel("isActive"))
+            ));
         }
     }
     // SAFETY: dispatch_async_f with a plain fn pointer and no
-    // context; libSystem is always linked on macOS.
-    // dispatch_get_main_queue() is a C inline for the address of
-    // the main-queue object, whose symbol name varies
-    // (_dispatch_main_q / __dispatch_main_q) and isn't linkable
-    // directly — resolve it with dlsym, and if neither name
-    // resolves, the queue + repaint poke in dispatch_tray_action
-    // is the fallback.
+    // context; libSystem is always linked on macOS. The queue
+    // is the address of the _dispatch_main_q data symbol,
+    // exactly what dispatch_get_main_queue() inlines to.
+    let queue = std::ptr::addr_of!(_dispatch_main_q) as *mut c_void;
+    crate::hap::tstat_log(&format!(
+        "tray-diag: mac show dispatch_async_f queue={queue:p}"
+    ));
     unsafe {
-        let mut queue = dlsym(std::ptr::null_mut(), b"__dispatch_main_q\0".as_ptr() as *const std::ffi::c_char);
-        if queue.is_null() {
-            queue = dlsym(std::ptr::null_mut(), b"_dispatch_main_q\0".as_ptr() as *const std::ffi::c_char);
-        }
-        if !queue.is_null() {
-            dispatch_async_f(queue, std::ptr::null_mut(), work);
-        }
+        dispatch_async_f(queue, std::ptr::null_mut(), work);
+        // Belt and braces: an inactive app's main run loop may
+        // be parked; wake it so the main-queue block runs now,
+        // not whenever something else wakes the app.
+        CFRunLoopWakeUp(CFRunLoopGetMain());
     }
 }
 
@@ -9713,7 +9730,10 @@ impl App {
     /// Restoring also kicks backed-off camera pumps: the user is
     /// looking again, so feeds retry immediately.
     fn show_from_tray(&mut self, ctx: &egui::Context) {
-        crate::hap::tstat_log("reopen via tray/menu-bar (show_from_tray)");
+        crate::hap::tstat_log(&format!(
+            "reopen via tray/menu-bar (show_from_tray) hidden={} launchPending={}",
+            self.window_hidden, self.launch_hidden_pending
+        ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -21736,7 +21756,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.2.0");
+        assert_eq!(APP_VERSION, "2.3.0");
     }
 
     #[test]

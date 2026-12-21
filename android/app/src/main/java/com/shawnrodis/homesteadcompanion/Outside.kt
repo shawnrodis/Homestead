@@ -33,18 +33,21 @@ import kotlin.concurrent.thread
 
 /**
  * Built-in outside-network access (Companion v0.4.0): the route
- * ladder to a paired computer — LAN, then IPv6, router-mapped port,
- * NAT hole-punch, manual address — with every outside rung
+ * ladder to a paired computer — LAN, VPN, IPv6, router-mapped
+ * port, NAT hole-punch, then Relay — with every outside rung
  * speaking HS1, the authenticated encrypted transport keyed by
  * the pairing token. The token itself never leaves the LAN;
- * HKDF-SHA256 derives auth/offer/topic/session keys from it.
+ * HKDF-SHA256 derives auth/offer/topic/session/relay keys from it.
  *
  * Wire format mirrors desktop src/outside.rs exactly (pinned
  * test vectors there). Rendezvous is an ntfy.sh HTTPS mailbox
  * with HMAC topics (never logged): desktop publishes sealed,
  * padded presence (candidates only, change + 2h heartbeat);
- * offers (60 s) set up punch / Find My Phone sessions. No
- * stats or commands ride the mailbox.
+ * offers (60 s) set up punch / Find My Phone sessions. Relay,
+ * the last resort only, carries sealed HS1 request/response
+ * frames through that same mailbox when no direct rung works;
+ * it depends on ntfy availability and rate limits, so it is
+ * never preferred over a direct route.
  */
 
 private val secureRandom = SecureRandom()
@@ -72,6 +75,7 @@ class Hs1Keys(token: String) {
     val kOffer: ByteArray
     val kTopic: ByteArray
     val kSessionRoot: ByteArray
+    val kRelay: ByteArray
     val keyId: ByteArray
 
     init {
@@ -86,6 +90,7 @@ class Hs1Keys(token: String) {
         kOffer = hkdf(ikm, salt, "hs1 k_offer".toByteArray(Charsets.UTF_8))
         kTopic = hkdf(ikm, salt, "hs1 k_topic".toByteArray(Charsets.UTF_8))
         kSessionRoot = hkdf(ikm, salt, "hs1 k_session_root".toByteArray(Charsets.UTF_8))
+        kRelay = hkdf(ikm, salt, "hs1 k_relay".toByteArray(Charsets.UTF_8))
         keyId = hmacSha256(kAuth, "hs1 key id".toByteArray(Charsets.UTF_8)).copyOf(8)
     }
 
@@ -147,6 +152,8 @@ object Hs1 {
     const val T_DATA = 4
     const val PRESENCE_PAD = 1536
     const val OFFER_PAD = 1024
+    const val RELAY_PAD = 2048
+    const val RELAY_MAX_SEALED = 4096
 
     fun makeHello(
         keys: Hs1Keys, clientNonce: ByteArray, aeadNonce: ByteArray,
@@ -273,6 +280,30 @@ object Hs1 {
         if (raw.size < 12 + 16) return null
         val plain = aeadOpen(keys.kOffer, raw.copyOf(12),
             "hs1 mailbox".toByteArray(Charsets.UTF_8),
+            raw.copyOfRange(12, raw.size)) ?: return null
+        return try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { null }
+    }
+
+    /** Relay frame: JSON padded to 2048, AES-256-GCM under
+     *  k_relay, AAD "hs1 relay", base64url(nonce12 || ct). */
+    fun sealRelay(keys: Hs1Keys, v: JSONObject): String {
+        val nonce = randomBytes(12)
+        val ct = aeadSeal(keys.kRelay, nonce,
+            "hs1 relay".toByteArray(Charsets.UTF_8), paddedJson(v, RELAY_PAD))
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(nonce + ct)
+    }
+
+    fun openRelay(keys: Hs1Keys, sealed: String): JSONObject? {
+        val trimmed = sealed.trim()
+        if (trimmed.length > RELAY_MAX_SEALED) return null
+        val raw = try {
+            Base64.getUrlDecoder().decode(trimmed)
+        } catch (e: Exception) {
+            return null
+        }
+        if (raw.size < 12 + 16) return null
+        val plain = aeadOpen(keys.kRelay, raw.copyOf(12),
+            "hs1 relay".toByteArray(Charsets.UTF_8),
             raw.copyOfRange(12, raw.size)) ?: return null
         return try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { null }
     }
@@ -1123,35 +1154,66 @@ object Stun {
 object Mailbox {
     private const val BASE = "https://ntfy.sh"
 
-    fun publish(topic: String, sealed: String): Boolean {
+    fun publish(topic: String, sealed: String): Boolean =
+        publishStatus(topic, sealed)?.let { it in 200..299 } ?: false
+
+    /** Publish, returning the HTTP status (null = network
+     *  failure) so relay can tell a 429 rate limit from a dead
+     *  network and say so plainly. Topic never logged. */
+    fun publishStatus(
+        topic: String, sealed: String, timeoutMs: Int = 15_000,
+    ): Int? {
         return try {
             val conn = URL("$BASE/$topic").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 15_000
+            conn.connectTimeout = minOf(10_000, timeoutMs)
+            conn.readTimeout = timeoutMs
             conn.doOutput = true
             conn.outputStream.use { it.write(sealed.toByteArray(Charsets.UTF_8)) }
-            val ok = conn.responseCode in 200..299
+            val status = conn.responseCode
             conn.disconnect()
-            ok
+            status
         } catch (e: Exception) {
-            false
+            null
         }
     }
 
+    /** One poll's messages plus its HTTP status (null =
+     *  network failure): an empty list alone cannot tell "no
+     *  answer yet" from "ntfy is rate-limiting us" (429), and
+     *  relay polling must back off on the latter. */
+    class PollOutcome(
+        val messages: List<Triple<String, Long, String>>,
+        val httpStatus: Int?,
+    )
+
     /** Cached messages since a duration ("4h") or message id:
-     *  (id, time, sealed). Topic never logged. */
-    fun poll(topic: String, since: String): List<Triple<String, Long, String>> {
+     *  (id, time, sealed). Topic never logged. [timeoutMs] bounds
+     *  one poll so a relay attempt can honour its own deadline
+     *  instead of paying a full 20 s read inside it. */
+    fun poll(
+        topic: String, since: String, timeoutMs: Int = 20_000,
+    ): List<Triple<String, Long, String>> =
+        pollOutcome(topic, since, timeoutMs).messages
+
+    fun pollOutcome(
+        topic: String, since: String, timeoutMs: Int = 20_000,
+    ): PollOutcome {
         return try {
             val conn = URL("$BASE/$topic/json?poll=1&since=$since")
                 .openConnection() as HttpURLConnection
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 20_000
+            conn.connectTimeout = minOf(10_000, timeoutMs)
+            conn.readTimeout = timeoutMs
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                conn.disconnect()
+                return PollOutcome(emptyList(), status)
+            }
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             conn.disconnect()
-            parseLines(text)
+            PollOutcome(parseLines(text), status)
         } catch (e: Exception) {
-            emptyList()
+            PollOutcome(emptyList(), null)
         }
     }
 
@@ -1210,7 +1272,7 @@ fun phoneCandidates(ctx: Context): Candidates {
 
 enum class Rung(val label: String) {
     LAN("LAN"), VPN("VPN"), IPV6("IPv6"), MAPPED("Mapped"),
-    PUNCH("Punch")
+    PUNCH("Punch"), RELAY("Relay")
 }
 
 class RouteFailure(val rung: Rung, message: String) : Exception(message)
@@ -1223,6 +1285,11 @@ object Routes {
     private val presenceCache = ConcurrentHashMap<String, Pair<Candidates, Long>>()
     private val presenceFetchedAt = ConcurrentHashMap<String, Long>()
     private val callLocks = ConcurrentHashMap<String, Any>()
+    // Last successful relay /power/stats per PC (atMs to body):
+    // relay rides ntfy, so 1-second stats polling must not
+    // publish a sealed frame every tick. Commands and find
+    // requests are never throttled — only stats.
+    private val relayStatsCache = ConcurrentHashMap<String, Pair<Long, JSONObject>>()
 
     fun lastRouteLabel(pcId: String): String? = lastRoute[pcId]?.label
 
@@ -1484,6 +1551,8 @@ object Routes {
                     })
                 return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
             }
+            Rung.RELAY -> return relayRequest(ctx, pc, token, method, path,
+                body, requestId, timeoutMs)
         }
     }
 
@@ -1507,6 +1576,126 @@ object Routes {
             throw ApiException(respBody.optString("error")
                 .ifEmpty { "${pc.name} answered HTTP $status over HS1." })
         return respBody
+    }
+
+    /**
+     * Relay, the last resort: publish one sealed relay-req to
+     * the to-desktop mailbox topic, then poll the to-phone
+     * topic for the matching sealed relay-resp. The request id
+     * is the ladder-wide id, so the desktop can dedupe a relay
+     * retry against an earlier rung that timed out after
+     * acting. Relay depends on ntfy availability and rate
+     * limits, which is exactly why it sits behind every direct
+     * rung and why stats are throttled (below) while commands
+     * and find requests go straight through.
+     */
+    private fun relayRequest(
+        ctx: Context, pc: PairedPc, token: String, method: String, path: String,
+        body: JSONObject?, requestId: String, timeoutMs: Int,
+    ): JSONObject {
+        if (path == "/power/stats") {
+            relayStatsCache[pc.id]?.let { (atMs, cached) ->
+                if (System.currentTimeMillis() - atMs < 5_000)
+                    return JSONObject(cached.toString())
+            }
+        }
+        val keys = Hs1Keys(token)
+        val frame = JSONObject()
+            .put("kind", "relay-req").put("v", 1).put("ts", nowSecs())
+            .put("id", requestId)
+            .put("machine_id", pc.machineId)
+            .put("method", method).put("path", path)
+            .put("body", body ?: JSONObject.NULL)
+        val sealed = Hs1.sealRelay(keys, frame)
+        if (sealed.length > Hs1.RELAY_MAX_SEALED)
+            throw RouteFailure(Rung.RELAY,
+                "request too large for the relay mailbox (last resort)")
+        DiagLog.log(ctx, "routes: relay for ${pc.name} path=$path " +
+            "(last resort via mailbox)")
+        // The budget covers publish + polling together.
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val publishStatus = Mailbox.publishStatus(
+            keys.topic(toDesktop = true), sealed,
+            minOf(10_000, maxOf(1_000, timeoutMs / 2)))
+        if (publishStatus == null || publishStatus !in 200..299)
+            throw RouteFailure(Rung.RELAY, when (publishStatus) {
+                429 -> "relay mailbox rate-limited (HTTP 429) — relay is " +
+                    "the last resort and depends on ntfy availability/" +
+                    "rate limits; backing off before trying again"
+                null -> "could not reach the relay mailbox — relay is the " +
+                    "last resort and depends on ntfy availability/rate limits"
+                else -> "relay mailbox publish failed (HTTP $publishStatus) — " +
+                    "relay is the last resort and depends on ntfy " +
+                    "availability/rate limits"
+            })
+        val seen = mutableSetOf<String>()
+        // Poll with escalating sleeps (1s -> 2s -> 5s), never
+        // tight: ntfy rate-limits (HTTP 429 seen in the field),
+        // and hammering the mailbox only extends that. A 429
+        // jumps straight to the 5 s step.
+        var backoffMs = 1_000L
+        var sawRateLimit = false
+        var lastPollStatus: Int? = null
+        while (true) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            val outcome = Mailbox.pollOutcome(keys.topic(toDesktop = false), "2m",
+                remaining.coerceIn(250L, 5_000L).toInt())
+            lastPollStatus = outcome.httpStatus
+            if (outcome.httpStatus == 429 && !sawRateLimit) {
+                sawRateLimit = true
+                DiagLog.log(ctx, "routes: relay poll for ${pc.name} path=$path " +
+                    "rate-limited (HTTP 429); backing off")
+            }
+            for ((msgId, _, sealedResp) in outcome.messages) {
+                if (!seen.add(msgId)) continue
+                val resp = Hs1.openRelay(keys, sealedResp) ?: continue
+                if (resp.optString("kind") != "relay-resp") continue
+                if (resp.optInt("v") != 1) continue
+                if (resp.optString("id") != requestId) continue
+                if (pc.machineId.isNotEmpty() &&
+                    resp.optString("machine_id") != pc.machineId) continue
+                val status = resp.optInt("status", 500)
+                val respBody = resp.optJSONObject("body") ?: JSONObject()
+                DiagLog.log(ctx, "routes: relay for ${pc.name} path=$path -> $status")
+                if (status == 401)
+                    throw ApiException(
+                        "${pc.name} refused the pairing — pair with it again.")
+                if (status != 200)
+                    throw ApiException(respBody.optString("error")
+                        .ifEmpty { "${pc.name} answered HTTP $status over HS1." })
+                if (path == "/power/stats")
+                    relayStatsCache[pc.id] =
+                        System.currentTimeMillis() to JSONObject(respBody.toString())
+                return respBody
+            }
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            val sleepMs = if (outcome.httpStatus == 429)
+                maxOf(backoffMs, 5_000L) else backoffMs
+            backoffMs = if (backoffMs < 2_000L) 2_000L else 5_000L
+            try {
+                Thread.sleep(minOf(sleepMs, left))
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        }
+        throw RouteFailure(Rung.RELAY, when {
+            sawRateLimit ->
+                "relay mailbox rate-limited (HTTP 429) — no answer from " +
+                    "${pc.name} through the sealed relay (last resort; " +
+                    "depends on ntfy availability/rate limits; backing off)"
+            lastPollStatus != null && lastPollStatus !in 200..299 ->
+                "relay mailbox poll failed (HTTP $lastPollStatus) — no " +
+                    "answer from ${pc.name} through the sealed relay " +
+                    "(last resort; depends on ntfy availability/rate limits)"
+            else ->
+                "relay mailbox timed out — no answer from ${pc.name} through " +
+                    "the sealed relay (last resort; depends on ntfy " +
+                    "availability/rate limits, and the desktop may be " +
+                    "off/asleep or outside access off there)"
+        })
     }
 
     /** HS1/TCP with a cached session per PC (stats poll every
@@ -1535,10 +1724,13 @@ object Routes {
     }
 
     /**
-     * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch.
+     * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch -> Relay.
      * Outside rungs are skipped entirely when the per-computer
      * refusal toggle is off. One request id across rungs, so a
-     * retry after a timeout never fires a reboot twice.
+     * retry after a timeout never fires a reboot twice. Relay
+     * is always last and never becomes the preferred rung: it
+     * rides the ntfy mailbox, so a direct route that recovers
+     * must win again on the very next call.
      */
     fun call(
         ctx: Context, pc: PairedPc, method: String, path: String,
@@ -1551,7 +1743,8 @@ object Routes {
             val requestId = UUID.randomUUID().toString()
             clearVpnCooldownsIfTunnelUp(ctx)
             val ladder = if (pc.outsideEnabled)
-                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH)
+                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED,
+                    Rung.PUNCH, Rung.RELAY)
             else listOf(Rung.LAN)
             // The rung that last worked goes first while it is
             // fresh: away from home that skips the LAN timeout
@@ -1559,9 +1752,10 @@ object Routes {
             // stats immediately instead of after dead rungs.
             // A VPN preference only leads while the tunnel is
             // actually up, so coming home never pays a tunnel
-            // connect wait before LAN.
+            // connect wait before LAN. Relay never leads, even
+            // when it was the rung that last worked.
             val preferred = lastRoute[pc.id]?.takeIf { rung ->
-                rung in ladder &&
+                rung in ladder && rung != Rung.RELAY &&
                     System.currentTimeMillis() - (lastRouteAt[pc.id] ?: 0) < 15 * 60_000 &&
                     (rung != Rung.VPN || OpenVpn.snapshot(ctx).connected)
             }
@@ -1574,17 +1768,22 @@ object Routes {
                 // Cooldowns keep 1-second stats polling from
                 // paying the full ladder every tick while away:
                 // LAN is re-probed once a minute, punch once a
-                // minute, the rest every 20 s. The route that
-                // last worked is always tried.
+                // minute, relay once a minute (it publishes to
+                // ntfy), the rest every 20 s. The route that
+                // last worked is always tried — except relay,
+                // whose failure cooldown applies even when relay
+                // was the last route that worked.
                 val failedAt = rungFailedAt["${pc.id}|$rung"] ?: 0
                 val cooldown = when (rung) {
-                    Rung.LAN, Rung.PUNCH -> 60_000L
+                    Rung.LAN, Rung.PUNCH, Rung.RELAY -> 60_000L
                     // A failed tunnel must not make 1-second stats
                     // polling pay a connect wait every tick.
                     Rung.VPN -> 60_000L
                     else -> 20_000L
                 }
-                if (rung != lastRoute[pc.id] && rung != preferred &&
+                val cooldownBypass = rung != Rung.RELAY &&
+                    (rung == lastRoute[pc.id] || rung == preferred)
+                if (!cooldownBypass &&
                     now - failedAt < cooldown && failedAt != 0L) {
                     continue
                 }
@@ -1594,6 +1793,9 @@ object Routes {
                     // (auto-connect on open) to finish.
                     Rung.VPN -> maxOf(timeoutMs, 10_000)
                     Rung.PUNCH -> maxOf(timeoutMs, 4000)
+                    // Mailbox round trip: publish, desktop poll,
+                    // publish back, our poll. Needs real time.
+                    Rung.RELAY -> maxOf(timeoutMs, 15_000)
                     else -> maxOf(timeoutMs, 3000)
                 }
                 try {
@@ -1630,7 +1832,8 @@ object Routes {
             } catch (e: Exception) {
                 RouteRow(Rung.LAN, false, e.message ?: "unreachable")
             }
-            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH)
+            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED,
+                    Rung.PUNCH, Rung.RELAY)
                 .map { RouteRow(it, null,
                     "outside-network access is off for this computer (Advanced)") }
         }
@@ -1646,6 +1849,8 @@ object Routes {
                     when (rung) {
                         Rung.PUNCH -> 12_000
                         Rung.VPN -> 30_000
+                        // Mailbox round trip through ntfy.
+                        Rung.RELAY -> 20_000
                         else -> 5000
                     }, explicitTest = true)
                 val mid = identity.optString("machine_id")
@@ -1666,6 +1871,7 @@ object Routes {
                             Rung.IPV6 -> "reached ${pc.name} over IPv6 (encrypted HS1)"
                             Rung.MAPPED -> "reached ${pc.name} through the router mapping (encrypted HS1)"
                             Rung.PUNCH -> "reached ${pc.name} by hole-punch (encrypted HS1)"
+                            Rung.RELAY -> "reached ${pc.name} via relay mailbox (sealed HS1 frames, last resort)"
                         })
                     }
                 }
@@ -1693,10 +1899,27 @@ object Routes {
  * makes the phone knock on the desktop's candidates (and
  * publish find-ready so the desktop knocks back); the ring /
  * stop / location request then rides the direct HS1 session.
+ * Sealed relay-req frames on the same topic are the last
+ * resort when no direct session forms: only the four find
+ * paths dispatch, and the sealed relay-resp (location inside
+ * the sealed frame only, never logged) goes back on the
+ * to-desktop topic. Relay depends on ntfy availability/rate
+ * limits, so dispatch is rate-limited and deduped by id.
  */
 object OutsideMailbox {
     private val running = ConcurrentHashMap<String, Boolean>()
     private val seenOffers = ConcurrentHashMap<String, Boolean>()
+    private val relayFindPaths = setOf(
+        "/find/ring", "/find/stop", "/find/status", "/find/location")
+    // Guarded by relayLock: id -> (status, sealed relay-resp),
+    // access-ordered, capped at 128 so a desktop retry of the
+    // same id republishes the cached response instead of
+    // ringing (or locating) twice.
+    private val relayLock = Any()
+    private val relayResponseCache =
+        LinkedHashMap<String, Pair<Int, String>>(128, 0.75f, true)
+    private val relayInFlight = mutableSetOf<String>()
+    private val relayRate = mutableMapOf<String, ArrayDeque<Long>>()
 
     fun start(ctx: Context) {
         for (pc in Pcs.list(ctx)) {
@@ -1730,13 +1953,34 @@ object OutsideMailbox {
                     .openConnection() as HttpURLConnection
                 conn.connectTimeout = 10_000
                 conn.readTimeout = 100_000
+                val httpStatus = conn.responseCode
+                if (httpStatus !in 200..299) {
+                    // ntfy rate-limiting (429 seen in the field)
+                    // or down: back off instead of reconnecting
+                    // tight. Longer for 429.
+                    DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
+                        "HTTP $httpStatus; backing off")
+                    conn.disconnect()
+                    Thread.sleep(if (httpStatus == 429) 60_000 else 20_000)
+                    continue
+                }
                 val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
                 while (running.containsKey(pcId)) {
                     val line = reader.readLine() ?: break
                     for ((id, _, sealed) in Mailbox.parseLines(line)) {
                         since = id
-                        val offer = Hs1.openMailbox(keys, sealed) ?: continue
-                        handleOffer(ctx, pc, token, keys, offer)
+                        val offer = Hs1.openMailbox(keys, sealed)
+                        if (offer != null) {
+                            handleOffer(ctx, pc, token, keys, offer)
+                        } else {
+                            // Not a mailbox frame: try a sealed
+                            // relay frame (relay-resp frames for
+                            // Routes also land here and are
+                            // ignored by kind in handleRelayReq).
+                            Hs1.openRelay(keys, sealed)?.let {
+                                handleRelayReq(ctx, pc, keys, it)
+                            }
+                        }
                     }
                 }
                 conn.disconnect()
@@ -1797,6 +2041,110 @@ object OutsideMailbox {
             else if (!connected)
                 DiagLog.log(ctx, "outside: find offer from ${pc.name} could not " +
                     "open a session (NAT?) — ring will fail on desktop")
+        }
+    }
+
+    /**
+     * One sealed relay-req from the desktop. Only the four
+     * find paths dispatch — relay is not a general phone API.
+     * Logs carry path/status only: never the body (location
+     * rides inside the sealed relay-resp only), never a topic.
+     */
+    private fun handleRelayReq(
+        ctx: Context, pc: PairedPc, keys: Hs1Keys, frame: JSONObject,
+    ) {
+        if (frame.optString("kind") != "relay-req") return
+        if (frame.optInt("v") != 1) return
+        val path = frame.optString("path")
+        if (path !in relayFindPaths) return
+        if (kotlin.math.abs(nowSecs() - frame.optLong("ts")) > 120) return
+        val frameMachineId = frame.optString("machine_id")
+        if (pc.machineId.isNotEmpty() && frameMachineId != pc.machineId) return
+        val id = frame.optString("id")
+        if (id.isEmpty()) return
+        val method = frame.optString("method").ifEmpty { "GET" }
+        val cacheKey = "${pc.id}|$id"
+        var cached: Pair<Int, String>? = null
+        synchronized(relayLock) {
+            cached = relayResponseCache[cacheKey]
+            if (cached == null) {
+                if (cacheKey in relayInFlight) return
+                // 40/min per computer: relay publishes to ntfy,
+                // so a looping desktop must not turn the phone
+                // into a mailbox spammer.
+                val now = System.currentTimeMillis()
+                val window = relayRate.getOrPut(pc.id) { ArrayDeque() }
+                while (window.isNotEmpty() && now - window.first() >= 60_000)
+                    window.removeFirst()
+                if (window.size >= 40) {
+                    DiagLog.log(ctx, "outside: relay find $path from " +
+                        "${pc.name} dropped — rate limit (40/min)")
+                    return
+                }
+                window.addLast(now)
+                relayInFlight += cacheKey
+            }
+        }
+        cached?.let { (status, sealedResp) ->
+            val publishStatus =
+                Mailbox.publishStatus(keys.topic(toDesktop = true), sealedResp)
+            DiagLog.log(ctx, "outside: relay find $path for ${pc.name} " +
+                "-> $status (cached response republished" +
+                when {
+                    publishStatus != null && publishStatus in 200..299 -> ")"
+                    publishStatus == 429 -> ", publish rate-limited HTTP 429)"
+                    publishStatus != null -> ", publish failed HTTP $publishStatus)"
+                    else -> ", publish failed)"
+                })
+            return
+        }
+        // Dispatch off the mailbox reader thread: location can
+        // block on a GPS fix, and a stop frame behind it must
+        // still be read. In-flight dedupe above keeps a retry
+        // of this id from dispatching twice meanwhile.
+        thread(name = "hs1-relay-find") {
+            try {
+                val (status, body) = OutsideDispatch.dispatch(ctx, method, path)
+                var respStatus = status
+                var sealedResp = Hs1.sealRelay(keys, JSONObject()
+                    .put("kind", "relay-resp").put("v", 1).put("ts", nowSecs())
+                    .put("id", id)
+                    .put("machine_id", pc.machineId.ifEmpty { frameMachineId })
+                    .put("status", status).put("body", body))
+                if (sealedResp.length > Hs1.RELAY_MAX_SEALED) {
+                    respStatus = 500
+                    sealedResp = Hs1.sealRelay(keys, JSONObject()
+                        .put("kind", "relay-resp").put("v", 1).put("ts", nowSecs())
+                        .put("id", id)
+                        .put("machine_id", pc.machineId.ifEmpty { frameMachineId })
+                        .put("status", respStatus)
+                        .put("body", JSONObject().put("error",
+                            "response too large for the relay mailbox")))
+                }
+                synchronized(relayLock) {
+                    relayResponseCache[cacheKey] = respStatus to sealedResp
+                    while (relayResponseCache.size > 128) {
+                        val eldest = relayResponseCache.keys.firstOrNull() ?: break
+                        relayResponseCache.remove(eldest)
+                    }
+                    relayInFlight -= cacheKey
+                }
+                val publishStatus =
+                    Mailbox.publishStatus(keys.topic(toDesktop = true), sealedResp)
+                DiagLog.log(ctx, "outside: relay find $path for ${pc.name} " +
+                    "-> $respStatus" + when {
+                        publishStatus != null && publishStatus in 200..299 -> ""
+                        publishStatus == 429 ->
+                            " (publish rate-limited HTTP 429; cached for retry)"
+                        publishStatus != null ->
+                            " (publish failed HTTP $publishStatus; cached for retry)"
+                        else -> " (publish failed; cached for retry)"
+                    })
+            } catch (e: Exception) {
+                synchronized(relayLock) { relayInFlight -= cacheKey }
+                DiagLog.log(ctx, "outside: relay find $path for ${pc.name} " +
+                    "failed (${e.javaClass.simpleName})")
+            }
         }
     }
 }

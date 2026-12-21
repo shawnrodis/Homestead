@@ -35,8 +35,10 @@ report them (Mac) instead of showing --%. That endpoint is plain HTTP, so a forw
 is exposed and unencrypted — a VPN is safer where possible.
 
 Routes to a paired computer, in order: LAN, OpenVPN, IPv6 direct,
-automatic router port mapping, NAT hole-punching, then the
-manual address if you set one. The Computers tab shows the route in
+automatic router port mapping, NAT hole-punching, then Relay —
+sealed frames through the encrypted rendezvous mailbox as a
+last resort when every direct route fails. Relay is throttled
+and depends on ntfy.sh availability and rate limits. The Computers tab shows the route in
 use and Test routes reports each rung with the reason it
 failed. The last working route leads while fresh, and the
 public rungs (IPv6/mapped/punch/manual) bind to the underlying

@@ -102,6 +102,28 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.3.0
+
+- **Relay, the last resort.** If LAN, OpenVPN, IPv6, router
+  mapping, and hole-punching all fail — symmetric NAT on both
+  sides, say — Companion and the desktop exchange sealed,
+  padded, authenticated frames through the same encrypted
+  rendezvous mailbox (ntfy.sh) that already arranges punch.
+  Stats, power controls, and Find My Phone ring/location ride
+  it; nothing readable does, and the pairing token never
+  leaves the LAN. It is deliberately slow and throttled
+  (stats at most every few seconds, strict size and rate
+  limits, replay protection), it depends on ntfy.sh being up
+  and not rate-limiting, and Test routes labels it plainly
+  as the last resort. The desktop answers relay requests
+  pre-login through the service, same as direct routes.
+  Companion is **v0.7.0** alongside this; both ends must
+  update for relay to work.
+- Mac menu-bar **Open Homestead** works again: the show
+  dispatch resolved its main-queue symbol incorrectly and
+  silently never fired, so the window only came back via the
+  Dock. Diagnostics now log the tray show path end to end.
+
 ## What's new in 2.2.0
 
 - **Outside-network access, built in.** Companion can reach a

@@ -1,20 +1,22 @@
 //! Built-in outside-network access (desktop v2.2.0): the route
 //! ladder Companion climbs when the LAN address is unreachable —
-//! LAN HTTP, then IPv6, router-mapped port, NAT hole-punch, and
-//! the manual address — with every outside rung speaking HS1.
+//! LAN HTTP, then IPv6, router-mapped port, NAT hole-punch, the
+//! manual address, and finally the sealed relay rung below —
+//! with every direct outside rung speaking HS1.
 //!
 //! HS1 is a small authenticated, encrypted transport keyed by the
 //! existing 256-bit pairing token. The token itself never leaves
 //! the LAN: HKDF-SHA256 derives separate auth / offer / topic /
-//! session-root keys from it, and only those derived keys are
-//! used outside. The phone learned the token inside the encrypted
-//! QR pairing payload; nothing here sends it anywhere.
+//! session-root / relay keys from it, and only those derived keys
+//! are used outside. The phone learned the token inside the
+//! encrypted QR pairing payload; nothing here sends it anywhere.
 //!
 //! Wire format (mirrored in Companion's Outside.kt — keep in step):
 //!   Keys: HKDF-SHA256(salt "homestead-hs1-v1", ikm = token bytes),
 //!     info "hs1 k_auth" / "hs1 k_offer" / "hs1 k_topic" /
-//!     "hs1 k_session_root", 32 bytes each. key_id is the first 8
-//!     bytes of HMAC-SHA256(k_auth, "hs1 key id") — it names the
+//!     "hs1 k_session_root" / "hs1 k_relay", 32 bytes each.
+//!     key_id is the first 8 bytes of HMAC-SHA256(k_auth,
+//!     "hs1 key id") — it names the
 //!     pairing in the clear without revealing anything usable.
 //!   Handshake (3 messages, TCP frames or UDP datagrams):
 //!     1 HELLO   initiator -> responder:
@@ -62,9 +64,35 @@
 //! desktop publishes AEAD-sealed, padded presence (candidates
 //! only: IPv6, mapped, STUN reflexive, LAN; on change + 2-hour
 //! heartbeat) and both sides exchange 60-second offers to set up
-//! hole-punch / Find My Phone sessions. No stats or commands
-//! ever ride the mailbox; they only tell the two ends where to
-//! knock, and HS1 does the rest directly.
+//! hole-punch / Find My Phone sessions. Presence and offers only
+//! tell the two ends where to knock; HS1 does the rest directly.
+//!
+//! Relay rung (last resort, when no direct rung connects — e.g.
+//! symmetric NAT on both ends with no IPv6/mapping): sealed
+//! request/response frames ride the same mailbox topics
+//! (phone->desktop on topic(true), desktop->phone on
+//! topic(false)). A frame is JSON padded to exactly 2048 bytes,
+//! AES-256-GCM under k_relay with AAD "hs1 relay", published as
+//! base64url(nonce || ciphertext), so the mailbox operator sees
+//! only fixed-size ciphertext on an unguessable topic — timing
+//! and count, never content. Requests are
+//! {kind:"relay-req",v,ts,id,machine_id,method,path,body} and
+//! answers {kind:"relay-resp",v,ts,id,machine_id,status,body}.
+//! The desktop answers only an allowlist (GET /power/status,
+//! /power/identity, /power/stats; POST /power/hibernate,
+//! /power/sleep, /power/reboot) and asks the phone only
+//! /find/ring|stop|location, after the direct-session wait
+//! fails. Limits: timestamps fresh within 120 s, machine_id
+//! pinned to this PC, at most 40 relay requests/minute, request
+//! ids deduped (last 128 answers cached and republished, never
+//! re-dispatched — a retried reboot fires once), stats answers
+//! cached 4 s, and a body that cannot fit the 2048-byte frame is
+//! answered with a small error instead of an oversized publish.
+//! Relay is slower and mailbox-dependent by design; every direct
+//! rung is preferred and tried first. All mailbox publishes
+//! (presence, offers, relay) share one serialized gate with
+//! exponential backoff on ntfy HTTP 429, so a rate-limited
+//! mailbox is never hammered by retries.
 //!
 //! Port mapping (desktop/service only, whoever owns 18781):
 //! PCP, then NAT-PMP, then UPnP IGD, hand-rolled with std +
@@ -72,7 +100,8 @@
 //! lease renewed at half-life, deleted when the toggle goes
 //! off. 18780/18782 are never mapped. STUN is hand-rolled too;
 //! two servers from one socket detect symmetric NAT for honest
-//! wording. No port spraying, no relay.
+//! wording. No port spraying; the relay above is the only
+//! non-direct rung.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -98,6 +127,22 @@ const UDP_FRAG_PAYLOAD: usize = 1000;
 const TS_WINDOW_SECS: u64 = 180;
 pub const PRESENCE_PAD: usize = 1536;
 pub const OFFER_PAD: usize = 1024;
+/// Relay frames pad to exactly this plaintext size; anything
+/// that cannot fit is never published oversized.
+pub const RELAY_PAD: usize = 2048;
+const RELAY_MAX_SEALED_CHARS: usize = 4096;
+const RELAY_TS_WINDOW_SECS: u64 = 120;
+const RELAY_RATE_PER_MIN: usize = 40;
+const RELAY_DEDUPE_MAX: usize = 128;
+const RELAY_STATS_CACHE: Duration = Duration::from_secs(4);
+/// Presence heartbeat: republish unchanged candidates this
+/// often (the documented 2 hours — the mailbox caches presence
+/// for the phone to fetch when it climbs the ladder).
+const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(7200);
+/// Floor between change-driven presence publishes, so flapping
+/// candidates (STUN port, mapping error text) cannot turn into
+/// a publish every manager tick and trip ntfy rate limits.
+const PRESENCE_MIN_INTERVAL: Duration = Duration::from_secs(120);
 const NTFY_BASE: &str = "https://ntfy.sh";
 
 fn log(line: &str) {
@@ -161,6 +206,7 @@ pub struct Keys {
     pub k_offer: [u8; 32],
     pub k_topic: [u8; 32],
     pub k_session_root: [u8; 32],
+    pub k_relay: [u8; 32],
     pub key_id: [u8; 8],
 }
 
@@ -185,6 +231,7 @@ pub fn derive_keys(token: &str) -> Option<Keys> {
         k_offer: hkdf(&ikm, salt, b"hs1 k_offer"),
         k_topic: hkdf(&ikm, salt, b"hs1 k_topic"),
         k_session_root: hkdf(&ikm, salt, b"hs1 k_session_root"),
+        k_relay: hkdf(&ikm, salt, b"hs1 k_relay"),
         key_id,
     })
 }
@@ -879,6 +926,177 @@ pub fn open_mailbox(keys: &Keys, sealed: &str) -> Option<Value> {
     nonce.copy_from_slice(&raw[..12]);
     let plain = aead_open(&keys.k_offer, &nonce, b"hs1 mailbox", &raw[12..])?;
     serde_json::from_slice(&plain).ok()
+}
+
+// ---- relay rung: sealed frames over the mailbox ----
+
+/// Seal one relay frame: JSON padded to exactly RELAY_PAD
+/// bytes, AES-256-GCM under k_relay (AAD "hs1 relay"),
+/// base64url(nonce || ciphertext). None when the JSON cannot
+/// fit the fixed frame — callers answer with a small error
+/// frame instead of ever publishing oversized.
+pub fn seal_relay(keys: &Keys, v: &Value) -> Option<String> {
+    if !v.is_object() {
+        return None;
+    }
+    let plain = padded_json(v.clone(), RELAY_PAD);
+    if plain.len() > RELAY_PAD {
+        return None;
+    }
+    let nonce = random::<12>();
+    let ct = aead_seal(&keys.k_relay, &nonce, b"hs1 relay", &plain);
+    let mut raw = nonce.to_vec();
+    raw.extend_from_slice(&ct);
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+}
+
+pub fn open_relay(keys: &Keys, sealed: &str) -> Option<Value> {
+    let sealed = sealed.trim();
+    if sealed.len() > RELAY_MAX_SEALED_CHARS {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(sealed)
+        .ok()?;
+    if raw.len() < 12 + 16 {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&raw[..12]);
+    let plain = aead_open(&keys.k_relay, &nonce, b"hs1 relay", &raw[12..])?;
+    serde_json::from_slice(&plain).ok()
+}
+
+/// The only routes the desktop answers over relay. Everything
+/// else (registration, service config, processes, find-*) stays
+/// off the mailbox rung; find paths are desktop->phone only.
+pub fn relay_allowed(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/power/status")
+            | ("GET", "/power/identity")
+            | ("GET", "/power/stats")
+            | ("POST", "/power/hibernate")
+            | ("POST", "/power/sleep")
+            | ("POST", "/power/reboot")
+    )
+}
+
+/// Validate a relay frame's envelope: kind, version, freshness
+/// (120 s), a bounded non-empty id, and machine pinning — the
+/// frame must name exactly this machine. Returns the request id.
+fn relay_frame_id(frame: &Value, expect_kind: &str, machine_id: &str, now: u64) -> Option<String> {
+    if frame["kind"].as_str() != Some(expect_kind) || frame["v"].as_u64() != Some(1) {
+        return None;
+    }
+    let ts = frame["ts"].as_u64()?;
+    if ts.abs_diff(now) > RELAY_TS_WINDOW_SECS {
+        return None;
+    }
+    if frame["machine_id"].as_str() != Some(machine_id) {
+        return None;
+    }
+    let id = frame["id"].as_str()?;
+    if id.is_empty() || id.len() > 128 {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+#[derive(Clone)]
+struct CachedRelayResp {
+    path: String,
+    status: u16,
+    body: Value,
+}
+
+/// Relay responder state: request-id dedupe (cached answers are
+/// republished, never re-dispatched), in-flight ids, the
+/// 40/minute request budget, and the 4-second stats cache.
+/// Pure over caller-supplied instants so it is unit-testable.
+#[derive(Default)]
+struct RelayState {
+    dedupe: VecDeque<(String, CachedRelayResp)>,
+    pending: VecDeque<String>,
+    rate: VecDeque<Instant>,
+    stats: Option<(Instant, u16, Value)>,
+}
+
+impl RelayState {
+    fn allow_rate(&mut self, now: Instant) -> bool {
+        let cutoff = now - Duration::from_secs(60);
+        while self.rate.front().map(|t| *t < cutoff).unwrap_or(false) {
+            self.rate.pop_front();
+        }
+        if self.rate.len() >= RELAY_RATE_PER_MIN {
+            return false;
+        }
+        self.rate.push_back(now);
+        true
+    }
+    fn cached(&self, id: &str) -> Option<CachedRelayResp> {
+        self.dedupe.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
+    }
+    fn store(&mut self, id: String, resp: CachedRelayResp) {
+        self.dedupe.retain(|(k, _)| k != &id);
+        self.dedupe.push_back((id, resp));
+        while self.dedupe.len() > RELAY_DEDUPE_MAX {
+            self.dedupe.pop_front();
+        }
+    }
+    fn is_pending(&self, id: &str) -> bool {
+        self.pending.iter().any(|p| p == id)
+    }
+    fn mark_pending(&mut self, id: &str) {
+        if !self.is_pending(id) {
+            self.pending.push_back(id.to_string());
+        }
+        while self.pending.len() > RELAY_DEDUPE_MAX {
+            self.pending.pop_front();
+        }
+    }
+    fn clear_pending(&mut self, id: &str) {
+        self.pending.retain(|p| p != id);
+    }
+    fn stats_cached(&self, now: Instant) -> Option<(u16, Value)> {
+        let (at, status, body) = self.stats.as_ref()?;
+        if now.duration_since(*at) <= RELAY_STATS_CACHE {
+            Some((*status, body.clone()))
+        } else {
+            None
+        }
+    }
+    fn store_stats(&mut self, now: Instant, status: u16, body: Value) {
+        self.stats = Some((now, status, body));
+    }
+}
+
+fn relay_resp_frame(id: &str, machine_id: &str, status: u16, body: Value) -> Value {
+    json!({
+        "kind": "relay-resp", "v": 1, "ts": now_secs(),
+        "id": id, "machine_id": machine_id,
+        "status": status, "body": body,
+    })
+}
+
+/// Seal a relay response, substituting a small 502 error frame
+/// when the real body cannot fit the fixed-size frame. Returns
+/// (sealed, effective status, effective body) so dedupe/logging
+/// describe what was actually published.
+fn seal_relay_resp(
+    keys: &Keys,
+    id: &str,
+    machine_id: &str,
+    status: u16,
+    body: Value,
+) -> (String, u16, Value) {
+    if let Some(sealed) = seal_relay(keys, &relay_resp_frame(id, machine_id, status, body.clone())) {
+        return (sealed, status, body);
+    }
+    let error = json!({"error": "response too large for the relay rung — try a direct route"});
+    let sealed = seal_relay(keys, &relay_resp_frame(id, machine_id, 502, error.clone()))
+        .expect("small error frame always fits");
+    (sealed, 502, error)
 }
 
 // ---- STUN (hand-rolled) ----
@@ -1641,6 +1859,10 @@ pub struct Manager {
     mapping_error: Mutex<String>,
     udp: Mutex<Option<Arc<UdpEndpoint>>>,
     seen_offers: Mutex<VecDeque<String>>,
+    /// Waiters for relay-resp frames answering our own relay
+    /// requests (Find My Phone fallback), keyed by request id.
+    relay_waiters: Arc<Waiters>,
+    relay: Mutex<RelayState>,
     started: AtomicBool,
 }
 
@@ -1680,7 +1902,10 @@ impl Manager {
 /// Start the outside manager for whoever owns port 18781
 /// (desktop or SYSTEM service). Called once, after the TCP bind
 /// succeeds — the process that yields the port never maps,
-/// publishes presence, or answers HS1.
+/// publishes presence, or answers HS1. The offer/relay mailbox
+/// loop runs in this same owner process, so when the SYSTEM
+/// service owns 18781 the relay rung answers pre-login too,
+/// exactly like the direct HS1 rungs.
 pub fn start_manager(
     token: Arc<std::sync::RwLock<String>>,
     state: Arc<OutsideState>,
@@ -1701,6 +1926,8 @@ pub fn start_manager(
                 mapping_error: Mutex::new(String::new()),
                 udp: Mutex::new(None),
                 seen_offers: Mutex::new(VecDeque::new()),
+                relay_waiters: Arc::new(Mutex::new(HashMap::new())),
+                relay: Mutex::new(RelayState::default()),
                 started: AtomicBool::new(false),
             })
         })
@@ -1855,7 +2082,7 @@ fn manager_loop(manager: Arc<Manager>) {
         } else {
             format!("On — {}.", parts.join(" · "))
         });
-        // Presence: on change + 2-hour heartbeat.
+        // Presence: on change (debounced) + 2-hour heartbeat.
         let presence = json!({
             "kind": "presence", "v": 1, "ts": now_secs(),
             "machine_id": manager.machine_id, "hostname": manager.hostname,
@@ -1868,9 +2095,12 @@ fn manager_loop(manager: Arc<Manager>) {
             p.to_string()
         };
         let heartbeat_due = last_publish
-            .map(|t| t.elapsed() >= Duration::from_secs(600))
+            .map(|t| t.elapsed() >= PRESENCE_HEARTBEAT)
             .unwrap_or(true);
-        if (presence_key != last_published_json || heartbeat_due)
+        let change_due = last_publish
+            .map(|t| t.elapsed() >= PRESENCE_MIN_INTERVAL)
+            .unwrap_or(true);
+        if ((presence_key != last_published_json && change_due) || heartbeat_due)
             && Instant::now() >= publish_due {
             if let Some(keys) = manager.keys() {
                 let sealed = seal_mailbox(&keys, presence, PRESENCE_PAD);
@@ -1887,8 +2117,16 @@ fn manager_loop(manager: Arc<Manager>) {
                         last_published_json = presence_key;
                     }
                     Err(e) => {
-                        log(&format!("outside: presence publish failed ({e}); retrying in 60s"));
-                        publish_due = Instant::now() + Duration::from_secs(60);
+                        // Respect the 429 backoff window when
+                        // that is what failed; otherwise 60 s.
+                        let retry = mailbox_backoff_remaining()
+                            .map(|r| r.max(Duration::from_secs(60)))
+                            .unwrap_or(Duration::from_secs(60));
+                        log(&format!(
+                            "outside: presence publish failed ({e}); retrying in {}s",
+                            retry.as_secs()
+                        ));
+                        publish_due = Instant::now() + retry;
                     }
                 }
             }
@@ -1902,17 +2140,80 @@ fn mailbox_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder().timeout(timeout).build().ok()
 }
 
+/// ntfy rate-limit backoff shared by every publish (presence,
+/// offers, relay frames): after an HTTP 429, publishes fail
+/// fast without touching the network until the window passes,
+/// doubling per consecutive 429 (60 s -> 15 min cap) and
+/// honoring Retry-After when the server sends one. A success
+/// resets the strike count. Publishes are also serialized, so
+/// a burst (presence + relay answers) cannot race past the
+/// gate and hammer a mailbox that just said slow down.
+#[derive(Default)]
+struct PublishBackoff {
+    until: Option<Instant>,
+    strikes: u32,
+}
+
+fn publish_backoff() -> &'static Mutex<PublishBackoff> {
+    static BACKOFF: OnceLock<Mutex<PublishBackoff>> = OnceLock::new();
+    BACKOFF.get_or_init(|| Mutex::new(PublishBackoff::default()))
+}
+
+/// Backoff after the `strikes`-th consecutive 429. Pure.
+fn mailbox_backoff_delay(strikes: u32, retry_after_secs: Option<u64>) -> Duration {
+    let exponential = 60u64
+        .saturating_mul(1u64 << strikes.saturating_sub(1).min(4))
+        .min(900);
+    let secs = exponential.max(retry_after_secs.unwrap_or(0)).min(3600);
+    Duration::from_secs(secs)
+}
+
+fn mailbox_backoff_remaining() -> Option<Duration> {
+    let state = publish_backoff().lock().unwrap();
+    state.until.and_then(|until| until.checked_duration_since(Instant::now()))
+}
+
 pub fn publish_mailbox(topic: &str, sealed: &str) -> Result<(), String> {
+    // Serialize publishes process-wide (see PublishBackoff).
+    static PUBLISH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = PUBLISH_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    if let Some(remaining) = mailbox_backoff_remaining() {
+        return Err(format!(
+            "mailbox rate-limited (HTTP 429); backing off {}s",
+            remaining.as_secs() + 1
+        ));
+    }
     let client = mailbox_client(Duration::from_secs(15)).ok_or("http client")?;
     let resp = client
         .post(format!("{NTFY_BASE}/{topic}"))
         .body(sealed.to_string())
         .send()
         .map_err(|e| e.to_string())?;
-    if resp.status().is_success() {
+    let status = resp.status();
+    if status.is_success() {
+        let mut state = publish_backoff().lock().unwrap();
+        state.until = None;
+        state.strikes = 0;
         Ok(())
+    } else if status.as_u16() == 429 {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let delay = {
+            let mut state = publish_backoff().lock().unwrap();
+            state.strikes += 1;
+            let delay = mailbox_backoff_delay(state.strikes, retry_after);
+            state.until = Some(Instant::now() + delay);
+            delay
+        };
+        Err(format!(
+            "mailbox HTTP 429; backing off {}s",
+            delay.as_secs()
+        ))
     } else {
-        Err(format!("mailbox HTTP {}", resp.status()))
+        Err(format!("mailbox HTTP {status}"))
     }
 }
 
@@ -1948,7 +2249,11 @@ pub fn parse_mailbox_lines(text: &str) -> Vec<(String, u64, String)> {
 }
 
 /// Long-poll the to-desktop mailbox for offers (punch requests
-/// and Find My Phone ready notices). Only while effective.
+/// and Find My Phone ready notices) and relay frames (requests
+/// from the phone, answers to our Find relay requests). Only
+/// while effective. Runs in whichever process owns 18781 —
+/// desktop or SYSTEM service — so relay answers pre-login when
+/// the service is the owner.
 fn offer_loop(manager: Arc<Manager>) {
     let mut since = "2m".to_string();
     loop {
@@ -1976,18 +2281,41 @@ fn offer_loop(manager: Arc<Manager>) {
                     if !manager.state.effective() {
                         break;
                     }
+                    // Token rotation moves every topic/key: drop
+                    // the long-poll and resubscribe under the
+                    // current token instead of answering (or
+                    // ignoring) frames for a dead pairing.
+                    let Some(current) = manager.keys() else { break };
+                    if current.topic(true) != topic {
+                        log("outside: pairing token changed — resubscribing mailbox");
+                        since = "2m".into();
+                        break;
+                    }
                     let Ok(line) = line else { break };
                     for (id, _time, sealed) in parse_mailbox_lines(&line) {
                         since = id;
-                        if let Some(offer) = open_mailbox(&keys, &sealed) {
+                        if let Some(offer) = open_mailbox(&current, &sealed) {
                             handle_offer(&manager, &offer);
+                        } else if let Some(frame) = open_relay(&current, &sealed) {
+                            match frame["kind"].as_str() {
+                                Some("relay-req") => {
+                                    handle_relay_req(&manager, current.clone(), &frame)
+                                }
+                                Some("relay-resp") => handle_relay_resp(&manager, &frame),
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
             Ok(resp) => {
-                log(&format!("outside: mailbox poll HTTP {}; backing off", resp.status()));
-                std::thread::sleep(Duration::from_secs(20));
+                // 429 gets a real backoff, not the generic 20 s.
+                let wait = if resp.status().as_u16() == 429 { 120 } else { 20 };
+                log(&format!(
+                    "outside: mailbox poll HTTP {}; backing off {wait}s",
+                    resp.status()
+                ));
+                std::thread::sleep(Duration::from_secs(wait));
             }
             Err(e) => {
                 log(&format!("outside: mailbox poll failed ({e}); backing off"));
@@ -2039,6 +2367,163 @@ fn handle_offer(manager: &Arc<Manager>, offer: &Value) {
     }
 }
 
+/// Publish one sealed relay response to the phone topic,
+/// off-thread so a slow mailbox never stalls the offer loop.
+/// Logs path + status only — never the topic or body.
+fn spawn_publish_relay_resp(keys: Keys, sealed: String, path: String, status: u16) {
+    std::thread::spawn(move || {
+        match publish_mailbox(&keys.topic(false), &sealed) {
+            Ok(()) => log(&format!("outside: relay resp {path} status={status}")),
+            Err(e) => log(&format!(
+                "outside: relay resp {path} status={status} publish failed ({e})"
+            )),
+        }
+    });
+}
+
+/// Answer one relay request from the phone. Envelope failures
+/// (stale, mis-pinned, malformed) drop silently like HS1
+/// hellos; allowlist/effective refusals get a sealed answer so
+/// the phone stops waiting. Dispatch runs off-thread; the
+/// power action runs after the response is published.
+fn handle_relay_req(manager: &Arc<Manager>, keys: Keys, frame: &Value) {
+    let Some(id) = relay_frame_id(frame, "relay-req", &manager.machine_id, now_secs()) else {
+        log("outside: relay req dropped (stale, mis-pinned, or malformed)");
+        return;
+    };
+    let method = frame["method"].as_str().unwrap_or("").to_string();
+    let path = frame["path"].as_str().unwrap_or("").to_string();
+    if method.len() > 16 || path.len() > 128 {
+        log("outside: relay req dropped (oversized method/path)");
+        return;
+    }
+    let body = frame.get("body").cloned().unwrap_or(Value::Null);
+    // Only allowlisted paths are ever logged verbatim; anything
+    // else is described, not echoed into the log.
+    let log_path = if relay_allowed(&method, &path) {
+        path.clone()
+    } else {
+        "(non-allowlisted)".to_string()
+    };
+    let log_method = if !method.is_empty() && method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        method.as_str()
+    } else {
+        "(bad method)"
+    };
+    log(&format!("outside: relay req {log_method} {log_path}"));
+
+    enum Decision {
+        Republish(CachedRelayResp),
+        Drop,
+        Respond(u16, Value),
+        Dispatch,
+    }
+    let decision = {
+        let mut state = manager.relay.lock().unwrap();
+        if !state.allow_rate(Instant::now()) {
+            log(&format!("outside: relay req {log_method} {log_path} rate-limited (40/min)"));
+            Decision::Drop
+        } else if let Some(cached) = state.cached(&id) {
+            // Duplicate id: republish the cached answer, never
+            // re-dispatch — a retried reboot fires exactly once.
+            Decision::Republish(cached)
+        } else if state.is_pending(&id) {
+            Decision::Drop // first attempt still dispatching
+        } else if !manager.state.effective() {
+            Decision::Respond(403, json!({
+                "error": "outside-network access is off on this PC"
+            }))
+        } else if !relay_allowed(&method, &path) {
+            Decision::Respond(404, json!({"error": "not available over the relay rung"}))
+        } else if path == "/power/stats" {
+            match state.stats_cached(Instant::now()) {
+                Some((status, cached_body)) => Decision::Respond(status, cached_body),
+                None => {
+                    state.mark_pending(&id);
+                    Decision::Dispatch
+                }
+            }
+        } else {
+            state.mark_pending(&id);
+            Decision::Dispatch
+        }
+    };
+
+    match decision {
+        Decision::Drop => {}
+        Decision::Republish(cached) => {
+            let (sealed, status, _) = seal_relay_resp(
+                &keys, &id, &manager.machine_id, cached.status, cached.body);
+            spawn_publish_relay_resp(keys, sealed, cached.path, status);
+        }
+        Decision::Respond(status, resp_body) => {
+            let (sealed, status, effective_body) =
+                seal_relay_resp(&keys, &id, &manager.machine_id, status, resp_body);
+            manager.relay.lock().unwrap().store(
+                id.clone(),
+                CachedRelayResp { path: log_path.clone(), status, body: effective_body },
+            );
+            spawn_publish_relay_resp(keys, sealed, log_path, status);
+        }
+        Decision::Dispatch => {
+            let manager = manager.clone();
+            let dispatch = manager.dispatch.clone();
+            std::thread::spawn(move || {
+                let (status, resp_body, action) =
+                    dispatch(&method, &path, &body, PeerClass::Public, true, Some(&id));
+                let (sealed, status, effective_body) =
+                    seal_relay_resp(&keys, &id, &manager.machine_id, status, resp_body);
+                {
+                    let mut state = manager.relay.lock().unwrap();
+                    state.clear_pending(&id);
+                    if path == "/power/stats" && status == 200 {
+                        state.store_stats(Instant::now(), status, effective_body.clone());
+                    }
+                    state.store(id.clone(), CachedRelayResp {
+                        path: path.clone(), status, body: effective_body,
+                    });
+                }
+                // Cached before publishing: if the publish fails,
+                // the phone's retry republishes instead of
+                // re-dispatching.
+                match publish_mailbox(&keys.topic(false), &sealed) {
+                    Ok(()) => log(&format!("outside: relay resp {path} status={status}")),
+                    Err(e) => log(&format!(
+                        "outside: relay resp {path} status={status} publish failed ({e})"
+                    )),
+                }
+                if let Some(action) = action {
+                    // Reply is on its way; now act (sleep/hibernate/reboot).
+                    std::thread::sleep(Duration::from_millis(300));
+                    if let Err(e) = crate::power::run_power_action_pub(&action) {
+                        log(&format!("outside: power action {action} failed: {e}"));
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Route a relay response answering our own relay request
+/// (Find My Phone) to its waiter. Body is never logged — for
+/// location it is the phone's GPS fix.
+fn handle_relay_resp(manager: &Arc<Manager>, frame: &Value) {
+    let Some(id) = relay_frame_id(frame, "relay-resp", &manager.machine_id, now_secs()) else {
+        log("outside: relay resp dropped (stale, mis-pinned, or malformed)");
+        return;
+    };
+    let Some(status) = frame["status"].as_u64().filter(|s| *s <= 599) else {
+        log("outside: relay resp dropped (bad status)");
+        return;
+    };
+    let body = frame.get("body").cloned().unwrap_or(Value::Null);
+    let matched = fulfill(&manager.relay_waiters, &id, (status as u16, body));
+    log(&format!(
+        "outside: relay resp status={status}{}",
+        if matched { "" } else { " (no waiter)" }
+    ));
+}
+
 /// Send HS1 hellos to the phone's candidates from the shared
 /// UDP 18781 socket until a session forms or time runs out.
 fn punch_to(manager: &Arc<Manager>, cand: &Candidates, budget: Duration) {
@@ -2057,7 +2542,11 @@ fn punch_to(manager: &Arc<Manager>, cand: &Candidates, budget: Duration) {
 /// Find My Phone outside the LAN: publish an offer, the phone's
 /// foreground service answers with find-ready + knocks on our
 /// candidates, and the ring/stop/location request rides the
-/// direct HS1 session that forms. LAN is tried first by the
+/// direct HS1 session that forms. If no direct session answers
+/// within ~10 s, the same request goes out as a sealed relay
+/// frame (last resort) and the relay answer is awaited for the
+/// remaining ~20 s; once the relay frame is sent, a late direct
+/// session is never also asked. LAN is tried first by the
 /// caller; this is the outside path only.
 pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let manager = manager().ok_or("outside access is not running on this PC")?;
@@ -2079,22 +2568,70 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     publish_mailbox(&keys.topic(false), &seal_mailbox(&keys, offer, OFFER_PAD))
         .map_err(|e| format!("could not reach the rendezvous mailbox ({e})"))?;
     log(&format!("outside: find offer published for {path}; waiting for phone session"));
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(30);
+    let direct_deadline = started + Duration::from_secs(10);
     let mut last_err = "phone did not open an outside session (Companion listening? outside access allowed for this PC?)".to_string();
-    while Instant::now() < deadline {
+    // Direct rung first: a session the phone opens (or already
+    // holds) gets the request; one attempt, then relay.
+    while Instant::now() < direct_deadline {
         if let Some(session) = manager.fresh_session() {
             let id = hex(&random::<8>());
-            match session.request(&id, method, path, &Value::Null, Duration::from_secs(15)) {
+            let budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(15));
+            match session.request(&id, method, path, &Value::Null, budget) {
                 Ok(result) => {
                     log(&format!("outside: find {path} answered via {}", session.describe()));
                     return Ok(result);
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    last_err = e;
+                    break;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(400));
     }
-    Err(last_err)
+    // Relay rung: sealed frame to the phone topic, answer via
+    // the offer loop's relay-resp routing. Keys are re-derived
+    // so a token rotation during the direct wait is honored.
+    if !manager.state.effective() {
+        return Err("outside-network access is off".into());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_secs(3) {
+        return Err(last_err);
+    }
+    let keys = manager.keys().ok_or("no pairing token")?;
+    let id = hex(&random::<8>());
+    let frame = json!({
+        "kind": "relay-req", "v": 1, "ts": now_secs(),
+        "id": id, "machine_id": manager.machine_id,
+        "method": method, "path": path, "body": Value::Null,
+    });
+    let sealed = seal_relay(&keys, &frame)
+        .ok_or("find request too large for the relay rung")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.relay_waiters.lock().unwrap().insert(id.clone(), tx);
+    if let Err(e) = publish_mailbox(&keys.topic(false), &sealed) {
+        manager.relay_waiters.lock().unwrap().remove(&id);
+        return Err(format!("could not reach the rendezvous mailbox ({e})"));
+    }
+    log(&format!("outside: find {path} relay req published; waiting for relay resp"));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok((status, body)) => {
+            log(&format!("outside: find {path} answered via relay status={status}"));
+            Ok((status, body))
+        }
+        Err(_) => {
+            manager.relay_waiters.lock().unwrap().remove(&id);
+            Err(format!(
+                "{last_err} Relay rung also went unanswered (Companion listening? outside access allowed for this PC?)"
+            ))
+        }
+    }
 }
 
 // ---- TCP HS1 ----
@@ -2806,6 +3343,8 @@ mod tests {
         assert_eq!(hex(&k.key_id), "ca5d6977a5aa9e7b");
         assert_eq!(hex(&k.k_auth),
             "63ee53b98110814e4ad849beefa654e7292be6c3432648a75364bf48f54c8a11");
+        assert_eq!(hex(&k.k_relay),
+            "f668fbd60bab6beb0d92c2933052364f471f28c500236d9f78a3b544eccedd60");
         assert_eq!(k.topic(true), "hs1-c93d7e988f2f9195a74700d0f75eca07");
         assert_eq!(k.topic(false), "hs1-397707c9968c33086b68be8b3a1b5318");
         let client_nonce = [7u8; 16];
@@ -2876,6 +3415,8 @@ mod tests {
         assert_ne!(k.k_auth, k.k_offer);
         assert_ne!(k.k_offer, k.k_topic);
         assert_ne!(k.k_topic, k.k_session_root);
+        assert_ne!(k.k_session_root, k.k_relay);
+        assert_ne!(k.k_offer, k.k_relay);
         assert_ne!(k.topic(true), k.topic(false));
         assert!(k.topic(true).starts_with("hs1-"));
         // Deterministic for the same token.
@@ -3102,6 +3643,140 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].0, "a2");
         assert_eq!(msgs[0].2, "sealed");
+    }
+
+    #[test]
+    fn relay_seal_open_round_trip_and_wrong_key() {
+        let k = test_keys();
+        let req = json!({
+            "kind": "relay-req", "v": 1, "ts": 1_700_000_000u64,
+            "id": "abc123", "machine_id": "machine-abc",
+            "method": "GET", "path": "/power/stats", "body": null,
+        });
+        let sealed = seal_relay(&k, &req).unwrap();
+        let opened = open_relay(&k, &sealed).unwrap();
+        assert_eq!(opened["kind"], "relay-req");
+        assert_eq!(opened["id"], "abc123");
+        assert_eq!(opened["path"], "/power/stats");
+        // Fixed size: a bigger body seals to the same length.
+        let resp = json!({
+            "kind": "relay-resp", "v": 1, "ts": 1_700_000_000u64,
+            "id": "abc123", "machine_id": "machine-abc",
+            "status": 200, "body": {"hostname": "pc", "blob": "x".repeat(500)},
+        });
+        assert_eq!(seal_relay(&k, &resp).unwrap().len(), sealed.len());
+        assert!(sealed.len() <= RELAY_MAX_SEALED_CHARS);
+        // Wrong pairing token cannot open it; mailbox key neither.
+        let other = derive_keys(&fresh_token_for_test()).unwrap();
+        assert!(open_relay(&other, &sealed).is_none());
+        assert!(open_mailbox(&k, &sealed).is_none());
+        // Oversized sealed input is rejected before decoding.
+        assert!(open_relay(&k, &"A".repeat(RELAY_MAX_SEALED_CHARS + 1)).is_none());
+        // JSON that cannot fit the 2048-byte frame is never sealed.
+        let huge = json!({"kind": "relay-resp", "body": {"blob": "x".repeat(3000)}});
+        assert!(seal_relay(&k, &huge).is_none());
+        // The small-error substitution always fits and reports 502.
+        let (sealed_err, status, _) =
+            seal_relay_resp(&k, "abc123", "machine-abc", 200, json!({"blob": "x".repeat(3000)}));
+        assert_eq!(status, 502);
+        assert_eq!(open_relay(&k, &sealed_err).unwrap()["status"], 502);
+    }
+
+    #[test]
+    fn relay_allowlist_and_frame_validation() {
+        for (method, path) in [
+            ("GET", "/power/status"), ("GET", "/power/identity"),
+            ("GET", "/power/stats"), ("POST", "/power/hibernate"),
+            ("POST", "/power/sleep"), ("POST", "/power/reboot"),
+        ] {
+            assert!(relay_allowed(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            ("POST", "/power/stats"), ("GET", "/power/reboot"),
+            ("GET", "/power/processes"), ("POST", "/power/register-phone"),
+            ("POST", "/power/service-config"), ("POST", "/find/ring"),
+            ("GET", "/find/location"), ("DELETE", "/power/status"),
+        ] {
+            assert!(!relay_allowed(method, path), "{method} {path}");
+        }
+        let now = 1_700_000_000u64;
+        let frame = json!({
+            "kind": "relay-req", "v": 1, "ts": now,
+            "id": "abc123", "machine_id": "machine-abc",
+            "method": "POST", "path": "/power/reboot", "body": null,
+        });
+        assert_eq!(
+            relay_frame_id(&frame, "relay-req", "machine-abc", now).as_deref(),
+            Some("abc123"));
+        // Stale, mis-pinned, wrong kind/version, empty id: drop.
+        assert!(relay_frame_id(&frame, "relay-req", "machine-abc", now + 121).is_none());
+        assert!(relay_frame_id(&frame, "relay-req", "machine-xyz", now).is_none());
+        assert!(relay_frame_id(&frame, "relay-resp", "machine-abc", now).is_none());
+        let mut bad = frame.clone();
+        bad["v"] = json!(2);
+        assert!(relay_frame_id(&bad, "relay-req", "machine-abc", now).is_none());
+        bad = frame.clone();
+        bad["id"] = json!("");
+        assert!(relay_frame_id(&bad, "relay-req", "machine-abc", now).is_none());
+        bad = frame;
+        bad["machine_id"] = json!("");
+        assert!(relay_frame_id(&bad, "relay-req", "machine-abc", now).is_none());
+    }
+
+    #[test]
+    fn relay_dedupe_rate_and_stats_cache() {
+        let mut state = RelayState::default();
+        let resp = |status: u16| CachedRelayResp {
+            path: "/power/reboot".into(), status, body: json!({"ok": true}),
+        };
+        state.store("id-1".into(), resp(200));
+        assert_eq!(state.cached("id-1").unwrap().status, 200);
+        assert!(state.cached("id-2").is_none());
+        // Re-storing an id replaces, never duplicates.
+        state.store("id-1".into(), resp(502));
+        assert_eq!(state.cached("id-1").unwrap().status, 502);
+        // Cache is capped at 128; oldest evicted first.
+        for i in 0..200 {
+            state.store(format!("bulk-{i}"), resp(200));
+        }
+        assert_eq!(state.dedupe.len(), RELAY_DEDUPE_MAX);
+        assert!(state.cached("bulk-0").is_none());
+        assert!(state.cached("bulk-199").is_some());
+        // Pending marks an in-flight dispatch exactly once.
+        state.mark_pending("in-flight");
+        assert!(state.is_pending("in-flight"));
+        state.clear_pending("in-flight");
+        assert!(!state.is_pending("in-flight"));
+        // Rate: 40/minute, then the window slides.
+        let t0 = Instant::now();
+        for _ in 0..RELAY_RATE_PER_MIN {
+            assert!(state.allow_rate(t0));
+        }
+        assert!(!state.allow_rate(t0));
+        assert!(state.allow_rate(t0 + Duration::from_secs(61)));
+        // Stats cache: fresh within 4 s, stale after.
+        state.store_stats(t0, 200, json!({"cpu": 12}));
+        assert_eq!(state.stats_cached(t0 + Duration::from_secs(3)).unwrap().0, 200);
+        assert!(state.stats_cached(t0 + Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn mailbox_429_backoff_delay() {
+        assert_eq!(mailbox_backoff_delay(1, None), Duration::from_secs(60));
+        assert_eq!(mailbox_backoff_delay(2, None), Duration::from_secs(120));
+        assert_eq!(mailbox_backoff_delay(3, None), Duration::from_secs(240));
+        assert_eq!(mailbox_backoff_delay(4, None), Duration::from_secs(480));
+        // Capped at 15 minutes however many strikes.
+        assert_eq!(mailbox_backoff_delay(9, None), Duration::from_secs(900));
+        // Retry-After wins when longer, never shortens the delay.
+        assert_eq!(mailbox_backoff_delay(1, Some(300)), Duration::from_secs(300));
+        assert_eq!(mailbox_backoff_delay(3, Some(10)), Duration::from_secs(240));
+        assert_eq!(mailbox_backoff_delay(1, Some(99_999)), Duration::from_secs(3600));
+        // Presence cadence: documented 2-hour heartbeat, with a
+        // debounce floor for change-driven republishes.
+        assert_eq!(PRESENCE_HEARTBEAT, Duration::from_secs(7200));
+        assert!(PRESENCE_MIN_INTERVAL >= Duration::from_secs(60));
+        assert!(PRESENCE_MIN_INTERVAL < PRESENCE_HEARTBEAT);
     }
 
     #[test]
