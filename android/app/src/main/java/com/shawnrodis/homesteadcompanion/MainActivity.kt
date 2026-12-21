@@ -437,7 +437,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             NavigationBar(containerColor = Card) {
                 listOf("Home" to Icons.Filled.Home, "Computers" to Icons.Filled.Computer,
                     "Accounts" to Icons.Filled.Person,
-                    "Widgets" to Icons.Filled.Widgets,
                     "Settings" to Icons.Filled.Settings).forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(
                         selected = tab == i, onClick = { tab = i },
@@ -516,7 +515,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     1 -> PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 2 },
                         onPower = { target, action -> powerPuzzleFor = target to action })
                     2 -> AccountsTab(run = { label, block -> run(label, block = block) })
-                    3 -> WidgetsTab()
                     else -> SettingsTab(
                         run = { label, block -> run(label, block = block) },
                         onCheckUpdates = { checkUpdates() },
@@ -999,7 +997,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     }
     if (pcs.isEmpty()) {
         CardBox {
-            Text("No PCs paired yet.",
+            Text("No computers paired yet.",
                 color = Dim, fontSize = 12.sp)
             Button(onClick = goAccounts,
                 colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
@@ -1008,7 +1006,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
         }
     } else {
         Text("Long-press a stat for the top apps using it. " +
-            "Drag ⠿ to reorder PCs.",
+            "Drag ⠿ to reorder computers.",
             color = Dim, fontSize = 11.sp)
     }
     pcs.forEach { pc ->
@@ -1085,7 +1083,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     onFallback = { showFallback = !showFallback },
                 )
                 // Route-in-use chip + per-rung test. The ladder:
-                // LAN -> VPN -> IPv6 -> Mapped -> Punch -> Manual.
+                // LAN -> VPN -> IPv6 -> Mapped -> Punch.
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val route = Power.lastRouteLabel(pc)
@@ -1123,7 +1121,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
 }
 
 /** Test routes: one popup row per ladder rung (LAN, IPv6,
- *  Mapped, Punch, Manual) with a plain reason each. */
+ *  Mapped, Punch) with a plain reason each. */
 @Composable
 fun TestRoutesButton(pc: PairedPc, onTested: () -> Unit = {}) {
     val ctx = LocalContext.current
@@ -1187,39 +1185,14 @@ fun TestRoutesButton(pc: PairedPc, onTested: () -> Unit = {}) {
     }
 }
 
-/** Manual public IP/hostname fallback for one paired computer: tried
- *  when its LAN address is unreachable (away from home, no VPN).
- *  Needs the power port reachable at that address (port forward /
- *  DDNS); traffic is encrypted HS1 (v0.4.0), never plain HTTP.
- *  Demoted to Advanced: the automatic ladder (IPv6 / mapping /
- *  punch) is tried first, manual stays until cellular-proven.
- *
- *  Save reports inline AND in a popup, on
- *  success and failure alike — a status line that scrolls away
- *  (or a silent save of a nonsense address) is how "poop" ended
- *  up stored as a fallback with no complaint. Save validates
- *  syntax and DNS resolution before storing anything. */
+/** Advanced for one paired computer: the per-computer
+ *  outside-network refusal switch. (The manual fallback address
+ *  was deleted 2026-12-20; stored values are ignored.) */
 @Composable
 fun PcFallbackEditor(
     run: (String, () -> Unit) -> Unit, pc: PairedPc, onSaved: () -> Unit,
 ) {
     val ctx = LocalContext.current
-    var value by remember(pc.id, pc.fallbackDisplay) {
-        mutableStateOf(pc.fallbackDisplay)
-    }
-    // Keyed by pc.id only: onSaved() reloads the PC list with a
-    // new fallbackDisplay, and the popup/inline verdict must
-    // survive that recomposition to be read.
-    var saving by remember(pc.id) { mutableStateOf(false) }
-    var inline by remember(pc.id) { mutableStateOf<Pair<String, Boolean>?>(null) }
-    var popup by remember(pc.id) {
-        mutableStateOf<Triple<String, String, Boolean>?>(null)
-    } // title, body, isError
-    fun report(title: String, body: String, isError: Boolean,
-               inlineToo: Boolean = true) {
-        if (inlineToo) inline = body to isError
-        popup = Triple(title, body, isError)
-    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Advanced", color = Txt,
             fontSize = 13.sp, fontWeight = FontWeight.Bold)
@@ -1237,99 +1210,6 @@ fun PcFallbackEditor(
                 onSaved()
             })
         }
-        Text("Manual address", color = Txt,
-            fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Last resort in the route ladder (LAN → VPN → IPv6 → " +
-                "router mapping → hole-punch → manual). Needs the power port " +
-                "reachable at that address (port forward / DDNS); " +
-                "traffic is encrypted HS1, never plain HTTP. " +
-                "Kept until outside routes are proven on cellular.",
-            color = Dim, fontSize = 11.sp,
-        )
-        Row(verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value, { value = it },
-                label = { Text("Public IP / hostname[:port]") },
-                singleLine = true, modifier = Modifier.weight(1f),
-                enabled = !saving,
-            )
-            Button(
-                onClick = {
-                    if (!saving) {
-                        saving = true
-                        inline = "Checking address…" to false
-                        val raw = value
-                        Thread {
-                            val outcome = try {
-                                val (saved, resolved) =
-                                    Pcs.setFallback(ctx, pc.id, raw)
-                                Triple(saved, resolved, null as String?)
-                            } catch (e: Exception) {
-                                DiagLog.log(ctx, "pcs: fallback save for " +
-                                    "${pc.name} refused — ${e.message}")
-                                Triple("", "", e.message
-                                    ?: "That address doesn't look right.")
-                            }
-                            android.os.Handler(
-                                android.os.Looper.getMainLooper()).post {
-                                saving = false
-                                val (saved, resolved, error) = outcome
-                                when {
-                                    error != null -> report(
-                                        "✗ Fallback not saved", error, true)
-                                    saved.isEmpty() -> {
-                                        value = ""
-                                        onSaved()
-                                        report("✓ Fallback cleared",
-                                            "Fallback address cleared for " +
-                                                "${pc.name}. LAN only now.",
-                                            false)
-                                    }
-                                    else -> {
-                                        value = saved
-                                        onSaved()
-                                        report("✓ Fallback saved",
-                                            "Fallback for ${pc.name}: $saved" +
-                                                if (resolved.isNotEmpty() &&
-                                                    resolved != saved)
-                                                    " (resolves to $resolved)"
-                                                else "",
-                                            false)
-                                    }
-                                }
-                            }
-                        }.start()
-                    }
-                },
-                enabled = !saving,
-                colors = ButtonDefaults.buttonColors(containerColor = Accent),
-            ) { Text(if (saving) "Checking…" else "Save") }
-        }
-        inline?.let { (msg, isError) ->
-            Text(msg, color = if (isError) Danger else Green,
-                fontSize = 12.sp, fontWeight = FontWeight.Medium)
-        }
-        if (pc.fallbackHost.isNotEmpty()) {
-            Text("LAN ${pc.host}:${pc.port} → manual ${pc.fallbackDisplay} " +
-                "(last rung; use Test routes above to check every rung)",
-                color = Dim, fontSize = 11.sp)
-        }
-    }
-    popup?.let { (title, body, isError) ->
-        AlertDialog(
-            onDismissRequest = { popup = null },
-            containerColor = Card,
-            title = { Text(title, color = if (isError) Danger else Txt) },
-            text = { Text(body, color = Dim, fontSize = 13.sp) },
-            confirmButton = {
-                Button(
-                    onClick = { popup = null },
-                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
-                ) { Text("OK") }
-            },
-        )
     }
 }
 
@@ -1467,7 +1347,7 @@ fun PcStatsCard(
             else -> challengerStreak = 0
         }
     }
-    LaunchedEffect(endpoint.host, endpoint.port, endpoint.fallbackHost, endpoint.fallbackPort, pollRestart) {
+    LaunchedEffect(endpoint.host, endpoint.port, pollRestart) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -1507,8 +1387,6 @@ fun PcStatsCard(
             Text(stats?.hostname ?: endpoint.hostname,
                 fontSize = if (detailed) 17.sp else 15.sp,
                 fontWeight = FontWeight.Bold, color = Txt)
-            if (thisPc?.fallbackHost?.isNotEmpty() == true)
-                Text("fallback set", color = Dim, fontSize = 11.sp)
         }
         Text(
             when (awake) { true -> "\u25cf Awake"; false -> "\u25cb Asleep"; null -> "\u2026" },
@@ -1766,7 +1644,7 @@ fun RemovePcPuzzleDialog(pc: PairedPc, onCancel: () -> Unit, onConfirm: () -> Un
         label = "Remove",
         vehicle = pc.name,
         detail = "This unpairs ${pc.name} from Companion — its stats, " +
-            "Wake/Hibernate/Reboot controls, and fallback address go with it. " +
+            "Wake/Hibernate/Reboot controls go with it. " +
             "Getting it back means pairing again from desktop Homestead. " +
             "Solve the puzzle to confirm — deliberate friction against " +
             "accidental presses.",
@@ -1966,52 +1844,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     }
 
     CardBox {
-        val paired = Pcs.list(ctx)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Paired computers", fontWeight = FontWeight.Bold, color = Txt,
-                modifier = Modifier.weight(1f))
-            if (paired.isNotEmpty())
-                Text("${paired.size} paired", color = Dim, fontSize = 12.sp)
-        }
-        if (paired.isEmpty()) {
-            Text("None yet — pair a desktop below.",
-                color = Dim, fontSize = 12.sp)
-        } else {
-            paired.forEach { pc ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text((if (pc.id == Pcs.selected(ctx)?.id) "● " else "○ ") + pc.name,
-                            color = Txt, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                        Text((if (pc.fallbackHost.isNotEmpty()) "fallback set · " else "") +
-                            if (pc.statsEnabled) "stats on" else "stats off",
-                            color = Dim, fontSize = 11.sp)
-                    }
-                    if (pc.id != Pcs.selected(ctx)?.id) {
-                        ActionChip("Select") {
-                            Pcs.select(ctx, pc.id); Widgets.updateAll(ctx)
-                            run("Selected ${pc.name}.") {}
-                        }
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    ActionChip("✕", color = Danger) { removePuzzleFor = pc }
-                }
-            }
-        }
-    }
-
-    removePuzzleFor?.let { pc ->
-        RemovePcPuzzleDialog(
-            pc = pc,
-            onCancel = { removePuzzleFor = null },
-            onConfirm = {
-                removePuzzleFor = null
-                Pcs.remove(ctx, pc.id); Widgets.updateAll(ctx)
-                run("Removed ${pc.name}.") {}
-            },
-        )
-    }
-
-    CardBox {
         Text("Pair with desktop", fontWeight = FontWeight.Bold, color = Txt)
         Text("Desktop: Settings → Accounts → Pair phone.",
             color = Dim, fontSize = 12.sp)
@@ -2119,7 +1951,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
 
 @Composable
 fun WidgetsTab() {
-    Text("Widgets", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    Text("Widgets", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
     Text("Long-press home screen → Widgets → Homestead Companion.",
         color = Dim, fontSize = 11.sp)
     CardBox {
@@ -2152,6 +1984,7 @@ fun SettingsTab(
 ) {
     val ctx = LocalContext.current
     Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
+    WidgetsTab()
     CardBox {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Updates", fontWeight = FontWeight.Bold, color = Txt,

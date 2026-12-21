@@ -457,7 +457,7 @@ private fun beInt16(b: ByteArray, off: Int): Int =
 /**
  * The physical network under any VPN tunnel. Companion's own
  * OpenVPN tunnel captures all of Companion's traffic, so a
- * Mapped/Punch/Manual attempt made while the tunnel is up
+ * Mapped/Punch attempt made while the tunnel is up
  * egresses from inside the home LAN and hits the router's WAN
  * address as a hairpin — most routers refuse that, which made
  * Test routes report Mapped "refused" and Punch "timed out"
@@ -1210,7 +1210,7 @@ fun phoneCandidates(ctx: Context): Candidates {
 
 enum class Rung(val label: String) {
     LAN("LAN"), VPN("VPN"), IPV6("IPv6"), MAPPED("Mapped"),
-    PUNCH("Punch"), MANUAL("Manual")
+    PUNCH("Punch")
 }
 
 class RouteFailure(val rung: Rung, message: String) : Exception(message)
@@ -1484,21 +1484,6 @@ object Routes {
                     })
                 return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
             }
-            Rung.MANUAL -> {
-                if (pc.fallbackHost.isEmpty())
-                    throw RouteFailure(rung, "no manual address set (Advanced)")
-                val port = if (pc.fallbackPort in 1..65535) pc.fallbackPort else pc.port
-                try {
-                    return hs1Tcp(ctx, pc, token, pc.fallbackHost, port,
-                        method, path, body, requestId, timeoutMs)
-                } catch (e: Exception) {
-                    if (e is ApiException && e.message?.contains("refused the") == true)
-                        throw e
-                    throw RouteFailure(rung,
-                        "manual address did not answer HS1 (${plainReason(e)}) — " +
-                            "check the address/port forward and that desktop Homestead is updated")
-                }
-            }
         }
     }
 
@@ -1550,7 +1535,7 @@ object Routes {
     }
 
     /**
-     * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch -> Manual.
+     * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch.
      * Outside rungs are skipped entirely when the per-computer
      * refusal toggle is off. One request id across rungs, so a
      * retry after a timeout never fires a reboot twice.
@@ -1566,7 +1551,7 @@ object Routes {
             val requestId = UUID.randomUUID().toString()
             clearVpnCooldownsIfTunnelUp(ctx)
             val ladder = if (pc.outsideEnabled)
-                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH)
             else listOf(Rung.LAN)
             // The rung that last worked goes first while it is
             // fresh: away from home that skips the LAN timeout
@@ -1645,7 +1630,7 @@ object Routes {
             } catch (e: Exception) {
                 RouteRow(Rung.LAN, false, e.message ?: "unreachable")
             }
-            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
+            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH)
                 .map { RouteRow(it, null,
                     "outside-network access is off for this computer (Advanced)") }
         }
@@ -1668,7 +1653,7 @@ object Routes {
                     pc.machineId.isNotEmpty() && mid.isNotEmpty() &&
                         mid != pc.machineId ->
                         RouteRow(rung, false,
-                            "answered, but it is a different PC — check the address")
+                            "answered, but it is a different computer — check the address")
                     else -> {
                         // A proven rung must be usable by the
                         // very next poll, not after a cooldown
@@ -1681,7 +1666,6 @@ object Routes {
                             Rung.IPV6 -> "reached ${pc.name} over IPv6 (encrypted HS1)"
                             Rung.MAPPED -> "reached ${pc.name} through the router mapping (encrypted HS1)"
                             Rung.PUNCH -> "reached ${pc.name} by hole-punch (encrypted HS1)"
-                            Rung.MANUAL -> "reached ${pc.name} at the manual address (encrypted HS1)"
                         })
                     }
                 }
@@ -1689,7 +1673,7 @@ object Routes {
                 rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
                 var detail = e.message ?: "failed"
                 if (presenceAgeMin != null && presenceAgeMin > 150 &&
-                    rung != Rung.LAN && rung != Rung.VPN && rung != Rung.MANUAL) {
+                    rung != Rung.LAN && rung != Rung.VPN) {
                     detail += " (desktop presence is ${presenceAgeMin / 60}h old — " +
                         "it may be asleep or off)"
                 }
