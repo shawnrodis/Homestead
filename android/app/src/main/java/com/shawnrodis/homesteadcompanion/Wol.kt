@@ -387,11 +387,42 @@ object Power {
         }
     }
 
+    /** Route-ladder failures are the unreachable case: every rung
+     *  failed to get an answer. Definitive answers (401, HTTP
+     *  errors, pairing problems) are not offline/asleep. */
+    fun isUnreachable(error: String?): Boolean =
+        error?.contains(" unreachable —") == true
+
+    /** Last proven reachability for a paired computer. Recording
+     *  unreachable also drops its cached stats, so no tile or
+     *  widget can resurrect a stale reading afterwards. */
+    fun recordReachable(ctx: Context, pc: PairedPc?, reachable: Boolean) {
+        val target = pc ?: Pcs.selected(ctx) ?: return
+        Store(ctx).put(
+            "pc_reachable_${target.id}",
+            if (reachable) "reachable|${System.currentTimeMillis()}"
+            else "unreachable|${System.currentTimeMillis()}",
+        )
+        if (!reachable) clearCachedStats(ctx, target)
+    }
+
+    fun lastReachable(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean? {
+        val target = pc ?: return null
+        val raw = Store(ctx).get("pc_reachable_${target.id}") ?: return null
+        return when {
+            raw.startsWith("reachable|") -> true
+            raw.startsWith("unreachable|") -> false
+            else -> null
+        }
+    }
+
     /** Refresh + record awake state for a power-linked target,
      *  asking that target's own paired computer. Blocking. */
     fun refreshAwake(ctx: Context, target: WolTarget): Boolean {
-        val awake = isAwake(ctx, Pcs.forTarget(ctx, target))
+        val pc = Pcs.forTarget(ctx, target)
+        val awake = isAwake(ctx, pc)
         recordAwake(ctx, target.id, awake)
+        if (pc != null) recordReachable(ctx, pc, awake)
         return awake
     }
 
@@ -512,6 +543,15 @@ object Power {
         if (pc != null) Store(ctx).put("pc_stats_json_${pc.id}", o.toString())
         if (pc == null || pc.id == Pcs.selected(ctx)?.id)
             Store(ctx).put("pc_stats_json", o.toString())
+        // A fresh answer proves reachability for tiles/widgets.
+        recordReachable(ctx, pc, true)
+    }
+
+    fun clearCachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)) {
+        val target = pc ?: Pcs.selected(ctx)
+        if (target != null) Store(ctx).put("pc_stats_json_${target.id}", null)
+        if (target == null || target.id == Pcs.selected(ctx)?.id)
+            Store(ctx).put("pc_stats_json", null)
     }
 
     fun cachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Pair<Stats, Long>? {

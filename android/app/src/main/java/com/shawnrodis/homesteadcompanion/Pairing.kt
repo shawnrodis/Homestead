@@ -370,6 +370,10 @@ object Pairing {
                         (st.gpuPct?.let { " · GPU core ${pct(it)}" } ?: "") +
                         " · RAM ${pct(st.ramPct)}")
             } catch (e: Exception) {
+                Power.recordReachable(ctx, pairedPc,
+                    !Power.isUnreachable(e.message))
+                if (!Power.isUnreachable(e.message))
+                    Power.clearCachedStats(ctx, pairedPc)
                 items += Item(false, "Computer stats",
                     "on (opted in on desktop), but the desktop did not answer yet — " +
                         "it will fill in when reachable")

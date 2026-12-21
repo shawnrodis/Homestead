@@ -282,10 +282,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         it.power && Pcs.forTarget(ctx, it)?.id == pc.id
                     }.forEach { Power.recordAwake(ctx, it.id, true) }
                 } catch (e: Exception) {
+                    val unreachable = Power.isUnreachable(e.message)
+                    Power.recordReachable(ctx, pc, !unreachable)
+                    if (!unreachable) Power.clearCachedStats(ctx, pc)
                     Wol.targets(ctx).filter {
                         it.power && Pcs.forTarget(ctx, it)?.id == pc.id
-                    }.forEach { Power.recordAwake(ctx, it.id, false) }
-                    if ("unreachable" !in (e.message ?: ""))
+                    }.forEach { Power.recordAwake(ctx, it.id, !unreachable) }
+                    if (!unreachable)
                         errors += e.message ?: "${pc.name} refresh failed."
                 }
             }
@@ -579,6 +582,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     throw e
                 }
                 Power.recordAwake(ctx, target.id, false)
+                Pcs.forTarget(ctx, target)?.let {
+                    Power.recordReachable(ctx, it, false)
+                }
                 Widgets.updateAll(ctx)
             }
         }
@@ -1312,11 +1318,12 @@ fun PcStatsCard(
         }
         return
     }
-    var stats by remember(thisPc?.id) { mutableStateOf<Power.Stats?>(Power.cachedStats(ctx, thisPc)?.first) }
-    var awake by remember { mutableStateOf<Boolean?>(null) }
+    // Never seed from cache: until this card gets a fresh answer,
+    // reachability is unknown and a cached reading could be stale.
+    var stats by remember(thisPc?.id) { mutableStateOf<Power.Stats?>(null) }
+    var awake by remember(thisPc?.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(awake) { onAwakeChange?.invoke(awake) }
-    var lastOkMs by remember(thisPc?.id) { mutableLongStateOf(Power.cachedStats(ctx, thisPc)?.second ?: 0L) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var error by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     // Most-active drive for the Disk row, with hysteresis: another
     // drive must beat the shown one by 25% + 1 MB/s for 3 polls
@@ -1365,14 +1372,27 @@ fun PcStatsCard(
                     }.forEach { Power.recordAwake(ctx, it.id, true) }
                     Triple(st, true, null as String?)
                 } catch (e: Exception) {
-                    Triple(null as Power.Stats?, false, e.message)
+                    val unreachable = Power.isUnreachable(e.message)
+                    Power.recordReachable(ctx, thisPc, !unreachable)
+                    if (!unreachable) Power.clearCachedStats(ctx, thisPc)
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == thisPc?.id
+                    }.forEach { Power.recordAwake(ctx, it.id, !unreachable) }
+                    // A definitive answer (auth/HTTP/pairing) means
+                    // the computer is awake; only route-ladder
+                    // failure is offline/asleep.
+                    Triple(null as Power.Stats?, !unreachable, e.message)
                 }
             }
             if (result.first != null) {
                 stats = result.first
-                lastOkMs = System.currentTimeMillis()
                 error = null
             } else {
+                // No stale stats once a fresh poll fails.
+                stats = null
+                topMetric = null
+                shownDrive = null
+                challengerStreak = 0
                 error = result.third
             }
             awake = result.second
@@ -1389,13 +1409,20 @@ fun PcStatsCard(
                 fontWeight = FontWeight.Bold, color = Txt)
         }
         Text(
-            when (awake) { true -> "\u25cf Awake"; false -> "\u25cb Asleep"; null -> "\u2026" },
+            when (awake) {
+                true -> "\u25cf Awake"
+                false -> "\u25cb Offline / asleep"
+                null -> "\u2026 Checking"
+            },
             color = if (awake == true) Green else Dim, fontSize = 12.sp,
         )
     }
     val meters: @Composable () -> Unit = { Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         val st = stats
         when {
+            awake == false -> {
+                Text("Offline / asleep", color = Dim, fontSize = 12.sp)
+            }
             st?.enabled == false -> {
                 Text("Stats unavailable from this computer — turn on \"Share Computer stats\" " +
                     "in desktop Settings \u2192 Accounts.",
@@ -1403,7 +1430,7 @@ fun PcStatsCard(
             }
             st == null -> {
                 Text(
-                    error ?: "No stats yet — same Wi-Fi, Homestead running.",
+                    error ?: "Checking…",
                     color = Dim, fontSize = 12.sp,
                 )
                 goAccounts?.let {
@@ -1490,12 +1517,6 @@ fun PcStatsCard(
                         )
                     }
                 }
-                if (awake == false) {
-                    Text("Showing last reading" +
-                        (if (lastOkMs > 0) " from ${Gauges.ago(lastOkMs)}" else "") +
-                        " \u2014 desktop not answering now.",
-                        color = Orange, fontSize = 11.sp)
-                }
             }
         }
     } }
@@ -1527,7 +1548,12 @@ fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
                 catch (e: Exception) { null to (e.message ?: "Could not load.") }
             }
             if (r.first != null) { result = r.first; error = null }
-            else if (result == null) error = r.second
+            else {
+                // No stale process stats after a failed poll.
+                result = null
+                error = if (Power.isUnreachable(r.second))
+                    "Offline / asleep" else r.second
+            }
             delay(2000)
         }
     }

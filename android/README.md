@@ -13,8 +13,10 @@ sign-ins, OpenVPN, Find My Phone), **Widgets** (widget catalog),
 any tab to refresh everything on it.
 
 PCs: pair as many desktops as you like, no cap. Each keeps its
-own token, stats on/off state, and cached stats. The selected PC
-polls every second, the rest every 5. Stats are CPU, GPU core,
+own token and stats on/off state. The selected PC
+polls every second, the rest every 5. A computer that cannot be
+reached shows only "Offline / asleep" — its last stats are not
+kept on the card or widget. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.

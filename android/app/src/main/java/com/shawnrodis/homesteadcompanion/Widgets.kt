@@ -342,18 +342,28 @@ object Widgets {
     fun pcStatsViews(ctx: Context): RemoteViews {
         val v = RemoteViews(ctx.packageName, R.layout.widget_pc_stats)
         v.setOnClickPendingIntent(R.id.root, openApp(ctx))
-        val cached = Power.cachedStats(ctx)
-        if (Power.endpoint(ctx) == null) {
-            v.setTextViewText(R.id.title, "Computer stats")
-            v.setTextViewText(R.id.sub, "Pair with desktop in Accounts")
+        val pc = Pcs.selected(ctx)
+        val cached = Power.cachedStats(ctx, pc)
+        fun hideStats(title: String, sub: String): RemoteViews {
+            v.setTextViewText(R.id.title, title)
+            v.setTextViewText(R.id.sub, sub)
+            v.setViewVisibility(R.id.stats_row, android.view.View.GONE)
             return v
         }
-        if (cached == null) {
-            v.setTextViewText(R.id.title, Power.endpoint(ctx)?.hostname ?: "PC")
-            v.setTextViewText(R.id.sub, "Asleep or Homestead closed")
-            return v
-        }
+        if (Power.endpoint(ctx, pc) == null)
+            return hideStats("Computer stats", "Pair with desktop in Accounts")
+        val title = pc?.name ?: "PC"
+        // Unreachable (or no fresh proof otherwise) shows only
+        // offline/asleep — never the last cached meters. The
+        // widget refreshes about every 30 minutes, so a cache
+        // older than that window is stale by definition.
+        if (Power.lastReachable(ctx, pc) != true || cached == null ||
+            System.currentTimeMillis() - cached.second > 35 * 60_000L)
+            return hideStats(title, "Offline / asleep")
         val (stats, ms) = cached
+        if (stats.enabled == false)
+            return hideStats(stats.hostname, "Stats off on desktop")
+        v.setViewVisibility(R.id.stats_row, android.view.View.VISIBLE)
         v.setTextViewText(R.id.title, stats.hostname)
         v.setTextViewText(R.id.sub, "updated ${Gauges.ago(ms)} · live in app")
         fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
@@ -402,8 +412,25 @@ object Widgets {
         val awake = Power.isAwake(ctx, pc)
         Wol.targets(ctx).filter { it.power && Pcs.forTarget(ctx, it)?.id == pc.id }
             .forEach { Power.recordAwake(ctx, it.id, awake) }
-        if (awake && pc.statsEnabled) {
-            try { Power.cacheStats(ctx, Power.stats(ctx, pc), pc) } catch (e: Exception) {}
+        // Unreachable clears cached stats (see recordReachable),
+        // so the redraw below is offline/asleep only.
+        Power.recordReachable(ctx, pc, awake)
+        if (awake) {
+            if (!pc.statsEnabled) {
+                Power.clearCachedStats(ctx, pc)
+            } else {
+                try {
+                    Power.cacheStats(ctx, Power.stats(ctx, pc), pc)
+                } catch (e: Exception) {
+                    Power.clearCachedStats(ctx, pc)
+                    if (Power.isUnreachable(e.message)) {
+                        Power.recordReachable(ctx, pc, false)
+                        Wol.targets(ctx).filter {
+                            it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                        }.forEach { Power.recordAwake(ctx, it.id, false) }
+                    }
+                }
+            }
         }
         updateAll(ctx)
     }

@@ -373,6 +373,7 @@ object Pcs {
         val list = list(ctx).filter { it.id != id }
         Store(ctx).putSecret("power_token_$id", null)
         Store(ctx).put("pc_stats_json_$id", null)
+        Store(ctx).put("pc_reachable_$id", null)
         Store(ctx).put("presence_$id", null)
         save(ctx, list)
         if (Store(ctx).get("power_selected_id") == id) {
