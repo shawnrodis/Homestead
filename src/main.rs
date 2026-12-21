@@ -6374,6 +6374,23 @@ fn update_check_due(now_ms: i64, last_check_ms: i64) -> bool {
     now_ms - last_check_ms >= UPDATE_PERIOD_MS
 }
 
+/// Resume-from-sleep/hibernate detection. Every refresh timer in
+/// the app is an `Instant`, and on Windows the monotonic clock
+/// behind `Instant` does NOT advance while the machine is asleep
+/// or hibernated — after 13 hours in hibernate every
+/// `elapsed()` still reads as if no time passed, so nothing was
+/// due and the dashboard sat stale (field report 2026-12-21:
+/// car 13 h old, camera frozen). The wall clock does advance.
+/// Divergence between the two clocks since the last UI pass is
+/// therefore the resume signal; a forward clock set looks the
+/// same and a refresh-all is harmless there too. Returns the
+/// slept/skipped span in ms when it exceeds the threshold.
+const RESUME_GAP_THRESHOLD_MS: i64 = 30_000;
+fn resume_gap_ms(wall_delta_ms: i64, mono_delta_ms: i64) -> Option<i64> {
+    let gap = wall_delta_ms - mono_delta_ms;
+    (gap > RESUME_GAP_THRESHOLD_MS).then_some(gap)
+}
+
 /// Classify an update-check result for the diagnostics log and
 /// the on-open toast. `baseline` = first check ever, where the
 /// current release asset is recorded as this install's
@@ -7784,6 +7801,18 @@ struct App {
     weather_error: Option<String>,
     weather_last_attempt: Option<Instant>,
     weather_loc_buf: String,
+    /// Resume detection (see resume_gap_ms): wall + monotonic
+    /// stamps of the last UI pass, and scheduled post-resume
+    /// retry passes (network is often not back the instant the
+    /// machine wakes, so refresh-all repeats at +20 s / +60 s
+    /// for whatever still shows an error).
+    resume_last_wall_ms: i64,
+    resume_last_mono: Option<Instant>,
+    resume_retries: Vec<Instant>,
+    resume_wall_ms: i64,
+    /// Wall time of the last successful device fetch (the
+    /// monotonic last_fetch cannot be compared across sleep).
+    last_fetch_wall_ms: i64,
     // Snap-resize drag (v2.0.11 patch): (widget key, tile left edge
     // at drag start, is-wide-tile). Grid metrics of the last
     // rendered section, for span snapping from the handle.
@@ -8109,6 +8138,11 @@ impl App {
             weather_error: None,
             weather_last_attempt: None,
             weather_loc_buf: cfg.weather.location_override.clone(),
+            resume_last_wall_ms: 0,
+            resume_last_mono: None,
+            resume_retries: Vec::new(),
+            resume_wall_ms: 0,
+            last_fetch_wall_ms: 0,
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
             wide_card_target: (0, 0.0),
@@ -8833,6 +8867,7 @@ impl App {
         // staying poisoned by data-less entries.
         self.cfg.cache_devices = Some(Value::Array(self.raw_devices.clone()));
         self.last_fetch = Some(Instant::now());
+        self.last_fetch_wall_ms = now_ms();
         self.last_updated = format!(
             "Updated {}",
             chrono::Local::now().format("%H:%M:%S")
@@ -20394,6 +20429,121 @@ impl App {
         }
     }
 
+    /// Refresh everything now, ignoring every cadence timer.
+    /// Used on resume from sleep/hibernate (see resume_gap_ms):
+    /// the monotonic timers all froze during sleep, so each one
+    /// is reset AND its fetch spawned directly — waiting for the
+    /// next due check would re-arm the same frozen arithmetic.
+    /// `retry` passes (+20 s / +60 s) only re-spawn what still
+    /// shows an error or pre-resume data, since the network is
+    /// often not back the instant the machine wakes; a clean
+    /// first pass makes the retries no-ops.
+    fn refresh_all_after_resume(&mut self, retry: bool) {
+        let tag = if retry { "resume retry" } else { "resume" };
+        // Tuya devices.
+        if !retry || self.last_fetch_wall_ms < self.resume_wall_ms {
+            self.disc_backoff_until = None;
+            self.last_fetch = Instant::now()
+                .checked_sub(Duration::from_secs(self.disc_interval_secs + 1));
+            if self.session.is_some() && !self.disc_busy {
+                crate::hap::tstat_log(&format!("{tag}: refreshing devices"));
+                self.spawn_discovery(false);
+            }
+        }
+        // Thermostat (HomeKit or Resideo cloud).
+        if self.thermostat_available() && (!retry || self.tstat_error.is_some()) {
+            self.tstat_last_fetch = None;
+            self.resideo_last_attempt = None;
+            if self.spawn_tstat_fetch() {
+                crate::hap::tstat_log(&format!("{tag}: refreshing thermostat"));
+            }
+        }
+        // Car: cached-status fetch now; clearing the wake stamp
+        // lets the auto-wake rule fire afterwards if the reading
+        // is still stale, exactly like a fresh launch.
+        if self.cfg.car.is_some() && !self.car_needs_sign_in
+            && (!retry || self.car_error.is_some())
+        {
+            self.car_last_attempt = None;
+            self.car_last_wake_attempt = None;
+            self.car_poll_interval_secs = self.car_base_poll_secs();
+            if self.spawn_car_fetch() {
+                crate::hap::tstat_log(&format!("{tag}: refreshing car"));
+            }
+        }
+        // Weather.
+        let weather_stale = self.cfg.weather.cached.as_ref()
+            .map(|r| r.fetched_ms < self.resume_wall_ms).unwrap_or(true);
+        if self.cfg.weather.enabled && (!retry || self.weather_error.is_some() || weather_stale) {
+            self.weather_last_attempt = None;
+            if !self.weather_busy {
+                crate::hap::tstat_log(&format!("{tag}: refreshing weather"));
+                self.spawn_weather();
+            }
+        }
+        // Cameras: RTSP sessions do not survive hibernate — the
+        // ffmpeg pumps are holding dead sockets and a frozen
+        // frame. Force-restart every pump; sync_pumps rebuilds
+        // them on this same pass.
+        let pump_keys: Vec<String> = self.pumps.keys().cloned().collect();
+        if !pump_keys.is_empty() {
+            crate::hap::tstat_log(&format!(
+                "{tag}: restarting {} camera pump(s)", pump_keys.len()));
+            for k in pump_keys {
+                self.pump_force.insert(k);
+            }
+        }
+        // Misc timers that froze with the rest.
+        self.outside_status_fetched = None;
+        self.widget_publish_at = None;
+        self.auto_backup_checked_at = Instant::now()
+            .checked_sub(Duration::from_secs(3601))
+            .unwrap_or_else(Instant::now);
+        if !retry {
+            self.maybe_auto_backup();
+            if !self.update_checking && self.update_dl.is_none()
+                && self.update_stage.is_none() && self.update_launch_plan.is_none()
+            {
+                self.spawn_update_check_inner(false, false, "resume");
+            }
+        }
+    }
+
+    /// Per-pass resume check: compare wall vs monotonic advance
+    /// since the last pass. On a gap, log it (the diagnostics
+    /// log is how the next stale-after-sleep report gets
+    /// diagnosed), refresh everything, and arm the network-lag
+    /// retries. Also fires due retries.
+    fn check_resume(&mut self, ctx: &egui::Context) {
+        let wall = now_ms();
+        let mono = Instant::now();
+        if let Some(last_mono) = self.resume_last_mono {
+            let mono_delta = mono.duration_since(last_mono).as_millis() as i64;
+            if let Some(gap) = resume_gap_ms(wall - self.resume_last_wall_ms, mono_delta) {
+                crate::hap::tstat_log(&format!(
+                    "resume detected: wall clock advanced {}s more than the monotonic clock (sleep/hibernate or clock change) — refreshing everything",
+                    gap / 1000));
+                self.resume_wall_ms = wall;
+                self.resume_retries = vec![
+                    mono + Duration::from_secs(20),
+                    mono + Duration::from_secs(60),
+                ];
+                self.refresh_all_after_resume(false);
+                ctx.request_repaint_after(Duration::from_secs(20));
+            }
+        }
+        self.resume_last_wall_ms = wall;
+        self.resume_last_mono = Some(mono);
+        if self.resume_retries.first().map(|t| mono >= *t).unwrap_or(false) {
+            self.resume_retries.remove(0);
+            crate::hap::tstat_log("resume retry pass (network-lag check)");
+            self.refresh_all_after_resume(true);
+            if let Some(next) = self.resume_retries.first() {
+                ctx.request_repaint_after(next.saturating_duration_since(mono));
+            }
+        }
+    }
+
     /// Automatic-refresh driver (v2.0.5): the timer is the only
     /// Tuya refresh path and it is always on — no toggle, no
     /// manual button. Paused while editing, dragging, or typing.
@@ -20804,6 +20954,7 @@ fn auto_ui_scale(unzoomed_width: f32) -> f32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.check_resume(ui.ctx());
         // Auto-scale with window size: unzoomed width is invariant
         // under zoom changes, so no feedback loop. Snap on first
         // frame, ease afterwards; repaint while easing.
@@ -24349,6 +24500,21 @@ mod tests {
     }
 
     #[test]
+    fn resume_gap_detects_hibernate() {
+        // Normal pass cadence: both clocks advance together.
+        assert_eq!(resume_gap_ms(500, 500), None);
+        // Long idle in tray: both advance, still no resume.
+        assert_eq!(resume_gap_ms(600_000, 600_000), None);
+        // 13 h hibernate: wall jumps, monotonic barely moves.
+        assert_eq!(resume_gap_ms(13 * 3600 * 1000, 500),
+                   Some(13 * 3600 * 1000 - 500));
+        // Short nap under the threshold: timers catch up alone.
+        assert_eq!(resume_gap_ms(20_000, 500), None);
+        // Clock set backwards: not a resume.
+        assert_eq!(resume_gap_ms(-3600_000, 500), None);
+    }
+
+    #[test]
     fn verify_downloaded_asset_fails_closed() {
         let path = std::env::temp_dir()
             .join(format!("homestead-verify-test-{}", std::process::id()));
@@ -26663,6 +26829,11 @@ mod tests {
             weather_error: None,
             weather_last_attempt: None,
             weather_loc_buf: String::new(),
+            resume_last_wall_ms: 0,
+            resume_last_mono: None,
+            resume_retries: Vec::new(),
+            resume_wall_ms: 0,
+            last_fetch_wall_ms: 0,
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
             wide_card_target: (0, 0.0),
