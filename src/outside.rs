@@ -2104,7 +2104,7 @@ fn manager_loop(manager: Arc<Manager>) {
             && Instant::now() >= publish_due {
             if let Some(keys) = manager.keys() {
                 let sealed = seal_mailbox(&keys, presence, PRESENCE_PAD);
-                match publish_mailbox(&keys.topic(false), &sealed) {
+                match publish_mailbox_kind(&keys.topic(false), &sealed, PublishKind::Presence) {
                     Ok(()) => {
                         log(&format!(
                             "outside: presence published (ipv6={} mapped={} srflx={} nat={})",
@@ -2119,7 +2119,7 @@ fn manager_loop(manager: Arc<Manager>) {
                     Err(e) => {
                         // Respect the 429 backoff window when
                         // that is what failed; otherwise 60 s.
-                        let retry = mailbox_backoff_remaining()
+                        let retry = mailbox_backoff_remaining(PublishKind::Presence)
                             .map(|r| r.max(Duration::from_secs(60)))
                             .unwrap_or(Duration::from_secs(60));
                         log(&format!(
@@ -2148,36 +2148,54 @@ fn mailbox_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
 /// resets the strike count. Publishes are also serialized, so
 /// a burst (presence + relay answers) cannot race past the
 /// gate and hammer a mailbox that just said slow down.
+/// Presence is background chatter; offers/relay frames are
+/// user-initiated. A presence 429 must never starve a ring:
+/// the two scopes back off independently, both capped in
+/// minutes (ntfy Retry-After honored up to the cap).
+#[derive(Clone, Copy, PartialEq)]
+enum PublishKind { Presence, Urgent }
+
 #[derive(Default)]
 struct PublishBackoff {
     until: Option<Instant>,
     strikes: u32,
 }
 
-fn publish_backoff() -> &'static Mutex<PublishBackoff> {
-    static BACKOFF: OnceLock<Mutex<PublishBackoff>> = OnceLock::new();
-    BACKOFF.get_or_init(|| Mutex::new(PublishBackoff::default()))
+fn publish_backoff(kind: PublishKind) -> &'static Mutex<PublishBackoff> {
+    static PRESENCE: OnceLock<Mutex<PublishBackoff>> = OnceLock::new();
+    static URGENT: OnceLock<Mutex<PublishBackoff>> = OnceLock::new();
+    match kind {
+        PublishKind::Presence => PRESENCE.get_or_init(|| Mutex::new(PublishBackoff::default())),
+        PublishKind::Urgent => URGENT.get_or_init(|| Mutex::new(PublishBackoff::default())),
+    }
 }
 
 /// Backoff after the `strikes`-th consecutive 429. Pure.
-fn mailbox_backoff_delay(strikes: u32, retry_after_secs: Option<u64>) -> Duration {
+/// Presence caps at 5 min, urgent at 3 min; Retry-After is
+/// honored up to the cap, never an hour-long starvation.
+fn mailbox_backoff_delay(kind: PublishKind, strikes: u32, retry_after_secs: Option<u64>) -> Duration {
+    let cap = match kind { PublishKind::Presence => 300, PublishKind::Urgent => 180 };
     let exponential = 60u64
         .saturating_mul(1u64 << strikes.saturating_sub(1).min(4))
-        .min(900);
-    let secs = exponential.max(retry_after_secs.unwrap_or(0)).min(3600);
+        .min(cap);
+    let secs = exponential.max(retry_after_secs.unwrap_or(0)).min(cap);
     Duration::from_secs(secs)
 }
 
-fn mailbox_backoff_remaining() -> Option<Duration> {
-    let state = publish_backoff().lock().unwrap();
+fn mailbox_backoff_remaining(kind: PublishKind) -> Option<Duration> {
+    let state = publish_backoff(kind).lock().unwrap();
     state.until.and_then(|until| until.checked_duration_since(Instant::now()))
 }
 
 pub fn publish_mailbox(topic: &str, sealed: &str) -> Result<(), String> {
+    publish_mailbox_kind(topic, sealed, PublishKind::Urgent)
+}
+
+fn publish_mailbox_kind(topic: &str, sealed: &str, kind: PublishKind) -> Result<(), String> {
     // Serialize publishes process-wide (see PublishBackoff).
     static PUBLISH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = PUBLISH_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-    if let Some(remaining) = mailbox_backoff_remaining() {
+    if let Some(remaining) = mailbox_backoff_remaining(kind) {
         return Err(format!(
             "mailbox rate-limited (HTTP 429); backing off {}s",
             remaining.as_secs() + 1
@@ -2191,7 +2209,7 @@ pub fn publish_mailbox(topic: &str, sealed: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let status = resp.status();
     if status.is_success() {
-        let mut state = publish_backoff().lock().unwrap();
+        let mut state = publish_backoff(kind).lock().unwrap();
         state.until = None;
         state.strikes = 0;
         Ok(())
@@ -2202,9 +2220,9 @@ pub fn publish_mailbox(topic: &str, sealed: &str) -> Result<(), String> {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         let delay = {
-            let mut state = publish_backoff().lock().unwrap();
+            let mut state = publish_backoff(kind).lock().unwrap();
             state.strikes += 1;
-            let delay = mailbox_backoff_delay(state.strikes, retry_after);
+            let delay = mailbox_backoff_delay(kind, state.strikes, retry_after);
             state.until = Some(Instant::now() + delay);
             delay
         };
@@ -2548,6 +2566,41 @@ fn punch_to(manager: &Arc<Manager>, cand: &Candidates, budget: Duration) {
 /// remaining ~20 s; once the relay frame is sent, a late direct
 /// session is never also asked. LAN is tried first by the
 /// caller; this is the outside path only.
+
+/// Relay-only find delivery when the offer publish itself was
+/// rate-limited: sealed frame straight to the phone topic.
+fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Duration)
+    -> Result<(u16, Value), String> {
+    let keys = manager.keys().ok_or("no pairing token")?;
+    let id = hex(&random::<8>());
+    let frame = json!({
+        "kind": "relay-req", "v": 1, "ts": now_secs(),
+        "id": id, "machine_id": manager.machine_id,
+        "method": method, "path": path, "body": Value::Null,
+    });
+    let sealed = seal_relay(&keys, &frame)
+        .ok_or("find request too large for the relay rung")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    manager.relay_waiters.lock().unwrap().insert(id.clone(), tx);
+    if let Err(e) = publish_mailbox(&keys.topic(false), &sealed) {
+        manager.relay_waiters.lock().unwrap().remove(&id);
+        log(&format!("outside: find {path} relay publish FAILED ({e})"));
+        return Err(format!("could not reach the rendezvous mailbox ({e})"));
+    }
+    log(&format!("outside: find {path} relay req published; waiting for relay resp"));
+    match rx.recv_timeout(budget) {
+        Ok((status, body)) => {
+            log(&format!("outside: find {path} answered via relay status={status}"));
+            Ok((status, body))
+        }
+        Err(_) => {
+            manager.relay_waiters.lock().unwrap().remove(&id);
+            log(&format!("outside: find {path} relay went unanswered"));
+            Err("Relay rung went unanswered (Companion listening? outside access allowed for this PC?)".into())
+        }
+    }
+}
+
 pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let manager = manager().ok_or("outside access is not running on this PC")?;
     if !manager.state.effective() {
@@ -2565,8 +2618,13 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
         "machine_id": manager.machine_id,
         "candidates": manager.candidates().to_json(),
     });
-    publish_mailbox(&keys.topic(false), &seal_mailbox(&keys, offer, OFFER_PAD))
-        .map_err(|e| format!("could not reach the rendezvous mailbox ({e})"))?;
+    if let Err(e) = publish_mailbox(&keys.topic(false), &seal_mailbox(&keys, offer, OFFER_PAD)) {
+        log(&format!("outside: find {path} offer publish FAILED ({e}); trying relay frame directly"));
+        // Offer is only a knock; the sealed relay frame below
+        // can still deliver. Fall through with a short direct
+        // wait instead of dying silently on a mailbox 429.
+        return find_relay_only(&manager, method, path, Duration::from_secs(25));
+    }
     log(&format!("outside: find offer published for {path}; waiting for phone session"));
     let started = Instant::now();
     let deadline = started + Duration::from_secs(30);
@@ -3762,16 +3820,17 @@ mod tests {
 
     #[test]
     fn mailbox_429_backoff_delay() {
-        assert_eq!(mailbox_backoff_delay(1, None), Duration::from_secs(60));
-        assert_eq!(mailbox_backoff_delay(2, None), Duration::from_secs(120));
-        assert_eq!(mailbox_backoff_delay(3, None), Duration::from_secs(240));
-        assert_eq!(mailbox_backoff_delay(4, None), Duration::from_secs(480));
-        // Capped at 15 minutes however many strikes.
-        assert_eq!(mailbox_backoff_delay(9, None), Duration::from_secs(900));
-        // Retry-After wins when longer, never shortens the delay.
-        assert_eq!(mailbox_backoff_delay(1, Some(300)), Duration::from_secs(300));
-        assert_eq!(mailbox_backoff_delay(3, Some(10)), Duration::from_secs(240));
-        assert_eq!(mailbox_backoff_delay(1, Some(99_999)), Duration::from_secs(3600));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, None), Duration::from_secs(60));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 2, None), Duration::from_secs(120));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, None), Duration::from_secs(240));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 4, None), Duration::from_secs(300));
+        // Capped in minutes however many strikes / Retry-After.
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 9, None), Duration::from_secs(300));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 9, None), Duration::from_secs(180));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(300)), Duration::from_secs(300));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, Some(10)), Duration::from_secs(240));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(99_999)), Duration::from_secs(300));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 1, Some(99_999)), Duration::from_secs(180));
         // Presence cadence: documented 2-hour heartbeat, with a
         // debounce floor for change-driven republishes.
         assert_eq!(PRESENCE_HEARTBEAT, Duration::from_secs(7200));

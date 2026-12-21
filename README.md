@@ -104,6 +104,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.3.0
 
+- **Patched 2026-12-21 (desktop v2.3.0):** Find My Phone goes
+  outside-first when the phone registered over HS1 or the LAN
+  address just failed, instead of burning a 4-second timeout on
+  a stale LAN address every ring; outside attempts and results
+  are logged plainly. Presence rate-limit backoff is capped in
+  minutes and no longer starves ring/relay publishes, and a
+  rate-limited offer falls through to a direct relay frame.
+
 - **Relay, the last resort.** If LAN, OpenVPN, IPv6, router
   mapping, and hole-punching all fail — symmetric NAT on both
   sides, say — Companion and the desktop exchange sealed,

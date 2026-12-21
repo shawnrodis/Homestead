@@ -364,6 +364,29 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
 /// from away) is the usual reason Ring cannot reach the phone.
 pub type PhoneAddr = Arc<RwLock<Option<(String, u16, Option<u64>)>>>;
 
+/// Which route last proved reachable for Find My Phone.
+/// Registration via HS1 (phone away / VPN) or a LAN connect
+/// failure means: go outside first, don't burn 4 s on a stale
+/// LAN address every ring. LAN registration/success resets.
+#[derive(Clone, Copy, PartialEq)]
+enum PhoneRoute { LanFirst, OutsideFirst }
+fn phone_route() -> &'static std::sync::Mutex<(PhoneRoute, Option<std::time::Instant>)> {
+    static ROUTE: std::sync::OnceLock<std::sync::Mutex<(PhoneRoute, Option<std::time::Instant>)>> =
+        std::sync::OnceLock::new();
+    ROUTE.get_or_init(|| std::sync::Mutex::new((PhoneRoute::LanFirst, None)))
+}
+fn note_phone_route(route: PhoneRoute) {
+    let mut state = phone_route().lock().unwrap();
+    *state = (route, Some(std::time::Instant::now()));
+}
+fn outside_first() -> bool {
+    let state = phone_route().lock().unwrap();
+    // Outside preference expires after 10 min so a phone that
+    // came home gets LAN tried again without manual reset.
+    state.0 == PhoneRoute::OutsideFirst &&
+        state.1.map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false)
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -685,6 +708,9 @@ fn dispatch_inner(
                         *slot = Some((host.clone(), port, Some(at)));
                     }
                     save_phone_at(&ctx.phone_path(), &host, port, at);
+                    note_phone_route(if via_hs1 {
+                        PhoneRoute::OutsideFirst
+                    } else { PhoneRoute::LanFirst });
                     crate::hap::tstat_log(&format!(
                         "find-phone: phone registered at {host}:{port} via {}",
                         if via_hs1 { "HS1" } else { "LAN" }));
@@ -1131,17 +1157,33 @@ fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
 /// (outside.rs) tries from wherever the phone is. Blocking;
 /// call off the UI thread. Returns a status line.
 pub fn find_phone(phone: &PhoneAddr, token: &str, action: &str) -> Result<String, String> {
+    if outside_first() {
+        crate::hap::tstat_log(&format!(
+            "find-phone: {action} via outside route first (registration/reachability says LAN is stale)"));
+        match crate::outside::find_outside("POST", &format!("/find/{action}")) {
+            Ok((200, _)) => return Ok(if action == "ring" {
+                "Phone confirmed ringing (outside route) — stop it from its notification, the app, or here.".to_string()
+            } else { "Ringing stopped (outside route).".to_string() }),
+            Ok((401, _)) => return Err("Phone refused the pairing — pair with desktop again in Companion.".to_string()),
+            Ok((other, body)) => return Err(body["error"].as_str()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| format!("Phone answered {other} over the outside route."))),
+            Err(e) => crate::hap::tstat_log(&format!(
+                "find-phone: outside {action} failed ({e}); falling back to LAN")),
+        }
+    }
     let lan = phone_request(phone, token, "POST", &format!("/find/{action}"),
                             Duration::from_secs(5));
     match lan {
-        Ok((200, _)) => Ok(if action == "ring" {
+        Ok((200, _)) => { note_phone_route(PhoneRoute::LanFirst); Ok(if action == "ring" {
             "Phone confirmed ringing — stop it from its notification, the app, or here.".to_string()
         } else {
             "Ringing stopped.".to_string()
-        }),
+        }) },
         Ok((401, _)) => Err("Phone refused the token — pair with desktop again in Companion.".to_string()),
         Ok((other, _)) => Err(format!("Phone answered HTTP {other} — is Companion up to date?")),
         Err(lan_err) => {
+            note_phone_route(PhoneRoute::OutsideFirst);
             crate::hap::tstat_log(&format!(
                 "find-phone: LAN {action} failed ({lan_err}); trying outside route"));
             match crate::outside::find_outside("POST", &format!("/find/{action}")) {
@@ -1164,6 +1206,25 @@ pub fn find_phone(phone: &PhoneAddr, token: &str, action: &str) -> Result<String
 /// then the outside HS1 session. Blocking; call off the UI
 /// thread. Returns (lat, lon, accuracy_m, time_ms).
 pub fn phone_location(phone: &PhoneAddr, token: &str) -> Result<(f64, f64, f64, u64), String> {
+    if outside_first() {
+        crate::hap::tstat_log(
+            "find-phone: location via outside route first (LAN stale)");
+        match crate::outside::find_outside("GET", "/find/location") {
+            Ok((status, body)) => {
+                let v = body;
+                if status == 200 {
+                    return Ok((v["lat"].as_f64().unwrap_or(0.0),
+                               v["lon"].as_f64().unwrap_or(0.0),
+                               v["accuracy_m"].as_f64().unwrap_or(0.0),
+                               v["time_ms"].as_u64().unwrap_or(0)));
+                }
+                return Err(v["error"].as_str()
+                    .unwrap_or("Location unavailable.").to_string());
+            }
+            Err(e) => crate::hap::tstat_log(&format!(
+                "find-phone: outside location failed ({e}); falling back to LAN")),
+        }
+    }
     let lan = phone_request(phone, token, "GET", "/find/location",
                             Duration::from_secs(12));
     let parse = |status: u16, body: &str| -> Result<(f64, f64, f64, u64), String> {
@@ -1189,6 +1250,7 @@ pub fn phone_location(phone: &PhoneAddr, token: &str) -> Result<(f64, f64, f64, 
             parse(status, &body)
         }
         Err(lan_err) => {
+            note_phone_route(PhoneRoute::OutsideFirst);
             crate::hap::tstat_log(&format!(
                 "find-phone: LAN location failed ({lan_err}); trying outside route"));
             match crate::outside::find_outside("GET", "/find/location") {
