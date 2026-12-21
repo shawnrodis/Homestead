@@ -3070,16 +3070,21 @@ fn close_action(close_to_tray: bool, quitting: bool) -> CloseAction {
 /// canvas), because the full-bleed icon sat taller than every
 /// neighbouring Dock icon, and its background is darkened to
 /// the near-black of Tahoe's dark Dock tiles so it sits with
-/// the system icons instead of reading grey. Other platforms
-/// keep the full-bleed
-/// icon3.png (rounded corners masked transparent, not the flat
-/// grey corner fill the source artwork ships with). None only
+/// the system icons instead of reading grey. Windows uses
+/// icon4.png: the house artwork alone on transparency, no
+/// background tile — Windows icons sit on the desktop/taskbar,
+/// so the artwork itself is the icon. Other platforms keep the
+/// full-bleed icon3.png (rounded corners masked transparent,
+/// not the flat grey corner fill the source artwork ships
+/// with). None only
 /// if the bundled PNG fails to decode (never in practice);
 /// eframe then uses its default.
 fn app_icon_data() -> Option<egui::IconData> {
     #[cfg(target_os = "macos")]
     let bytes: &[u8] = include_bytes!("../assets/icon3-mac.png");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let bytes: &[u8] = include_bytes!("../assets/icon4.png");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let bytes: &[u8] = include_bytes!("../assets/icon3.png");
     eframe::icon_data::from_png_bytes(bytes).ok()
 }
@@ -3949,11 +3954,12 @@ fn build_tray(server_mode: bool) -> Option<TrayState> {
     // macOS menu bar gets a monochrome template icon (house
     // silhouette; the system tints it for light/dark menu bars)
     // instead of a square colour thumbnail of the app icon.
-    // Windows tray keeps the colour icon.
+    // Windows tray matches the full Windows app icon: the
+    // backgroundless house artwork (icon4.png at 64x64).
     #[cfg(target_os = "macos")]
     let icon_bytes: &[u8] = include_bytes!("../assets/tray_template.rgba");
     #[cfg(not(target_os = "macos"))]
-    let icon_bytes: &[u8] = include_bytes!("../assets/tray_icon3.rgba");
+    let icon_bytes: &[u8] = include_bytes!("../assets/tray_icon4.rgba");
     let icon = tray_icon::Icon::from_rgba(icon_bytes.to_vec(), 64, 64).ok()?;
     let tray = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -26645,7 +26651,8 @@ mod tests {
         // AppIcon.icns is generated from), not eframe's default:
         // otherwise macOS shows the black pinwheel in the Dock
         // while running. macOS gets the template-padded
-        // icon3-mac.png (1024), other platforms icon3.png (512).
+        // icon3-mac.png (1024), Windows the backgroundless
+        // icon4.png (512), other platforms icon3.png (512).
         let icon = app_icon_data().expect("app icon PNG must decode");
         #[cfg(target_os = "macos")]
         let side = 1024;

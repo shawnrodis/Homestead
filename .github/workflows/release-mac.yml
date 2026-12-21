@@ -124,7 +124,7 @@ jobs:
           # AppIcon.icns from assets/icon3-mac.png: the icon artwork
           # inset to Apple's template (824x824 body, 100px padding on a
           # 1024 canvas) so it matches neighbouring Dock icons instead
-          # of sitting taller. Windows keeps full-bleed icon3.png.
+          # of sitting taller. Windows uses the backgroundless icon4.png.
           ICONSET="dist/AppIcon.iconset"
           mkdir -p "$ICONSET"
           sips -z 16 16     assets/icon3-mac.png --out "$ICONSET/icon_16x16.png"      >/dev/null

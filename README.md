@@ -104,6 +104,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.3.0
 
+- **Patched 2026-12-21 (desktop v2.3.0, Windows only):** the
+  Windows icon is backgroundless now — just the house artwork on
+  transparency, no tile behind it — on the exe, installer,
+  shortcuts, and tray. Shortcuts point at a new Homestead4.ico
+  beside the exe so Windows drops the cached tile icon, and the
+  installer removes the older icon files. Mac, Companion, and
+  web icons are unchanged.
+
 - **Patched 2026-12-21 (desktop v2.3.0, Windows + web):** icon
   corners fixed — the new icon's rounded corners now have
   transparent corners instead of flat grey squares on the
