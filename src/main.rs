@@ -3063,12 +3063,20 @@ fn close_action(close_to_tray: bool, quitting: bool) -> CloseAction {
 /// when no icon is given, and on macOS its AppTitleIconSetter
 /// writes that icon to NSApplication.applicationIconImage —
 /// overriding the bundle's AppIcon.icns in the Dock while
-/// running. Passing our own icon.png (the same artwork the
+/// running. Passing our own artwork (the same artwork the
 /// bundle icon is generated from) keeps the Dock icon identical
-/// running or not. None only if the bundled PNG fails to decode
-/// (never in practice); eframe then uses its default as before.
+/// running or not. macOS uses icon-mac.png: the same artwork
+/// inset to Apple's icon template (824x824 body on a 1024
+/// canvas), because the full-bleed icon.png sat taller than
+/// every neighbouring Dock icon. Other platforms keep the
+/// full-bleed icon.png. None only if the bundled PNG fails to
+/// decode (never in practice); eframe then uses its default.
 fn app_icon_data() -> Option<egui::IconData> {
-    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).ok()
+    #[cfg(target_os = "macos")]
+    let bytes: &[u8] = include_bytes!("../assets/icon-mac.png");
+    #[cfg(not(target_os = "macos"))]
+    let bytes: &[u8] = include_bytes!("../assets/icon.png");
+    eframe::icon_data::from_png_bytes(bytes).ok()
 }
 
 /// Which viewport command hides the window for close-to-tray.
@@ -26624,14 +26632,19 @@ mod tests {
 
     #[test]
     fn app_icon_is_the_bundle_artwork() {
-        // The viewport icon must be assets/icon.png (the source
+        // The viewport icon must be our own artwork (the source
         // AppIcon.icns is generated from), not eframe's default:
         // otherwise macOS shows the black pinwheel in the Dock
-        // while running.
-        let icon = app_icon_data().expect("assets/icon.png must decode");
-        assert_eq!(icon.width, 512);
-        assert_eq!(icon.height, 512);
-        assert_eq!(icon.rgba.len(), 512 * 512 * 4);
+        // while running. macOS gets the template-padded
+        // icon-mac.png (1024), other platforms icon.png (512).
+        let icon = app_icon_data().expect("app icon PNG must decode");
+        #[cfg(target_os = "macos")]
+        let side = 1024;
+        #[cfg(not(target_os = "macos"))]
+        let side = 512;
+        assert_eq!(icon.width, side);
+        assert_eq!(icon.height, side);
+        assert_eq!(icon.rgba.len(), side as usize * side as usize * 4);
     }
 
     #[test]
