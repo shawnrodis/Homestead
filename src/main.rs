@@ -3302,9 +3302,7 @@ fn dispatch_tray_action(a: TrayAction) {
 fn macos_show_main_window() {
     use std::ffi::c_void;
     extern "C" {
-        // dispatch_get_main_queue() is a C inline for
-        // &_dispatch_main_q; there is no such symbol to link.
-        static dispatch_main_q: u8;
+        fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
         fn dispatch_async_f(
             queue: *mut c_void,
             context: *mut c_void,
@@ -3362,8 +3360,20 @@ fn macos_show_main_window() {
     }
     // SAFETY: dispatch_async_f with a plain fn pointer and no
     // context; libSystem is always linked on macOS.
+    // dispatch_get_main_queue() is a C inline for the address of
+    // the main-queue object, whose symbol name varies
+    // (_dispatch_main_q / __dispatch_main_q) and isn't linkable
+    // directly — resolve it with dlsym, and if neither name
+    // resolves, the queue + repaint poke in dispatch_tray_action
+    // is the fallback.
     unsafe {
-        dispatch_async_f(&dispatch_main_q as *const u8 as *mut c_void, std::ptr::null_mut(), work);
+        let mut queue = dlsym(std::ptr::null_mut(), b"__dispatch_main_q\0".as_ptr() as *const std::ffi::c_char);
+        if queue.is_null() {
+            queue = dlsym(std::ptr::null_mut(), b"_dispatch_main_q\0".as_ptr() as *const std::ffi::c_char);
+        }
+        if !queue.is_null() {
+            dispatch_async_f(queue, std::ptr::null_mut(), work);
+        }
     }
 }
 
