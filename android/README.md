@@ -50,8 +50,8 @@ certificates/keys supported, username/password prompt if the
 profile needs one — or paste a profile. Show/replace/remove
 the profile and update or clear its credentials there. The
 tunnel carries only Companion's own traffic; no other app is
-affected. It auto-connects when Companion opens (toggle in
-Accounts) and disconnects shortly after Companion leaves the
+affected. It auto-connects when Companion opens (no toggle;
+removing the profile is the off switch) and disconnects shortly after Companion leaves the
 foreground, which saves battery and frees Android's single
 VPN slot — Android allows one VPN at a time, so this can
 replace another VPN and another VPN can replace this, and

@@ -51,7 +51,6 @@ data class VpnSnapshot(
     val server: String,
     val needsAuth: Boolean,
     val hasCredentials: Boolean,
-    val autoConnect: Boolean,
 ) {
     val hasProfile: Boolean get() = profileName.isNotEmpty()
     val connected: Boolean get() = state == VpnState.CONNECTED
@@ -259,7 +258,6 @@ object OpenVpn {
             state, detail, name, store.get("ovpn_server") ?: "",
             store.get("ovpn_needs_auth") == "1",
             store.get("s_$USER") != null,
-            store.get("ovpn_auto") != "0",
         )
     }
 
@@ -271,13 +269,6 @@ object OpenVpn {
         detail = why
         if (next == VpnState.FAILED || next == VpnState.AUTH_FAILED)
             lastFailureCategory = why
-    }
-
-    fun setAutoConnect(ctx: Context, on: Boolean) {
-        Store(ctx).put("ovpn_auto", if (on) "1" else "0")
-        DiagLog.log(ctx, "openvpn: auto-connect ${if (on) "on" else "off"}")
-        if (on && foreground) start(ctx, "auto-connect turned on")
-        if (!on) cancelDisconnectLater()
     }
 
     /** Import (or replace) the profile. Credentials may be null
@@ -293,7 +284,7 @@ object OpenVpn {
         store.put("ovpn_name", parsed.name)
         store.put("ovpn_server", parsed.server)
         store.put("ovpn_needs_auth", if (parsed.needsAuth) "1" else "0")
-        if (store.get("ovpn_auto") == null) store.put("ovpn_auto", "1")
+        store.put("ovpn_auto", null) // legacy toggle, removed: imported profile always auto-connects
         if (username != null) store.putSecret(USER, username.ifEmpty { null })
         if (password != null) store.putSecret(PASS, password.ifEmpty { null })
         if (!parsed.needsAuth && username == null && password == null) {
@@ -362,9 +353,9 @@ object OpenVpn {
 
     /**
      * Start the tunnel. Returns a plain reason when it cannot
-     * start, or null when connecting/connected. Manual starts work
-     * even with auto-connect off; the toggle only governs opening
-     * Companion.
+     * start, or null when connecting/connected. An imported
+     * profile always auto-connects when Companion opens;
+     * removing the profile is the off switch.
      */
     @Synchronized
     fun start(ctx: Context, reason: String): String? {
@@ -430,7 +421,7 @@ object OpenVpn {
         foreground = true
         cancelDisconnectLater()
         val snap = snapshot(ctx)
-        if (snap.hasProfile && snap.autoConnect &&
+        if (snap.hasProfile &&
             snap.state != VpnState.CONNECTED &&
             snap.state != VpnState.CONNECTING &&
             snap.state != VpnState.AUTH_FAILED
@@ -488,15 +479,12 @@ object OpenVpn {
             return "authentication failed — check the OpenVPN username/password in Accounts"
         if (snap.state == VpnState.PERMISSION_NEEDED && !explicitTest)
             return "VPN permission needed (Accounts)"
-        val mayStart = explicitTest || (foreground && snap.autoConnect)
+        val mayStart = explicitTest || foreground
         if (snap.state != VpnState.CONNECTING) {
             if (!mayStart) {
-                return when {
-                    !snap.autoConnect ->
-                        "tunnel is off and auto-connect is off (Accounts)"
-                    !foreground -> "tunnel is off (Companion in background)"
-                    else -> "tunnel is off"
-                }
+                return if (!foreground)
+                    "tunnel is off (Companion in background)"
+                else "tunnel is off"
             }
             start(ctx, if (explicitTest) "Test routes" else "route ladder")
                 ?.let { return it }

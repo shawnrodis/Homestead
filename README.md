@@ -118,7 +118,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   as the last resort. The desktop answers relay requests
   pre-login through the service, same as direct routes.
   Companion is **v0.7.0** alongside this; both ends must
-  update for relay to work.
+  update for relay to work. Its OpenVPN auto-connect toggle
+  is gone: an imported profile always auto-connects when
+  Companion opens, and removing the profile is the off switch.
 - Mac menu-bar **Open Homestead** works again: the show
   dispatch resolved its main-queue symbol incorrectly and
   silently never fired, so the window only came back via the

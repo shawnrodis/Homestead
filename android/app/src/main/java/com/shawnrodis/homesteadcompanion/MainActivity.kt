@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         val snap = OpenVpn.snapshot(this)
-        val consent = if (snap.hasProfile && snap.autoConnect)
+        val consent = if (snap.hasProfile)
             OpenVpn.permissionIntent(this) else null
         if (consent != null && !vpnConsentAttempted &&
             !OpenVpn.otherVpnActive(this)) {
@@ -2189,7 +2189,7 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
             val parsed = OpenVpn.importProfile(ctx, name, text, user, pass)
             msg = "Imported ${parsed.name} (${parsed.server})." to false
             tick++
-            if (OpenVpn.snapshot(ctx).autoConnect) connect()
+            connect()
         } catch (e: Exception) {
             msg = (e.message ?: "That profile could not be imported.") to true
             tick++
@@ -2304,22 +2304,11 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
         }
         Text(snap.detail, color = Dim, fontSize = 12.sp)
         if (snap.hasProfile) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = snap.autoConnect, onCheckedChange = { on ->
-                    OpenVpn.setAutoConnect(ctx, on)
-                    tick++
-                    if (on) connect()
-                })
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Auto-connect when Companion opens",
-                        color = Txt, fontSize = 13.sp)
-                    Text("Disconnects shortly after Companion leaves " +
-                        "the foreground, to save battery and free " +
-                        "Android's single VPN slot.",
-                        color = Dim, fontSize = 11.sp)
-                }
-            }
+            Text("Auto-connects when Companion opens. Disconnects " +
+                "shortly after Companion leaves the foreground, to " +
+                "save battery and free Android's single VPN slot. " +
+                "Remove the profile to turn this off.",
+                color = Dim, fontSize = 11.sp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ActionChip(
