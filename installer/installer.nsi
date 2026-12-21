@@ -16,8 +16,8 @@ ShowInstDetails show
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\assets\Homestead.ico"
-!define MUI_UNICON "..\assets\Homestead.ico"
+!define MUI_ICON "..\assets\Homestead2.ico"
+!define MUI_UNICON "..\assets\Homestead2.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS

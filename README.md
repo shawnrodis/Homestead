@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.png" alt="Homestead icon" width="120">
+  <img src="assets/icon2.png" alt="Homestead icon" width="120">
 </p>
 
 # Homestead

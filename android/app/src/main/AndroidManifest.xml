@@ -27,7 +27,7 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@mipmap/ic_launcher2"
         android:label="Homestead Companion"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.Homestead">
