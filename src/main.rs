@@ -3912,11 +3912,12 @@ fn apply_autostart(cfg: &Config) -> bool {
 /// viewport icon to NSApplication.applicationIconImage, which
 /// pins one static image over the bundle's adaptive Tahoe icon
 /// (light/dark/tinted from Assets.car) for as long as the app
-/// runs. Clearing it (nil) after startup makes the Dock use
-/// the bundle icon again, so it follows the system appearance
-/// running or not. Retried a few times in case eframe writes
-/// it late; a no-op on pre-Tahoe, where the bundle icon is the
-/// same artwork.
+/// runs. Clearing it (nil) makes the Dock use the bundle icon
+/// again, so it follows the system appearance running or not.
+/// Repeated on a slow loop because the override can be
+/// re-written on focus/appearance changes (Dock icon flashes
+/// the new artwork, then reverts). A no-op on pre-Tahoe, where
+/// the bundle icon is the same artwork.
 #[cfg(target_os = "macos")]
 fn macos_clear_dock_icon_override() {
     std::thread::spawn(|| {
@@ -3949,8 +3950,14 @@ fn macos_clear_dock_icon_override() {
                 send_void_id(app, sel("setApplicationIconImage:"), std::ptr::null_mut());
             }
         }
-        for delay in [1u64, 3, 6] {
+        // Keep clearing: eframe/winit may re-write the icon on
+        // focus or appearance changes (observed as the Dock icon
+        // flashing the new artwork then reverting), so a one-shot
+        // clear is not enough. Cheap: one AppKit call per pass.
+        let mut delay = 1u64;
+        loop {
             std::thread::sleep(std::time::Duration::from_secs(delay));
+            delay = (delay * 2).min(10);
             // SAFETY: dispatch_async_f with a plain fn pointer.
             unsafe {
                 dispatch_async_f(
