@@ -334,8 +334,14 @@ class FindPhoneService : Service() {
         try {
             val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
             val cb = object : android.net.ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: android.net.Network) { maybeRegister("network available") }
-                override fun onLost(network: android.net.Network) { maybeRegister("network lost") }
+                override fun onAvailable(network: android.net.Network) {
+                    ReverseChannel.kick(this@FindPhoneService, "network available")
+                    maybeRegister("network available")
+                }
+                override fun onLost(network: android.net.Network) {
+                    ReverseChannel.kick(this@FindPhoneService, "network lost")
+                    maybeRegister("network lost")
+                }
             }
             cm.registerDefaultNetworkCallback(cb)
             netCallback = cb

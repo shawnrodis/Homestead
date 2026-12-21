@@ -2199,19 +2199,38 @@ object OutsideMailbox {
  */
 object ReverseChannel {
     private val running = ConcurrentHashMap<String, Boolean>()
+    private val threads = ConcurrentHashMap<String, Thread>()
+    private val sessions = ConcurrentHashMap<String, TcpHs1Session>()
 
     fun start(ctx: Context) {
         for (pc in Pcs.list(ctx)) {
             if (running.putIfAbsent(pc.id, true) == null) {
-                thread(name = "hs1-reverse-${pc.id}") {
+                threads[pc.id] = thread(name = "hs1-reverse-${pc.id}") {
                     loop(ctx.applicationContext, pc.id)
                 }
             }
         }
     }
 
+    /** Network changed (Wi-Fi -> 5G is the field failure: closed
+     *  app on Wi-Fi rings fine, switching to cellular stranded
+     *  it). Drop sessions bound to the old network and wake the
+     *  reconnect loops now instead of after keepalive/backoff. */
+    fun kick(ctx: Context, why: String) {
+        DiagLog.log(ctx, "outside: reverse channels kicked ($why); " +
+            "reconnecting on the new network")
+        sessions.values.forEach { try { it.close() } catch (e: Exception) {} }
+        sessions.clear()
+        threads.values.forEach { it.interrupt() }
+        start(ctx)
+    }
+
     fun stop() {
         running.clear()
+    }
+
+    private fun sleepQuiet(ms: Long) {
+        try { Thread.sleep(ms) } catch (e: InterruptedException) { /* kicked */ }
     }
 
     private fun loop(ctx: Context, pcId: String) {
@@ -2219,21 +2238,22 @@ object ReverseChannel {
         while (running.containsKey(pcId)) {
             val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
             if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
-                Thread.sleep(10_000)
+                sleepQuiet(10_000)
                 continue
             }
             val token = Pcs.token(ctx, pc)
             if (token == null) {
-                Thread.sleep(10_000)
+                sleepQuiet(10_000)
                 continue
             }
             val session = connect(ctx, pc, token)
             if (session == null) {
-                Thread.sleep(backoffMs)
+                sleepQuiet(backoffMs)
                 backoffMs = minOf(backoffMs * 2, 60_000L)
                 continue
             }
             backoffMs = 5_000L
+            sessions[pcId] = session
             DiagLog.log(ctx, "outside: reverse channel to ${pc.name} up " +
                 "(desktop can push find requests; no mailbox needed)")
             try {
@@ -2244,15 +2264,16 @@ object ReverseChannel {
                         "GET", "/power/status",
                         JSONObject().put("reverse_channel", true), 10_000)
                     Routes.cacheCandidates(ctx, pc, respBody)
-                    Thread.sleep(45_000)
+                    sleepQuiet(45_000)
                 }
             } catch (e: Exception) {
                 DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
                     "dropped (${e.javaClass.simpleName}); reconnecting")
             } finally {
+                sessions.remove(pcId, session)
                 session.close()
             }
-            Thread.sleep(backoffMs)
+            sleepQuiet(backoffMs)
         }
     }
 
