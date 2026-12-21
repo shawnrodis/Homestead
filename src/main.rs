@@ -3302,7 +3302,9 @@ fn dispatch_tray_action(a: TrayAction) {
 fn macos_show_main_window() {
     use std::ffi::c_void;
     extern "C" {
-        fn dispatch_get_main_queue() -> *mut c_void;
+        // dispatch_get_main_queue() is a C inline for
+        // &_dispatch_main_q; there is no such symbol to link.
+        static dispatch_main_q: u8;
         fn dispatch_async_f(
             queue: *mut c_void,
             context: *mut c_void,
@@ -3361,7 +3363,7 @@ fn macos_show_main_window() {
     // SAFETY: dispatch_async_f with a plain fn pointer and no
     // context; libSystem is always linked on macOS.
     unsafe {
-        dispatch_async_f(dispatch_get_main_queue(), std::ptr::null_mut(), work);
+        dispatch_async_f(&dispatch_main_q as *const u8 as *mut c_void, std::ptr::null_mut(), work);
     }
 }
 
