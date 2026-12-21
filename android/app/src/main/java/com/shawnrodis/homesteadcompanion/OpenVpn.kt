@@ -239,7 +239,7 @@ object OpenVpn {
         if (name.isEmpty()) {
             return VpnSnapshot(
                 VpnState.NO_PROFILE, "No OpenVPN profile imported (Accounts).",
-                "", "", false, false, false,
+                "", "", false, false,
             )
         }
         // Reconcile a stale in-memory state after process death:
