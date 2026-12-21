@@ -4319,14 +4319,35 @@ fn pump_action(
     source_matches: bool,
     force: bool,
     due: bool,
+    restart: bool,
 ) -> PumpAction {
     match state {
         None => PumpAction::StartFresh,
         Some(_) if !source_matches => PumpAction::StartFresh,
+        // Hard restart (resume from sleep, stall watchdog): the
+        // pump may still read Live while holding a dead RTSP
+        // socket — after hibernate ffmpeg never errors, it just
+        // never delivers another frame (field log 2026-12-21:
+        // "0 arrived" forever). Force alone only escapes
+        // Backoff, so resume needs this stronger signal.
+        Some(_) if restart => PumpAction::StartFresh,
         Some(PumpState::Backoff) if force => PumpAction::StartFresh,
         Some(PumpState::Backoff) if due => PumpAction::RetryDue,
         Some(_) => PumpAction::Keep,
     }
+}
+
+/// A pump that has delivered no frame for this long is holding
+/// a dead stream (network drop, camera reboot, resume with the
+/// network not yet back) even if ffmpeg has not exited.
+const PUMP_STALL_SECS: u64 = 20;
+fn pump_stalled(state: PumpState, last_arrival: Option<Instant>,
+                started_at: Instant, now: Instant) -> bool {
+    if state == PumpState::Backoff {
+        return false; // backoff retry already owns recovery
+    }
+    let since = last_arrival.unwrap_or(started_at);
+    now.duration_since(since) >= Duration::from_secs(PUMP_STALL_SECS)
 }
 
 /// Whether a camera's TILE pump should exist at all (v1.2.2):
@@ -4892,6 +4913,7 @@ struct Pump {
     /// or arrival gaps instead of guessed at. Maxima reset
     /// each window; last_* persist so no gap is lost across
     /// a flush boundary.
+    started_at: Instant,
     stat_window_start: Instant,
     stat_received: u64,
     stat_shown: u64,
@@ -5150,6 +5172,7 @@ fn spawn_pump(
         interval: MIN_RELEASE_INTERVAL,
         buffer_delay: Duration::ZERO,
         arrivals: VecDeque::new(),
+        started_at: Instant::now(),
         stat_window_start: Instant::now(),
         stat_received: 0,
         stat_shown: 0,
@@ -7584,6 +7607,9 @@ struct App {
     /// connection and window focus/visible kicks; consumed (and
     /// cleared) by sync_pumps each frame.
     pump_force: HashSet<String>,
+    /// Hard pump restarts (resume/stall): restart even a Live
+    /// pump — see pump_action's restart arm.
+    pump_restart: HashSet<String>,
     /// Per-camera edit generation ("cam:{id}" -> counter, v1.2.2):
     /// bumped on every camera edit save and folded into the pump
     /// source key, so saving a camera restarts its pump immediately
@@ -7810,6 +7836,7 @@ struct App {
     resume_last_mono: Option<Instant>,
     resume_retries: Vec<Instant>,
     resume_wall_ms: i64,
+    resume_at_mono: Option<Instant>,
     /// Wall time of the last successful device fetch (the
     /// monotonic last_fetch cannot be compared across sleep).
     last_fetch_wall_ms: i64,
@@ -8022,6 +8049,7 @@ impl App {
             disc_interval_secs: DISC_INTERVAL_FLOOR_SECS,
             pumps: HashMap::new(),
             pump_force: HashSet::new(),
+            pump_restart: HashSet::new(),
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
@@ -8142,6 +8170,7 @@ impl App {
             resume_last_mono: None,
             resume_retries: Vec::new(),
             resume_wall_ms: 0,
+            resume_at_mono: None,
             last_fetch_wall_ms: 0,
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
@@ -9142,6 +9171,26 @@ impl App {
                 }
             }
         }
+        // Stall watchdog: a Live/Connecting pump with no frame
+        // for PUMP_STALL_SECS is on a dead stream — restart it
+        // hard. This is also the network-not-ready-yet safety
+        // net after resume: if the first restart raced the
+        // network coming back, the stall fires 20 s later.
+        // Skipped while only a widget host watches (the worker
+        // then doesn't forward frames to the UI, so arrivals
+        // legitimately stop updating here).
+        {
+            let now = Instant::now();
+            let stalled: Vec<String> = self.pumps.iter()
+                .filter(|(_, p)| p.ui_wants_frames.load(Ordering::Relaxed)
+                    && pump_stalled(p.state, p.stat_last_arrival, p.started_at, now))
+                .map(|(k, _)| k.clone()).collect();
+            for k in stalled {
+                crate::hap::tstat_log(&format!(
+                    "camera pump stalled (no frames for {PUMP_STALL_SECS}s): {k} — restarting"));
+                self.pump_restart.insert(k);
+            }
+        }
         // Start / restart pumps per the pure decision (pump_action).
         if let Some(ffp) = &ff {
             let now = Instant::now();
@@ -9155,7 +9204,8 @@ impl App {
                     ),
                 };
                 let force = self.pump_force.contains(k);
-                match pump_action(state, matches, force, due) {
+                let restart = self.pump_restart.contains(k);
+                match pump_action(state, matches, force, due, restart) {
                     PumpAction::Keep => {}
                     action => {
                         if let Some((url, w, h, native)) = specs.get(k) {
@@ -9201,6 +9251,7 @@ impl App {
             }
         }
         self.pump_force.clear();
+        self.pump_restart.clear();
         // Drain frame channels. Unpaced pumps keep only the
         // LATEST frame; paced (Native tile) pumps hold arrivals
         // in a buffer and release on the PTS pacer (camera-clock
@@ -18265,7 +18316,7 @@ impl App {
                                         ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
                                         ui.label(RichText::new(&c.user_name).size(12.5).color(pal.dim));
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new(RichText::new("Forget saved login").color(DANGER))).clicked() {
+                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
                                                 self.cfg.creds = None;
                                                 self.cfg.session = None;
                                                 self.save();
@@ -19927,7 +19978,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
                             let paras = [
                                 "How login works. This app signs in to Tuya's cloud with the same account you use in the Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands — the same approach as the classic Smart Life web dashboards. Pick the region where your account was registered; the wrong region is the most common cause of “login failed”.",
-                                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. They are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Forget saved login” above to erase them.",
+                                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. They are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Disconnect” above to erase them.",
                                 "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
                                 "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
                                 "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
@@ -20485,12 +20536,17 @@ impl App {
         // ffmpeg pumps are holding dead sockets and a frozen
         // frame. Force-restart every pump; sync_pumps rebuilds
         // them on this same pass.
-        let pump_keys: Vec<String> = self.pumps.keys().cloned().collect();
+        let pump_keys: Vec<String> = self.pumps.iter()
+            .filter(|(_, p)| !retry || match (p.stat_last_arrival, self.resume_at_mono) {
+                (Some(a), Some(r)) => a < r,
+                _ => true,
+            })
+            .map(|(k, _)| k.clone()).collect();
         if !pump_keys.is_empty() {
             crate::hap::tstat_log(&format!(
                 "{tag}: restarting {} camera pump(s)", pump_keys.len()));
             for k in pump_keys {
-                self.pump_force.insert(k);
+                self.pump_restart.insert(k);
             }
         }
         // Misc timers that froze with the rest.
@@ -20524,6 +20580,7 @@ impl App {
                     "resume detected: wall clock advanced {}s more than the monotonic clock (sleep/hibernate or clock change) — refreshing everything",
                     gap / 1000));
                 self.resume_wall_ms = wall;
+                self.resume_at_mono = Some(mono);
                 self.resume_retries = vec![
                     mono + Duration::from_secs(20),
                     mono + Duration::from_secs(60),
@@ -22286,7 +22343,8 @@ mod tests {
             interval: MIN_RELEASE_INTERVAL,
             buffer_delay: Duration::ZERO,
             arrivals: VecDeque::new(),
-            stat_window_start: Instant::now(),
+            started_at: Instant::now(),
+        stat_window_start: Instant::now(),
             stat_received: 0,
             stat_shown: 0,
             stat_cap_dropped: 0,
@@ -22359,21 +22417,42 @@ mod tests {
     fn pump_action_decisions() {
         use PumpState::{Backoff, Connecting, Live};
         // Missing pump → fresh start.
-        assert_eq!(pump_action(None, true, false, false), PumpAction::StartFresh);
+        assert_eq!(pump_action(None, true, false, false, false), PumpAction::StartFresh);
         // Source changed (edit gen / URL / size) → immediate fresh
         // restart regardless of state or backoff.
-        assert_eq!(pump_action(Some(Live), false, false, false), PumpAction::StartFresh);
-        assert_eq!(pump_action(Some(Backoff), false, false, false), PumpAction::StartFresh);
+        assert_eq!(pump_action(Some(Live), false, false, false, false), PumpAction::StartFresh);
+        assert_eq!(pump_action(Some(Backoff), false, false, false, false), PumpAction::StartFresh);
         // Forced (Retry / Watch / focus / player success) → fresh
         // restart out of Backoff, streak reset.
-        assert_eq!(pump_action(Some(Backoff), true, true, false), PumpAction::StartFresh);
+        assert_eq!(pump_action(Some(Backoff), true, true, false, false), PumpAction::StartFresh);
         // Lapsed backoff → scheduled retry (keeps the streak).
-        assert_eq!(pump_action(Some(Backoff), true, false, true), PumpAction::RetryDue);
+        assert_eq!(pump_action(Some(Backoff), true, false, true, false), PumpAction::RetryDue);
         // Backoff not yet due, not forced → wait.
-        assert_eq!(pump_action(Some(Backoff), true, false, false), PumpAction::Keep);
+        assert_eq!(pump_action(Some(Backoff), true, false, false, false), PumpAction::Keep);
         // Live / Connecting with matching source → untouched.
-        assert_eq!(pump_action(Some(Live), true, false, false), PumpAction::Keep);
-        assert_eq!(pump_action(Some(Connecting), true, true, false), PumpAction::Keep);
+        assert_eq!(pump_action(Some(Live), true, false, false, false), PumpAction::Keep);
+        assert_eq!(pump_action(Some(Connecting), true, true, false, false), PumpAction::Keep);
+        // Hard restart (resume/stall) → fresh start from ANY
+        // state, including a Live pump on a dead socket.
+        assert_eq!(pump_action(Some(Live), true, false, false, true), PumpAction::StartFresh);
+        assert_eq!(pump_action(Some(Connecting), true, false, false, true), PumpAction::StartFresh);
+    }
+
+    #[test]
+    fn pump_stall_watchdog() {
+        use PumpState::{Backoff, Connecting, Live};
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(PUMP_STALL_SECS);
+        // Live but silent for the full window → stalled.
+        assert!(pump_stalled(Live, Some(t0), t0, later));
+        // Recent frame → fine.
+        assert!(!pump_stalled(Live, Some(later), t0, later));
+        // Connecting with no frame ever, past the window → stalled.
+        assert!(pump_stalled(Connecting, None, t0, later));
+        // Just started, no frame yet → not stalled.
+        assert!(!pump_stalled(Connecting, None, later, later));
+        // Backoff owns its own recovery.
+        assert!(!pump_stalled(Backoff, Some(t0), t0, later));
     }
 
     #[test]
@@ -26722,6 +26801,7 @@ mod tests {
             disc_interval_secs: DISC_INTERVAL_FLOOR_SECS,
             pumps: HashMap::new(),
             pump_force: HashSet::new(),
+            pump_restart: HashSet::new(),
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
@@ -26833,6 +26913,7 @@ mod tests {
             resume_last_mono: None,
             resume_retries: Vec::new(),
             resume_wall_ms: 0,
+            resume_at_mono: None,
             last_fetch_wall_ms: 0,
             resize_drag: None,
             wide_tile_heights: HashMap::new(),
