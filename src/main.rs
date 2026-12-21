@@ -4050,8 +4050,6 @@ fn build_tray(server_mode: bool) -> Option<TrayState> {
     let icon = tray_icon::Icon::from_rgba(icon_bytes.to_vec(), 64, 64).ok()?;
     #[cfg(target_os = "macos")]
     crate::hap::tstat_log("icon-diag: menu bar icon = monochrome template house");
-    #[cfg(not(target_os = "macos"))]
-    crate::hap::tstat_log("icon-diag: tray icon = full colour app icon");
     let tray = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Homestead")
