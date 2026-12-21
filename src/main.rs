@@ -3947,6 +3947,30 @@ fn macos_clear_dock_icon_override() {
                 };
                 let cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
                 let app = send_id(cls, sel("sharedApplication"));
+                // icon-diag: log appearance + whether a runtime
+                // override was pinning the Dock icon, first pass
+                // and whenever the override reappears.
+                let before = send_id(app, sel("applicationIconImage"));
+                static LOGGED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !before.is_null()
+                    || !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let appearance = send_id(app, sel("effectiveAppearance"));
+                    let name = send_id(appearance, sel("name"));
+                    let utf8: extern "C" fn(Id, Id) -> *const c_char =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    let cstr = utf8(name, sel("UTF8String"));
+                    let appearance = if cstr.is_null() {
+                        "?".to_string()
+                    } else {
+                        std::ffi::CStr::from_ptr(cstr).to_string_lossy().into_owned()
+                    };
+                    crate::hap::tstat_log(&format!(
+                        "icon-diag: appearance={appearance} runtime_override={} (bundle adaptive icon owns the Dock)",
+                        !before.is_null()
+                    ));
+                }
                 send_void_id(app, sel("setApplicationIconImage:"), std::ptr::null_mut());
             }
         }
@@ -4024,6 +4048,10 @@ fn build_tray(server_mode: bool) -> Option<TrayState> {
     #[cfg(not(target_os = "macos"))]
     let icon_bytes: &[u8] = include_bytes!("../assets/tray_icon4.rgba");
     let icon = tray_icon::Icon::from_rgba(icon_bytes.to_vec(), 64, 64).ok()?;
+    #[cfg(target_os = "macos")]
+    crate::hap::tstat_log("icon-diag: menu bar icon = monochrome template house");
+    #[cfg(not(target_os = "macos"))]
+    crate::hap::tstat_log("icon-diag: tray icon = full colour app icon");
     let tray = tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Homestead")
