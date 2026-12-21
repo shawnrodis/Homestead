@@ -14651,7 +14651,7 @@ impl App {
                 ui.set_max_width(content_w);
                 ui.set_width(content_w);
                 match &registered {
-                    Some((host, port, at)) => {
+                    Some((_host, _port, at)) => {
                         let age = at.map(|at| {
                             let secs = crate::power::now_secs().saturating_sub(at);
                             if secs < 120 { format!("{secs}s ago") }
@@ -14659,7 +14659,7 @@ impl App {
                             else { format!("{}h ago", secs / 3600) }
                         }).unwrap_or_else(|| "time unknown".to_string());
                         ui.label(RichText::new(format!("● Phone registered ({age})")).size(13.0).color(OK_GREEN));
-                        ui.label(RichText::new(format!("{host}:{port} — open Companion once to re-register if it changed networks.")).size(12.0).color(pal.dim));
+                        ui.label(RichText::new("Background listener linked — ring and location work away from home too.".to_string()).size(12.0).color(pal.dim));
                     }
                     None => {
                         ui.label(RichText::new("● No phone registered yet").size(13.0).color(DANGER));
@@ -15668,8 +15668,8 @@ impl App {
                         // fetching, so this flips to \u{2713}
                         // while the popup is open.
                         let (mark, color, text) = match &phone {
-                            Some((host, port, _at)) => ("\u{2713}", OK_GREEN, format!(
-                                "Phone registered for Find My Phone at {host}:{port} \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
+                            Some((_host, _port, _at)) => ("\u{2713}", OK_GREEN, format!(
+                                "Phone registered for Find My Phone \u{2014} Ring, vibrate/flash and location work from Settings \u{2192} Accounts.")),
                             None => ("\u{2717}", DANGER,
                                 "Phone not registered for Find My Phone yet \u{2014} in Companion, Accounts tab, check Find My Phone listening is on, then pair again if it stays unregistered.".to_string()),
                         };
@@ -18573,7 +18573,7 @@ impl App {
                                 // registration is visible before ringing.
                                 crate::power::refresh_phone_registration(&self.phone_addr);
                                 match self.phone_addr.read().ok().and_then(|s| s.clone()) {
-                                    Some((host, port, at)) => {
+                                    Some((_host, _port, at)) => {
                                         let age = at.map(|at| {
                                             let secs = crate::power::now_secs().saturating_sub(at);
                                             if secs < 120 { format!("{secs}s ago") }
@@ -18581,7 +18581,7 @@ impl App {
                                             else { format!("{}h ago", secs / 3600) }
                                         }).unwrap_or_else(|| "time unknown".to_string());
                                         ui.label(RichText::new(format!(
-                                            "Phone registered at {host}:{port} ({age}). If it changed networks since, open Companion once to re-register."
+                                            "Phone registered ({age}). Background listener linked — ring and location work away from home too."
                                         )).size(12.0).color(pal.dim));
                                     }
                                     None => {

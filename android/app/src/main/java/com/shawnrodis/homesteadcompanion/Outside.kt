@@ -2148,3 +2148,93 @@ object OutsideMailbox {
         }
     }
 }
+
+/**
+ * Persistent reverse HS1 channel: while Find My Phone
+ * listening is on, the foreground service holds one outbound
+ * HS1/TCP session open to each paired computer (LAN address,
+ * IPv6, or router-mapped candidate from presence). The
+ * desktop pushes sealed find ring/stop/location requests
+ * down the session the phone already holds, so an urgent
+ * ring never waits on a mailbox publish — ntfy rate limits
+ * (HTTP 429 in the field) starved offers while the phone was
+ * already re-registering over HS1. Mailbox offer/relay stays
+ * as fallback only. Keepalive is one small status request a
+ * minute; reconnect backs off 5 s -> 60 s.
+ */
+object ReverseChannel {
+    private val running = ConcurrentHashMap<String, Boolean>()
+
+    fun start(ctx: Context) {
+        for (pc in Pcs.list(ctx)) {
+            if (running.putIfAbsent(pc.id, true) == null) {
+                thread(name = "hs1-reverse-${pc.id}") {
+                    loop(ctx.applicationContext, pc.id)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        running.clear()
+    }
+
+    private fun loop(ctx: Context, pcId: String) {
+        var backoffMs = 5_000L
+        while (running.containsKey(pcId)) {
+            val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
+            if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
+                Thread.sleep(10_000)
+                continue
+            }
+            val token = Pcs.token(ctx, pc)
+            if (token == null) {
+                Thread.sleep(10_000)
+                continue
+            }
+            val session = connect(ctx, pc, token)
+            if (session == null) {
+                Thread.sleep(backoffMs)
+                backoffMs = minOf(backoffMs * 2, 60_000L)
+                continue
+            }
+            backoffMs = 5_000L
+            DiagLog.log(ctx, "outside: reverse channel to ${pc.name} up " +
+                "(desktop can push find requests; no mailbox needed)")
+            try {
+                while (running.containsKey(pcId) && !session.isClosed()) {
+                    Thread.sleep(45_000)
+                    if (!running.containsKey(pcId)) break
+                    session.request(UUID.randomUUID().toString(),
+                        "GET", "/power/status", null, 10_000)
+                }
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
+                    "dropped (${e.javaClass.simpleName}); reconnecting")
+            } finally {
+                session.close()
+            }
+            Thread.sleep(backoffMs)
+        }
+    }
+
+    private fun connect(ctx: Context, pc: PairedPc, token: String): TcpHs1Session? {
+        val targets = mutableListOf<Pair<String, Int>>()
+        // Mapped/IPv6 first when away: the LAN address times
+        // out on cellular and would delay every reconnect.
+        val cand = try { Routes.presence(ctx, pc)?.first } catch (e: Exception) { null }
+        if (cand != null) {
+            cand.ipv6.forEach { targets += it to pc.port }
+            if (cand.mappedHost.isNotEmpty())
+                targets += cand.mappedHost to cand.mappedPort
+        }
+        targets += pc.host to pc.port
+        for ((host, port) in targets.distinct()) {
+            try {
+                return TcpHs1Session.connect(ctx, host, port, token,
+                    pc.machineId, 4_000)
+            } catch (e: Exception) { /* next candidate */ }
+        }
+        return null
+    }
+}

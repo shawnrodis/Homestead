@@ -17,6 +17,8 @@ import android.os.IBinder
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.ServerSocket
@@ -35,6 +37,7 @@ import kotlin.concurrent.thread
  *  send the ring. Same token as the power endpoint. */
 object FindPhone {
     const val PORT = 18782
+    @Volatile var appContext: Context? = null
 
     /** Always ON once paired (no toggle; a stored off from older
      *  versions is ignored). Only Force stop stops it, until
@@ -101,6 +104,7 @@ object FindPhone {
      *  Listening. Called on app open, boot, and package replace.
      *  Returns an error line, or null. */
     fun ensureListening(ctx: Context, registerToo: Boolean = true): String? {
+        appContext = ctx.applicationContext
         if (!isListening(ctx)) return null
         return try {
             val intent = Intent(ctx, FindPhoneService::class.java)
@@ -122,6 +126,7 @@ object FindPhone {
      *  outside access. Blocking. Null if at least one PC
      *  registered; otherwise the failure. */
     fun register(ctx: Context): String? {
+        appContext = ctx.applicationContext
         val pcs = Pcs.list(ctx)
         if (pcs.isEmpty()) return "Pair with desktop first (Accounts tab)."
         // Stable registration address: the current Wi-Fi LAN
@@ -169,27 +174,51 @@ object FindPhone {
      *  up (desktop often cannot route back to it) and the cellular
      *  address off Wi-Fi, either of which strands registration. */
     fun lanIp(): String? {
+        // Wi-Fi networks only, via ConnectivityManager: the
+        // interface scan picked up the OpenVPN tunnel address
+        // (172.20.x) on 5G and registered that as the "LAN"
+        // target, stranding Ring on an address the desktop
+        // cannot route to. Tunnel/hotspot/CGNAT ranges are
+        // never a home-LAN address.
+        fun usable(host: String): Boolean {
+            val o = host.split(".").mapNotNull { it.toIntOrNull() }
+            if (o.size != 4) return false
+            if (o[0] == 172 && o[1] == 20) return false
+            if (o[0] == 100 && o[1] in 64..127) return false
+            return o[0] == 192 && o[1] == 168 || o[0] == 10 ||
+                o[0] == 172 && o[1] in 16..31
+        }
         try {
-            val candidates = mutableListOf<Pair<Int, String>>()
+            val cm = appContext?.getSystemService(ConnectivityManager::class.java)
+            if (cm != null) {
+                for (net in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    for (la in lp.linkAddresses) {
+                        val addr = la.address
+                        if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                            val host = addr.hostAddress ?: continue
+                            if (usable(host)) return host
+                        }
+                    }
+                }
+                return null
+            }
+        } catch (e: Exception) {}
+        try {
             for (iface in java.net.NetworkInterface.getNetworkInterfaces()) {
                 if (!iface.isUp || iface.isLoopback) continue
                 val name = iface.name.lowercase()
-                if (name.startsWith("tun") || name.startsWith("ppp") ||
-                    name.startsWith("rmnet") || name.startsWith("ccmni")) continue
+                if (!name.startsWith("wlan")) continue
                 for (addr in iface.inetAddresses) {
                     if (addr !is java.net.Inet4Address || addr.isLoopbackAddress) continue
                     val host = addr.hostAddress ?: continue
-                    if (!addr.isSiteLocalAddress) continue
-                    val score = if (name.startsWith("wlan")) 0 else 1
-                    candidates += score to host
+                    if (usable(host)) return host
                 }
             }
-            candidates.minByOrNull { it.first }?.let { return it.second }
         } catch (e: Exception) {}
-        // No default-route fallback: with the tunnel up it
-        // returns the VPN address, on cellular the 464XLAT
-        // address — neither is a LAN address the desktop can
-        // ring. Null is honest; callers reuse the last LAN IP.
         return null
     }
 }
@@ -299,6 +328,7 @@ class FindPhoneService : Service() {
             }
         }
         OutsideMailbox.start(this)
+        ReverseChannel.start(this)
         // Re-register when the network changes (Wi-Fi join, VPN up/down,
         // DHCP move) so desktop never holds a stale address.
         try {
@@ -342,6 +372,7 @@ class FindPhoneService : Service() {
     override fun onDestroy() {
         destroyed = true
         OutsideMailbox.stop()
+        ReverseChannel.stop()
         DiagLog.log(this, "find-phone: service destroyed")
         try { wifiLock?.release() } catch (e: Exception) {}
         // User toggle-off clears the flag before stopping, so this

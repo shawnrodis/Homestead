@@ -142,7 +142,7 @@ const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(7200);
 /// Floor between change-driven presence publishes, so flapping
 /// candidates (STUN port, mapping error text) cannot turn into
 /// a publish every manager tick and trip ntfy rate limits.
-const PRESENCE_MIN_INTERVAL: Duration = Duration::from_secs(120);
+const PRESENCE_MIN_INTERVAL: Duration = Duration::from_secs(600);
 const NTFY_BASE: &str = "https://ntfy.sh";
 
 fn log(line: &str) {
@@ -2090,8 +2090,19 @@ fn manager_loop(manager: Arc<Manager>) {
             "candidates": cand.to_json(),
         });
         let presence_key = {
+            // Only reachability candidates count as a change.
+            // NAT classification and mapping-error text flap
+            // between probes; publishing on those alone burned
+            // ntfy quota (HTTP 429) and starved urgent offers.
             let mut p = presence.clone();
-            p.as_object_mut().map(|o| o.remove("ts"));
+            if let Some(o) = p.as_object_mut() {
+                o.remove("ts");
+                if let Some(c) = o.get_mut("candidates")
+                    .and_then(|c| c.as_object_mut()) {
+                    c.remove("nat");
+                    c.remove("mapping_error");
+                }
+            }
             p.to_string()
         };
         let heartbeat_due = last_publish
@@ -2605,6 +2616,23 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let manager = manager().ok_or("outside access is not running on this PC")?;
     if !manager.state.effective() {
         return Err("outside-network access is off".into());
+    }
+    // A live session the phone already holds (its background
+    // reverse channel, or a recent registration/stats session)
+    // is tried BEFORE any mailbox publish: ntfy rate limits
+    // must never starve an urgent ring when a direct HS1
+    // channel is already open.
+    if let Some(session) = manager.fresh_session() {
+        let id = hex(&random::<8>());
+        match session.request(&id, method, path, &Value::Null,
+                              Duration::from_secs(15)) {
+            Ok(result) => {
+                log(&format!("outside: find {path} answered via {} (existing session, no mailbox publish)", session.describe()));
+                return Ok(result);
+            }
+            Err(e) => log(&format!(
+                "outside: find {path} existing session failed ({e}); trying offer/relay")),
+        }
     }
     let keys = manager.keys().ok_or("no pairing token")?;
     let offer = json!({

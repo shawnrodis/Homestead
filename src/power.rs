@@ -689,7 +689,16 @@ fn dispatch_inner(
                 // registration still proves pairing either way.
                 fn is_lan_host(h: &str) -> bool {
                     h.parse::<std::net::Ipv4Addr>()
-                        .map(|ip| ip.is_private() && !ip.is_loopback())
+                        .map(|ip| {
+                            let o = ip.octets();
+                            ip.is_private() && !ip.is_loopback()
+                                // 172.20.x is the OpenVPN/hotspot
+                                // tunnel range here, and 100.64/10
+                                // is carrier CGNAT — neither is a
+                                // LAN address the desktop can ring.
+                                && !(o[0] == 172 && o[1] == 20)
+                                && !(o[0] == 100 && (64..128).contains(&o[1]))
+                        })
                         .unwrap_or(false)
                 }
                 let keep_existing = phone.read().ok()
@@ -1124,7 +1133,7 @@ fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
     crate::hap::tstat_log(&format!("find-phone: {method} {path} -> {host}:{port}{}", age_hint(at)));
     let mut stream = connect_phone(&host, port, Duration::from_secs(4)).map_err(|e| {
         crate::hap::tstat_log(&format!("find-phone: connect {host}:{port} FAILED after {:?}: {e}", started.elapsed()));
-        format!("Could not reach the phone at {host}:{port}: {e}. Same Wi-Fi/VPN? Is Companion's Find My Phone listening on (Accounts tab)?{}",
+        format!("Could not reach the phone on the home network ({e}). Same Wi-Fi? Is Companion's Find My Phone listening on (Accounts tab)?{}",
                 age_hint(at))
     })?;
     let _ = stream.set_read_timeout(Some(read_timeout));

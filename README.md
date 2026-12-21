@@ -104,6 +104,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.3.0
 
+- **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):**
+  Find My Phone ring/stop/location no longer depend on a
+  mailbox publish. Companion's background listener holds a
+  persistent outbound HS1 session to each paired computer and
+  the desktop pushes find requests down that channel first;
+  the mailbox offer/relay is fallback only, so ntfy rate
+  limits cannot starve an urgent ring. Presence publishes far
+  less often (only real candidate changes, 10-minute floor),
+  tunnel/hotspot addresses are never registered as the LAN
+  target, and raw addresses are out of the Find My Phone UI.
+
 - **Patched 2026-12-21 (desktop v2.3.0):** Find My Phone goes
   outside-first when the phone registered over HS1 or the LAN
   address just failed, instead of burning a 4-second timeout on
