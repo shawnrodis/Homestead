@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="version" content="2.0.14">
+<meta name="version" content="2.2.0">
 <title>Homestead</title>
 <style>
   /* ============ Design tokens ============ */
@@ -82,21 +82,9 @@
   .checkline{display:flex; align-items:center; gap:9px; font-size:13.5px; color:var(--text-dim); cursor:pointer; user-select:none}
   .checkline input{accent-color:var(--accent); width:16px; height:16px}
 
-  /* ============ Login ============ */
-  #view-login{min-height:100vh; display:flex; align-items:center; justify-content:center; padding:22px}
-  .login-card{
-    width:100%; max-width:400px; background:var(--card); border:1px solid var(--card-border);
-    border-radius:22px; padding:30px 28px 24px; box-shadow:var(--shadow);
-  }
-  .login-logo{font-size:40px; text-align:center}
-  .login-card h1{margin:8px 0 2px; text-align:center; font-size:23px; letter-spacing:-.01em}
-  .login-card .sub{text-align:center; color:var(--text-dim); font-size:13.5px; margin-bottom:22px}
-  .login-error{
-    background:rgba(244,63,94,.12); border:1px solid rgba(244,63,94,.4); color:#fb7185;
-    padding:9px 12px; border-radius:11px; font-size:13px; margin-bottom:14px;
-  }
+  /* Smart Life sign-in form (Settings -> Accounts; no login gate) */
+  .login-error{background:rgba(244,63,94,.12); border:1px solid rgba(244,63,94,.4); color:#fb7185; padding:9px 12px; border-radius:11px; font-size:13px; margin-bottom:14px}
   [data-theme="light"] .login-error{color:#be123c}
-  .login-card .btn.primary{width:100%; padding:12px; font-size:15px; border-radius:13px}
   details.conn{margin-top:16px; border-top:1px dashed var(--card-border); padding-top:12px}
   details.conn summary{cursor:pointer; font-size:13px; font-weight:600; color:var(--text-dim)}
   details.conn .field{margin-top:12px; margin-bottom:10px}
@@ -311,7 +299,8 @@
   .scene-btn{width:100%; margin-top:13px; padding:10px; font-size:14px}
 
   /* camera cards + dialogs */
-  .cam-actions{display:flex; gap:8px; margin-top:13px}
+  .cam-actions{display:flex; gap:8px; margin-top:6px}
+  .cam-actions .btn{min-height:28px}
   .cam-actions .btn{flex:1}
   .cam-actions a.btn{text-decoration:none; text-align:center}
   /* Snap-resizable tiles (v2.0.11 patch): grid cards snap to column
@@ -436,8 +425,11 @@
   .panel details{margin:6px 0}
   .panel details summary{cursor:pointer;color:var(--dim);font-size:13px}
   .panel.help details summary{color:var(--text);font-size:14px;font-weight:600}
-  .seg{display:flex; gap:6px; margin-top:12px}
-  .seg .btn{flex:1; min-height:58px}
+  .seg-row{display:flex; align-items:center; gap:8px; margin-top:6px}
+  .seg-row .seg-label{flex:0 0 72px; font-size:12.5px; color:var(--dim)}
+  .seg{display:flex; flex:1; gap:2px; padding:2px; background:var(--track); border-radius:8px}
+  .seg .btn{flex:1; min-height:24px; padding:3px 6px; font-size:12.5px; border:0; border-radius:6px; background:transparent}
+  .seg .btn.active{background:var(--accent); color:#fff}
   .seg .btn.active{background:var(--accent); border-color:var(--accent); color:#fff}
   #modal-root:empty{display:none}
   .modal-scrim{
@@ -513,59 +505,6 @@
 </head>
 <body data-density="comfortable">
 
-  <!-- ================= LOGIN ================= -->
-  <div id="view-login">
-    <form class="login-card" id="login-form" autocomplete="on">
-      <div class="login-logo">🏠</div>
-      <h1>Homestead</h1>
-      <div class="sub">Your Smart Life / Tuya devices, in one clean dashboard</div>
-      <div class="login-error hidden" id="login-error"></div>
-      <div class="field">
-        <label for="li-user">Smart Life / Tuya username</label>
-        <input type="text" id="li-user" autocomplete="username" placeholder="email or phone" required>
-      </div>
-      <div class="field">
-        <label for="li-pass">Password</label>
-        <input type="password" id="li-pass" autocomplete="current-password" placeholder="Your Smart Life password" required>
-      </div>
-      <div class="field">
-        <label for="li-region">Region (where your account was registered)</label>
-        <select id="li-region">
-          <option value="1" selected>United States (US)</option>
-          <option value="44">Europe (EU)</option>
-          <option value="86">China (CN)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="li-platform">App platform</label>
-        <select id="li-platform">
-          <option value="smart_life" selected>Smart Life</option>
-          <option value="tuya">Tuya Smart</option>
-        </select>
-      </div>
-      <label class="checkline" style="margin:4px 0 16px">
-        <input type="checkbox" id="li-keep" checked> Keep me logged in on this browser
-      </label>
-      <button type="submit" class="btn primary" id="li-submit">Log in</button>
-      <div class="spinner hidden" id="login-spinner"></div>
-      <details class="conn">
-        <summary>Connection / proxy settings</summary>
-        <div class="field">
-          <label for="li-proxy-preset">CORS proxy</label>
-          <select id="li-proxy-preset"></select>
-        </div>
-        <div class="field hidden" id="li-proxy-custom-wrap">
-          <label for="li-proxy-custom">Custom proxy prefix</label>
-          <input type="text" id="li-proxy-custom" placeholder="https://my-proxy.example/ or …?url={url}">
-        </div>
-        <p class="fineprint">Most regions connect directly. A proxy is only needed where Tuya's
-        servers don't accept direct browser calls (China region, some networks). See Help in Settings.</p>
-      </details>
-      <p class="fineprint">Your credentials are only sent to Tuya's own servers and are stored
-      only in this browser (and only if you tick “Keep me logged in”). Nothing is sent anywhere else.</p>
-    </form>
-  </div>
-
   <!-- ================= APP ================= -->
   <div id="view-app" class="hidden">
     <header class="app">
@@ -640,10 +579,10 @@
 
       <div class="panel web-note" data-search="web edition desktop windows mac car dronemobile resideo thermostat limitations">
         <h3>ℹ️ Web edition</h3>
-        <p class="hint">Desktop-only: built-in camera video, tray background running, one-click updates, Car tile, Resideo cloud thermostat.</p>
+        <p class="hint">Desktop-only: built-in camera video, tray/menu-bar background running (the desktop app starts minimized, closing its window always hides it, and quitting is only from the tray/menu-bar Quit), one-click updates, Car tile, Resideo cloud thermostat. In the browser, closing this tab just closes the page.</p>
         <details><summary>Details</summary><p class="hint">Some features are only available in the
         Windows/Mac app — including live camera video built into the tiles (no gateway needed),
-        Start-with-Windows and system-tray background running, and one-click
+        Start-with-Windows and system-tray background running (starts minimized by default, closing the window always hides it, quit only from the tray/menu-bar Quit — a browser tab can't do any of that; closing it just closes the page), and one-click
         Download &amp; install updates. The DroneMobile Car tile is desktop-only:
         a browser page can't hold the DroneMobile sign-in session itself, and a web tile would need a local
         bridge through the desktop app, which isn't currently planned. The
@@ -655,13 +594,12 @@
         </div>
       </div>
 
-      <div class="panel" data-search="version check reinstall download patch patched github release update">
+      <div class="panel" data-search="version check download patch patched github release update">
         <h3>App updates</h3>
-        <p class="hint">Version <b id="upd-current">2.0.14</b>. Updates are checked on open.</p>
+        <p class="hint">Version <b id="upd-current">2.2.0</b>. Updates are checked on open.</p>
         <p class="hint" id="upd-status"></p>
         <div>
           <button class="btn" id="btn-check-update">Check for updates</button>
-          <button class="btn" id="btn-reinstall">Reinstall latest</button>
           <a class="btn primary hidden" id="btn-download-update" href="#" download>Download the new version</a>
         </div>
         <details><summary>Details</summary><p class="hint">A web page can't overwrite its own file: save the
@@ -704,6 +642,7 @@
           <label class="checkline"><input type="checkbox" id="set-previews"> Live camera previews</label>
           <p class="hint">Gateway feed inside each tile; off keeps tiles compact.</p>
         </div>
+        <details><summary>Advanced</summary>
         <div class="field">
           <label for="set-gw-url">Stream gateway address (optional)</label>
           <input type="text" id="set-gw-url" placeholder="http://192.168.1.10:1984 (go2rtc) · http://192.168.1.10:8889 (MediaMTX)">
@@ -715,13 +654,70 @@
             <option value="mediamtx">MediaMTX (HLS)</option>
           </select>
         </div>
+        </details>
       </div>
 
       <div class="panel" data-search="account sign in sign out login tuya smart life forget password credentials keep logged in">
         <h3>Accounts</h3>
-        <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile and HomeKit accounts live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets.</p>
+        <p class="hint">Smart Life / Tuya is the account this web edition holds. Resideo, DroneMobile, HomeKit, and the extra brands (Hue*, Kasa*, Wemo*, ecobee* — *untested, not hardware I own) live in the desktop app (Settings → Accounts), which also pairs the Android Companion widgets. Brand feedback: <a href="https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml" target="_blank" rel="noopener">GitHub issue template</a>.</p>
+    <form id="login-form" autocomplete="on">
+      <p class="hint">Sign in for your Smart Life / Tuya devices — optional. The rest of Homestead works without it.</p>
+      <div class="login-error hidden" id="login-error"></div>
+      <div class="field">
+        <label for="li-user">Smart Life / Tuya username</label>
+        <input type="text" id="li-user" autocomplete="username" placeholder="email or phone" required>
+      </div>
+      <div class="field">
+        <label for="li-pass">Password</label>
+        <input type="password" id="li-pass" autocomplete="current-password" placeholder="Your Smart Life password" required>
+      </div>
+      <div class="field">
+        <label for="li-region">Region (where your account was registered)</label>
+        <select id="li-region">
+          <option value="1" selected>United States (US)</option>
+          <option value="44">Europe (EU)</option>
+          <option value="86">China (CN)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="li-platform">App platform</label>
+        <select id="li-platform">
+          <option value="smart_life" selected>Smart Life</option>
+          <option value="tuya">Tuya Smart</option>
+        </select>
+      </div>
+      <label class="checkline" style="margin:4px 0 16px">
+      </label>
+      <button type="submit" class="btn primary" id="li-submit">Log in</button>
+      <div class="spinner hidden" id="login-spinner"></div>
+      <details class="conn">
+        <summary>Connection / proxy settings</summary>
+        <div class="field">
+          <label for="li-proxy-preset">CORS proxy</label>
+          <select id="li-proxy-preset"></select>
+        </div>
+        <div class="field hidden" id="li-proxy-custom-wrap">
+          <label for="li-proxy-custom">Custom proxy prefix</label>
+          <input type="text" id="li-proxy-custom" placeholder="https://my-proxy.example/ or …?url={url}">
+        </div>
+        <p class="fineprint">Most regions connect directly. A proxy is only needed where Tuya's
+        servers don't accept direct browser calls (China region, some networks). See Help in Settings.</p>
+      </details>
+      <p class="fineprint">Your credentials are only sent to Tuya's own servers and are stored
+      only in this browser (you stay logged in on this browser). Nothing is sent anywhere else.</p>
+    </form>
         <p class="hint" id="saved-login-info">No login is saved in this browser.</p>
         <button class="btn danger" id="btn-forget">Forget saved login</button>
+      </div>
+
+      <div class="panel" data-search="diagnostics log copy share debug">
+        <h3>Diagnostics log</h3>
+        <p class="hint">Records sign-in and sync errors (never passwords or tokens) so problems can be diagnosed from the log instead of screenshots.</p>
+        <div style="margin-top:8px">
+          <button class="btn" id="btn-diag-copy">Copy diagnostics</button>
+          <button class="btn" id="btn-diag-share">Share log</button>
+          <button class="btn" id="btn-diag-clear">Clear</button>
+        </div>
       </div>
 
 
@@ -738,9 +734,7 @@
 
       <div class="panel" data-search="location city zip coordinates ip tile show forecast">
         <h3>Weather</h3>
-        <div class="field">
-          <label class="checkline"><input type="checkbox" id="set-weather-enabled"> Show the Weather tile on the dashboard</label>
-        </div>
+        <p class="hint">Add or remove the Weather tile from the dashboard (✎ Edit).</p>
         <div class="field">
           <label for="set-weather-loc">Location (optional)</label>
           <input type="text" id="set-weather-loc" placeholder="City, ZIP code, or lat, lon — blank = locate by IP">
@@ -772,7 +766,7 @@
         was registered</b> (the country you chose when you created the account in the app); the wrong region
         is the most common cause of “login failed”.</p></details>
         <details><summary>Your credentials</summary><p>Your username and password go directly to Tuya's servers
-        (<code>px1.tuya*.com</code>) over HTTPS. If you tick “Keep me logged in”, they are kept in this
+        (<code>px1.tuya*.com</code>) over HTTPS. They are kept in this
         browser's local storage so the app can silently sign back in when the session token expires —
         use it only on your own devices, and use “Forget saved login” above to erase them.</p></details>
         <details><summary>The proxy</summary><p>Browsers block some cross-site calls. The US and EU Tuya endpoints allow
@@ -818,7 +812,7 @@
         obfuscation as the saved login.</p></details>
         <details><summary>Web edition</summary><p>You're using the web edition. Some features are only available in the
         Windows app — including live camera video built into the tiles (no gateway needed),
-        Start-with-Windows and system-tray background running, and one-click Download &amp; install
+        Start-with-Windows and system-tray background running (starts minimized by default, closing the window always hides it, quit only from the tray/menu-bar Quit — closing this browser tab just closes the page), and one-click Download &amp; install
         updates. The DroneMobile Car tile is also desktop-only (Windows and Mac — there
         it refreshes on launch, on manual tap, and every 2 hours when the reading is
         stale): a browser page can't hold the DroneMobile sign-in session itself, and a
@@ -1192,8 +1186,8 @@ function mergeDeviceData(fresh, previous) {
 /* ---------------- Auto-update (shared with the Windows edition) ----
    Both editions share one version number and check the project's
    GitHub "latest release" at most once per 24 h (attempt-based). */
-var APP_VERSION = "2.0.14";
-var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases/latest";
+var APP_VERSION = "2.2.0";
+var RELEASES_API = "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20";
 var UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
 
 function parseVersionParts(s) {
@@ -1213,6 +1207,12 @@ function isNewerVersion(latest, current) {
 }
 /* Extract what's needed from a GitHub "latest release" response. */
 function pickReleaseAssets(json) {
+  if (Array.isArray(json)) {
+    // Skip companion-v* releases sharing this repo.
+    json = json.filter(function (r) {
+      return r && /^v\d+\.\d+\.\d+$/.test(r.tag_name || "") && !r.draft && !r.prerelease;
+    })[0];
+  }
   if (!json || !json.tag_name) return null;
   var html = null, exe = null;
   (json.assets || []).forEach(function (a) {
@@ -1614,6 +1614,13 @@ function groupPlan(members, kind, value) {
 /* ---------------- API client (fetch injectable for tests) ---------------- */
 function pickFetch(fetchImpl) { return fetchImpl || (typeof fetch !== "undefined" ? fetch : null); }
 
+function plainAuthError(msg) {
+  var m = String(msg).toLowerCase();
+  if (m.indexOf("auth exceed") >= 0 || m.indexOf("180 seconds") >= 0) {
+    return "Smart Life only allows one sign-in every 3 minutes, and one was just tried. Wait a few minutes and try again — everything else in Homestead works without signing in.";
+  }
+  return String(msg);
+}
 async function apiAuth(creds, proxyCfg, fetchImpl) {
   var doFetch = pickFetch(fetchImpl);
   var regionKey = regionKeyFromCode(creds.countryCode);
@@ -1635,7 +1642,7 @@ async function apiAuth(creds, proxyCfg, fetchImpl) {
     };
   }
   var msg = (json && (json.msg || json.errorCode || json.errorMsg)) || "Login failed — check username, password and region.";
-  return { ok: false, error: String(msg) };
+  return { ok: false, error: plainAuthError(String(msg)) };
 }
 
 async function apiRefresh(session, proxyCfg, fetchImpl) {
@@ -1980,6 +1987,21 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
+function diagEnabled() { return true; }
+function diagLog(msg) {
+  if (!diagEnabled()) return;
+  try {
+    var lines = JSON.parse(localStorage.getItem("homestead_diag_log") || "[]");
+    lines.push(new Date().toISOString() + " " + String(msg).replace(/(password|token|secret)[^\s]*/gi, "$1=<redacted>"));
+    if (lines.length > 500) lines = lines.slice(-500);
+    localStorage.setItem("homestead_diag_log", JSON.stringify(lines));
+  } catch (e) {}
+}
+function diagText() {
+  var lines = [];
+  try { lines = JSON.parse(localStorage.getItem("homestead_diag_log") || "[]"); } catch (e) {}
+  return "Homestead (web) diagnostics\n" + (lines.join("\n") || "(log is empty)");
+}
 function toast(msg, isErr) {
   var t = el("div", "toast" + (isErr ? " err" : ""), msg);
   $("toast-wrap").appendChild(t);
@@ -2005,8 +2027,29 @@ function loadCreds() {
 }
 function clearSavedLogin() { slcSet("creds", null); slcSet("session", null); }
 
+function loginCooldownSecs() {
+  var last = 0;
+  try { last = parseInt(localStorage.getItem("homestead_last_auth_ms") || "0", 10) || 0; } catch (e) {}
+  if (!last) return 0;
+  return Math.max(0, Math.ceil((last + 180000 - Date.now()) / 1000));
+}
+function stampAuthAttempt() {
+  try { localStorage.setItem("homestead_last_auth_ms", String(Date.now())); } catch (e) {}
+}
+function fmtCountdown(secs) { return Math.floor(secs / 60) + ":" + String(secs % 60).padStart(2, "0"); }
+function refreshLoginCooldown() {
+  var btn = $("li-submit"); if (!btn) return;
+  var secs = loginCooldownSecs();
+  btn.disabled = secs > 0;
+  btn.textContent = secs > 0 ? "Log in (wait " + fmtCountdown(secs) + ")" : "Log in";
+}
 async function doAuth(creds) {
+  if (loginCooldownSecs() > 0) {
+    return { ok: false, error: "Smart Life allows one sign-in every 3 minutes. Wait " + fmtCountdown(loginCooldownSecs()) + " and try again." };
+  }
+  stampAuthAttempt();
   var r = await apiAuth(creds, proxyCfg());
+  if (!r.ok && /auth exceed|180 seconds/i.test(r.error || "")) stampAuthAttempt();
   if (r.ok) {
     S.session = { accessToken: r.accessToken, refreshToken: r.refreshToken, expiresAt: r.expiresAt, region: r.region };
     persistSession();
@@ -2035,7 +2078,7 @@ async function ensureSession(force) {
 function sessionExpired() {
   S.session = null;
   slcSet("session", null);
-  showLogin("Your session expired — please log in again.");
+  toast("Smart Life session expired — sign in again in Settings → Accounts if you want Tuya devices", true);
 }
 
 /* ---------------- Device fetching ---------------- */
@@ -2293,7 +2336,7 @@ function renderUpdateUi() {
     if (S.updateChecking) status.textContent = "Checking for updates…";
     else if (S.updateError) status.textContent = S.updateError;
     else if (newer) status.textContent = "Version " + info.version + " is available.";
-    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Use Reinstall latest.";
+    else if (patched) status.textContent = "Patched build available — version " + info.version + " was rebuilt since you installed it. Download the patched build below.";
     else if (info) status.textContent = "You're up to date — " + info.version + " is the latest version.";
     else status.textContent = "";
   }
@@ -2778,6 +2821,8 @@ function tstatGauge(indoorF, markersF) {
   row.appendChild(el("span", "tstat-gauge-label", "Indoor"));
   var gauge = el("div", "tstat-gauge");
   for (var i = 0; i < 14; i++) {
+    var segRow = el("div", "seg-row");
+    segRow.appendChild(el("span", "seg-label", "Quality"));
     var seg = el("div", "seg");
     if (i < lit) seg.style.background = tempGradient((i + 0.5) / 14);
     gauge.appendChild(seg);
@@ -4029,16 +4074,19 @@ function fillCameraCard(card, d, sec) {
   controls.appendChild(top);
 
   if (cam.template !== "custom") {
+    var segRow = el("div", "seg-row");
+    segRow.appendChild(el("span", "seg-label", "Quality"));
     var seg = el("div", "seg");
     [["tapo1", "Stream 1 · HD"], ["tapo2", "Stream 2 · SD"]].forEach(function (opt) {
-      var b = el("button", "btn small" + (cam.template === opt[0] ? " active" : ""), opt[1]);
+      var b = el("button", "btn" + (cam.template === opt[0] ? " active" : ""), opt[1]);
       b.title = opt[0] === "tapo1" ? "High quality (/stream1)" : "Standard quality (/stream2)";
       b.addEventListener("click", function () {
         cam.template = opt[0]; saveCameras(); renderAll();
       });
       seg.appendChild(b);
     });
-    controls.appendChild(seg);
+    segRow.appendChild(seg);
+    controls.appendChild(segRow);
   }
   var actions = el("div", "cam-actions");
   var watch = el("button", "btn primary", "▶ Watch");
@@ -4362,12 +4410,9 @@ function addGroup() {
 }
 
 /* ---------------- Views ---------------- */
+/* No login gate: sign-in lives in Settings -> Accounts. */
 function showLogin(msg) {
-  stopAutorefresh();
-  document.body.classList.remove("editing");
-  $("view-app").classList.add("hidden");
-  $("view-settings").classList.add("hidden");
-  $("view-login").classList.remove("hidden");
+  showSettings();
   var err = $("login-error");
   if (msg) { err.textContent = msg; err.classList.remove("hidden"); }
   else err.classList.add("hidden");
@@ -4376,16 +4421,13 @@ function showLogin(msg) {
     $("li-user").value = creds.userName;
     $("li-region").value = String(creds.countryCode);
     $("li-platform").value = creds.platform;
-    $("li-keep").checked = true;
   }
 }
 function showApp() {
-  $("view-login").classList.add("hidden");
   $("view-settings").classList.add("hidden");
   $("view-app").classList.remove("hidden");
 }
 function showSettings() {
-  $("view-login").classList.add("hidden");
   $("view-app").classList.add("hidden");
   $("view-settings").classList.remove("hidden");
   renderSettings();
@@ -4430,7 +4472,7 @@ async function submitLogin(ev) {
     countryCode: $("li-region").value,
     platform: $("li-platform").value
   };
-  var keep = $("li-keep").checked;
+  var keep = true;
   $("login-error").classList.add("hidden");
   $("li-submit").disabled = true;
   $("login-spinner").classList.remove("hidden");
@@ -4439,7 +4481,7 @@ async function submitLogin(ev) {
   catch (e) { r = { ok: false, error: "Network error — could not reach Tuya. Check your connection / proxy setting." }; }
   $("li-submit").disabled = false;
   $("login-spinner").classList.add("hidden");
-  if (!r.ok) { showLogin(r.error || "Login failed"); return; }
+  if (!r.ok) { diagLog("login failed: " + (r.error || "unknown")); showLogin(r.error || "Login failed"); refreshLoginCooldown(); return; }
   if (keep) saveCreds(creds); else clearSavedLogin();
   persistSession();
   toast("Welcome back 👋");
@@ -4449,8 +4491,8 @@ function doLogout() {
   S.session = null;
   S.devices = [];
   clearSavedLogin();
-  showLogin();
-  toast("Logged out");
+  showApp(); renderAll();
+  toast("Logged out of Smart Life / Tuya — the rest of Homestead still works");
 }
 
 /* ---------------- Proxy selects (login + settings) ---------------- */
@@ -4524,7 +4566,6 @@ function renderSettings() {
   $("set-gw-url").value = S.prefs.gatewayUrl;
   $("set-gw-type").value = S.prefs.gatewayType;
   $("set-previews").checked = S.prefs.previews !== false;
-  $("set-weather-enabled").checked = WEATHER.enabled;
   $("set-weather-loc").value = WEATHER.loc;
   $("weather-status").textContent = WEATHER.cached
     ? "Showing weather for " + WEATHER.cached.place + " (" + Math.round(WEATHER.cached.temp) + "°F, " +
@@ -4575,6 +4616,7 @@ function init() {
   $("inp-search").addEventListener("input", function (ev) { S.query = ev.target.value; renderAll(); });
   $("login-form").addEventListener("submit", submitLogin);
   $("btn-logout").addEventListener("click", doLogout);
+  refreshLoginCooldown(); setInterval(refreshLoginCooldown, 500);
   $("btn-edit").addEventListener("click", function () { setEditing(!isEditing()); });
   $("btn-doneedit").addEventListener("click", function () { setEditing(false); });
   $("btn-addgroup").addEventListener("click", addGroup);
@@ -4615,10 +4657,6 @@ function init() {
   $("set-previews").addEventListener("change", function (ev) {
     S.prefs.previews = ev.target.checked; savePrefs(); renderAll();
   });
-  $("set-weather-enabled").addEventListener("change", function (ev) {
-    WEATHER.enabled = ev.target.checked; saveWeather(); renderAll();
-    if (WEATHER.enabled) weatherRefresh();
-  });
   $("btn-weather-apply").addEventListener("click", function () {
     WEATHER.loc = $("set-weather-loc").value.trim(); saveWeather();
     weatherRefresh(); toast("Weather location updated");
@@ -4652,7 +4690,6 @@ function init() {
      the throttled silent launch check. */
   $("upd-current").textContent = APP_VERSION;
   $("btn-check-update").addEventListener("click", function () { checkForUpdate(true); });
-  $("btn-reinstall").addEventListener("click", function () { checkForUpdate(true, true); });
   $("update-banner-dismiss").addEventListener("click", function () {
     if (S.updateInfo) {
       var st = loadUpdateStore();
@@ -4691,24 +4728,41 @@ function init() {
       ev.target.value = "";
     });
   });
+  var dc = $("btn-diag-copy");
+  if (dc) dc.addEventListener("click", function () {
+    if (navigator.clipboard) navigator.clipboard.writeText(diagText());
+    toast("Diagnostics log copied");
+  });
+  var ds = $("btn-diag-share");
+  if (ds) ds.addEventListener("click", function () {
+    if (navigator.share) { navigator.share({ title: "Homestead diagnostics", text: diagText() }); }
+    else if (navigator.clipboard) { navigator.clipboard.writeText(diagText()); toast("Diagnostics log copied"); }
+  });
+  var dcl = $("btn-diag-clear");
+  if (dcl) dcl.addEventListener("click", function () {
+    try { localStorage.removeItem("homestead_diag_log"); } catch (e) {}
+    toast("Diagnostics log cleared");
+  });
   $("btn-forget").addEventListener("click", function () {
     clearSavedLogin(); renderSettings(); toast("Saved login forgotten");
   });
 
-  /* Restore session: saved token → saved credentials → login form. */
+  /* Dashboard first: Tuya sign-in is optional. Restore a saved
+     session / silent-login in the background; failure just leaves
+     the dashboard up without Tuya devices. */
+  enterApp();
   var savedSession = slcGet("session", null);
   if (savedSession && savedSession.accessToken) {
     S.session = savedSession;
-    if (Date.now() < (savedSession.expiresAt || 0) - 60000) { enterApp(); return; }
-    ensureSession(true).then(function (ok) { if (ok) enterApp(); else showLogin("Your session expired — please log in again."); });
+    if (Date.now() >= (savedSession.expiresAt || 0) - 60000) {
+      ensureSession(true).then(function (ok) { if (ok) enterApp(); });
+    }
     return;
   }
   var creds = loadCreds();
   if (creds) {
-    doAuth(creds).then(function (r) { if (r.ok) enterApp(); else showLogin(); });
-    return;
+    doAuth(creds).then(function (r) { if (r.ok) enterApp(); else toast(plainAuthError(r.error || "Smart Life sign-in failed"), true); });
   }
-  showLogin();
 }
 if (typeof document !== "undefined" && document.getElementById) {
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
