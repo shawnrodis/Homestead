@@ -73,7 +73,7 @@
             android:label="Wake-on-LAN widget" android:theme="@style/Theme.Homestead">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" /></intent-filter>
         </activity>
-        <receiver android:name=".PcStatsWidget" android:exported="true" android:label="PC stats row">
+        <receiver android:name=".PcStatsWidget" android:exported="true" android:label="Computer stats row">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_pc_stats" />
         </receiver>

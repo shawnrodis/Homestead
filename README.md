@@ -14,7 +14,7 @@ There are three editions, and they share one version number:
 - **macOS:** the same app as a universal (Apple Silicon + Intel) `.dmg`. It is unsigned, so first launch needs the Gatekeeper step under [Download](#download).
 - **Web:** one self-contained file, `web/Homestead.html`. Open it from disk or any static host. It is also live at [shawnrodis.github.io/Homestead](https://shawnrodis.github.io/Homestead).
 
-On Android there is no full port — Smart Life, Tuya, and Tapo already cover phones well. **Homestead Companion** (`android/`) covers the gaps: thermostat and DroneMobile car cards and widgets, live stats and Wake/Hibernate/Reboot for as many paired PCs as you like, and Find My Phone. It versions on its own; grab the `.apk` from the `companion-v…` releases.
+On Android there is no full port — Smart Life, Tuya, and Tapo already cover phones well. **Homestead Companion** (`android/`) covers the gaps: thermostat and DroneMobile car cards and widgets, live stats and Wake/Hibernate/Reboot for as many paired computers as you like, and Find My Phone. It versions on its own; grab the `.apk` from the `companion-v…` releases.
 
 Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Life or Tuya Smart account you already use under Settings → Accounts when you want your devices, and it controls them through Tuya's cloud API.
 
@@ -56,7 +56,7 @@ The desktop installers are around 47 MB because they bundle FFmpeg for live came
 - **Themes and density.** Dark, Light, and true-black themes, 7 accent colours, comfortable or compact cards, and search. Settings are remembered locally.
 - **Desktop extras.** Start with the OS, closing minimizes to the tray/menu bar by default, and (Windows only) snap the window to a chosen monitor from the header. Settings → Diagnostics log can save the full dashboard and Settings as tall PNGs in Downloads, for documentation. Those files stay on your machine.
 - **Backups.** Export your layout and settings to JSON, or let the desktop keep automatic daily backups (last 7) and restore from the list in Settings. Backups never contain passwords or tokens, and restoring never signs anyone out.
-- **Companion link (Windows).** Pair Homestead Companion by QR code for PC stats, Wake/Hibernate/Reboot, and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). A small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
+- **Companion link (Windows).** Pair Homestead Companion by QR code for Computer stats, Wake/Hibernate/Reboot, and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). A small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
 - **More brands.** Settings → Accounts also has Philips Hue, TP-Link Kasa, Belkin Wemo, and ecobee. Untested — I don't own this hardware, so I can't officially support it.
 
 ## Thermostat, car, and weather
@@ -97,7 +97,7 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - Tuya credentials go only to Tuya's servers over HTTPS. If you choose "Keep me logged in", they are stored only on your device (browser local storage on web, a JSON config in your user profile on desktop) so the app can sign back in when the session expires.
 - DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
-- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. PC stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-PC token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
+- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. Computer stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-computer token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
 - Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
@@ -105,7 +105,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 ## What's new in 2.2.0
 
 - **Outside-network access, built in.** Companion can reach a
-  paired PC away from home with nothing extra to install — no
+  paired computer away from home with nothing extra to install — no
   VPN, no manual port forwarding. It tries routes in order:
   LAN, OpenVPN (if you imported a profile into Companion),
   IPv6 direct, automatic router port mapping
@@ -141,8 +141,8 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   active). OpenVPN route uses the OpenVPN3 core (AGPLv3) via
   the tim06 OpenVPN library for Android; source is this repo
   and github.com/OpenVPN/openvpn3.
-- **Companion v0.6.0 (2026-12-20):** paired PCs can be
-  reordered — drag the ⠿ handle on a PC card in the PCs tab;
+- **Companion v0.6.0 (2026-12-20):** paired computers can be
+  reordered — drag the ⠿ handle on a computer card in the Computers tab;
   the order persists and shows the same in Accounts, and
   selection/tokens are untouched. Route fixes from the first
   cellular field test: the VPN rung field-verified over 5G,
@@ -170,11 +170,21 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   is ignored; the only way to quit is Quit on the
   tray/menu-bar menu (Mac Cmd-Q and Dock Quit just hide it;
   shutdown/restart/logoff still quit normally). Homestead
-  also starts minimized/hidden by default now (the Settings
-  "Launch as" choice can still change that; a stored choice
-  is kept). The web edition's wording matches — closing a
-  browser tab just closes the page. Companion has no such
-  setting and is unchanged.
+  also starts minimized/hidden by default now — one Settings
+  checkbox, "Start minimized" (unchecked opens maximized; a
+  stored choice is kept). Simplifications in the same patch:
+  Computer stats (renamed from PC stats everywhere, since a
+  Mac can be paired; the tab is Computers now) are always
+  shared with paired devices, outside-network access is
+  always on once paired (Companion's per-computer switch is
+  the off switch), Find My Phone listening is always on once
+  paired, keep-logged-in is always on, pairing is QR scan or
+  paste code only (upload-screenshot removed), and diagnostics
+  copy from one Copy diagnostics button. The manual fallback
+  address stays in Advanced until the mapped route passes a
+  clean cellular field test. The web edition's wording
+  matches — closing a browser tab just closes the page.
+  Companion v0.6.0 is patched in place for its share.
 - **Patched 2026-12-20 (desktop v2.2.0, Mac):** clicking the
   Dock icon brings Homestead back after closing its window —
   the app stays in the Dock with its running dot and no
@@ -260,7 +270,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 - **Patched 2026-12-19:** the **Companion service** is separate
   from **Server mode** and on by default on Windows (including
   existing installs). The same Homestead.exe runs as a SYSTEM
-  service from boot, so Companion status, PC stats, and
+  service from boot, so Companion status, Computer stats, and
   sleep/hibernate/reboot work before sign-in and after logout
   either way. First launch asks once for admin to install it;
   declining doesn't nag, and Settings → Accounts has the toggle
@@ -283,10 +293,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Ring/Stop show the phone's actual answer or the exact failure.
 - **Patched 2026-12-19:** Companion declutter — no Wake chip on
   a PC that's already awake, no duplicate Wake-on-LAN rows for
-  paired PCs, GPU model names off the cards (meters stay), car
+  paired computers, GPU model names off the cards (meters stay), car
   card footnote and location parenthetical gone, and the car
   reads just "2022 Honda Accord" instead of repeating itself.
-  Removing a paired PC is puzzle-gated, the update prompt pops
+  Removing a paired computer is puzzle-gated, the update prompt pops
   up on Home, and **Test both routes** shows its progress and
   verdict inline in the fallback editor.
 - **Patched 2026-12-19:** Companion Widgets cleanup — the tab is
@@ -295,7 +305,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Settings tab. Thermostat edits stage behind Confirm/Cancel,
   pull-to-refresh refreshes everything on the tab you're on,
   and error banners stay on their own tab.
-- **Patched 2026-12-19:** per-PC **Reboot** in Companion's PCs
+- **Patched 2026-12-19:** per-computer **Reboot** in Companion's PCs
   tab, puzzle-gated like Hibernate, beside Wake/Hibernate.
   Unsaved work is lost. It works at the Windows lock screen and,
   with the Companion service installed, before sign-in too.
@@ -309,30 +319,30 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 - **Patched 2026-12-19:** automatic daily layout backups on
   desktop (last 7, restore list and toggle in Settings, on by
   default), closing minimizes to the tray by default, and
-  "Share PC stats" is on by default. A saved explicit off stays
+  "Share Computer stats" is on by default. A saved explicit off stays
   off in each case.
 - **Patched 2026-12-19:** camera panel cleanup — compact header,
   aligned segmented quality/frame-rate controls, uniform
   buttons, web matches, feed contain-fit. Minimizing no longer
   drops the Picket widget camera frame rate, and Stream 1 HD
   reaches the tile/widget at 960x540.
-- **Patched 2026-12-19:** Companion PC stats — Disk active-time
+- **Patched 2026-12-19:** Companion Computer stats — Disk active-time
   meter like Task Manager's with read/write rates, most-active
   drive switching without flapping, long-press any stat for the
   top apps using it, integrated GPUs read properly (no more
-  --% / "null"), GPU core sampled every second, and a per-PC
+  --% / "null"), GPU core sampled every second, and a per-computer
   public fallback address with a same-PC route check.
 - **Companion v0.3.4 (2026-12-19):** long-press top apps and
   the Disk stat above, plus the clean redesign across Home,
   PCs, Accounts, Widgets, and the home-screen widgets.
 - **Companion v0.3.3 (2026-12-19):** multi-PC pairing with no
-  cap — every paired PC keeps its own token, stats, and cached
-  state; the PCs tab polls the selected PC every second and
+  cap — every paired computer keeps its own token, stats, and cached
+  state; the Computers tab polls the selected PC every second and
   the rest every 5. All widget functionality is in the app,
   organized by tab. Existing single pairing migrates on its own.
-- **Companion v0.3.2 (2026-12-19):** PC stats get their own tab
+- **Companion v0.3.2 (2026-12-19):** Computer stats get their own tab
   — live CPU/GPU/RAM gauges polling every second while open,
-  reading the desktop's Share PC stats state live.
+  reading the desktop's Share Computer stats state live.
 - **Companion v0.3.1 (2026-12-19):** pairing can upload a
   screenshot of the desktop QR code instead of scanning it live.
 - **Patched 2026-12-19:** pairing fixes — the desktop shows the
@@ -359,10 +369,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   longer buzzes for failure) and pops up a checklist of everything
   connected with actual values (accounts, thermostat, weather,
   intervals, theme, Wake-on-LAN machine, PC power, Find My Phone,
-  PC stats opt-in state), and the desktop pops up the same list
+  Computer stats opt-in state), and the desktop pops up the same list
   plus whether the phone registered for Find My Phone. Companion
   also follows the Android system light/dark theme (dark is OLED
-  true black), and the PC stats card now lives in the Widgets tab
+  true black), and the Computer stats card now lives in the Widgets tab
   too, saying plainly when stats are off.
 
 - **Patched 2026-12-19:** camera frame rate and quality are linked

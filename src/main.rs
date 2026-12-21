@@ -534,7 +534,7 @@ struct Config {
     /// inside the encrypted QR pairing payload. Never in backups.
     #[serde(default)]
     companion_token: String,
-    /// PC stats (CPU/GPU/RAM) for Companion/Picket: default ON
+    /// Computer stats (CPU/GPU/RAM) for Companion/Picket: default ON
     /// for fresh installs (and configs predating the field); a
     /// saved explicit off is preserved. While off nothing is
     /// sampled.
@@ -576,7 +576,7 @@ struct Config {
     #[serde(default)]
     server_mode: bool,
     /// Outside-network access (v2.2.0): Companion reaches this
-    /// PC away from home (IPv6 / router mapping / hole-punch /
+    /// computer away from home (IPv6 / router mapping / hole-punch /
     /// manual HS1). None = auto: on once a phone is paired,
     /// off (no exposure) before pairing. Some(false) = LAN only.
     #[serde(default)]
@@ -585,7 +585,7 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         // Built from the serde defaults so fresh installs and
-        // configs missing newer fields agree (PC stats, diag
+        // configs missing newer fields agree (Computer stats, diag
         // log default on; intervals default).
         serde_json::from_str("{}").expect("empty config defaults")
     }
@@ -790,7 +790,7 @@ fn companion_payload(cfg: &Config) -> Value {
         // Find My Phone: pairing turns phone listening on and
         // registers it with this desktop.
         "find_phone": { "enable": true },
-        // PC stats widget reads CPU/GPU/RAM from the same
+        // Computer stats widget reads CPU/GPU/RAM from the same
         // token-authorized power endpoint.
         "pc_stats": { "enable": cfg.pc_stats_enabled },
     })
@@ -858,10 +858,10 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
         cfg.prefs.theme, cfg.prefs.accent)));
     match crate::power::lan_ip() {
         Some(host) => lines.push((true, format!(
-            "PC power control: {} at {}:{} — awake status, sleep/hibernate",
+            "Computer power control: {} at {}:{} — awake status, sleep/hibernate",
             crate::power::hostname(), host, crate::power::POWER_PORT))),
         None => lines.push((false,
-            "PC power control: no LAN address found, so awake status and sleep/hibernate will not work".into())),
+            "Computer power control: no LAN address found, so awake status and sleep/hibernate will not work".into())),
     }
     match crate::power::mac_address() {
         Some(mac) => lines.push((true, format!(
@@ -875,17 +875,17 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
         "Find My Phone: pairing turns phone listening on and registers the phone here".into()));
     if cfg.outside_enabled == Some(false) {
         lines.push((false,
-            "Outside-network access: off here — Companion reaches this PC on your home network only".into()));
+            "Outside-network access: off here — Companion reaches this computer on your home network only".into()));
     } else {
         lines.push((true,
-            "Outside-network access: on once paired — Companion can reach this PC away from home (encrypted HS1 routes; the pairing token itself never leaves your network)".into()));
+            "Outside-network access: on once paired — Companion can reach this computer away from home (encrypted HS1 routes; the pairing token itself never leaves your network)".into()));
     }
     if cfg.pc_stats_enabled {
         lines.push((true,
-            "PC stats: on — CPU/GPU/RAM shared with the phone".into()));
+            "Computer stats: on — CPU/GPU/RAM shared with the phone".into()));
     } else {
         lines.push((false,
-            "PC stats: off — turned off here (Settings \u{2192} Accounts \u{2192} \"Share PC stats\"), so nothing is sampled or shared".into()));
+            "Computer stats: off — turned off here (Settings \u{2192} Accounts \u{2192} \"Share Computer stats\"), so nothing is sampled or shared".into()));
     }
     lines.push((true,
         "Passwords and sessions: never sent — the phone signs in to each account itself".into()));
@@ -2232,10 +2232,10 @@ const CLOSE_TO_TRAY_LABEL: &str =
     "Closing the window always hides Homestead — quit from the tray/menu-bar icon's Quit.";
 
 #[cfg(not(target_os = "macos"))]
-const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Launch as” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh and camera previews keep running in the background — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Start minimized” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. Start minimized starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh and camera previews keep running in the background — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
-const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Launch as” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. “Minimized (to tray)” starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh and camera previews keep running in the background, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Start minimized” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. Start minimized starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh and camera previews keep running in the background, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
 
 // ---------------------------------------------------------------------------
 // Snap to monitor (v1.3.0; mechanism replaced in v1.3.1): a
@@ -8112,7 +8112,11 @@ impl App {
         if let Ok(mut t) = app.power_token.write() {
             *t = app.cfg.companion_token.clone();
         }
-        app.pc_stats_enabled.store(app.cfg.pc_stats_enabled, std::sync::atomic::Ordering::Relaxed);
+        // Computer stats are always shared with paired devices now
+        // (no toggle; unpair to stop). A stored off is overridden.
+        app.cfg.pc_stats_enabled = true;
+        app.cfg.outside_enabled = None;
+        app.pc_stats_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
         // Outside-network access (v2.2.0): mode from config
         // (auto = on once paired); paired once a phone has
         // registered. No exposure before pairing either way.
@@ -12951,7 +12955,7 @@ impl App {
                         });
                     self.li_platform = platform;
                     ui.add_space(8.0);
-                    ui.checkbox(&mut self.li_keep, "Keep me logged in on this device");
+                    ui.label(RichText::new("You stay logged in on this device.").size(12.5).color(pal.dim));
                     ui.add_space(12.0);
                     let cooldown = self.login_cooldown_secs();
                     if cooldown > 0 {
@@ -13016,7 +13020,7 @@ impl App {
             platform: self.li_platform.clone(),
         };
         self.login_error = None;
-        self.pending_login = Some((creds.clone(), self.li_keep));
+        self.pending_login = Some((creds.clone(), true));
         self.spawn_login(creds, self.li_pass.clone());
     }
 
@@ -18282,22 +18286,12 @@ impl App {
                             // Companion pairing
                             ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
                             ui.label(RichText::new(
-                                "QR pairing sends account emails, settings, Wake-on-LAN, PC stats and Find My Phone over Wi-Fi — no passwords or sessions."
+                                "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions."
                             ).size(12.5).color(pal.dim));
                             ui.add_space(6.0);
-                            let mut pc_stats = self.cfg.pc_stats_enabled;
-                            if ui.checkbox(&mut pc_stats, "Share PC stats (CPU/GPU/RAM) with Companion and Picket").changed() {
-                                self.cfg.pc_stats_enabled = pc_stats;
-                                self.pc_stats_enabled.store(pc_stats, std::sync::atomic::Ordering::Relaxed);
-                                save_config(&self.cfg);
-                                let token = self.cfg.companion_token.clone();
-                                let mode = self.outside_state.mode();
-                                std::thread::spawn(move || {
-                                    crate::service::sync_service_config_outside(
-                                        &token, None, pc_stats, mode, None);
-                                });
-                            }
-                            ui.label(RichText::new("Off = nothing sampled. Pair again after turning it on.").size(11.5).color(pal.dim));
+                            ui.label(RichText::new(
+                                "Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop."
+                            ).size(11.5).color(pal.dim));
                             ui.add_space(6.0);
                             // Outside-network access (v2.2.0): route
                             // ladder LAN -> IPv6 -> router mapping ->
@@ -18305,31 +18299,8 @@ impl App {
                             // outside. Default on once paired; no
                             // exposure before pairing.
                             ui.label(RichText::new("Outside-network access").size(14.0).strong());
-                            let mut outside_on = self.cfg.outside_enabled != Some(false);
-                            if ui.checkbox(&mut outside_on,
-                                "Let Companion reach this PC away from home (encrypted; no VPN or manual port forwarding)")
-                                .changed() {
-                                self.cfg.outside_enabled = Some(outside_on);
-                                self.outside_state.set_mode(if outside_on {
-                                    crate::outside::Mode::On
-                                } else {
-                                    crate::outside::Mode::Off
-                                });
-                                self.save();
-                                crate::hap::tstat_log(&format!(
-                                    "outside: toggle {} from Settings",
-                                    if outside_on { "on" } else { "off" }));
-                                let token = self.cfg.companion_token.clone();
-                                let stats_on = self.cfg.pc_stats_enabled;
-                                let mode = self.outside_state.mode();
-                                let paired = self.outside_state.paired();
-                                std::thread::spawn(move || {
-                                    crate::service::sync_service_config_outside(
-                                        &token, None, stats_on, mode, Some(paired));
-                                });
-                            }
                             ui.label(RichText::new(
-                                "On by default once a phone is paired; nothing is exposed before pairing. Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. Off deletes the router mapping and stops outside routes; home-network access is unchanged."
+                                "On once a phone is paired; nothing is exposed before pairing. Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch."
                             ).size(11.5).color(pal.dim));
                             {
                                 // Status from whoever owns 18781
@@ -18383,7 +18354,7 @@ impl App {
                                 let mut service_on = self.cfg.service_enabled;
                                 if ui.add_enabled(!self.service_busy,
                                     egui::Checkbox::new(&mut service_on,
-                                        "Run the Homestead service — reboot, hibernate and PC stats before sign-in"))
+                                        "Run the Homestead service — reboot, hibernate and Computer stats before sign-in"))
                                     .changed() {
                                     self.cfg.service_enabled = service_on;
                                     self.cfg.service_prompted = true;
@@ -18420,7 +18391,7 @@ impl App {
                                     });
                                 }
                                 ui.label(RichText::new(
-                                    "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand PC stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle."
+                                    "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand Computer stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle."
                                 ).size(11.5).color(pal.dim));
                                 if let Ok(slot) = self.service_status.lock() {
                                     if let Some(msg) = &*slot {
@@ -19156,33 +19127,18 @@ impl App {
                             }
                             {
                                 ui.add_space(6.0);
-                                Self::field_label(ui, &pal, "Launch as");
-                                let cur = if server {
-                                    LaunchMode::Minimized
-                                } else {
-                                    LaunchMode::parse(&self.cfg.prefs.launch_mode)
-                                };
-                                ui.horizontal(|ui| {
-                                    for (m, label) in [
-                                        (LaunchMode::Normal, "Normal window"),
-                                        (LaunchMode::Minimized, "Minimized (to tray)"),
-                                        (LaunchMode::Maximized, "Maximized"),
-                                    ] {
-                                        let active = cur == m;
-                                        let btn = if active {
-                                            Button::new(
-                                                RichText::new(label).color(Color32::WHITE),
-                                            )
-                                            .fill(accent)
-                                        } else {
-                                            Button::new(label)
-                                        };
-                                        if ui.add_enabled(!server, btn).clicked() && !active {
-                                            start_act =
-                                                Some(("mode", m.as_str().to_string()));
-                                        }
-                                    }
-                                });
+                                let mut start_min = server
+                                    || LaunchMode::parse(&self.cfg.prefs.launch_mode)
+                                        == LaunchMode::Minimized;
+                                if ui.add_enabled(!server,
+                                    egui::Checkbox::new(&mut start_min, "Start minimized")).changed() {
+                                    start_act = Some(("mode",
+                                        if start_min { "minimized" } else { "maximized" }
+                                            .to_string()));
+                                }
+                                ui.label(RichText::new(
+                                    "Unchecked: Homestead opens maximized."
+                                ).size(11.5).color(pal.dim));
                             }
                             ui.add_space(10.0);
                             ui.label(RichText::new(CLOSE_TO_TRAY_LABEL).size(12.5).color(pal.dim));
@@ -19190,7 +19146,7 @@ impl App {
                             ui.label(RichText::new(if server {
                                 "While hidden in Server mode, background polling pauses and camera/stats run on demand."
                             } else {
-                                "“Launch as” applies to every launch; minimized/hidden keeps refresh and camera previews running in the background."
+                                "Start minimized applies to every launch; minimized/hidden keeps refresh and camera previews running in the background."
                             }).size(12.5).color(pal.dim));
                             self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
                         });
@@ -19656,24 +19612,9 @@ impl App {
                                 format!("Homestead diagnostics\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
                             };
                             ui.horizontal(|ui| {
-                                if ui.add(Button::new("Copy log").small()).clicked() {
+                                if ui.add(Button::new("Copy diagnostics").small()).clicked() {
                                     ui.ctx().copy_text(full_log.clone());
                                     self.toast("Diagnostics log copied", false);
-                                }
-                                if ui.add(Button::new("Save log").small()).clicked() {
-                                    match downloads_dir() {
-                                        Some(dir) => {
-                                            let path = dir.join("Homestead-diagnostics.log");
-                                            match std::fs::write(&path, &full_log) {
-                                                Ok(()) => self.toast("Saved Homestead-diagnostics.log to Downloads", false),
-                                                Err(e) => self.toast(format!("Could not save log: {e}"), true),
-                                            }
-                                        }
-                                        None => self.toast("Could not find your Downloads folder", true),
-                                    }
-                                }
-                                if ui.add(Button::new("Clear").small()).clicked() {
-                                    crate::hap::tstat_log_clear();
                                 }
                                 if ui.add(Button::new("Save full screenshot").small()).clicked() {
                                     self.start_dashboard_screenshot();
@@ -20959,7 +20900,7 @@ impl eframe::App for App {
                     self.cfg.service_enabled = true;
                     self.cfg.service_prompted = true;
                     save_config(&self.cfg);
-                    self.toast("Companion service running — reboot, hibernate and PC stats work before sign-in.", false);
+                    self.toast("Companion service running — reboot, hibernate and Computer stats work before sign-in.", false);
                 }
                 Ok(false) if !want_on => {
                     self.cfg.service_enabled = false;
@@ -23055,7 +22996,7 @@ mod tests {
 
     #[test]
     fn pairing_lines_cover_everything_and_pc_stats_default_on() {
-        // Default config: nothing connected, PC stats on.
+        // Default config: nothing connected, Computer stats on.
         let cfg = Config::default();
         let lines = companion_pairing_lines(&cfg);
         let find = |needle: &str| {
@@ -23067,15 +23008,15 @@ mod tests {
         assert!(!find("Smart Life account").0);
         assert!(find("Find My Phone").0);
         assert!(find("Passwords and sessions").0);
-        let stats = find("PC stats");
+        let stats = find("Computer stats");
         assert!(stats.0 && stats.1.contains("on"), "{stats:?}");
         // Explicit off flips the line to disconnected, and a
         // saved explicit off survives a load; a config without
         // the field defaults on.
         let mut cfg = Config::default();
-        cfg.pc_stats_enabled = false;
+        cfg.pc_stats_enabled = false; // stored off is overridden now
         let lines = companion_pairing_lines(&cfg);
-        let stats = lines.iter().find(|(_, l)| l.contains("PC stats")).unwrap();
+        let stats = lines.iter().find(|(_, l)| l.contains("Computer stats")).unwrap();
         assert!(!stats.0 && stats.1.contains("off"), "{stats:?}");
         let saved: Config = serde_json::from_str("{\"pc_stats_enabled\":false}").unwrap();
         assert!(!saved.pc_stats_enabled);

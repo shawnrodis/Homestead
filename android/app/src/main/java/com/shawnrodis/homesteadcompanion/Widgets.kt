@@ -344,7 +344,7 @@ object Widgets {
         v.setOnClickPendingIntent(R.id.root, openApp(ctx))
         val cached = Power.cachedStats(ctx)
         if (Power.endpoint(ctx) == null) {
-            v.setTextViewText(R.id.title, "PC stats")
+            v.setTextViewText(R.id.title, "Computer stats")
             v.setTextViewText(R.id.sub, "Pair with desktop in Accounts")
             return v
         }
@@ -358,7 +358,7 @@ object Widgets {
         v.setTextViewText(R.id.sub, "updated ${Gauges.ago(ms)} · live in app")
         fun pct(x: Double?) = x?.let { "%.0f%%".format(it) } ?: "--%"
         v.setTextViewText(R.id.cpu, "CPU ${pct(stats.cpuPct)}")
-        // No GPU stats on this PC (Mac): hide the column instead
+        // No GPU stats on this computer (Mac): hide the column instead
         // of rendering a "--%" meter.
         v.setViewVisibility(R.id.gpu_col,
             if (stats.gpuPct != null) android.view.View.VISIBLE
@@ -378,7 +378,7 @@ object Widgets {
         return v
     }
 
-    /** Refresh awake state + PC stats from the paired desktop, then
+    /** Refresh awake state + Computer stats from the paired desktop, then
      *  redraw widgets. Blocking; call off-main. */
     private val powerInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -386,7 +386,7 @@ object Widgets {
         if (Power.endpoint(ctx) == null) return
         // Widget onUpdate calls this and it ends in updateAll,
         // which re-broadcasts onUpdate: without a gate that loop
-        // hammers the paired PC as fast as the network answers.
+        // hammers the paired computer as fast as the network answers.
         val store = Store(ctx)
         val last = store.get("power_widget_last_ms")?.toLongOrNull() ?: 0L
         if (System.currentTimeMillis() - last < 5 * 60_000L) return

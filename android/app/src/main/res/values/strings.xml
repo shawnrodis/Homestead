@@ -6,6 +6,6 @@
     <string name="desc_thermostat_strip">Thermostat in one row with setpoint controls</string>
     <string name="desc_car_card">Car voltage, cabin, status and controls</string>
     <string name="desc_thermostat_card">Thermostat with mode and setpoint controls</string>
-    <string name="desc_wol">Wake a PC or server with Wake-on-LAN</string>
+    <string name="desc_wol">Wake a computer or server with Wake-on-LAN</string>
     <string name="desc_pc_stats">PC CPU, GPU and RAM usage from desktop Homestead</string>
 </resources>

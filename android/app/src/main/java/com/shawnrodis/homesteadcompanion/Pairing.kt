@@ -47,88 +47,6 @@ object Pairing {
         } catch (e: Exception) { /* haptics are best-effort */ }
     }
 
-    /** Decode a pairing QR from an uploaded screenshot/image.
-     *  Full-screen screenshots make the QR small, so after the
-     *  whole image we also try overlapping quadrants. A Homestead
-     *  code is preferred if the image contains other QR codes. */
-    fun scanPhoto(ctx: Context, uri: Uri, done: (String?, String?) -> Unit) {
-        val bitmap = try {
-            // Read the picked file exactly once, into memory. Some
-            // providers (cloud/virtual files, Downloads) refuse a
-            // second openInputStream on the same Uri, which made
-            // upload fail with "the file could not be opened" even
-            // though the picker had just handed us the image.
-            val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IllegalStateException("the file could not be opened")
-            DiagLog.log(ctx, "pair-image: read ${bytes.size} bytes " +
-                "type=${ctx.contentResolver.getType(uri) ?: "?"}")
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
-                throw IllegalStateException("that file is not a readable image")
-            var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                ?: throw IllegalStateException("that file is not a readable image")
-        } catch (e: Exception) {
-            DiagLog.log(ctx, "pair-image: unreadable ${e.javaClass.simpleName}: ${e.message}")
-            done(null, "Could not read that image (${e.message ?: "unknown error"}). " +
-                "Pick a PNG or JPG screenshot of the desktop pairing QR code.")
-            return
-        }
-
-        val attempts = mutableListOf(bitmap)
-        if (bitmap.width > 1200 || bitmap.height > 1200) {
-            val cw = (bitmap.width * 0.62f).toInt().coerceAtLeast(1)
-            val ch = (bitmap.height * 0.62f).toInt().coerceAtLeast(1)
-            for (y in listOf(0, bitmap.height - ch)) for (x in listOf(0, bitmap.width - cw)) {
-                attempts += Bitmap.createBitmap(bitmap, x, y, cw, ch)
-            }
-        }
-        val scanner = BarcodeScanning.getClient(
-            BarcodeScannerOptions.Builder()
-                .setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
-        var sawOtherQr = false
-        fun finish(raw: String?, error: String?) {
-            attempts.drop(1).forEach { if (!it.isRecycled) it.recycle() }
-            if (!bitmap.isRecycled) bitmap.recycle()
-            scanner.close()
-            DiagLog.log(ctx, if (raw != null) "pair-image: QR decoded"
-                else "pair-image: no Homestead QR (${error ?: "unknown"})")
-            done(raw, error)
-        }
-        fun attempt(index: Int) {
-            if (index >= attempts.size) {
-                finish(null, if (sawOtherQr)
-                    "That image contains a QR code, but it is not a Homestead pairing code. " +
-                        "Screenshot Settings → Accounts → Pair phone on the desktop and upload that."
-                else
-                    "No QR code found in that image. Upload a screenshot that shows the whole " +
-                        "pairing QR code, without cropping its edges.")
-                return
-            }
-            scanner.process(InputImage.fromBitmap(attempts[index], 0))
-                .addOnSuccessListener { codes ->
-                    val values = codes.mapNotNull { it.rawValue?.trim() }
-                        .filter { it.isNotEmpty() }
-                    val homestead = values.firstOrNull {
-                        it.startsWith("hsp1:") || it.contains("\"homestead-pair\"")
-                    }
-                    when {
-                        homestead != null -> finish(homestead, null)
-                        values.isNotEmpty() -> { sawOtherQr = true; attempt(index + 1) }
-                        else -> attempt(index + 1)
-                    }
-                }
-                .addOnFailureListener { attempt(index + 1) }
-        }
-        attempt(0)
-    }
-
-    /** Applies the pairing payload and returns a per-item report of
-     *  everything connected (and anything that was not).
-     *  Blocking; call off-main. */
     fun pair(ctx: Context, qrText: String): Report {
         // Compact form hsp1:host:port:key (base64url, no padding)
         // keeps the QR sparse; legacy JSON still accepted.
@@ -215,7 +133,7 @@ object Pairing {
             items += Item(true, "Additional PC",
                 "$incomingName added alongside ${existingPcs.joinToString { it.name }} — " +
                     "account emails and settings already on the phone were kept. " +
-                    "Switch PCs in the PCs tab.")
+                    "Switch computers in the Computers tab.")
         }
 
         if (!additionalPc) {
@@ -335,7 +253,7 @@ object Pairing {
         }
 
         // PC power control (awake status + sleep/hibernate).
-        // Unlimited paired PCs: this one is added/updated in the
+        // Unlimited paired computers: this one is added/updated in the
         // list and selected, others are kept.
         val power = powerObj
         val powerHost = incomingHost
@@ -359,7 +277,7 @@ object Pairing {
             pairedPc = Pcs.selected(ctx) ?: pairedPc
             items += Item(true, "PC power control",
                 "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
-                    "${Pcs.list(ctx).size} PC(s) paired; this one is selected in the PCs tab.")
+                    "${Pcs.list(ctx).size} computer(s) paired; this one is selected in the Computers tab.")
             val outsideOn = power.optBoolean("outside", true)
             items += if (outsideOn)
                 Item(true, "Outside-network access",
@@ -438,7 +356,7 @@ object Pairing {
                 "not turned on by pairing — enable it in the Widgets tab")
         }
 
-        // PC stats widget: same power endpoint; fetch once now
+        // Computer stats widget: same power endpoint; fetch once now
         // so the widget shows CPU/GPU/RAM immediately.
         // Explicit opt-in on desktop, default off: record it so
         // the card/widget never poll stats unless enabled there.
@@ -447,19 +365,19 @@ object Pairing {
                 val st = Power.stats(ctx, pairedPc)
                 Power.cacheStats(ctx, st, pairedPc)
                 fun pct(v: Double?) = v?.let { "%.0f%%".format(it) } ?: "--%"
-                items += Item(true, "PC stats",
+                items += Item(true, "Computer stats",
                     "on (opted in on desktop) · CPU ${pct(st.cpuPct)}" +
                         (st.gpuPct?.let { " · GPU core ${pct(it)}" } ?: "") +
                         " · RAM ${pct(st.ramPct)}")
             } catch (e: Exception) {
-                items += Item(false, "PC stats",
+                items += Item(false, "Computer stats",
                     "on (opted in on desktop), but the desktop did not answer yet — " +
                         "it will fill in when reachable")
             }
         } else {
-            items += Item(false, "PC stats",
+            items += Item(false, "Computer stats",
                 "off — not opted in on the desktop (Settings → Accounts → " +
-                    "\"Share PC stats\"), then pair again. Nothing is sampled while off")
+                    "\"Share Computer stats\"), then pair again. Nothing is sampled while off")
         }
 
         Widgets.updateAll(ctx)

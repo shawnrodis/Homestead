@@ -156,7 +156,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var status by remember { mutableStateOf<String?>(null) }
     // Tabs the status/error banner belongs on (0 Home, 1 PCs,
     // 2 Accounts, 3 Widgets, 4 Settings). A DroneMobile error has no business
-    // sitting over the PCs tab.
+    // sitting over the Computers tab.
     var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
@@ -309,13 +309,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
             when (origin) {
                 // Home: thermostat, car (+ outside temp for the
-                // jump-start warning), selected PC stats.
+                // jump-start warning), selected Computer stats.
                 0 -> {
                     refreshAccounts()
                     attempt { CarWeather.refresh(ctx, force = true) }
                     Pcs.selected(ctx)?.let { refreshPc(it) }
                 }
-                // PCs: every paired PC's stats/awake state, plus
+                // PCs: every paired computer's stats/awake state, plus
                 // online checks for unpaired WoL machines.
                 1 -> {
                     Power.reconcilePcs(ctx, force = true)
@@ -332,7 +332,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     refreshFindPhone()
                 }
                 // Widgets: the data behind every widget (car,
-                // thermostat, selected PC, WoL awake states).
+                // thermostat, selected computer, WoL awake states).
                 3 -> {
                     refreshAccounts()
                     Pcs.selected(ctx)?.let { refreshPc(it) }
@@ -435,7 +435,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         containerColor = Bg,
         bottomBar = {
             NavigationBar(containerColor = Card) {
-                listOf("Home" to Icons.Filled.Home, "PCs" to Icons.Filled.Computer,
+                listOf("Home" to Icons.Filled.Home, "Computers" to Icons.Filled.Computer,
                     "Accounts" to Icons.Filled.Person,
                     "Widgets" to Icons.Filled.Widgets,
                     "Settings" to Icons.Filled.Settings).forEachIndexed { i, (label, icon) ->
@@ -636,7 +636,7 @@ fun CardBox(borderColor: Color = Border,
     )
 }
 
-/** Compact pill action (PCs tab): filled accent, or outlined. */
+/** Compact pill action (Computers tab): filled accent, or outlined. */
 @Composable
 fun ActionChip(label: String, filled: Boolean = false,
                color: Color = Txt, onClick: () -> Unit) {
@@ -969,7 +969,7 @@ fun HomeTab(
     PcStatsCard(run, selected = true)
 }
 
-/** PCs tab: every paired desktop, unlimited. The selected PC
+/** Computers tab: every paired desktop, unlimited. The selected computer
  *  drives the Home card and widget; tap Select on any PC to switch.
  *  Selected polls every second, the rest every 5 seconds. */
 @Composable
@@ -978,11 +978,11 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
     var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
-    // Removing a paired PC is puzzle-gated like Hibernate —
+    // Removing a paired computer is puzzle-gated like Hibernate —
     // one stray tap on ✕ shouldn't cost a re-pair.
     var removePuzzleFor by remember { mutableStateOf<PairedPc?>(null) }
     // Awake state per PC (from each stats card's poll), so the
-    // Wake chip can hide while a PC is already awake.
+    // Wake chip can hide while a computer is already awake.
     val awakeByPc = remember { mutableStateMapOf<String, Boolean?>() }
     // Bumped after Test routes so every card re-polls at once
     // through whichever rung just proved itself.
@@ -992,7 +992,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     var dragOffsetY by remember { mutableFloatStateOf(0f) }
     val cardHeights = remember { mutableStateMapOf<String, Int>() }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text("PCs", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+        Text("Computers", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
         if (pcs.isNotEmpty())
             Text("${pcs.size} paired", color = Dim, fontSize = 12.sp)
@@ -1096,7 +1096,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                     )
                     if (!pc.outsideEnabled)
-                        Text("outside access off for this PC",
+                        Text("outside access off for this computer",
                             color = Orange, fontSize = 11.sp)
                     Spacer(Modifier.weight(1f))
                     TestRoutesButton(pc) { routeTick++ }
@@ -1187,7 +1187,7 @@ fun TestRoutesButton(pc: PairedPc, onTested: () -> Unit = {}) {
     }
 }
 
-/** Manual public IP/hostname fallback for one paired PC: tried
+/** Manual public IP/hostname fallback for one paired computer: tried
  *  when its LAN address is unreachable (away from home, no VPN).
  *  Needs the power port reachable at that address (port forward /
  *  DDNS); traffic is encrypted HS1 (v0.4.0), never plain HTTP.
@@ -1223,12 +1223,12 @@ fun PcFallbackEditor(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Advanced", color = Txt,
             fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        // Per-PC outside-network refusal: LAN only for this PC.
+        // Per-PC outside-network refusal: LAN only for this computer.
         Row(verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f)) {
                 Text("Outside-network access", color = Txt, fontSize = 13.sp)
-                Text("Off = this PC is reachable on your home " +
+                Text("Off = this computer is reachable on your home " +
                     "network only, even if the desktop allows outside routes.",
                     color = Dim, fontSize = 11.sp)
             }
@@ -1333,7 +1333,7 @@ fun PcFallbackEditor(
     }
 }
 
-/** In-app equivalent of the Wake-on-LAN widget for one paired PC:
+/** In-app equivalent of the Wake-on-LAN widget for one paired computer:
  *  Wake (magic packet to its WoL target), and puzzle-gated
  *  Hibernate/Sleep/Reboot through that PC's own power endpoint. */
 @Composable
@@ -1393,11 +1393,11 @@ fun PcControls(
     }
 }
 
-/** Live PC stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
+/** Live Computer stats (CPU/GPU/RAM) from desktop Homestead over the LAN,
  *  polled every second while the screen is open (desktop serves a
  *  3-second sample from cache). The home-screen widget refreshes
  *  far slower (Android-paced). The desktop's own enabled flag is
- *  authoritative, so turning "Share PC stats" on after pairing is
+ *  authoritative, so turning "Share Computer stats" on after pairing is
  *  picked up here without pairing again. */
 @Composable
 fun PcStatsCard(
@@ -1418,10 +1418,10 @@ fun PcStatsCard(
     val endpoint = Power.endpoint(ctx, thisPc)
     if (endpoint == null) {
         if (alwaysShow) {
-            Text("PC stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
+            Text("Computer stats", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Txt)
             CardBox {
                 Text("Not paired yet — pair in Accounts, and turn on " +
-                    "\"Share PC stats\" on the desktop.",
+                    "\"Share Computer stats\" on the desktop.",
                     color = Dim, fontSize = 12.sp)
                 goAccounts?.let {
                     Button(onClick = it, colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
@@ -1519,7 +1519,7 @@ fun PcStatsCard(
         val st = stats
         when {
             st?.enabled == false -> {
-                Text("Stats off on this PC — turn on \"Share PC stats\" " +
+                Text("Stats unavailable from this computer — turn on \"Share Computer stats\" " +
                     "in desktop Settings \u2192 Accounts.",
                     color = Dim, fontSize = 12.sp)
             }
@@ -1756,7 +1756,7 @@ fun SetpointRow(label: String, onDelta: (Double) -> Unit) {
     }
 }
 
-/** Puzzle gate for removing a paired PC (PCs tab and Accounts
+/** Puzzle gate for removing a paired computer (Computers tab and Accounts
  *  ✕), same deliberate friction as Hibernate/Reboot: removal
  *  drops the pairing token, so getting the PC back means
  *  pairing again from the desktop. */
@@ -1847,7 +1847,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     var mfaCode by remember { mutableStateOf("") }
     var browserReq by remember { mutableStateOf<Resideo.AuthorizeRequest?>(null) }
     var pasted by remember { mutableStateOf("") }
-    // Same puzzle gate as the PCs tab ✕.
+    // Same puzzle gate as the Computers tab ✕.
     var removePuzzleFor by remember { mutableStateOf<PairedPc?>(null) }
 
     Text("Accounts", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
@@ -1968,7 +1968,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     CardBox {
         val paired = Pcs.list(ctx)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Paired PCs", fontWeight = FontWeight.Bold, color = Txt,
+            Text("Paired computers", fontWeight = FontWeight.Bold, color = Txt,
                 modifier = Modifier.weight(1f))
             if (paired.isNotEmpty())
                 Text("${paired.size} paired", color = Dim, fontSize = 12.sp)
@@ -2091,22 +2091,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 },
             )
         }
-        val imagePicker = rememberLauncherForActivityResult(
-            ActivityResultContracts.OpenDocument()
-        ) { uri ->
-            if (uri != null) {
-                pairMsg = "Reading QR code from image…" to false
-                Pairing.scanPhoto(ctx, uri) { raw, error ->
-                    if (raw != null) doPair(raw)
-                    else {
-                        Pairing.vibrate(ctx, success = false)
-                        val msg = error ?: "No QR code found in that image."
-                        pairMsg = "✗ $msg" to true
-                        pairError = msg
-                    }
-                }
-            }
-        }
         if (scanning) {
             Box(Modifier.fillMaxWidth().height(480.dp)) {
                 QrScanner(
@@ -2117,7 +2101,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ActionChip("Scan QR code", filled = true) { scanning = true }
-                ActionChip("Upload screenshot") { imagePicker.launch(arrayOf("image/*")) }
             }
         }
         OutlinedTextField(pasteQr, { pasteQr = it }, label = { Text("…or paste pairing code") },
@@ -2147,7 +2130,7 @@ fun WidgetsTab() {
             "Thermostat strip" to "Full row",
             "Car / Thermostat cards" to "Card",
             "Wake-on-LAN" to "1×1",
-            "PC stats" to "Full row",
+            "Computer stats" to "Full row",
         ).forEachIndexed { i, (name, size) ->
             if (i > 0) HorizontalDivider(color = Border)
             Row(verticalAlignment = Alignment.CenterVertically,
@@ -2191,7 +2174,7 @@ fun SettingsTab(
         Text("About", fontWeight = FontWeight.Bold, color = Txt)
         Text("Homestead Companion v${Updater.VERSION}",
             color = Txt, fontSize = 13.sp)
-        Text("Thermostat + car + PC stats + Wake-on-LAN widgets — " +
+        Text("Thermostat + car + Computer stats + Wake-on-LAN widgets — " +
             "the things the official apps don't widget, paired " +
             "with desktop Homestead.",
             color = Dim, fontSize = 12.sp)
@@ -2225,8 +2208,8 @@ fun SettingsTab(
     }
 }
 
-/** Wake-on-LAN target manager (PCs tab): machines that aren't
- *  paired PCs (paired ones live on their PC card above — listing
+/** Wake-on-LAN target manager (Computers tab): machines that aren't
+ *  paired computers (paired ones live on their computer card above — listing
  *  them again here was pure duplication). Add/edit/delete and
  *  send a test wake; placed 1x1 widgets pick from the full list. */
 @Composable
@@ -2242,7 +2225,7 @@ fun WolManager(run: (String, () -> Unit) -> Unit) {
     }
     Text("Wake-on-LAN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
     if (shown.isEmpty() && !adding) {
-        Text("Other machines (not paired PCs) can be added here.",
+        Text("Other machines (not paired computers) can be added here.",
             color = Dim, fontSize = 12.sp)
     }
     shown.forEach { target ->
@@ -2727,7 +2710,8 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
     }
 }
 
-/** Find My Phone listener toggle + test/stop (Accounts tab). */
+/** Find My Phone status + test/stop (Accounts tab). Always
+ *  listening once paired; only Force stop stops it. */
 @Composable
 fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
@@ -2735,21 +2719,8 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
     var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     Text("Find My Phone", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
     CardBox {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = listening, onCheckedChange = { on ->
-                listening = on
-                FindPhone.setListening(ctx, on)
-                if (on) run("Registering with desktop…") {
-                    val err = FindPhone.register(ctx)
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        msg = if (err == null) "Listening — desktop can ring this phone." to false
-                              else err to true
-                    }
-                }
-            })
-            Spacer(Modifier.width(10.dp))
-            Text(if (listening) "Listening" else "Not listening", color = Txt, fontSize = 13.sp)
-        }
+        Text(if (listening) "● Listening — always on once paired" else "Pair a computer to turn listening on",
+            color = Txt, fontSize = 13.sp)
         if (listening) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ActionChip("Test ring") {

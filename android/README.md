@@ -7,7 +7,7 @@ Hibernate, Reboot, Find My Phone). Smart Life/Tapo already cover
 lights and cameras on mobile, so this deliberately doesn't.
 
 Tabs: **Home** (thermostat + car + selected PC), **PCs** (every
-paired PC, Wake-on-LAN machines), **Accounts** (pairing,
+paired computer, Wake-on-LAN machines), **Accounts** (pairing,
 sign-ins, OpenVPN, Find My Phone), **Widgets** (widget catalog),
 **Settings** (updates, screenshots, diagnostics). Pull down on
 any tab to refresh everything on it.
@@ -34,9 +34,9 @@ and Wake-on-LAN targets. GPU/VRAM meters hide on PCs that don't
 report them (Mac) instead of showing --%. That endpoint is plain HTTP, so a forwarded port
 is exposed and unencrypted — a VPN is safer where possible.
 
-Routes to a paired PC, in order: LAN, OpenVPN, IPv6 direct,
+Routes to a paired computer, in order: LAN, OpenVPN, IPv6 direct,
 automatic router port mapping, NAT hole-punching, then the
-manual address if you set one. The PCs tab shows the route in
+manual address if you set one. The Computers tab shows the route in
 use and Test routes reports each rung with the reason it
 failed. The last working route leads while fresh, and the
 public rungs (IPv6/mapped/punch/manual) bind to the underlying
@@ -75,9 +75,9 @@ Widgets, styled like the desktop tiles:
   target and the phone on the same network. Linked to a paired
   desktop it shows awake vs asleep, and tapping while awake
   offers puzzle-gated hibernate/sleep.
-- **PC stats row (4x1)** — CPU/GPU/VRAM/RAM/Disk gauges from
+- **Computer stats row (4x1)** — CPU/GPU/VRAM/RAM/Disk gauges from
   desktop Homestead. Widget refresh is Android-paced (~30 min);
-  the app polls live. PC stats are on by default on the desktop
+  the app polls live. Computer stats are on by default on the desktop
   (toggle in Settings → Accounts there).
 
 Widgets refresh from cached state and never wake the car on

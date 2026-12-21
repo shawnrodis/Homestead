@@ -33,7 +33,7 @@ import kotlin.concurrent.thread
 
 /**
  * Built-in outside-network access (Companion v0.4.0): the route
- * ladder to a paired PC — LAN, then IPv6, router-mapped port,
+ * ladder to a paired computer — LAN, then IPv6, router-mapped port,
  * NAT hole-punch, manual address — with every outside rung
  * speaking HS1, the authenticated encrypted transport keyed by
  * the pairing token. The token itself never leaves the LAN;
@@ -857,9 +857,9 @@ object UdpEndpoint {
                         return it
                     }
                     // Same public IP, other PC's session: never
-                    // reuse it for this PC; keep knocking.
+                    // reuse it for this computer; keep knocking.
                     DiagLog.log(ctx, "outside: ignoring session at a ${pc.name} " +
-                        "candidate — it belongs to a different paired PC")
+                        "candidate — it belongs to a different paired computer")
                 }
             }
             for (target in targets) sendRaw(helloPacket, target)
@@ -959,7 +959,7 @@ object UdpEndpoint {
             }
         }
         val (pc, keys) = pcForKeyId(ctx, payload.copyOf(8)) ?: return
-        if (!pc.outsideEnabled) return // per-PC refusal toggle
+        if (!pc.outsideEnabled) return // per-computer refusal toggle
         // Desktop punch hello: role desktop, pinned to nothing
         // (it cannot know a phone machine id); key_id + AEAD
         // prove the pairing.
@@ -1302,7 +1302,7 @@ object Routes {
             if (mid.isNotEmpty() && pc.machineId.isEmpty() &&
                 Pcs.list(ctx).any { it.id != pc.id && it.machineId == mid }) {
                 DiagLog.log(ctx, "routes: presence for ${pc.name} actually " +
-                    "belongs to another paired PC — ignoring")
+                    "belongs to another paired computer — ignoring")
                 continue
             }
             val ts = v.optLong("ts")
@@ -1391,7 +1391,7 @@ object Routes {
                 val candidates = (pc.ipv6 +
                     (presence(ctx, pc)?.first?.ipv6 ?: emptyList())).distinct()
                 if (candidates.isEmpty())
-                    throw RouteFailure(rung, "no IPv6 address known for this PC")
+                    throw RouteFailure(rung, "no IPv6 address known for this computer")
                 var last: Exception? = null
                 for (host in candidates) {
                     try {
@@ -1551,7 +1551,7 @@ object Routes {
 
     /**
      * The ladder: LAN -> VPN -> IPv6 -> Mapped -> Punch -> Manual.
-     * Outside rungs are skipped entirely when the per-PC
+     * Outside rungs are skipped entirely when the per-computer
      * refusal toggle is off. One request id across rungs, so a
      * retry after a timeout never fires a reboot twice.
      */
@@ -1647,7 +1647,7 @@ object Routes {
             }
             return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED, Rung.PUNCH, Rung.MANUAL)
                 .map { RouteRow(it, null,
-                    "outside-network access is off for this PC (Advanced)") }
+                    "outside-network access is off for this computer (Advanced)") }
         }
         // Fresh presence so rows reflect the desktop right now.
         val presence = presence(ctx, pc, force = true)
@@ -1705,7 +1705,7 @@ object Routes {
 
 /**
  * While Find My Phone listening is on, the foreground service
- * long-polls each paired PC's to-phone mailbox. A find offer
+ * long-polls each paired computer's to-phone mailbox. A find offer
  * makes the phone knock on the desktop's candidates (and
  * publish find-ready so the desktop knocks back); the ring /
  * stop / location request then rides the direct HS1 session.

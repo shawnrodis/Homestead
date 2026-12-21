@@ -8,7 +8,7 @@ import org.json.JSONObject
  *  PCs (main rig, server, …) — there is no cap. Each keeps its own
  *  power endpoint, token (Keystore secret `power_token_<id>`), PC
  *  stats opt-in and cached stats; one is "selected" and drives the
- *  PC tab, Home card and PC stats widget. */
+ *  PC tab, Home card and Computer stats widget. */
 data class PairedPc(
     val id: String,
     val name: String,
@@ -30,7 +30,7 @@ data class PairedPc(
      *  desktop presence) for the IPv6 rung of the ladder. */
     val ipv6: List<String> = emptyList(),
     /** Per-PC outside-network refusal (Advanced): false =
-     *  LAN only for this PC, whatever the desktop allows. */
+     *  LAN only for this computer, whatever the desktop allows. */
     val outsideEnabled: Boolean = true,
 ) {
     /** A name that actually identifies the machine, vs the
@@ -91,7 +91,7 @@ fun isRealName(name: String): Boolean {
 }
 
 object Pcs {
-    /** All paired PCs, migrating the pre-multi-PC single endpoint
+    /** All paired computers, migrating the pre-multi-computer single endpoint
      *  (power_host/power_token/…) into the list on first read. */
     fun list(ctx: Context): List<PairedPc> {
         val store = Store(ctx)
@@ -115,7 +115,7 @@ object Pcs {
         store.putSecret("power_token_${pc.id}", token)
         save(ctx, listOf(pc))
         store.put("power_selected_id", pc.id)
-        DiagLog.log(ctx, "pcs: migrated single paired desktop ${pc.name} to multi-PC list")
+        DiagLog.log(ctx, "pcs: migrated single paired desktop ${pc.name} to multi-computer list")
         return listOf(pc)
     }
 
@@ -151,7 +151,7 @@ object Pcs {
                 Store(ctx).get("power_host") == pc.host)
                 Store(ctx).secret("power_token") else null
 
-    /** Add or update a PC from pairing, select it, and return it.
+    /** Add or update a computer from pairing, select it, and return it.
      *  No limit on count. Matching, strongest first: stable
      *  machine id, then a real hostname, then host. A generic
      *  name ("This computer" from a Mac) matches nothing — two
@@ -214,7 +214,7 @@ object Pcs {
         return survivor
     }
 
-    /** Record a PC's proven identity (from /power/identity) and
+    /** Record a computer's proven identity (from /power/identity) and
      *  merge any other record that turns out to be the same
      *  computer. Returns the surviving record. */
     fun recordIdentity(
@@ -350,10 +350,10 @@ object Pcs {
             (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
 
     /** Move one PC [delta] places in the list (drag reorder
-     *  on the PCs tab). Order is the stored list order, so it
+     *  on the Computers tab). Order is the stored list order, so it
      *  persists across restarts/updates and every screen that
      *  lists PCs (PCs, Accounts) shows the same order.
-     *  Selection, tokens and per-PC data are untouched; new
+     *  Selection, tokens and per-computer data are untouched; new
      *  pairings append at the end and merge/self-heal keeps
      *  the surviving record's place. Returns the new list. */
     fun move(ctx: Context, id: String, delta: Int): List<PairedPc> {
@@ -383,7 +383,7 @@ object Pcs {
     }
 
     /** The PC a Wake-on-LAN target belongs to: explicit link from
-     *  pairing, else host match, else the selected PC (legacy). */
+     *  pairing, else host match, else the selected computer (legacy). */
     fun forTarget(ctx: Context, target: WolTarget): PairedPc? {
         val list = list(ctx)
         return list.firstOrNull { it.id == target.pcId }
@@ -544,7 +544,7 @@ object Pcs {
             if (on) "allowed" else "refused (LAN only)")
     }
 
-    /** Keep the old single-PC keys mirroring the selected PC so
+    /** Keep the old single-PC keys mirroring the selected computer so
      *  anything still reading them sees the selected machine. */
     private fun syncLegacy(ctx: Context, list: List<PairedPc>) {
         val store = Store(ctx)

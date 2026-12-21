@@ -36,12 +36,11 @@ import kotlin.concurrent.thread
 object FindPhone {
     const val PORT = 18782
 
-    /** Default ON once paired (explicit off is preserved): ring
-     *  should work with the app closed, not only after a toggle. */
-    fun isListening(ctx: Context): Boolean {
-        val stored = Store(ctx).get("find_listening")
-        return if (stored != null) stored == "1" else Pcs.list(ctx).isNotEmpty()
-    }
+    /** Always ON once paired (no toggle; a stored off from older
+     *  versions is ignored). Only Force stop stops it, until
+     *  Companion is opened again. */
+    fun isListening(ctx: Context): Boolean =
+        Pcs.list(ctx).isNotEmpty()
 
     fun batteryExempt(ctx: Context): Boolean {
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
@@ -112,7 +111,7 @@ object FindPhone {
             null
         } catch (e: Exception) {
             DiagLog.log(ctx, "find-phone: listener start FAILED ${e.javaClass.simpleName}: ${e.message}")
-            "Find My Phone listener could not start (${e.javaClass.simpleName}) — open Companion and toggle listening off/on."
+            "Find My Phone listener could not start (${e.javaClass.simpleName}) — open Companion to retry."
         }
     }
 
@@ -402,7 +401,7 @@ class FindPhoneService : Service() {
                 if (line.startsWith("Authorization:", ignoreCase = true))
                     auth = line.substringAfter(':').trim().removePrefix("Bearer ").trim()
             }
-            // Any paired PC may ring/stop/locate the phone.
+            // Any paired computer may ring/stop/locate the phone.
             val ok = auth.isNotEmpty() && Pcs.list(this)
                 .any { Pcs.token(this, it) == auth }
             DiagLog.log(this, "find-phone: request $first auth=${if (ok) "ok" else "REFUSED"}")

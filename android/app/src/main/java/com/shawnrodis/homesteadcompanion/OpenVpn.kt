@@ -907,7 +907,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 ) } catch (e: Exception) { /* best effort */ }
             }
         }
-        // Paired PCs must be reachable at their LAN addresses even
+        // Paired computers must be reachable at their LAN addresses even
         // when the profile pushes no LAN/default route — that is
         // the route this rung exists for.
         for (pc in Pcs.list(this)) {

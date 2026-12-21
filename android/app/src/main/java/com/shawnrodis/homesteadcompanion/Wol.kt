@@ -25,7 +25,7 @@ data class WolTarget(
     /** Use the paired desktop's power endpoint for awake status +
      *  sleep/hibernate (this target is that computer). */
     val power: Boolean = false,
-    /** Paired PC this target is (multi-PC pairing), if known. */
+    /** Paired PC this target is (multi-computer pairing), if known. */
     val pcId: String = "",
 ) {
     fun toJson() = JSONObject().apply {
@@ -222,7 +222,7 @@ object Power {
         val diskDrives: List<Drive> = emptyList(),
     )
 
-    /** Endpoint for [pc], or the selected paired PC by default. */
+    /** Endpoint for [pc], or the selected paired computer by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
         if (pc == null || Pcs.token(ctx, pc) == null) return null
         return Endpoint(pc.host, pc.port, pc.name, pc.fallbackHost, pc.fallbackPort)
@@ -231,7 +231,7 @@ object Power {
     /** Every power call climbs the route ladder (Routes):
      *  LAN HTTP, then IPv6 / mapped / punch / manual over
      *  encrypted HS1. Outside rungs are skipped when the
-     *  per-PC refusal toggle is off. */
+     *  per-computer refusal toggle is off. */
     fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
              pc: PairedPc? = Pcs.selected(ctx),
              body: org.json.JSONObject? = null): org.json.JSONObject {
@@ -240,7 +240,7 @@ object Power {
         return Routes.call(ctx, target, method, path, body, timeoutMs)
     }
 
-    /** Route-in-use label for the PCs tab chip. */
+    /** Route-in-use label for the Computers tab chip. */
     fun lastRouteLabel(pc: PairedPc): String? = Routes.lastRouteLabel(pc.id)
 
     /** Test routes popup rows: one per ladder rung. */
@@ -302,7 +302,7 @@ object Power {
     private val reconcileLock = Any()
     @Volatile private var lastReconcileMs = 0L
 
-    /** Self-heal duplicate PCs: ask every paired PC who it is
+    /** Self-heal duplicate PCs: ask every paired computer who it is
      *  (/power/identity), record machine id + real hostname, and
      *  merge records that prove to be one computer — the Mac
      *  that paired as a third "This computer" card beside the
@@ -388,7 +388,7 @@ object Power {
     }
 
     /** Refresh + record awake state for a power-linked target,
-     *  asking that target's own paired PC. Blocking. */
+     *  asking that target's own paired computer. Blocking. */
     fun refreshAwake(ctx: Context, target: WolTarget): Boolean {
         val awake = isAwake(ctx, Pcs.forTarget(ctx, target))
         recordAwake(ctx, target.id, awake)
