@@ -640,6 +640,22 @@ fun CardBox(borderColor: Color = Border,
     )
 }
 
+
+/** Long explanation collapsed under a Details arrow, short
+ *  summary visible — same cleanup as desktop Settings. */
+@Composable
+fun DetailsText(summary: String, body: String) {
+    var open by remember { mutableStateOf(false) }
+    Text(summary, color = Dim, fontSize = 12.sp)
+    Text(
+        if (open) "▾ Details" else "▸ Details",
+        color = Txt, fontSize = 12.sp,
+        modifier = Modifier.clickable { open = !open }
+            .padding(vertical = 2.dp),
+    )
+    if (open) Text(body, color = Dim, fontSize = 11.sp)
+}
+
 /** Compact pill action (Computers tab): filled accent, or outlined. */
 @Composable
 fun ActionChip(label: String, filled: Boolean = false,
@@ -2037,11 +2053,12 @@ fun SettingsTab(
             "the things the official apps don't widget, paired " +
             "with desktop Homestead.",
             color = Dim, fontSize = 12.sp)
-        Text("OpenVPN route uses the OpenVPN3 core (AGPLv3) via " +
-            "the tim06 OpenVPN library for Android. Source: " +
-            "github.com/shawnrodis/Homestead and " +
-            "github.com/OpenVPN/openvpn3.",
-            color = Dim, fontSize = 11.sp)
+        DetailsText(
+            "OpenVPN route: OpenVPN3 core (AGPLv3).",
+            "Uses the tim06 OpenVPN library for Android. " +
+                "Source: github.com/shawnrodis/Homestead and " +
+                "github.com/OpenVPN/openvpn3.",
+        )
     }
     CardBox {
         Text("Screenshots", fontWeight = FontWeight.Bold, color = Txt)
@@ -2330,11 +2347,13 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
         }
         Text(snap.detail, color = Dim, fontSize = 12.sp)
         if (snap.hasProfile) {
-            Text("Auto-connects when Companion opens. Disconnects " +
-                "shortly after Companion leaves the foreground, to " +
-                "save battery and free Android's single VPN slot. " +
-                "Remove the profile to turn this off.",
-                color = Dim, fontSize = 11.sp)
+            DetailsText(
+                "Auto-connects when Companion opens.",
+                "Disconnects shortly after Companion leaves the " +
+                    "foreground, to save battery and free Android's " +
+                    "single VPN slot. Remove the profile to turn " +
+                    "this off.",
+            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ActionChip(
@@ -2366,18 +2385,17 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
                 ActionChip("Remove", color = Danger) { showRemove = true }
             }
         }
-        Text(
-            "Only Companion's own traffic uses this tunnel — other " +
-                "apps are unaffected. Android allows one VPN at a " +
-                "time, so this can replace another VPN and another " +
-                "VPN can replace this. The profile and credentials " +
-                "are stored encrypted on this phone, never in " +
-                "backups or logs. Find My Phone's listener and " +
-                "mailbox keep working with the tunnel down; over " +
-                "the VPN rung it needs the tunnel up, normally " +
-                "while Companion is open. Battery use is mainly " +
-                "while connected.",
-            color = Dim, fontSize = 11.sp,
+        DetailsText(
+            "Only Companion's own traffic uses this tunnel.",
+            "Other apps are unaffected. Android allows one VPN " +
+                "at a time, so this can replace another VPN and " +
+                "another VPN can replace this. The profile and " +
+                "credentials are stored encrypted on this phone, " +
+                "never in backups or logs. Find My Phone's " +
+                "listener and mailbox keep working with the " +
+                "tunnel down; over the VPN rung it needs the " +
+                "tunnel up, normally while Companion is open. " +
+                "Battery use is mainly while connected.",
         )
         msg?.let { (text, isError) ->
             Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
@@ -2582,10 +2600,11 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
         msg?.let { (text, isError) ->
             Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
         }
-        Text(
-            "Runs in the background — desktop can ring this phone with Companion closed or swiped away. " +
-                "Only Force stop (system Settings) stops it, until Companion is opened again.",
-            color = Dim, fontSize = 12.sp,
+        DetailsText(
+            "Runs in the background — desktop can ring this phone with Companion closed.",
+            "Works with Companion closed or swiped away. Only " +
+                "Force stop (system Settings) stops it, until " +
+                "Companion is opened again.",
         )
         val batteryExempt = FindPhone.batteryExempt(ctx)
         Text(
