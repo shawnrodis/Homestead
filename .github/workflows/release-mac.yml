@@ -139,6 +139,30 @@ jobs:
           sips -z 1024 1024 assets/icon3-mac.png --out "$ICONSET/icon_512x512@2x.png" >/dev/null
           iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
+          # Adaptive Tahoe icon: compile assets/AppIcon.icon
+          # (light/dark/tinted appearances) to Assets.car when
+          # actool 26+ is on the runner; CFBundleIconName points
+          # Tahoe at it, AppIcon.icns stays the pre-Tahoe fallback.
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then export DEVELOPER_DIR="$XCODE/Contents/Developer"; fi
+          echo "actool: $(xcrun actool --version 2>/dev/null || echo none)"
+          ACTOOL_VER=$(xcrun actool --version 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          if [ "${ACTOOL_VER:-0}" -ge 26 ]; then
+            mkdir -p dist/iconcar
+            xcrun actool assets/AppIcon.icon --compile dist/iconcar \
+              --app-icon AppIcon --include-all-app-icons \
+              --enable-on-demand-resources NO --development-region en \
+              --target-device mac --minimum-deployment-target 26.0 \
+              --platform macosx \
+              --output-partial-info-plist dist/iconcar/partial.plist
+            cp dist/iconcar/Assets.car "$APP/Contents/Resources/Assets.car"
+            xcrun --sdk macosx assetutil --info "$APP/Contents/Resources/Assets.car" | grep -i -A2 appearance || true
+            echo "adaptive Assets.car installed"
+          else
+            echo "::warning::actool 26+ unavailable; shipping icns fallback only"
+          fi
+
           cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -153,6 +177,8 @@ jobs:
             <key>CFBundleExecutable</key>
             <string>Homestead</string>
             <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIconName</key>
             <string>AppIcon</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>

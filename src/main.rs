@@ -3908,6 +3908,62 @@ fn apply_autostart(cfg: &Config) -> bool {
     reg_run_value() == want
 }
 
+/// Hand the Dock icon back to the bundle: eframe writes the
+/// viewport icon to NSApplication.applicationIconImage, which
+/// pins one static image over the bundle's adaptive Tahoe icon
+/// (light/dark/tinted from Assets.car) for as long as the app
+/// runs. Clearing it (nil) after startup makes the Dock use
+/// the bundle icon again, so it follows the system appearance
+/// running or not. Retried a few times in case eframe writes
+/// it late; a no-op on pre-Tahoe, where the bundle icon is the
+/// same artwork.
+#[cfg(target_os = "macos")]
+fn macos_clear_dock_icon_override() {
+    std::thread::spawn(|| {
+        use std::ffi::{c_char, c_void};
+        extern "C" {
+            static _dispatch_main_q: u8;
+            fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+            fn CFRunLoopGetMain() -> *mut c_void;
+            fn CFRunLoopWakeUp(rl: *mut c_void);
+        }
+        extern "C" fn work(_ctx: *mut c_void) {
+            extern "C" {
+                fn objc_getClass(name: *const c_char) -> *mut c_void;
+                fn sel_registerName(name: *const c_char) -> *mut c_void;
+                fn objc_msgSend();
+            }
+            // SAFETY: main queue; plain NSApplication calls.
+            unsafe {
+                type Id = *mut c_void;
+                let send_id: extern "C" fn(Id, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let send_void_id: extern "C" fn(Id, Id, Id) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let sel = |name: &str| {
+                    let c = std::ffi::CString::new(name).unwrap();
+                    sel_registerName(c.as_ptr())
+                };
+                let cls = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
+                let app = send_id(cls, sel("sharedApplication"));
+                send_void_id(app, sel("setApplicationIconImage:"), std::ptr::null_mut());
+            }
+        }
+        for delay in [1u64, 3, 6] {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+            // SAFETY: dispatch_async_f with a plain fn pointer.
+            unsafe {
+                dispatch_async_f(
+                    std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
+                    std::ptr::null_mut(),
+                    work,
+                );
+                CFRunLoopWakeUp(CFRunLoopGetMain());
+            }
+        }
+    });
+}
+
 /// The tray icon and its menu ids. The icon object must simply
 /// stay alive — dropping it removes the icon — so it rides along
 /// in the App for the whole session once created.
@@ -21411,6 +21467,8 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = app_icon_data() {
         viewport = viewport.with_icon(icon);
     }
+    #[cfg(target_os = "macos")]
+    macos_clear_dock_icon_override();
     let options = eframe::NativeOptions {
         viewport,
         // Wgpu (DirectX on Windows, Metal on Mac) instead of the
