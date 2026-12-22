@@ -464,31 +464,63 @@ object Power {
         }
     }
 
-    /** All plugs any reachable paired computer knows, deduped. */
+    /** Phone's cached Smart Life plugs — instant, no network.
+     *  The picker shows these immediately on open. */
+    fun phonePlugsCached(ctx: Context): List<SmartPlug> =
+        if (Tuya.signedIn(ctx)) Tuya.cachedPlugs(ctx).map {
+            SmartPlug(it.id, it.name, it.state, "this phone (cached)")
+        } else emptyList()
+
+    /** Phone's Smart Life plugs, live discovery with cached
+     *  fallback. Blocking; empty when not signed in. */
+    fun phonePlugs(ctx: Context): List<SmartPlug> {
+        if (!Tuya.signedIn(ctx)) return emptyList()
+        return try {
+            Tuya.plugs(ctx).map {
+                SmartPlug(it.id, it.name, it.state, "this phone")
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "plug: direct Tuya discovery failed: ${e.message}")
+            phonePlugsCached(ctx)
+        }
+    }
+
+    /** Plugs from paired computers, queried in parallel with a
+     *  hard overall deadline — an offline/asleep PC (long route
+     *  timeouts) must never hold the picker hostage. Answers
+     *  arriving after [timeoutMs] are dropped and logged.
+     *  Blocking up to [timeoutMs]. */
+    fun pcPlugs(ctx: Context, timeoutMs: Long = 10_000): List<SmartPlug> {
+        val pcs = Pcs.list(ctx)
+        if (pcs.isEmpty()) return emptyList()
+        val byId = java.util.concurrent.ConcurrentHashMap<String, SmartPlug>()
+        val latch = java.util.concurrent.CountDownLatch(pcs.size)
+        for (pc in pcs) {
+            Thread {
+                try {
+                    plugs(ctx, pc).forEach { byId.putIfAbsent(it.id, it) }
+                    DiagLog.log(ctx, "plug: list via ${pc.name} ok")
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "plug: list via ${pc.name} failed: ${e.message}")
+                } finally {
+                    latch.countDown()
+                }
+            }.apply { isDaemon = true }.start()
+        }
+        val done = latch.await(timeoutMs,
+            java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!done) DiagLog.log(ctx, "plug: paired-computer query " +
+            "timed out after ${timeoutMs / 1000}s — using " +
+            "${byId.size} plug(s) found so far")
+        return byId.values.sortedBy { it.name.lowercase() }
+    }
+
+    /** All plugs: phone account first, then paired computers
+     *  (deadline-capped), deduped. */
     fun allPlugs(ctx: Context): List<SmartPlug> {
         val byId = LinkedHashMap<String, SmartPlug>()
-        // Phone's own Smart Life account first (direct discovery).
-        if (Tuya.signedIn(ctx)) {
-            try {
-                Tuya.plugs(ctx).forEach {
-                    byId.putIfAbsent(it.id,
-                        SmartPlug(it.id, it.name, it.state, "this phone"))
-                }
-            } catch (e: Exception) {
-                DiagLog.log(ctx, "plug: direct Tuya discovery failed: ${e.message}")
-                Tuya.cachedPlugs(ctx).forEach {
-                    byId.putIfAbsent(it.id,
-                        SmartPlug(it.id, it.name, it.state, "this phone (cached)"))
-                }
-            }
-        }
-        for (pc in Pcs.list(ctx)) {
-            try {
-                plugs(ctx, pc).forEach { byId.putIfAbsent(it.id, it) }
-            } catch (e: Exception) {
-                DiagLog.log(ctx, "plug: list via ${pc.name} failed: ${e.message}")
-            }
-        }
+        phonePlugs(ctx).forEach { byId.putIfAbsent(it.id, it) }
+        pcPlugs(ctx).forEach { byId.putIfAbsent(it.id, it) }
         return byId.values.sortedBy { it.name.lowercase() }
     }
 

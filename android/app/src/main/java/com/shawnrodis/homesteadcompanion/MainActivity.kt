@@ -1322,7 +1322,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
                 )
-                PcPlugRow(run, pc) { pcs = Pcs.list(ctx) }
+                PcPlugRow(run, pc, goAccounts) { pcs = Pcs.list(ctx) }
                 // Route-in-use chip + per-rung test. The ladder:
                 // LAN -> VPN -> IPv6 -> Mapped -> Punch.
                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -1506,15 +1506,24 @@ fun PcControls(
 }
 
 
-/** Smart plug associated with one computer: picker (plugs any
- *  reachable paired computer knows) + manual power cycle with
- *  confirm. Wake also falls back to cycling automatically. */
+/** Smart plug associated with one computer: picker + manual
+ *  power cycle with confirm. Wake also falls back to cycling
+ *  automatically. The picker never blocks on the network: the
+ *  phone's cached Smart Life plugs (or a sign-in prompt) and
+ *  "None" show immediately, live phone discovery and the
+ *  paired-computer query (10 s cap) merge in as they answer. */
 @Composable
 fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
-              onChanged: () -> Unit) {
+              goAccounts: () -> Unit, onChanged: () -> Unit) {
     val ctx = LocalContext.current
     var picking by remember(pc.id) { mutableStateOf(false) }
-    var plugs by remember(pc.id) { mutableStateOf<List<Power.SmartPlug>?>(null) }
+    var plugs by remember(pc.id) {
+        mutableStateOf<List<Power.SmartPlug>>(emptyList()) }
+    var searching by remember(pc.id) { mutableStateOf(false) }
+    var signedIn by remember(pc.id) { mutableStateOf(false) }
+    // Bumped per picker open so late answers from a previous
+    // open can't merge into a fresh one.
+    var pickGen by remember(pc.id) { mutableIntStateOf(0) }
     var confirmCycle by remember(pc.id) { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1525,14 +1534,65 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
             color = Dim, fontSize = 11.sp,
             modifier = Modifier.weight(1f))
         ActionChip(if (pc.plugId.isEmpty()) "Choose plug" else "Change") {
-            picking = true; plugs = null
-            Thread {
-                val found = try { Power.allPlugs(ctx) }
-                    catch (e: Exception) { emptyList() }
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    plugs = found
+            picking = true
+            signedIn = Tuya.signedIn(ctx)
+            // Cached phone plugs instantly; network merges after.
+            plugs = Power.phonePlugsCached(ctx)
+            searching = true
+            val gen = ++pickGen
+            DiagLog.log(ctx, "plug: picker opened for ${pc.name} " +
+                "(signedIn=$signedIn, cached=${plugs.size})")
+            val main = android.os.Handler(android.os.Looper.getMainLooper())
+            fun merge(found: List<Power.SmartPlug>, source: String) {
+                main.post {
+                    if (gen != pickGen) return@post
+                    val byId = LinkedHashMap<String, Power.SmartPlug>()
+                    // Phone entries win over paired-PC duplicates.
+                    (plugs + found).sortedByDescending {
+                        it.viaPc.startsWith("this phone")
+                    }.forEach { byId.putIfAbsent(it.id, it) }
+                    plugs = byId.values.sortedBy { it.name.lowercase() }
+                    DiagLog.log(ctx, "plug: picker merged ${found.size} " +
+                        "from $source (${plugs.size} total)")
                 }
-            }.start()
+            }
+            var pending = if (signedIn) 2 else 1
+            fun done(source: String) {
+                main.post {
+                    if (gen != pickGen) return@post
+                    if (--pending <= 0) {
+                        searching = false
+                        DiagLog.log(ctx, "plug: picker search done " +
+                            "(${plugs.size} plug(s) listed)")
+                    }
+                }
+            }
+            if (signedIn) Thread {
+                val found = try { Power.phonePlugs(ctx) }
+                    catch (e: Exception) {
+                        DiagLog.log(ctx, "plug: picker phone discovery " +
+                            "failed: ${e.message}"); emptyList() }
+                merge(found, "this phone"); done("phone")
+            }.apply { isDaemon = true }.start()
+            Thread {
+                val found = try { Power.pcPlugs(ctx, 10_000) }
+                    catch (e: Exception) {
+                        DiagLog.log(ctx, "plug: picker paired query " +
+                            "failed: ${e.message}"); emptyList() }
+                merge(found, "paired computers"); done("pcs")
+            }.apply { isDaemon = true }.start()
+            // Watchdog: whatever is still out after 12 s, the
+            // list on screen is final — never spin forever.
+            Thread {
+                Thread.sleep(12_000)
+                main.post {
+                    if (gen == pickGen && searching) {
+                        searching = false
+                        DiagLog.log(ctx, "plug: picker search capped " +
+                            "at 12s (${plugs.size} plug(s) listed)")
+                    }
+                }
+            }.apply { isDaemon = true }.start()
         }
         if (pc.plugId.isNotEmpty())
             ActionChip("Power cycle plug", color = Danger) {
@@ -1551,39 +1611,54 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
                         "on) if Wake-on-LAN doesn't bring it up — set " +
                         "BIOS to power on after AC loss.",
                         color = Dim, fontSize = 12.sp)
-                    when (val list = plugs) {
-                        null -> Text("Asking paired computers for plugs…",
+                    if (!signedIn) {
+                        Text("Not signed in to Smart Life on this " +
+                            "phone — sign in to pick from your plugs " +
+                            "directly. Plugs a paired computer knows " +
+                            "still appear below.",
+                            color = Orange, fontSize = 12.sp)
+                        ActionChip("Sign in to Smart Life", filled = true) {
+                            picking = false
+                            goAccounts()
+                        }
+                    }
+                    if (searching)
+                        Text("Checking for plugs… (you can pick " +
+                            "from what's listed now)",
                             color = Dim, fontSize = 12.sp)
-                        else -> {
-                            if (list.isEmpty())
-                                Text("No plugs found — a paired computer " +
-                                    "with Homestead signed in to Smart " +
-                                    "Life must be awake to list them.",
-                                    color = Orange, fontSize = 12.sp)
-                            ActionChip("None") {
+                    else if (plugs.isEmpty())
+                        Text("No plugs found — sign in to Smart " +
+                            "Life above, or wake a paired computer " +
+                            "with Homestead signed in to Smart Life.",
+                            color = Orange, fontSize = 12.sp)
+                    // Always selectable, even mid-search.
+                    Column(
+                        Modifier.heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ActionChip("None", filled = pc.plugId.isEmpty()) {
+                            picking = false
+                            run("Clearing plug for ${pc.name}…") {
+                                Power.setPlug(ctx, pc, "", "")
+                                android.os.Handler(
+                                    android.os.Looper.getMainLooper())
+                                    .post { onChanged() }
+                            }
+                        }
+                        plugs.forEach { plug ->
+                            ActionChip(
+                                plug.name +
+                                    (plug.state?.let {
+                                        if (it) " (on)" else " (off)"
+                                    } ?: "") +
+                                    " · via ${plug.viaPc}",
+                                filled = plug.id == pc.plugId) {
                                 picking = false
-                                run("Clearing plug for ${pc.name}…") {
-                                    Power.setPlug(ctx, pc, "", "")
+                                run("Associating ${plug.name} with ${pc.name}…") {
+                                    Power.setPlug(ctx, pc, plug.id, plug.name)
                                     android.os.Handler(
                                         android.os.Looper.getMainLooper())
                                         .post { onChanged() }
-                                }
-                            }
-                            list.forEach { plug ->
-                                ActionChip(
-                                    plug.name +
-                                        (plug.state?.let {
-                                            if (it) " (on)" else " (off)"
-                                        } ?: "") +
-                                        " · via ${plug.viaPc}",
-                                    filled = plug.id == pc.plugId) {
-                                    picking = false
-                                    run("Associating ${plug.name} with ${pc.name}…") {
-                                        Power.setPlug(ctx, pc, plug.id, plug.name)
-                                        android.os.Handler(
-                                            android.os.Looper.getMainLooper())
-                                            .post { onChanged() }
-                                    }
                                 }
                             }
                         }
