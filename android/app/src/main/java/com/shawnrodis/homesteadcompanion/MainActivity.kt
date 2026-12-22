@@ -34,6 +34,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -160,6 +162,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     // One scroll state shared by every tab (the Column below), so
     // capture can scroll each tab to the top before shooting it.
     val scrollState = rememberScrollState()
+    // Scroll viewport geometry in window pixels, for full-page
+    // capture stitching (crop each slice to the content area,
+    // leaving the bottom nav out of every slice).
+    var captureTopPx by remember { mutableIntStateOf(0) }
+    var captureHeightPx by remember { mutableIntStateOf(0) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
@@ -223,26 +230,117 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
-                // The four real tabs, once each. (This used to
-                // loop five names from when Widgets was its own
-                // tab, so Settings was shot twice — once as
-                // "widgets", once as "settings" — wherever the
-                // shared scroll position happened to be.)
+                // Wait for the tunnel first: Accounts showed
+                // "Connecting" and computer polls ride the VPN
+                // rung, so nothing is settled while it connects.
+                if (OpenVpn.snapshot(ctx).state == VpnState.CONNECTING) {
+                    DiagLog.log(ctx, "capture-all: waiting for VPN to settle")
+                    val vpnStart = System.currentTimeMillis()
+                    while (OpenVpn.snapshot(ctx).state == VpnState.CONNECTING &&
+                        System.currentTimeMillis() - vpnStart < 90_000) delay(500)
+                    DiagLog.log(ctx, "capture-all: VPN state=" +
+                        "${OpenVpn.snapshot(ctx).state} after " +
+                        "${System.currentTimeMillis() - vpnStart}ms")
+                }
+                // The four real tabs, once each, as FULL-PAGE
+                // tall captures: scroll through the whole tab
+                // stitching viewport slices, not just the top
+                // viewport. (An earlier version looped five tab
+                // names and shot Settings twice, mid-scroll.)
                 for ((i, name) in listOf("home", "pcs", "accounts", "settings").withIndex()) {
+                    val tabStart = System.currentTimeMillis()
                     tab = i
-                    // Let the tab compose, scroll it to the top,
-                    // then wait for scrolling/layout to settle so
-                    // the shot is the complete tab from the top,
-                    // not a mid-scroll slice.
                     withFrameNanos { }; withFrameNanos { }
                     scrollState.scrollTo(0)
-                    var waited = 0
-                    while ((scrollState.isScrollInProgress || scrollState.value != 0) && waited < 2_000) {
-                        delay(50); waited += 50
+                    // Data settle: Home/Computers cards start at
+                    // "Checking" on every tab switch; wait until
+                    // every paired computer has a fresh answer
+                    // (stats cached or reachability proven) newer
+                    // than the switch, so no Checking card and no
+                    // mid-stitch height change. Offline machines
+                    // settle as Offline/asleep once their route
+                    // ladder finishes. Cap 90 s and log who was
+                    // still pending rather than hang forever.
+                    if (i == 0 || i == 1) {
+                        fun pending() = Pcs.list(ctx).filter { pc ->
+                            val fresh = maxOf(
+                                Power.cachedStats(ctx, pc)?.second ?: 0L,
+                                Power.lastReachableMs(ctx, pc) ?: 0L,
+                            )
+                            fresh <= tabStart
+                        }
+                        var waitLogged = false
+                        while (pending().isNotEmpty() &&
+                            System.currentTimeMillis() - tabStart < 90_000) {
+                            if (!waitLogged) {
+                                waitLogged = true
+                                DiagLog.log(ctx, "capture-all: $name waiting " +
+                                    "for ${pending().map { it.name }}")
+                            }
+                            delay(500)
+                        }
+                        val left = pending()
+                        DiagLog.log(ctx, "capture-all: $name settled in " +
+                            "${System.currentTimeMillis() - tabStart}ms" +
+                            if (left.isEmpty()) "" else
+                                " TIMEOUT still checking ${left.map { it.name }}")
+                    } else {
+                        delay(600)
                     }
-                    delay(600)
                     withFrameNanos { }; withFrameNanos { }
-                    val uri = Capture.window(activity, name)
+                    // Re-scroll to top (settling can change card
+                    // heights) and read the full scroll range.
+                    scrollState.scrollTo(0)
+                    withFrameNanos { }; withFrameNanos { }
+                    val maxScroll = scrollState.maxValue
+                    val viewportH = captureHeightPx
+                    val topPx = captureTopPx
+                    val uri = if (maxScroll <= 0 || maxScroll == Int.MAX_VALUE ||
+                        viewportH <= 0) {
+                        DiagLog.log(ctx, "capture-all: $name single viewport " +
+                            "(maxScroll=$maxScroll viewportH=$viewportH)")
+                        Capture.window(activity, name)
+                    } else {
+                        // Stitch slices with overlap; pollers are
+                        // frozen during slicing so values/heights
+                        // cannot change between slices.
+                        val overlap = minOf(160, viewportH / 4)
+                        val step = (viewportH - overlap).coerceAtLeast(viewportH / 2)
+                        val positions = mutableListOf<Int>()
+                        var pos = 0
+                        while (pos < maxScroll) { positions += pos; pos += step }
+                        if (positions.lastOrNull() != maxScroll) positions += maxScroll
+                        val width = activity.window.decorView.width
+                        val totalH = viewportH + maxScroll
+                        val out = android.graphics.Bitmap.createBitmap(
+                            width, totalH, android.graphics.Bitmap.Config.ARGB_8888)
+                        val canvas = android.graphics.Canvas(out)
+                        var slices = 0
+                        Capture.frozen = true
+                        try {
+                            for (p in positions) {
+                                scrollState.scrollTo(p)
+                                withFrameNanos { }; withFrameNanos { }
+                                delay(120)
+                                val bmp = Capture.windowBitmap(activity) ?: continue
+                                val srcBottom = minOf(topPx + viewportH, bmp.height)
+                                canvas.drawBitmap(
+                                    bmp,
+                                    android.graphics.Rect(0, topPx, width, srcBottom),
+                                    android.graphics.Rect(0, p, width, p + (srcBottom - topPx)),
+                                    null,
+                                )
+                                slices++
+                            }
+                        } finally {
+                            Capture.frozen = false
+                        }
+                        DiagLog.log(ctx, "capture-all: $name full-page " +
+                            "${width}x$totalH slices=$slices/${positions.size} " +
+                            "maxScroll=$maxScroll viewportH=$viewportH top=$topPx")
+                        if (slices == positions.size)
+                            Capture.saveBitmap(ctx, name, out) else null
+                    }
                     if (uri != null) uris += uri
                     DiagLog.log(ctx, "capture-all: $name ${if (uri != null) "saved" else "FAILED"}")
                 }
@@ -253,9 +351,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 statusTabs = setOf(3)
                 Capture.share(ctx, uris)
             } catch (e: Exception) {
+                Capture.frozen = false
                 DiagLog.log(ctx, "capture-all: failed ${e.message}")
                 status = e.message ?: "Capture failed."; statusTabs = setOf(3)
             } finally {
+                Capture.frozen = false
                 tab = startTab
                 capturing = false
                 withFrameNanos { }; withFrameNanos { }
@@ -502,7 +602,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(scrollState).padding(16.dp),
+            Modifier.onGloballyPositioned {
+                captureTopPx = it.positionInWindow().y.toInt()
+                captureHeightPx = it.size.height
+            }.fillMaxSize().verticalScroll(scrollState).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1055,6 +1158,8 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
         val dueAt = mutableMapOf<String, Long>()
         var firstRound = true
         while (true) {
+            // Paused while capture-all stitches slices.
+            while (Capture.frozen) delay(400)
             val now = System.currentTimeMillis()
             val due = Pcs.list(ctx).filter { pc ->
                 (firstRound || pc.id != activeId) &&
@@ -1452,6 +1557,8 @@ fun PcStatsCard(
     LaunchedEffect(endpoint.host, endpoint.port, pollRestart, pollMs) {
         var unreachableStreak = 0
         while (true) {
+            // Paused while capture-all stitches slices.
+            while (Capture.frozen) delay(400)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
                     val st = Power.stats(ctx, thisPc)

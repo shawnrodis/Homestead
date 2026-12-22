@@ -23,6 +23,14 @@ import kotlin.coroutines.resume
  *  saved as PNGs to Pictures/HomesteadCompanion for the
  *  sharing/redaction workflow, then offered via the share sheet. */
 object Capture {
+    /** True only while full-page slices are being shot: the
+     *  computer-stats pollers pause so a card cannot change
+     *  height/value between slices and tear the stitch. Data
+     *  settling happens before this is set. */
+    @Volatile var frozen = false
+
+    fun saveBitmap(ctx: Context, name: String, bmp: Bitmap): Uri? = save(ctx, name, bmp)
+
     private fun save(ctx: Context, name: String, bmp: Bitmap): Uri? {
         val fileName = "homestead-$name.png"
         return if (Build.VERSION.SDK_INT >= 29) {
@@ -65,8 +73,9 @@ object Capture {
         }
     }
 
-    /** Capture the activity window (current tab). Main thread. */
-    suspend fun window(activity: Activity, name: String): Uri? {
+    /** One viewport of the activity window as a bitmap (a
+     *  full-page capture stitches several of these). */
+    suspend fun windowBitmap(activity: Activity): Bitmap? {
         val view = activity.window.decorView
         if (view.width == 0 || view.height == 0) return null
         val bmp = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
@@ -75,8 +84,12 @@ object Capture {
                 if (cont.isActive) cont.resume(result == PixelCopy.SUCCESS)
             }, android.os.Handler(android.os.Looper.getMainLooper()))
         }
-        return if (ok) save(activity, name, bmp) else null
+        return if (ok) bmp else null
     }
+
+    /** Capture the activity window (current tab). Main thread. */
+    suspend fun window(activity: Activity, name: String): Uri? =
+        windowBitmap(activity)?.let { save(activity, name, it) }
 
     /** Render each widget's preview layout at a representative size. */
     fun widgets(ctx: Context): List<Uri> {

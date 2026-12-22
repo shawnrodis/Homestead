@@ -414,6 +414,13 @@ object Power {
         if (!reachable) clearCachedStats(ctx, target)
     }
 
+    /** When reachability was last proven either way (ms), or
+     *  null if never. Capture-all waits for a timestamp newer
+     *  than the tab switch so no card is still "Checking". */
+    fun lastReachableMs(ctx: Context, pc: PairedPc): Long? =
+        Store(ctx).get("pc_reachable_${pc.id}")
+            ?.substringAfter('|', "")?.toLongOrNull()
+
     fun lastReachable(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean? {
         val target = pc ?: return null
         val raw = Store(ctx).get("pc_reachable_${target.id}") ?: return null
