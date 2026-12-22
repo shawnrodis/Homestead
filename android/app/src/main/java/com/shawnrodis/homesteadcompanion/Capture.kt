@@ -14,6 +14,7 @@ import android.view.LayoutInflater
 import android.view.PixelCopy
 import android.view.View
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.coroutines.resume
@@ -79,11 +80,14 @@ object Capture {
         val view = activity.window.decorView
         if (view.width == 0 || view.height == 0) return null
         val bmp = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-        val ok = suspendCancellableCoroutine<Boolean> { cont ->
+        view.invalidate()
+        val ok = withTimeoutOrNull(3_000) {
+            suspendCancellableCoroutine<Boolean> { cont ->
             PixelCopy.request(activity.window, bmp, { result ->
                 if (cont.isActive) cont.resume(result == PixelCopy.SUCCESS)
             }, android.os.Handler(android.os.Looper.getMainLooper()))
-        }
+            }
+        } ?: false
         return if (ok) bmp else null
     }
 

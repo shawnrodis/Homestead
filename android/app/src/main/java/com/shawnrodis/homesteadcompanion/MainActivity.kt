@@ -27,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -266,8 +267,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     val tabStart = System.currentTimeMillis()
                     captureProgress = "Capturing $name (${i + 1} of 4)…"
                     tab = i
-                    withFrameNanos { }; withFrameNanos { }
-                    scrollState.scrollTo(0)
+                    delay(90) // timed, not frame-driven: idle frames may never fire
+                    withTimeoutOrNull(2_000) { scrollState.scrollTo(0) }
                     // Data settle: Home/Computers cards start at
                     // "Checking" on every tab switch; wait until
                     // every paired computer has a fresh answer
@@ -313,11 +314,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         delay(600)
                     }
                     captureProgress = null
-                    withFrameNanos { }; withFrameNanos { }
+                    delay(90) // timed, not frame-driven: idle frames may never fire
                     // Re-scroll to top (settling can change card
                     // heights) and read the full scroll range.
-                    scrollState.scrollTo(0)
-                    withFrameNanos { }; withFrameNanos { }
+                    withTimeoutOrNull(2_000) { scrollState.scrollTo(0) }
+                    delay(90) // timed, not frame-driven: idle frames may never fire
                     val maxScroll = scrollState.maxValue
                     val viewportH = captureHeightPx
                     val topPx = captureTopPx
@@ -345,8 +346,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         Capture.frozen = true
                         try {
                             for (p in positions) {
-                                scrollState.scrollTo(p)
-                                withFrameNanos { }; withFrameNanos { }
+                                withTimeoutOrNull(2_000) { scrollState.scrollTo(p) }
+                                delay(90) // timed, not frame-driven: idle frames may never fire
                                 delay(120)
                                 val bmp = Capture.windowBitmap(activity) ?: continue
                                 val srcBottom = minOf(topPx + viewportH, bmp.height)
@@ -385,8 +386,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 Capture.frozen = false
                 tab = startTab
                 capturing = false; captureProgress = null
-                withFrameNanos { }; withFrameNanos { }
-                scrollState.scrollTo(startScroll)
+                delay(90) // timed, not frame-driven: idle frames may never fire
+                withTimeoutOrNull(2_000) { scrollState.scrollTo(startScroll) }
             }
         }
     }
