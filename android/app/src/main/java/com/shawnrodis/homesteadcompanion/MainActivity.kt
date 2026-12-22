@@ -1552,8 +1552,8 @@ fun PcControls(
 
 
 /** Smart plug associated with one computer: picker + manual
- *  power cycle with confirm. Wake also falls back to cycling
- *  automatically. The picker never blocks on the network: the
+ *  power cycle behind the same math puzzle as Hibernate/Reboot.
+ *  Wake also falls back to cycling automatically. The picker never blocks on the network: the
  *  phone's cached Smart Life plugs (or a sign-in prompt) and
  *  "None" show immediately, live phone discovery and the
  *  paired-computer query (10 s cap) merge in as they answer. */
@@ -1569,7 +1569,7 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
     // Bumped per picker open so late answers from a previous
     // open can't merge into a fresh one.
     var pickGen by remember(pc.id) { mutableIntStateOf(0) }
-    var confirmCycle by remember(pc.id) { mutableStateOf(false) }
+    var cyclePuzzle by remember(pc.id) { mutableStateOf(false) }
     Row(verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
@@ -1641,7 +1641,7 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
         if (pc.plugId.isNotEmpty())
             ActionChip("Power cycle plug", color = Danger,
                 enabled = !Power.isWaking(pc.id)) {
-                confirmCycle = true
+                cyclePuzzle = true
             }
     }
     if (picking) {
@@ -1719,31 +1719,24 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
             },
         )
     }
-    if (confirmCycle) {
-        AlertDialog(
-            onDismissRequest = { confirmCycle = false },
-            containerColor = Card,
-            title = { Text("Power cycle ${pc.plugName}?", color = Txt) },
-            text = {
-                Text("This cuts power to ${pc.name} for 5 seconds, " +
-                    "then restores it. Unsaved work is lost. With BIOS " +
-                    "set to power on after AC loss, ${pc.name} boots " +
-                    "when power returns. Another awake paired computer " +
-                    "runs the cycle.", color = Dim, fontSize = 12.sp)
-            },
-            confirmButton = {
-                Button(onClick = {
-                    confirmCycle = false
-                    run("Cycling ${pc.plugName} (off, 5s, on)…") {
-                        val msg = Power.cyclePlug(ctx, pc)
-                        DiagLog.log(ctx, "plug: manual cycle — $msg")
-                    }
-                }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) {
-                    Text("Power cycle")
+    if (cyclePuzzle) {
+        // Same math-puzzle gate as Hibernate/Reboot — cutting
+        // power is at least as destructive, so no plain confirm.
+        PuzzleDialog(
+            label = "Power cycle",
+            vehicle = pc.plugName,
+            detail = "This cuts power to ${pc.name} for 5 seconds, " +
+                "then restores it. Unsaved work is lost. With BIOS " +
+                "set to power on after AC loss, ${pc.name} boots " +
+                "when power returns. Solve the puzzle to confirm — " +
+                "deliberate friction against accidental presses.",
+            onCancel = { cyclePuzzle = false },
+            onConfirm = {
+                cyclePuzzle = false
+                run("Cycling ${pc.plugName} (off, 5s, on)…") {
+                    val msg = Power.cyclePlug(ctx, pc)
+                    DiagLog.log(ctx, "plug: manual cycle — $msg")
                 }
-            },
-            dismissButton = {
-                Button(onClick = { confirmCycle = false }) { Text("Cancel") }
             },
         )
     }
