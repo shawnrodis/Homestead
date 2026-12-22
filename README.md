@@ -530,7 +530,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   defaults 30/60; widgets follow, Android background floor is
   15 minutes), proper widget-picker previews for every widget,
   a manual Check for updates button, and Capture all screens
-  (app tabs + widgets to Downloads/HomesteadCompanion). Patched
+  (the four app tabs as full scrolling captures to Downloads/HomesteadCompanion). Patched
   again 2026-12-19: widget-picker previews re-rendered at double
   resolution with supersampled anti-aliasing (jagged picker text),
   smoother gauge/car-diagram rendering in app and widgets; live

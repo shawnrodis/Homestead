@@ -371,10 +371,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     if (uri != null) uris += uri
                     DiagLog.log(ctx, "capture-all: $name ${if (uri != null) "saved" else "FAILED"}")
                 }
-                captureProgress = "Capturing widgets…"
-                val widgetUris = Capture.widgets(ctx)
-                uris += widgetUris
-                DiagLog.log(ctx, "capture-all: widgets saved=${widgetUris.size}/8 total=${uris.size} " +
+                DiagLog.log(ctx, "capture-all: tabs saved=${uris.size}/4 " +
                     "to Downloads/HomesteadCompanion (no share sheet)")
                 status = "Saved ${uris.size} screenshots to Downloads/HomesteadCompanion."
                 statusTabs = setOf(3)

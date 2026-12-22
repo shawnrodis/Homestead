@@ -4,14 +4,11 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import android.view.LayoutInflater
 import android.view.PixelCopy
-import android.view.View
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -19,7 +16,7 @@ import java.io.FileOutputStream
 import kotlin.coroutines.resume
 
 /** Multi-screenshot capture, like desktop "Capture all sections":
- *  every app tab plus each widget rendered at its picker size,
+ *  each of the four app tabs as a full scrolling capture,
  *  saved as PNGs to Downloads/HomesteadCompanion (via the
  *  MediaStore Downloads collection, so they land in the real
  *  Downloads folder) — no share sheet. */
@@ -94,37 +91,5 @@ object Capture {
     /** Capture the activity window (current tab). Main thread. */
     suspend fun window(activity: Activity, name: String): Uri? =
         windowBitmap(activity)?.let { save(activity, name, it) }
-
-    /** Render each widget's preview layout at a representative size. */
-    fun widgets(ctx: Context): List<Uri> {
-        val density = ctx.resources.displayMetrics.density * 2f // supersample: crisp text in captures
-        val specs = listOf(
-            Triple("widget-voltage", R.layout.preview_widget_voltage, 110 to 110),
-            Triple("widget-thermostat", R.layout.preview_widget_thermostat, 110 to 110),
-            Triple("widget-car-strip", R.layout.preview_widget_car_strip, 360 to 90),
-            Triple("widget-thermostat-strip", R.layout.preview_widget_thermostat_strip, 360 to 90),
-            Triple("widget-car-card", R.layout.preview_widget_car_card, 360 to 200),
-            Triple("widget-thermostat-card", R.layout.preview_widget_thermostat_card, 300 to 200),
-            Triple("widget-wol", R.layout.preview_widget_wol, 110 to 110),
-            Triple("widget-pc-stats", R.layout.preview_widget_pc_stats, 360 to 90),
-        )
-        val out = mutableListOf<Uri>()
-        for ((name, layout, size) in specs) {
-            try {
-                val view = LayoutInflater.from(ctx).inflate(layout, null)
-                val w = (size.first * density).toInt()
-                val h = (size.second * density).toInt()
-                view.measure(
-                    View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
-                )
-                view.layout(0, 0, w, h)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                view.draw(Canvas(bmp))
-                save(ctx, name, bmp)?.let { out += it }
-            } catch (e: Exception) { /* skip a failed render */ }
-        }
-        return out
-    }
 
 }
