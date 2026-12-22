@@ -32,6 +32,14 @@ data class PairedPc(
     /** Per-PC outside-network refusal (Advanced): false =
      *  LAN only for this computer, whatever the desktop allows. */
     val outsideEnabled: Boolean = true,
+    /** Smart Life plug powering this computer (default none).
+     *  Power-cycled through another awake paired computer;
+     *  BIOS power-on-after-AC-loss boots it when plug returns. */
+    val plugId: String = "",
+    val plugName: String = "",
+    /** Plug set here while this PC was unreachable; sync to it
+     *  (and don't adopt its older value) once it answers. */
+    val plugPending: Boolean = false,
 ) {
     /** A name that actually identifies the machine, vs the
      *  generic placeholders a desktop reports when it cannot
@@ -57,6 +65,8 @@ data class PairedPc(
         if (machineId.isNotEmpty()) put("machine_id", machineId)
         if (ipv6.isNotEmpty()) put("ipv6", org.json.JSONArray(ipv6))
         if (!outsideEnabled) put("outside_enabled", false)
+        if (plugId.isNotEmpty()) { put("plug_id", plugId); put("plug_name", plugName) }
+        if (plugPending) put("plug_pending", true)
     }
 
     companion object {
@@ -78,6 +88,9 @@ data class PairedPc(
                 }
             } ?: emptyList(),
             outsideEnabled = o.optBoolean("outside_enabled", true),
+            plugId = o.optString("plug_id").takeIf { it.isNotEmpty() && it != "null" } ?: "",
+            plugName = o.optString("plug_name").takeIf { it != "null" } ?: "",
+            plugPending = o.optBoolean("plug_pending"),
         )
     }
 }
@@ -213,6 +226,7 @@ object Pcs {
         ctx: Context, name: String, host: String, port: Int,
         token: String, statsEnabled: Boolean, machineId: String = "",
         ipv6: List<String> = emptyList(),
+        plugId: String = "", plugName: String = "",
     ): PairedPc {
         val list = list(ctx).toMutableList()
         val i = when {
@@ -232,13 +246,20 @@ object Pcs {
                 host = host, port = port, statsEnabled = statsEnabled,
                 machineId = machineId.ifEmpty { old.machineId },
                 ipv6 = ipv6.ifEmpty { old.ipv6 },
+                // Pairing carries the desktop's association;
+                // an empty one never clears a local choice that
+                // hasn't synced yet.
+                plugId = if (plugId.isNotEmpty() || !old.plugPending) plugId else old.plugId,
+                plugName = if (plugId.isNotEmpty() || !old.plugPending) plugName else old.plugName,
+                plugPending = if (plugId.isNotEmpty()) false else old.plugPending,
             ).also { list[i] = it }
         } else {
             var id = slug(name)
             var n = 2
             while (list.any { it.id == id }) id = "${slug(name)}-${n++}"
             PairedPc(id, name, host, port, statsEnabled,
-                machineId = machineId, ipv6 = ipv6).also { list += it }
+                machineId = machineId, ipv6 = ipv6,
+                plugId = plugId, plugName = plugName).also { list += it }
         }
         Store(ctx).putSecret("power_token_${pc.id}", token)
         save(ctx, list)
@@ -357,6 +378,9 @@ object Pcs {
                     ipv6 = winner.ipv6.ifEmpty { loser.ipv6 },
                     // A refusal on either record sticks.
                     outsideEnabled = winner.outsideEnabled && loser.outsideEnabled,
+                    plugId = winner.plugId.ifEmpty { loser.plugId },
+                    plugName = if (winner.plugId.isNotEmpty()) winner.plugName else loser.plugName,
+                    plugPending = winner.plugPending || loser.plugPending,
                 )
                 DiagLog.log(ctx, "pcs: merging duplicate ${loser.name} " +
                     "(${loser.host}) into ${merged.name} (${merged.host})")
@@ -584,6 +608,19 @@ object Pcs {
         DiagLog.log(ctx, "pcs: outside-network access for " +
             "${list.firstOrNull { it.id == id }?.name ?: id} " +
             if (on) "allowed" else "refused (LAN only)")
+    }
+
+    fun setPlug(ctx: Context, id: String, plugId: String,
+                plugName: String, pending: Boolean) {
+        val list = list(ctx).map {
+            if (it.id == id) it.copy(plugId = plugId, plugName = plugName,
+                plugPending = pending) else it
+        }
+        save(ctx, list)
+        DiagLog.log(ctx, "plug: ${list.firstOrNull { it.id == id }?.name ?: id} " +
+            "associated plug " +
+            if (plugId.isEmpty()) "cleared" else plugName +
+                if (pending) " (sync pending — PC unreachable)" else "")
     }
 
     /** Keep the old single-PC keys mirroring the most recently

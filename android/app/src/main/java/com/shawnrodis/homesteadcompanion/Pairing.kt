@@ -270,7 +270,11 @@ object Pairing {
             } ?: emptyList()
             pairedPc = Pcs.upsert(ctx, hostname, powerHost, powerPort,
                 powerToken, pcStatsOn, machineId = incomingMachineId,
-                ipv6 = incomingIpv6)
+                ipv6 = incomingIpv6,
+                plugId = power.optString("plug_id")
+                    .takeIf { it != "null" } ?: "",
+                plugName = power.optString("plug_name")
+                    .takeIf { it != "null" } ?: "")
             // The freshly proven identity may merge an older
             // duplicate record of this same computer away.
             Power.reconcilePcs(ctx, force = true)
@@ -278,6 +282,12 @@ object Pairing {
             items += Item(true, "PC power control",
                 "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
                     "${Pcs.list(ctx).size} computer(s) paired; Home follows the computer you used most recently.")
+            pairedPc?.takeIf { it.plugId.isNotEmpty() }?.let {
+                items += Item(true, "Smart plug",
+                    "${it.plugName} powers $hostname — Companion can " +
+                        "power-cycle it (off, 5 seconds, on) through " +
+                        "another awake paired computer")
+            }
             val outsideOn = power.optBoolean("outside", true)
             items += if (outsideOn)
                 Item(true, "Outside-network access",

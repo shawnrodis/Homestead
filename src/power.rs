@@ -240,6 +240,79 @@ fn outside_json(ctx: &PowerContext) -> Value {
     })
 }
 
+
+// ---- smart plug association / power cycle ---------------------------
+//
+// A paired computer can be associated with the Smart Life/Tuya
+// plug that powers it (BIOS "power on after AC loss" boots it
+// when the plug comes back). The desktop GUI holds the Tuya
+// session; the SYSTEM service owns this endpoint but has no
+// Tuya credentials (by design), so plug state and cycle
+// requests pass through small JSON files beside phone.json:
+//   plugs.json       desktop publishes known plugs + this
+//                    computer's associated plug; Companion may
+//                    set the association (association_pending
+//                    until the desktop GUI adopts it into config)
+//   plug-cycle.json  Companion asks THIS computer to cycle a
+//                    plug (off, 5 s, on — matching Shawn's
+//                    SmartLife scene); the desktop GUI watcher
+//                    executes and writes status back here.
+// The executor must be a different, awake computer than the one
+// the plug powers — cycling your own plug kills the process
+// before it can turn the plug back on. Companion enforces that.
+
+pub fn plugs_file_in(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("plugs.json")
+}
+pub fn plug_cycle_file_in(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("plug-cycle.json")
+}
+fn plug_dir(ctx: &PowerContext) -> std::path::PathBuf {
+    ctx.phone_path().parent().map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+pub fn read_json_file(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+pub fn write_json_file(path: &std::path::Path, v: &Value) {
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+    // Service-written files in ProgramData must stay writable by
+    // the desktop GUI (user session) — same pattern as
+    // phone.json, but these two files only, never service.json.
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("icacls");
+        cmd.args([path.display().to_string(), "/grant".into(),
+                  "BUILTIN\\Users:M".into()]);
+        crate::hide_console(&mut cmd);
+        let _ = cmd.output();
+        if let Some(dir) = path.parent() {
+            let mut cmd = std::process::Command::new("icacls");
+            cmd.args([dir.display().to_string(), "/grant".into(),
+                      "BUILTIN\\Users:X".into()]);
+            crate::hide_console(&mut cmd);
+            let _ = cmd.output();
+        }
+    }
+}
+fn plugs_json(ctx: &PowerContext) -> Value {
+    read_json_file(&plugs_file_in(&plug_dir(ctx)))
+        .unwrap_or_else(|| json!({"plugs": [], "associated_id": "",
+            "associated_name": "", "updated_at": 0}))
+}
+fn plug_assoc_json(ctx: &PowerContext) -> Value {
+    let p = plugs_json(ctx);
+    json!({
+        "plug_id": p["associated_id"].as_str().unwrap_or(""),
+        "plug_name": p["associated_name"].as_str().unwrap_or(""),
+        "plug_updated_at": p["updated_at"].as_u64().unwrap_or(0),
+    })
+}
+
 fn identity_json(ctx: &PowerContext) -> Value {
     json!({
         "machine_id": ctx.machine_id(),
@@ -249,6 +322,7 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "service": ctx.service,
         "pre_login": ctx.service,
         "outside": outside_json(ctx),
+        "plug": plug_assoc_json(ctx),
     })
 }
 
@@ -608,6 +682,7 @@ fn dispatch_inner(
             "service": ctx.service,
             "pre_login": ctx.service,
             "outside": outside_json(ctx),
+            "plug": plug_assoc_json(ctx),
             }), None)
         }
         ("GET", "/power/identity") => (200, identity_json(ctx), None),
@@ -616,6 +691,7 @@ fn dispatch_inner(
             let mut body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             if let Some(o) = body.as_object_mut() {
                 o.insert("outside".into(), outside_json(ctx));
+                o.insert("plug".into(), plug_assoc_json(ctx));
             }
             (200, body, None)
         }
@@ -741,6 +817,71 @@ fn dispatch_inner(
                 ctx.outside.note_paired();
                 (200, json!({"ok": true, "host": host, "port": port, "outside": outside_json(ctx)}), None)
             }
+        }
+
+        ("GET", "/power/plugs") => (200, plugs_json(ctx), None),
+        ("POST", "/power/plug-association") => {
+            // Companion assigns (or clears) the plug powering
+            // THIS computer. Stored in plugs.json now; the
+            // desktop GUI adopts it into config on its next poll.
+            let id = body["plug_id"].as_str().unwrap_or("").trim().to_string();
+            let name = body["plug_name"].as_str().unwrap_or("").trim().to_string();
+            let mut p = plugs_json(ctx);
+            if !id.is_empty() {
+                let known = p["plugs"].as_array().map(|a| a.iter()
+                    .any(|d| d["id"].as_str() == Some(id.as_str())))
+                    .unwrap_or(false);
+                if !known {
+                    return (404, json!({"error":
+                        "that plug is not in this computer's known Smart Life plugs — open Homestead here so it can list them"}), None);
+                }
+            }
+            if let Some(o) = p.as_object_mut() {
+                o.insert("associated_id".into(), json!(id));
+                o.insert("associated_name".into(), json!(name));
+                o.insert("association_pending".into(), json!(true));
+                o.insert("updated_at".into(), json!(now_secs()));
+            }
+            write_json_file(&plugs_file_in(&plug_dir(ctx)), &p);
+            crate::hap::tstat_log(&format!(
+                "plug: association for this computer set from Companion: {}",
+                if id.is_empty() { "none".to_string() } else { name.clone() }));
+            (200, json!({"ok": true, "plug_id": id, "plug_name": name}), None)
+        }
+        ("POST", "/power/plug-cycle") => {
+            // Ask THIS (awake, executor) computer to cycle a plug:
+            // off, wait 5 s, on. The desktop GUI watcher runs it
+            // with its Tuya session; poll GET for status.
+            let id = body["plug_id"].as_str().unwrap_or("").trim().to_string();
+            let name = body["plug_name"].as_str().unwrap_or("").trim().to_string();
+            let target = body["target_name"].as_str().unwrap_or("").trim().to_string();
+            if id.is_empty() {
+                return (404, json!({"error": "plug_id required"}), None);
+            }
+            let p = plugs_json(ctx);
+            let known = p["plugs"].as_array().map(|a| a.iter()
+                .any(|d| d["id"].as_str() == Some(id.as_str())))
+                .unwrap_or(false);
+            if !known {
+                return (404, json!({"error":
+                    "that plug is not in this computer's known Smart Life plugs — open Homestead here so it can list them"}), None);
+            }
+            let cycle_id = format!("{}-{}", now_secs(), std::process::id());
+            let req = json!({
+                "id": cycle_id, "plug_id": id, "plug_name": name,
+                "target_name": target, "status": "pending",
+                "message": "Waiting for Homestead on this computer to run it",
+                "requested_at": now_secs(), "updated_at": now_secs(),
+            });
+            write_json_file(&plug_cycle_file_in(&plug_dir(ctx)), &req);
+            crate::hap::tstat_log(&format!(
+                "plug: power-cycle requested via Companion for {name} (target {target}) — off, 5s, on"));
+            (200, json!({"ok": true, "id": cycle_id, "status": "pending"}), None)
+        }
+        ("GET", "/power/plug-cycle") => {
+            let cur = read_json_file(&plug_cycle_file_in(&plug_dir(ctx)))
+                .unwrap_or_else(|| json!({"status": "none"}));
+            (200, cur, None)
         }
         ("GET" | "POST", _) => (404, json!({"error": "not found"}), None),
         _ => (405, json!({"error": "method not allowed"}), None),
@@ -976,6 +1117,51 @@ mod tests {
         let phone: PhoneAddr = Arc::new(RwLock::new(None));
         let ctx = Arc::new(PowerContext::default());
         (stats, phone, ctx)
+    }
+
+
+    #[test]
+    fn plug_association_and_cycle_queue() {
+        use crate::outside::PeerClass;
+        let dir = std::env::temp_dir()
+            .join(format!("homestead-plug-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        write_json_file(&plugs_file_in(&dir), &json!({
+            "plugs": [{"id": "p1", "name": "Desktop plug", "state": true}],
+            "associated_id": "", "associated_name": "", "updated_at": 1,
+        }));
+        let stats = Arc::new(RwLock::new(crate::stats::PcStats::default()));
+        let phone: PhoneAddr = Arc::new(RwLock::new(None));
+        let ctx = Arc::new(PowerContext {
+            phone_file: Some(dir.join("phone.json")),
+            ..Default::default()
+        });
+        // Unknown plug refused.
+        let (status, _, _) = dispatch("POST", "/power/plug-cycle",
+            &json!({"plug_id": "nope", "plug_name": "Nope"}),
+            PeerClass::Private, false, None, &stats, &phone, &ctx);
+        assert_eq!(status, 404);
+        // Association sticks + pending for desktop adoption.
+        let (status, _, _) = dispatch("POST", "/power/plug-association",
+            &json!({"plug_id": "p1", "plug_name": "Desktop plug"}),
+            PeerClass::Private, false, None, &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        let p = plugs_json(&ctx);
+        assert_eq!(p["associated_id"], "p1");
+        assert_eq!(p["association_pending"], true);
+        // Cycle queues pending for the GUI watcher.
+        let (status, body, _) = dispatch("POST", "/power/plug-cycle",
+            &json!({"plug_id": "p1", "plug_name": "Desktop plug",
+                    "target_name": "DESKTOP"}),
+            PeerClass::Private, false, None, &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "pending");
+        let (status, body, _) = dispatch("GET", "/power/plug-cycle",
+            &Value::Null, PeerClass::Private, false, None,
+            &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "pending");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

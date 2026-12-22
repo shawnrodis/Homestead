@@ -1322,6 +1322,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
                 )
+                PcPlugRow(run, pc) { pcs = Pcs.list(ctx) }
                 // Route-in-use chip + per-rung test. The ladder:
                 // LAN -> VPN -> IPv6 -> Mapped -> Punch.
                 Row(verticalAlignment = Alignment.CenterVertically,
@@ -1475,23 +1476,18 @@ fun PcControls(
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // No Wake chip while the PC is already awake.
-        if (awake != true) ActionChip("Wake", filled = true) {
+        if (awake != true) ActionChip(
+            if (pc.plugId.isNotEmpty()) "Wake / Power on" else "Wake",
+            filled = true) {
             if (target == null) {
                 run("No Wake-on-LAN target for ${pc.name} — pair again so " +
                     "the desktop sends its MAC address.") {}
             } else run("Waking ${pc.name}…") {
-                val err = Wol.wake(ctx, target)
-                Wol.recordResult(ctx, target.id, err)
+                // WoL first; if still offline after ~75 s and a
+                // smart plug is associated, cycle it automatically.
+                val note = Power.wakeWithPlugFallback(ctx, target)
                 Widgets.updateAll(ctx)
-                if (err != null) throw Exception(err)
-                // Confirm awake like the widget does.
-                repeat(6) {
-                    Thread.sleep(5000)
-                    if (Power.refreshAwake(ctx, target)) {
-                        Widgets.updateAll(ctx); return@run
-                    }
-                }
-                Widgets.updateAll(ctx)
+                DiagLog.log(ctx, "wake: $note")
             }
         }
         val powerTarget = target ?: WolTarget(
@@ -1506,6 +1502,129 @@ fun PcControls(
         Wol.lastResult(ctx, it.id)?.let { (ok, label) ->
             Text("Last wake: $label", color = if (ok) Dim else Danger, fontSize = 11.sp)
         }
+    }
+}
+
+
+/** Smart plug associated with one computer: picker (plugs any
+ *  reachable paired computer knows) + manual power cycle with
+ *  confirm. Wake also falls back to cycling automatically. */
+@Composable
+fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
+              onChanged: () -> Unit) {
+    val ctx = LocalContext.current
+    var picking by remember(pc.id) { mutableStateOf(false) }
+    var plugs by remember(pc.id) { mutableStateOf<List<Power.SmartPlug>?>(null) }
+    var confirmCycle by remember(pc.id) { mutableStateOf(false) }
+    Row(verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            if (pc.plugId.isEmpty()) "Smart plug: none"
+            else "Smart plug: ${pc.plugName}" +
+                if (pc.plugPending) " (sync pending)" else "",
+            color = Dim, fontSize = 11.sp,
+            modifier = Modifier.weight(1f))
+        ActionChip(if (pc.plugId.isEmpty()) "Choose plug" else "Change") {
+            picking = true; plugs = null
+            Thread {
+                val found = try { Power.allPlugs(ctx) }
+                    catch (e: Exception) { emptyList() }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    plugs = found
+                }
+            }.start()
+        }
+        if (pc.plugId.isNotEmpty())
+            ActionChip("Power cycle plug", color = Danger) {
+                confirmCycle = true
+            }
+    }
+    if (picking) {
+        AlertDialog(
+            onDismissRequest = { picking = false },
+            containerColor = Card,
+            title = { Text("Smart plug for ${pc.name}", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("The Smart Life plug that powers ${pc.name}. " +
+                        "Wake falls back to cycling it (off, 5 seconds, " +
+                        "on) if Wake-on-LAN doesn't bring it up — set " +
+                        "BIOS to power on after AC loss.",
+                        color = Dim, fontSize = 12.sp)
+                    when (val list = plugs) {
+                        null -> Text("Asking paired computers for plugs…",
+                            color = Dim, fontSize = 12.sp)
+                        else -> {
+                            if (list.isEmpty())
+                                Text("No plugs found — a paired computer " +
+                                    "with Homestead signed in to Smart " +
+                                    "Life must be awake to list them.",
+                                    color = Orange, fontSize = 12.sp)
+                            ActionChip("None") {
+                                picking = false
+                                run("Clearing plug for ${pc.name}…") {
+                                    Power.setPlug(ctx, pc, "", "")
+                                    android.os.Handler(
+                                        android.os.Looper.getMainLooper())
+                                        .post { onChanged() }
+                                }
+                            }
+                            list.forEach { plug ->
+                                ActionChip(
+                                    plug.name +
+                                        (plug.state?.let {
+                                            if (it) " (on)" else " (off)"
+                                        } ?: "") +
+                                        " · via ${plug.viaPc}",
+                                    filled = plug.id == pc.plugId) {
+                                    picking = false
+                                    run("Associating ${plug.name} with ${pc.name}…") {
+                                        Power.setPlug(ctx, pc, plug.id, plug.name)
+                                        android.os.Handler(
+                                            android.os.Looper.getMainLooper())
+                                            .post { onChanged() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { picking = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent)) {
+                    Text("Close")
+                }
+            },
+        )
+    }
+    if (confirmCycle) {
+        AlertDialog(
+            onDismissRequest = { confirmCycle = false },
+            containerColor = Card,
+            title = { Text("Power cycle ${pc.plugName}?", color = Txt) },
+            text = {
+                Text("This cuts power to ${pc.name} for 5 seconds, " +
+                    "then restores it. Unsaved work is lost. With BIOS " +
+                    "set to power on after AC loss, ${pc.name} boots " +
+                    "when power returns. Another awake paired computer " +
+                    "runs the cycle.", color = Dim, fontSize = 12.sp)
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmCycle = false
+                    run("Cycling ${pc.plugName} (off, 5s, on)…") {
+                        val msg = Power.cyclePlug(ctx, pc)
+                        DiagLog.log(ctx, "plug: manual cycle — $msg")
+                    }
+                }, colors = ButtonDefaults.buttonColors(containerColor = Danger)) {
+                    Text("Power cycle")
+                }
+            },
+            dismissButton = {
+                Button(onClick = { confirmCycle = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -2192,6 +2311,87 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             store.thermo = out.state
                             Widgets.updateAll(ctx)
                         }
+                }
+            }
+        }
+    }
+
+
+    // Smart Life / Tuya: same login method as desktop Homestead
+    // (legacy homeassistant API). Lets the phone discover and
+    // cycle plugs directly, even with every computer off.
+    CardBox {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Smart Life / Tuya", fontWeight = FontWeight.Bold, color = Txt,
+                modifier = Modifier.weight(1f))
+            if (Tuya.signedIn(ctx))
+                Text("● Signed in", color = Green, fontSize = 12.sp)
+        }
+        if (Tuya.signedIn(ctx)) {
+            Text(Tuya.username(ctx), color = Dim, fontSize = 12.sp)
+            Text("Plugs are discovered and power-cycled directly " +
+                "from this phone.", color = Dim, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ActionChip("Refresh plugs") {
+                    run("Discovering Smart Life plugs…") {
+                        val found = Tuya.plugs(ctx)
+                        DiagLog.log(ctx, "tuya: ${found.size} plug(s) via Accounts refresh")
+                    }
+                }
+                ActionChip("Sign out") {
+                    Tuya.signOut(ctx); run("Signed out.") {}
+                }
+            }
+        } else {
+            var tuyaUser by remember { mutableStateOf(store.get("tuya_user") ?: "") }
+            var tuyaPass by remember { mutableStateOf("") }
+            var tuyaRegion by remember {
+                mutableStateOf(store.get("tuya_country") ?: "1") }
+            var tuyaPlatform by remember {
+                mutableStateOf(store.get("tuya_platform") ?: "smart_life") }
+            Text("Same sign-in as desktop Homestead. Credentials " +
+                "go only to Tuya's servers and stay in this phone's " +
+                "secure store.", color = Dim, fontSize = 12.sp)
+            OutlinedTextField(tuyaUser, { tuyaUser = it },
+                label = { Text("Username (email or phone)") },
+                singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(tuyaPass, { tuyaPass = it },
+                label = { Text("Password") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+            Text("Region (where your account was registered)",
+                color = Dim, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("1" to "United States", "44" to "Europe",
+                    "86" to "China").forEach { (code, label) ->
+                    ActionChip(label, filled = tuyaRegion == code) {
+                        tuyaRegion = code
+                    }
+                }
+            }
+            Text("App platform", color = Dim, fontSize = 12.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("smart_life" to "Smart Life",
+                    "tuya" to "Tuya Smart").forEach { (code, label) ->
+                    ActionChip(label, filled = tuyaPlatform == code) {
+                        tuyaPlatform = code
+                    }
+                }
+            }
+            val cooldown = Tuya.cooldownSecs(ctx)
+            if (cooldown > 0)
+                Text("Smart Life allows one sign-in every 3 minutes. " +
+                    "Wait ${cooldown / 60}:" +
+                    "${"%02d".format(cooldown % 60)} and try again.",
+                    color = Orange, fontSize = 12.sp)
+            ActionChip("Sign in", filled = true) {
+                run("Signing in to Smart Life…") {
+                    Tuya.signIn(ctx, tuyaUser.trim(), tuyaPass,
+                        tuyaRegion, tuyaPlatform)
+                    val found = try { Tuya.plugs(ctx) }
+                        catch (e: Exception) { emptyList() }
+                    DiagLog.log(ctx,
+                        "tuya: signed in, ${found.size} plug(s) discovered")
                 }
             }
         }

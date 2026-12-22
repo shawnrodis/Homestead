@@ -445,6 +445,205 @@ object Power {
      *  (most recently active by default). Reboot reaches the desktop only while
      *  Homestead is running in a logged-in session — the Windows
      *  lock screen is fine, logged out / pre-login is not. */
+
+    data class SmartPlug(val id: String, val name: String,
+                         val state: Boolean?, val viaPc: String)
+
+    /** Known Smart Life plugs from one paired computer (its
+     *  desktop publishes the list; no Tuya credentials on phone). */
+    fun plugs(ctx: Context, pc: PairedPc): List<SmartPlug> {
+        val o = call(ctx, "GET", "/power/plugs", timeoutMs = 6000, pc = pc)
+        val arr = o.optJSONArray("plugs") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val d = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = d.optString("id").takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            SmartPlug(id, d.optString("name", "Plug"),
+                if (d.has("state") && !d.isNull("state"))
+                    d.optBoolean("state") else null, pc.name)
+        }
+    }
+
+    /** All plugs any reachable paired computer knows, deduped. */
+    fun allPlugs(ctx: Context): List<SmartPlug> {
+        val byId = LinkedHashMap<String, SmartPlug>()
+        // Phone's own Smart Life account first (direct discovery).
+        if (Tuya.signedIn(ctx)) {
+            try {
+                Tuya.plugs(ctx).forEach {
+                    byId.putIfAbsent(it.id,
+                        SmartPlug(it.id, it.name, it.state, "this phone"))
+                }
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "plug: direct Tuya discovery failed: ${e.message}")
+                Tuya.cachedPlugs(ctx).forEach {
+                    byId.putIfAbsent(it.id,
+                        SmartPlug(it.id, it.name, it.state, "this phone (cached)"))
+                }
+            }
+        }
+        for (pc in Pcs.list(ctx)) {
+            try {
+                plugs(ctx, pc).forEach { byId.putIfAbsent(it.id, it) }
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "plug: list via ${pc.name} failed: ${e.message}")
+            }
+        }
+        return byId.values.sortedBy { it.name.lowercase() }
+    }
+
+    /** Assign/clear [pc]'s plug: save locally, sync to that PC
+     *  when reachable (pending flag otherwise). Blocking. */
+    fun setPlug(ctx: Context, pc: PairedPc, plugId: String, plugName: String) {
+        var pending = false
+        try {
+            call(ctx, "POST", "/power/plug-association", timeoutMs = 6000,
+                pc = pc, body = org.json.JSONObject()
+                    .put("plug_id", plugId).put("plug_name", plugName))
+            DiagLog.log(ctx, "plug: association synced to ${pc.name}")
+        } catch (e: Exception) {
+            pending = true
+            DiagLog.log(ctx, "plug: association sync to ${pc.name} " +
+                "deferred (${e.message}) — will sync when it answers")
+        }
+        Pcs.setPlug(ctx, pc.id, plugId, plugName, pending)
+    }
+
+    /** Power-cycle [target]'s associated plug (off, 5 s, on)
+     *  through another awake paired computer — never the target
+     *  itself, which would die before turning the plug back on.
+     *  Blocking; polls the executor for the result. */
+    /** True only on a fresh answer from the PC itself. */
+    fun isAwakeNow(ctx: Context, pc: PairedPc): Boolean = try {
+        stats(ctx, pc); true
+    } catch (e: Exception) { false }
+
+    fun cyclePlug(ctx: Context, target: PairedPc): String {
+        require(target.plugId.isNotEmpty()) {
+            "No smart plug associated with ${target.name}."
+        }
+        // Never cycle a computer that is already awake/online.
+        if (isAwakeNow(ctx, target)) {
+            DiagLog.log(ctx, "plug: cycle refused — ${target.name} is already awake")
+            throw ApiException(
+                "${target.name} is already awake — not power-cycling its plug.")
+        }
+        // Direct from the phone when signed in to Smart Life —
+        // works even with every computer off.
+        if (Tuya.signedIn(ctx)) {
+            try {
+                return Tuya.cyclePlug(ctx, target.plugId, target.plugName)
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "plug: direct cycle failed " +
+                    "(${e.message}) — trying via another computer")
+            }
+        }
+        val executors = Pcs.list(ctx).filter { it.id != target.id }
+        if (executors.isEmpty()) throw ApiException(
+            "Power-cycling ${target.plugName} needs another awake " +
+            "paired computer to run it — ${target.name} can't turn " +
+            "its own plug back on. Sign in to Smart Life in " +
+            "Accounts, pair another computer, or use the Smart " +
+            "Life app.")
+        var lastError: String? = null
+        for (executor in executors) {
+            try {
+                DiagLog.log(ctx, "plug: power-cycle ${target.plugName} " +
+                    "for ${target.name} via ${executor.name} — off, 5s, on")
+                val started = call(ctx, "POST", "/power/plug-cycle",
+                    timeoutMs = 8000, pc = executor,
+                    body = org.json.JSONObject()
+                        .put("plug_id", target.plugId)
+                        .put("plug_name", target.plugName)
+                        .put("target_name", target.name))
+                val cycleId = started.optString("id")
+                // Poll executor until done/error (~40 s cap: off +
+                // 5 s + on + Tuya retries).
+                repeat(40) {
+                    Thread.sleep(1000)
+                    val st = try {
+                        call(ctx, "GET", "/power/plug-cycle",
+                            timeoutMs = 6000, pc = executor)
+                    } catch (e: Exception) { return@repeat }
+                    if (st.optString("id") != cycleId) return@repeat
+                    when (st.optString("status")) {
+                        "done" -> {
+                            DiagLog.log(ctx, "plug: cycle ${target.plugName} done via ${executor.name}")
+                            return st.optString("message",
+                                "${target.plugName} cycled — plug is back on")
+                        }
+                        "error" -> throw ApiException(st.optString("message",
+                            "Power cycle failed on ${executor.name}"))
+                    }
+                }
+                throw ApiException(
+                    "Power cycle via ${executor.name} didn't finish — " +
+                    "check Homestead is running there, then look at " +
+                    "its diagnostics log.")
+            } catch (e: ApiException) {
+                // A definite executor answer (unknown plug, cycle
+                // error) won't change on another PC with the same
+                // account; only unreachable executors fall through.
+                if (!isUnreachable(e.message)) throw e
+                lastError = e.message
+                DiagLog.log(ctx, "plug: executor ${executor.name} " +
+                    "unreachable (${e.message}) — trying next")
+            }
+        }
+        throw ApiException(
+            "No other paired computer answered to cycle " +
+            "${target.plugName} (${lastError ?: "all unreachable"}). " +
+            "Wake one first, or use the Smart Life app.")
+    }
+
+    /** Wake with automatic plug fallback: WoL, wait up to
+     *  [waitSecs] checking online, and if still offline and a
+     *  plug is associated, power-cycle it (off, 5 s, on).
+     *  Blocking; logs every step. Returns a human note. */
+    fun wakeWithPlugFallback(ctx: Context, target: WolTarget,
+                             waitSecs: Int = 75,
+                             onStatus: (String) -> Unit = {}): String {
+        val pc = Pcs.forTarget(ctx, target)
+        // Already awake? No WoL, and certainly no plug cycle.
+        if (pc != null && isAwakeNow(ctx, pc)) {
+            DiagLog.log(ctx, "wake: ${pc.name} already awake — skipping WoL and plug")
+            return "${pc.name} is already awake ✓"
+        }
+        DiagLog.log(ctx, "wake: WoL to ${target.name}")
+        val err = Wol.wake(ctx, target)
+        Wol.recordResult(ctx, target.id, err)
+        if (err != null) throw ApiException("Wake ${target.name} failed: $err")
+        onStatus("Waking…")
+        val deadline = System.currentTimeMillis() + waitSecs * 1000L
+        while (System.currentTimeMillis() < deadline) {
+            val online = if (pc != null) try {
+                stats(ctx, pc); true
+            } catch (e: Exception) { false }
+            else Wol.isOnline(target) == true
+            if (online) {
+                DiagLog.log(ctx, "wake: ${target.name} online after WoL")
+                return "${target.name} is awake ✓"
+            }
+            Thread.sleep(5000)
+        }
+        DiagLog.log(ctx, "wake: ${target.name} still offline after " +
+            "${waitSecs}s WoL wait")
+        if (pc == null || pc.plugId.isEmpty()) {
+            return "Wake packet sent — ${target.name} not answering yet" +
+                if (pc != null) " (no smart plug associated for fallback)" else ""
+        }
+        // Final recheck right before the plug step.
+        if (isAwakeNow(ctx, pc)) {
+            DiagLog.log(ctx, "wake: ${pc.name} came online — plug cycle cancelled")
+            return "${pc.name} is awake ✓"
+        }
+        onStatus("Cycling ${pc.plugName}…")
+        DiagLog.log(ctx, "wake: falling back to plug cycle " +
+            "${pc.plugName} for ${pc.name}")
+        val msg = cyclePlug(ctx, pc)
+        return "$msg ${pc.name} should boot now (BIOS power-on after AC loss)."
+    }
+
     fun powerAction(ctx: Context, action: String, pc: PairedPc? = Pcs.selected(ctx)): String {
         val body = call(ctx, "POST", "/power/$action", timeoutMs = 6000, pc = pc)
         return body.optString("hostname", pc?.name ?: "Desktop")
@@ -476,6 +675,33 @@ object Power {
 
     fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
         val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
+        // Plug association sync: a pending local choice pushes
+        // to the PC now that it answered; otherwise the
+        // desktop's association is authoritative.
+        if (pc != null) {
+            val plug = o.optJSONObject("plug")
+            if (pc.plugPending) {
+                try {
+                    call(ctx, "POST", "/power/plug-association",
+                        timeoutMs = 6000, pc = pc,
+                        body = org.json.JSONObject()
+                            .put("plug_id", pc.plugId)
+                            .put("plug_name", pc.plugName))
+                    Pcs.setPlug(ctx, pc.id, pc.plugId, pc.plugName, false)
+                    DiagLog.log(ctx, "plug: pending association synced to ${pc.name}")
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "plug: pending association sync to " +
+                        "${pc.name} failed: ${e.message}")
+                }
+            } else if (plug != null) {
+                val id = plug.optString("plug_id")
+                    .takeIf { it != "null" } ?: ""
+                val name = plug.optString("plug_name")
+                    .takeIf { it != "null" } ?: ""
+                if (id != pc.plugId || name != pc.plugName)
+                    Pcs.setPlug(ctx, pc.id, id, name, false)
+            }
+        }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),

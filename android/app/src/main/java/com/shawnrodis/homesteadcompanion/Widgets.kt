@@ -309,11 +309,14 @@ object Widgets {
         v.setTextViewText(R.id.title, target.name)
         val awake = if (target.power) Power.lastAwake(ctx, target.id) else null
         val last = Wol.lastResult(ctx, target.id)
+        val plug = Pcs.forTarget(ctx, target)
+            ?.takeIf { it.plugId.isNotEmpty() }
+        val wakeLabel = if (plug != null) "Wake / Power on" else "Wake"
         val (sub, color) = when {
             transient != null -> transient to Pal.DIM
             awake == true -> "Awake · tap to hibernate" to Pal.GREEN
-            awake == false -> "Asleep · tap to wake" to Pal.DIM
-            last == null -> "Tap to wake" to Pal.DIM
+            awake == false -> "Asleep · tap to ${wakeLabel.lowercase()}" to Pal.DIM
+            last == null -> "Tap to ${wakeLabel.lowercase()}" to Pal.DIM
             last.first -> last.second to Pal.GREEN
             else -> last.second.take(24) to Pal.DANGER
         }
@@ -534,25 +537,18 @@ class WidgetActionReceiver : BroadcastReceiver() {
                         if (target != null) {
                             val mgr = AppWidgetManager.getInstance(ctx)
                             mgr.updateAppWidget(widgetId, Widgets.wolViews(ctx, widgetId, "Sending…"))
-                            val error = Wol.wake(ctx, target)
-                            Wol.recordResult(ctx, target.id, error)
-                            // If a host is set, give it a few seconds and
-                            // report whether it came online.
+                            // WoL, wait ~75 s, then automatic
+                            // smart-plug cycle fallback if a plug
+                            // is associated and still offline.
+                            var error: String? = null
                             var note: String? = null
-                            if (error == null && target.power && Power.endpoint(ctx) != null) {
-                                // Desktop Homestead confirms the wake.
-                                for (attempt in 0 until 12) {
-                                    if (Power.refreshAwake(ctx, target)) { note = "Awake ✓"; break }
-                                    mgr.updateAppWidget(widgetId, Widgets.wolViews(ctx, widgetId, "Waking…"))
-                                    Thread.sleep(2500)
+                            try {
+                                note = Power.wakeWithPlugFallback(ctx, target) { status ->
+                                    mgr.updateAppWidget(widgetId,
+                                        Widgets.wolViews(ctx, widgetId, status))
                                 }
-                                if (note == null) note = "Sent — desktop not answering yet"
-                            } else if (error == null && target.host.isNotBlank()) {
-                                for (attempt in 0 until 6) {
-                                    if (Wol.isOnline(target) == true) { note = "Online ✓"; break }
-                                    Thread.sleep(2000)
-                                }
-                                if (note == null) note = "Sent — no reply yet"
+                            } catch (e: Exception) {
+                                error = e.message ?: "Wake failed"
                             }
                             mgr.updateAppWidget(
                                 widgetId,

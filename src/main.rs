@@ -581,6 +581,15 @@ struct Config {
     /// off (no exposure) before pairing. Some(false) = LAN only.
     #[serde(default)]
     outside_enabled: Option<bool>,
+    /// Smart Life/Tuya plug powering THIS computer (Settings ->
+    /// Accounts picker, or set from Companion). Companion can
+    /// power-cycle it through another awake paired computer;
+    /// with BIOS "power on after AC loss" the PC boots when the
+    /// plug comes back on. Empty = none (default).
+    #[serde(default)]
+    power_plug_id: String,
+    #[serde(default)]
+    power_plug_name: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -741,6 +750,99 @@ fn apply_backup(cfg: &mut Config, v: &Value) -> Result<String, String> {
 
 /// Payload sent to the companion phone on QR pairing: account
 /// metadata + settings only (see pairing.rs).
+
+/// Dirs plug state files live in: user config dir (desktop
+/// endpoint) and ProgramData (SYSTEM service endpoint).
+fn plug_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![config_dir()];
+    #[cfg(target_os = "windows")]
+    dirs.push(crate::service::program_data_dir());
+    dirs
+}
+
+/// Background watcher: executes plug power-cycle requests the
+/// power endpoint queued in plug-cycle.json (off, 5 s, on —
+/// Shawn's SmartLife scene), using the latest Tuya snapshot.
+/// Runs even while the window is hidden in the tray / Server
+/// mode, which is exactly when Companion needs it.
+fn start_plug_watcher(
+    net: Arc<Mutex<Option<(Session, Option<(Creds, String)>, Prefs)>>>,
+) {
+    std::thread::spawn(move || {
+        let mut handled: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            for dir in plug_dirs() {
+                let path = crate::power::plug_cycle_file_in(&dir);
+                let Some(mut req) = crate::power::read_json_file(&path)
+                    else { continue };
+                if req["status"].as_str() != Some("pending") { continue; }
+                let id = req["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() || handled.contains(&id) { continue; }
+                let age = crate::power::now_secs()
+                    .saturating_sub(req["requested_at"].as_u64().unwrap_or(0));
+                if age > 120 {
+                    handled.insert(id);
+                    continue;
+                }
+                handled.insert(id.clone());
+                let plug_id = req["plug_id"].as_str().unwrap_or("").to_string();
+                let plug_name = req["plug_name"].as_str().unwrap_or("plug").to_string();
+                let snapshot = net.lock().ok().and_then(|g| g.clone());
+                let mut set_status = |status: &str, message: String| {
+                    if let Some(o) = req.as_object_mut() {
+                        o.insert("status".into(), json!(status));
+                        o.insert("message".into(), json!(message));
+                        o.insert("updated_at".into(),
+                            json!(crate::power::now_secs()));
+                    }
+                    crate::power::write_json_file(&path, &req);
+                };
+                let Some((session, creds, prefs)) = snapshot else {
+                    crate::hap::tstat_log(&format!(
+                        "plug: cycle {plug_name} FAILED — not signed in to Smart Life here"));
+                    set_status("error",
+                        "Homestead here is not signed in to Smart Life".into());
+                    continue;
+                };
+                crate::hap::tstat_log(&format!(
+                    "plug: cycling {plug_name} — off, 5s, on"));
+                set_status("off", format!("Turning {plug_name} off…"));
+                let client = http_client();
+                let control = |value: i64| -> bool {
+                    match fresh_session(&client, &session, &creds, &prefs, false) {
+                        Ok(s) => net_control(&client, &s, &plug_id,
+                            "turnOnOff", &json!(value), &prefs),
+                        Err(_) => false,
+                    }
+                };
+                if !control(0) {
+                    crate::hap::tstat_log(&format!(
+                        "plug: cycle {plug_name} FAILED turning off"));
+                    set_status("error",
+                        format!("Could not turn {plug_name} off"));
+                    continue;
+                }
+                set_status("waiting",
+                    format!("{plug_name} off — back on in 5 seconds"));
+                std::thread::sleep(Duration::from_secs(5));
+                if control(1) {
+                    crate::hap::tstat_log(&format!(
+                        "plug: cycle {plug_name} done — plug back on"));
+                    set_status("done",
+                        format!("{plug_name} cycled — plug is back on"));
+                } else {
+                    crate::hap::tstat_log(&format!(
+                        "plug: cycle {plug_name} FAILED turning back on"));
+                    set_status("error", format!(
+                        "Turned {plug_name} off but could not turn it back on — use the Smart Life app"));
+                }
+            }
+        }
+    });
+}
+
 fn companion_payload(cfg: &Config) -> Value {
     json!({
         "v": 1,
@@ -776,6 +878,10 @@ fn companion_payload(cfg: &Config) -> Value {
             "machine_id": crate::power::machine_id(),
             "ipv6": crate::outside::ipv6_candidates(),
             "outside": cfg.outside_enabled != Some(false),
+            // Associated smart plug (id/name only — no Tuya
+            // credentials ever leave this computer).
+            "plug_id": cfg.power_plug_id,
+            "plug_name": cfg.power_plug_name,
         },
         // Wake-on-LAN machine for this computer, ready-made so
         // pairing adds it to the phone's WoL widget targets
@@ -7882,6 +7988,10 @@ struct App {
     /// (the service's manager when it owns 18781).
     outside_status_remote: Arc<Mutex<Option<String>>>,
     outside_status_fetched: Option<Instant>,
+    /// Smart-plug cycle watcher snapshot (Tuya session/creds/
+    /// prefs) + association-adoption poll timer.
+    plug_net: Arc<Mutex<Option<(Session, Option<(Creds, String)>, Prefs)>>>,
+    plug_poll_at: Option<Instant>,
     /// An install/uninstall thread is in flight (UAC pending).
     service_busy: bool,
     /// Extra brands (v2.0.15) inputs + async results.
@@ -8245,6 +8355,8 @@ impl App {
                 crate::outside::Mode::Auto, false),
             outside_status_remote: Arc::new(Mutex::new(None)),
             outside_status_fetched: None,
+            plug_net: Arc::new(Mutex::new(None)),
+            plug_poll_at: None,
             service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
@@ -8325,6 +8437,8 @@ impl App {
         // registered. No exposure before pairing either way.
         app.outside_state.set_mode(
             crate::outside::Mode::from_config(app.cfg.outside_enabled));
+        start_plug_watcher(app.plug_net.clone());
+        app.publish_plugs();
         crate::power::refresh_phone_registration(&app.phone_addr);
         if app.phone_addr.read().map(|slot| slot.is_some()).unwrap_or(false) {
             app.outside_state.note_paired();
@@ -9014,6 +9128,68 @@ impl App {
         );
         if persist {
             self.save();
+        }
+        self.publish_plugs();
+    }
+
+    /// Known Smart Life plugs (switches that are not lights):
+    /// the picker source on desktop and Companion.
+    fn known_plugs(&self) -> Vec<(String, String, bool)> {
+        let mut plugs: Vec<(String, String, bool)> = self.devices.iter()
+            .filter(|d| d.kind == "switch" && !device_is_light(d) && !d.is_scene)
+            .map(|d| (d.id.clone(), d.name.clone(), d.state))
+            .collect();
+        plugs.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        plugs
+    }
+
+    /// Publish plugs + this computer's association for the power
+    /// endpoint (service or desktop) and refresh the cycle
+    /// watcher's Tuya snapshot. Written to both the user config
+    /// dir and ProgramData (service dir; best-effort).
+    fn publish_plugs(&mut self) {
+        if let Ok(mut g) = self.plug_net.lock() {
+            *g = self.session.clone().map(|session|
+                (session, self.creds_for_net(), self.cfg.prefs.clone()));
+        }
+        let plugs: Vec<Value> = self.known_plugs().iter().map(|(id, name, state)|
+            json!({"id": id, "name": name, "state": state})).collect();
+        let body = json!({
+            "plugs": plugs,
+            "associated_id": self.cfg.power_plug_id,
+            "associated_name": self.cfg.power_plug_name,
+            "association_pending": false,
+            "updated_at": crate::power::now_secs(),
+        });
+        for dir in plug_dirs() {
+            crate::power::write_json_file(
+                &crate::power::plugs_file_in(&dir), &body);
+        }
+    }
+
+    /// Adopt a plug association set from Companion (plugs.json
+    /// association_pending) into config. Polled from ui().
+    fn poll_plug_association(&mut self) {
+        let due = self.plug_poll_at
+            .map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(true);
+        if !due { return; }
+        self.plug_poll_at = Some(Instant::now());
+        for dir in plug_dirs() {
+            let Some(p) = crate::power::read_json_file(
+                &crate::power::plugs_file_in(&dir)) else { continue };
+            if p["association_pending"].as_bool() != Some(true) { continue; }
+            let id = p["associated_id"].as_str().unwrap_or("").to_string();
+            let name = p["associated_name"].as_str().unwrap_or("").to_string();
+            if id != self.cfg.power_plug_id || name != self.cfg.power_plug_name {
+                crate::hap::tstat_log(&format!(
+                    "plug: association adopted from Companion: {}",
+                    if id.is_empty() { "none".into() } else { name.clone() }));
+                self.cfg.power_plug_id = id;
+                self.cfg.power_plug_name = name;
+                self.save();
+            }
+            self.publish_plugs();
+            break;
         }
     }
 
@@ -18747,6 +18923,52 @@ impl App {
                                 self.settings_details(ui, &pal, "wake_assertions_help", "From pmset -g assertions, refreshed about every 15 seconds while this section is open. Companion shows the same list on this Mac's computer card. Only sleep-preventing assertions are listed; background-task and recent-activity bookkeeping entries are omitted.");
                                 ui.add_space(6.0);
                             }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Smart plug for this computer").size(14.0).strong());
+                            ui.label(RichText::new(
+                                "The Smart Life plug that powers this computer, if any. Companion can power-cycle it (off, 5 seconds, on) through another awake paired computer — with BIOS \u{201c}power on after AC loss\u{201d} this computer boots when the plug comes back."
+                            ).size(11.5).color(pal.dim));
+                            {
+                                let plugs = self.known_plugs();
+                                let current = if self.cfg.power_plug_id.is_empty() {
+                                    "None".to_string()
+                                } else if self.cfg.power_plug_name.is_empty() {
+                                    self.cfg.power_plug_id.clone()
+                                } else { self.cfg.power_plug_name.clone() };
+                                let mut chosen: Option<(String, String)> = None;
+                                ComboBox::from_id_salt("power_plug_picker")
+                                    .selected_text(current)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(
+                                            self.cfg.power_plug_id.is_empty(), "None").clicked() {
+                                            chosen = Some((String::new(), String::new()));
+                                        }
+                                        for (id, name, state) in &plugs {
+                                            let label = format!("{name} ({})",
+                                                if *state { "on" } else { "off" });
+                                            if ui.selectable_label(
+                                                &self.cfg.power_plug_id == id, label).clicked() {
+                                                chosen = Some((id.clone(), name.clone()));
+                                            }
+                                        }
+                                    });
+                                if plugs.is_empty() {
+                                    ui.label(RichText::new(
+                                        "No Smart Life plugs known yet — sign in above and let devices load."
+                                    ).size(11.5).color(pal.dim));
+                                }
+                                if let Some((id, name)) = chosen {
+                                    if id != self.cfg.power_plug_id {
+                                        crate::hap::tstat_log(&format!(
+                                            "plug: association for this computer set in Settings: {}",
+                                            if id.is_empty() { "none".into() } else { name.clone() }));
+                                        self.cfg.power_plug_id = id;
+                                        self.cfg.power_plug_name = name;
+                                        self.save();
+                                        self.publish_plugs();
+                                    }
+                                }
+                            }
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {
                                 if ui.add(Button::new("Pair phone")).clicked() {
@@ -21170,6 +21392,7 @@ fn auto_ui_scale(unzoomed_width: f32) -> f32 {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.check_resume(ui.ctx());
+        self.poll_plug_association();
         // Auto-scale with window size: unzoomed width is invariant
         // under zoom changes, so no feedback loop. Snap on first
         // frame, ease afterwards; repaint while easing.
@@ -27043,6 +27266,8 @@ mod tests {
                 crate::outside::Mode::Auto, false),
             outside_status_remote: Arc::new(Mutex::new(None)),
             outside_status_fetched: None,
+            plug_net: Arc::new(Mutex::new(None)),
+            plug_poll_at: None,
             service_busy: false,
             hue_host_input: String::new(),
             wemo_host_input: String::new(),
