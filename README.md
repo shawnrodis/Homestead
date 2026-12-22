@@ -37,26 +37,12 @@ Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Li
 
 ### Homestead Companion (Android)
 
-<!-- Companion screenshots go here once a clean set is captured
-     (Settings → Screenshots → Capture all screens). Expected
-     files under docs/companion/, one per tab plus the widgets:
-       homestead-home.png, homestead-pcs.png,
-       homestead-accounts.png, homestead-settings.png,
-       homestead-widget-voltage.png, homestead-widget-thermostat.png,
-       homestead-widget-car-strip.png,
-       homestead-widget-thermostat-strip.png,
-       homestead-widget-car-card.png,
-       homestead-widget-thermostat-card.png,
-       homestead-widget-wol.png, homestead-widget-pc-stats.png
-     Blur computer names, the VPN hostname, and location before
-     committing. Uncomment and adjust widths when they land:
-
 <table>
   <tr>
-    <td><img src="docs/companion/homestead-home.png" alt="Companion Home tab" width="260"></td>
-    <td><img src="docs/companion/homestead-pcs.png" alt="Companion Computers tab" width="260"></td>
-    <td><img src="docs/companion/homestead-accounts.png" alt="Companion Accounts tab" width="260"></td>
-    <td><img src="docs/companion/homestead-settings.png" alt="Companion Settings tab" width="260"></td>
+    <td><img src="docs/companion/homestead-home-v2.png" alt="Companion Home tab" width="260"></td>
+    <td><img src="docs/companion/homestead-pcs-v2.png" alt="Companion Computers tab" width="260"></td>
+    <td><img src="docs/companion/homestead-accounts-v2.png" alt="Companion Accounts tab" width="260"></td>
+    <td><img src="docs/companion/homestead-settings-v2.png" alt="Companion Settings tab" width="260"></td>
   </tr>
 </table>
 
@@ -64,23 +50,22 @@ Widgets:
 
 <table>
   <tr>
-    <td><img src="docs/companion/homestead-widget-car-card.png" alt="Car card widget" width="360"></td>
-    <td><img src="docs/companion/homestead-widget-thermostat-card.png" alt="Thermostat card widget" width="300"></td>
+    <td><img src="docs/companion/homestead-widget-car-card-v2.png" alt="Car card widget" width="360"></td>
+    <td><img src="docs/companion/homestead-widget-thermostat-card-v2.png" alt="Thermostat card widget" width="300"></td>
   </tr>
   <tr>
-    <td><img src="docs/companion/homestead-widget-car-strip.png" alt="Car status strip widget" width="360"></td>
-    <td><img src="docs/companion/homestead-widget-thermostat-strip.png" alt="Thermostat strip widget" width="360"></td>
+    <td><img src="docs/companion/homestead-widget-car-strip-v2.png" alt="Car status strip widget" width="360"></td>
+    <td><img src="docs/companion/homestead-widget-thermostat-strip-v2.png" alt="Thermostat strip widget" width="360"></td>
   </tr>
   <tr>
-    <td><img src="docs/companion/homestead-widget-pc-stats.png" alt="Computer stats widget" width="360"></td>
+    <td><img src="docs/companion/homestead-widget-pc-stats-v2.png" alt="Computer stats widget" width="360"></td>
     <td>
-      <img src="docs/companion/homestead-widget-voltage.png" alt="Car battery voltage widget" width="110">
-      <img src="docs/companion/homestead-widget-thermostat.png" alt="Thermostat widget" width="110">
-      <img src="docs/companion/homestead-widget-wol.png" alt="Wake-on-LAN widget" width="110">
+      <img src="docs/companion/homestead-widget-voltage-v2.png" alt="Car battery voltage widget" width="110">
+      <img src="docs/companion/homestead-widget-thermostat-v2.png" alt="Thermostat widget" width="110">
+      <img src="docs/companion/homestead-widget-wol-v2.png" alt="Wake-on-LAN widget" width="110">
     </td>
   </tr>
 </table>
--->
 
 ## Download
 
