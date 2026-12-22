@@ -104,6 +104,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.3.0
 
+- **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):** new
+  flat geometric house icon everywhere — charcoal tile with a
+  blue-to-purple roof and warm window. Windows keeps the
+  backgroundless artwork (exe, installer, shortcuts, tray;
+  shortcuts point at a new Homestead5.ico so Windows drops the
+  cached icon), Mac adapts to light/dark/tinted Tahoe appearances
+  with the padded tile as the pre-Tahoe fallback and a monochrome
+  menu-bar template, Companion uses the same artwork as an adaptive
+  icon with a themed monochrome layer, and the web favicon and
+  Apple touch icon match.
+
 - **Patched 2026-12-21 (desktop v2.3.0, Windows only):** the
   Windows icon is backgroundless now — just the house artwork on
   transparency, no tile behind it — on the exe, installer,
