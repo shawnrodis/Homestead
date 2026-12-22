@@ -159,6 +159,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     // the update banner/popup are hidden so none of them land in
     // the screenshots.
     var capturing by remember { mutableStateOf(false) }
+    // Capture progress, shown during waits and hidden right
+    // before each shot so it never lands in a screenshot.
+    var captureProgress by remember { mutableStateOf<String?>(null) }
     // One scroll state shared by every tab (the Column below), so
     // capture can scroll each tab to the top before shooting it.
     val scrollState = rememberScrollState()
@@ -218,14 +221,22 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     }
 
     fun captureAll() {
-        val activity = ctx as? android.app.Activity ?: return
-        if (capturing || busy) return
+        DiagLog.log(ctx, "capture-all: clicked busy=$busy capturing=$capturing tab=$tab")
+        val activity = ctx as? android.app.Activity ?: run {
+            DiagLog.log(ctx, "capture-all: no activity, aborting"); return
+        }
+        if (capturing) {
+            status = "Capture already running…"; statusTabs = setOf(3); return
+        }
+        // Not blocked by `busy`: a stuck refresh/update check
+        // used to make this button silently do nothing.
         val startTab = tab
         val startScroll = scrollState.value
         // Not `busy`: that drives the header spinner and the
         // pull-to-refresh indicator, which used to sit in every
         // shot. `capturing` hides those plus banners instead.
         capturing = true; status = null; statusTabs = emptySet()
+        captureProgress = "Capturing screenshots…"
         DiagLog.log(ctx, "capture-all: start tab=$startTab")
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
@@ -237,7 +248,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     DiagLog.log(ctx, "capture-all: waiting for VPN to settle")
                     val vpnStart = System.currentTimeMillis()
                     while (OpenVpn.snapshot(ctx).state == VpnState.CONNECTING &&
-                        System.currentTimeMillis() - vpnStart < 90_000) delay(500)
+                        System.currentTimeMillis() - vpnStart < 20_000) {
+                        val left = (20_000 - (System.currentTimeMillis() - vpnStart)) / 1000
+                        captureProgress = "Capturing… waiting for VPN (${left}s max, then continuing)"
+                        delay(500)
+                    }
                     DiagLog.log(ctx, "capture-all: VPN state=" +
                         "${OpenVpn.snapshot(ctx).state} after " +
                         "${System.currentTimeMillis() - vpnStart}ms")
@@ -249,6 +264,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 // names and shot Settings twice, mid-scroll.)
                 for ((i, name) in listOf("home", "pcs", "accounts", "settings").withIndex()) {
                     val tabStart = System.currentTimeMillis()
+                    captureProgress = "Capturing $name (${i + 1} of 4)…"
                     tab = i
                     withFrameNanos { }; withFrameNanos { }
                     scrollState.scrollTo(0)
@@ -259,10 +275,15 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     // than the switch, so no Checking card and no
                     // mid-stitch height change. Offline machines
                     // settle as Offline/asleep once their route
-                    // ladder finishes. Cap 90 s and log who was
+                    // ladder finishes. Cap 30 s and log who was
                     // still pending rather than hang forever.
                     if (i == 0 || i == 1) {
-                        fun pending() = Pcs.list(ctx).filter { pc ->
+                        // Home only polls the selected computer;
+                        // waiting for every paired machine there
+                        // always timed out. Computers polls all.
+                        val watched = if (i == 0)
+                            listOfNotNull(Pcs.selected(ctx)) else Pcs.list(ctx)
+                        fun pending() = watched.filter { pc ->
                             val fresh = maxOf(
                                 Power.cachedStats(ctx, pc)?.second ?: 0L,
                                 Power.lastReachableMs(ctx, pc) ?: 0L,
@@ -271,7 +292,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         }
                         var waitLogged = false
                         while (pending().isNotEmpty() &&
-                            System.currentTimeMillis() - tabStart < 90_000) {
+                            System.currentTimeMillis() - tabStart < 30_000) {
+                            val leftS = (30_000 -
+                                (System.currentTimeMillis() - tabStart)) / 1000
+                            captureProgress = "Capturing $name… waiting for " +
+                                "${pending().joinToString { it.name }} (${leftS}s max, then continuing)"
                             if (!waitLogged) {
                                 waitLogged = true
                                 DiagLog.log(ctx, "capture-all: $name waiting " +
@@ -287,6 +312,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     } else {
                         delay(600)
                     }
+                    captureProgress = null
                     withFrameNanos { }; withFrameNanos { }
                     // Re-scroll to top (settling can change card
                     // heights) and read the full scroll range.
@@ -344,6 +370,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     if (uri != null) uris += uri
                     DiagLog.log(ctx, "capture-all: $name ${if (uri != null) "saved" else "FAILED"}")
                 }
+                captureProgress = "Capturing widgets…"
                 val widgetUris = Capture.widgets(ctx)
                 uris += widgetUris
                 DiagLog.log(ctx, "capture-all: widgets saved=${widgetUris.size}/8 total=${uris.size}")
@@ -357,7 +384,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             } finally {
                 Capture.frozen = false
                 tab = startTab
-                capturing = false
+                capturing = false; captureProgress = null
                 withFrameNanos { }; withFrameNanos { }
                 scrollState.scrollTo(startScroll)
             }
@@ -615,6 +642,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 if (busy && !capturing) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
             if (!capturing && tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            if (capturing) captureProgress?.let {
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = Accent, strokeWidth = 2.dp)
+                    Text(it, color = Txt, fontSize = 13.sp)
+                }
+            }
             update?.takeIf { !capturing && updateBannerSnoozed != it.fingerprint }?.let { u ->
                 CardBox(borderColor = Accent) {
                     Row(verticalAlignment = Alignment.CenterVertically,
