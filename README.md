@@ -21,7 +21,7 @@ Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Li
 ## Screenshots
 
 <p align="center">
-  <img src="docs/battlestation.jpg" alt="Homestead running on a second monitor at a real desk setup" width="880">
+  <img src="docs/battlestation-v2.jpg" alt="Homestead running on a second monitor at a real desk setup" width="880">
   <br><em>On a second monitor at my desk. Camera feed and a few details are blurred.</em>
 </p>
 
