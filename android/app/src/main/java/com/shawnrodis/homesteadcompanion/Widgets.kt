@@ -537,7 +537,7 @@ class WidgetActionReceiver : BroadcastReceiver() {
                         if (target != null) {
                             val mgr = AppWidgetManager.getInstance(ctx)
                             mgr.updateAppWidget(widgetId, Widgets.wolViews(ctx, widgetId, "Sending…"))
-                            // WoL, wait ~75 s, then automatic
+                            // WoL, wait 3 min, then automatic
                             // smart-plug cycle fallback if a plug
                             // is associated and still offline.
                             var error: String? = null

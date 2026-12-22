@@ -1483,7 +1483,7 @@ fun PcControls(
                 run("No Wake-on-LAN target for ${pc.name} — pair again so " +
                     "the desktop sends its MAC address.") {}
             } else run("Waking ${pc.name}…") {
-                // WoL first; if still offline after ~75 s and a
+                // WoL first; if still offline after 3 min and a
                 // smart plug is associated, cycle it automatically.
                 val note = Power.wakeWithPlugFallback(ctx, target)
                 Widgets.updateAll(ctx)
@@ -1608,7 +1608,8 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("The Smart Life plug that powers ${pc.name}. " +
                         "Wake falls back to cycling it (off, 5 seconds, " +
-                        "on) if Wake-on-LAN doesn't bring it up — set " +
+                        "on) if Wake-on-LAN doesn't bring it up " +
+                        "within 3 minutes — set " +
                         "BIOS to power on after AC loss.",
                         color = Dim, fontSize = 12.sp)
                     if (!signedIn) {

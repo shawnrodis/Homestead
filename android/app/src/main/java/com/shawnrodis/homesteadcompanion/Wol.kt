@@ -629,11 +629,13 @@ object Power {
     }
 
     /** Wake with automatic plug fallback: WoL, wait up to
-     *  [waitSecs] checking online, and if still offline and a
-     *  plug is associated, power-cycle it (off, 5 s, on).
-     *  Blocking; logs every step. Returns a human note. */
+     *  [waitSecs] checking online (forgiving 3 minutes — a slow
+     *  N100 can take that long to boot and answer), and if
+     *  still offline and a plug is associated, power-cycle it
+     *  (off, 5 s, on). Blocking; logs every step with a
+     *  countdown. Returns a human note. */
     fun wakeWithPlugFallback(ctx: Context, target: WolTarget,
-                             waitSecs: Int = 75,
+                             waitSecs: Int = 180,
                              onStatus: (String) -> Unit = {}): String {
         val pc = Pcs.forTarget(ctx, target)
         // Already awake? No WoL, and certainly no plug cycle.
@@ -645,16 +647,35 @@ object Power {
         val err = Wol.wake(ctx, target)
         Wol.recordResult(ctx, target.id, err)
         if (err != null) throw ApiException("Wake ${target.name} failed: $err")
-        onStatus("Waking…")
-        val deadline = System.currentTimeMillis() + waitSecs * 1000L
+        val hasPlug = pc != null && pc.plugId.isNotEmpty()
+        onStatus(if (hasPlug) "Waking… (plug fallback in " +
+            "${waitSecs / 60} min if it stays offline)" else "Waking…")
+        DiagLog.log(ctx, "wake: waiting up to ${waitSecs}s for " +
+            "${target.name} to answer" +
+            if (hasPlug) " before plug fallback" else "")
+        val start = System.currentTimeMillis()
+        val deadline = start + waitSecs * 1000L
+        var nextLogAt = start + 30_000L
         while (System.currentTimeMillis() < deadline) {
             val online = if (pc != null) try {
                 stats(ctx, pc); true
             } catch (e: Exception) { false }
             else Wol.isOnline(target) == true
             if (online) {
-                DiagLog.log(ctx, "wake: ${target.name} online after WoL")
+                val took = (System.currentTimeMillis() - start) / 1000
+                DiagLog.log(ctx, "wake: ${target.name} online after " +
+                    "WoL (${took}s)")
                 return "${target.name} is awake ✓"
+            }
+            val now = System.currentTimeMillis()
+            if (now >= nextLogAt && now < deadline) {
+                val remain = ((deadline - now) / 1000).toInt()
+                DiagLog.log(ctx, "wake: ${target.name} still offline, " +
+                    "${remain}s left" +
+                    if (hasPlug) " before plug fallback" else "")
+                onStatus("Waking… ${remain}s left" +
+                    if (hasPlug) " before plug fallback" else "")
+                nextLogAt = now + 30_000L
             }
             Thread.sleep(5000)
         }
