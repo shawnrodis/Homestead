@@ -15675,7 +15675,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        vec2((widths[0] - 112.0).max(80.0), 20.0),
+                        vec2((widths[0] - 198.0).max(60.0), 20.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.add(egui::Label::new(RichText::new(v.display_name()).size(15.0).strong()).truncate());
@@ -15695,14 +15695,17 @@ impl App {
                                     .to_string()
                             })
                             .unwrap_or_default();
-                        ui.label(
-                            RichText::new(format!(
-                                "Last refreshed {} · {}",
-                                crate::drone::updated_ago(fetched, now_ms()),
-                                clock
-                            ))
-                            .size(12.5)
-                            .color(if stale { GAUGE_ORANGE } else { pal.dim }),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Last refreshed {} · {}",
+                                    crate::drone::updated_ago(fetched, now_ms()),
+                                    clock
+                                ))
+                                .size(12.5)
+                                .color(if stale { GAUGE_ORANGE } else { pal.dim }),
+                            )
+                            .truncate(),
                         );
                     }
                 });
@@ -24890,7 +24893,7 @@ mod tests {
             "Locked · alarm armed",
             "Doors closed",
             "Cabin 77°F",
-            "updated 5 min ago",
+            "Last refreshed 5 min ago",
         ] {
             assert!(
                 texts.iter().any(|t| t.0.contains(expected)),
