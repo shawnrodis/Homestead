@@ -3,7 +3,6 @@ package com.shawnrodis.homesteadcompanion
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -21,8 +20,9 @@ import kotlin.coroutines.resume
 
 /** Multi-screenshot capture, like desktop "Capture all sections":
  *  every app tab plus each widget rendered at its picker size,
- *  saved as PNGs to Pictures/HomesteadCompanion for the
- *  sharing/redaction workflow, then offered via the share sheet. */
+ *  saved as PNGs to Downloads/HomesteadCompanion (via the
+ *  MediaStore Downloads collection, so they land in the real
+ *  Downloads folder) — no share sheet. */
 object Capture {
     /** True only while full-page slices are being shot: the
      *  computer-stats pollers pause so a card cannot change
@@ -39,25 +39,25 @@ object Capture {
             // instead of piling up "homestead-home (1).png" copies.
             try {
                 ctx.contentResolver.delete(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND " +
-                        "${MediaStore.Images.Media.RELATIVE_PATH} = ?",
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                        "${MediaStore.Downloads.RELATIVE_PATH} = ?",
                     arrayOf(
                         fileName,
-                        Environment.DIRECTORY_PICTURES + "/HomesteadCompanion/",
+                        Environment.DIRECTORY_DOWNLOADS + "/HomesteadCompanion/",
                     ),
                 )
             } catch (e: Exception) { /* fall through to insert */ }
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "image/png")
                 put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    Environment.DIRECTORY_PICTURES + "/HomesteadCompanion",
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/HomesteadCompanion",
                 )
             }
             val uri = ctx.contentResolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values,
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values,
             ) ?: return null
             ctx.contentResolver.openOutputStream(uri)?.use {
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
@@ -65,7 +65,7 @@ object Capture {
             uri
         } else {
             val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
                 "HomesteadCompanion",
             ).apply { mkdirs() }
             val f = File(dir, fileName)
@@ -127,13 +127,4 @@ object Capture {
         return out
     }
 
-    fun share(ctx: Context, uris: List<Uri>) {
-        if (uris.isEmpty()) return
-        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "image/png"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        ctx.startActivity(Intent.createChooser(intent, "Share screenshots"))
-    }
 }

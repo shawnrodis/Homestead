@@ -374,10 +374,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 captureProgress = "Capturing widgets…"
                 val widgetUris = Capture.widgets(ctx)
                 uris += widgetUris
-                DiagLog.log(ctx, "capture-all: widgets saved=${widgetUris.size}/8 total=${uris.size}")
-                status = "Saved ${uris.size} screenshots to Pictures/HomesteadCompanion."
+                DiagLog.log(ctx, "capture-all: widgets saved=${widgetUris.size}/8 total=${uris.size} " +
+                    "to Downloads/HomesteadCompanion (no share sheet)")
+                status = "Saved ${uris.size} screenshots to Downloads/HomesteadCompanion."
                 statusTabs = setOf(3)
-                Capture.share(ctx, uris)
             } catch (e: Exception) {
                 Capture.frozen = false
                 DiagLog.log(ctx, "capture-all: failed ${e.message}")
