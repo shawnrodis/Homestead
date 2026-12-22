@@ -550,9 +550,19 @@ object Power {
         stats(ctx, pc); true
     } catch (e: Exception) { false }
 
-    fun cyclePlug(ctx: Context, target: PairedPc): String {
+    fun cyclePlug(ctx: Context, target: PairedPc,
+                  fromLadder: Boolean = false): String {
         require(target.plugId.isNotEmpty()) {
             "No smart plug associated with ${target.name}."
+        }
+        // Anti-spam: no manual cycle while this PC's wake ladder
+        // is running — the ladder owns the one allowed cycle.
+        if (!fromLadder && isWaking(target.id)) {
+            DiagLog.log(ctx, "plug: manual cycle ignored — wake " +
+                "ladder already running for ${target.name}")
+            throw ApiException("Wake already in progress for " +
+                "${target.name} — plug fallback runs automatically " +
+                "if it stays offline.")
         }
         // Never cycle a computer that is already awake/online.
         if (isAwakeNow(ctx, target)) {
@@ -645,9 +655,37 @@ object Power {
      *  still offline and a plug is associated, power-cycle it
      *  (off, 5 s, on). Blocking; logs every step with a
      *  countdown. Returns a human note. */
+    // Anti-spam: PCs whose wake ladder (WoL wait + plug cycle)
+    // is currently running. Repeat Wake presses for the same
+    // PC — app or widget — are ignored until it finishes.
+    private val waking =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    fun isWaking(pcId: String): Boolean = waking.contains(pcId)
+
     fun wakeWithPlugFallback(ctx: Context, target: WolTarget,
                              waitSecs: Int = 180,
                              onStatus: (String) -> Unit = {}): String {
+        val key = Pcs.forTarget(ctx, target)?.id ?: target.id
+        if (!waking.add(key)) {
+            DiagLog.log(ctx, "wake: repeat press ignored — ladder " +
+                "already running for ${target.name}")
+            onStatus("Already waking…")
+            return "${target.name} is already waking — " +
+                "repeat press ignored"
+        }
+        try {
+            return wakeLadder(ctx, target, waitSecs, onStatus)
+        } finally {
+            waking.remove(key)
+            DiagLog.log(ctx, "wake: ladder finished for " +
+                "${target.name} — Wake re-enabled")
+        }
+    }
+
+    private fun wakeLadder(ctx: Context, target: WolTarget,
+                           waitSecs: Int,
+                           onStatus: (String) -> Unit): String {
         val pc = Pcs.forTarget(ctx, target)
         // Already awake? No WoL, and certainly no plug cycle.
         if (pc != null && isAwakeNow(ctx, pc)) {
@@ -706,7 +744,7 @@ object Power {
             "${pc.plugName} for ${pc.name} (exactly once for this " +
             "Wake press — no retry loop)")
         // One cycle, then return — never loop until online.
-        val msg = cyclePlug(ctx, pc)
+        val msg = cyclePlug(ctx, pc, fromLadder = true)
         return "$msg ${pc.name} should boot now (BIOS power-on after AC loss)."
     }
 

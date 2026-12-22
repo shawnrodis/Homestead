@@ -840,18 +840,23 @@ fun DetailsText(summary: String, body: String) {
 /** Compact pill action (Computers tab): filled accent, or outlined. */
 @Composable
 fun ActionChip(label: String, filled: Boolean = false,
-               color: Color = Txt, onClick: () -> Unit) {
+               color: Color = Txt, enabled: Boolean = true,
+               onClick: () -> Unit) {
     Box(
         Modifier.clip(RoundedCornerShape(50))
-            .background(if (filled) Accent else Color.Transparent)
-            .border(1.dp, if (filled) Accent else Border,
+            .background(if (filled && enabled) Accent else Color.Transparent)
+            .border(1.dp, if (filled && enabled) Accent else Border,
                 RoundedCornerShape(50))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         // One line always: a squeezed chip (e.g. Address next to
         // Wake) must never break its label mid-word.
-        Text(label, color = if (filled) Color.White else color,
+        Text(label, color = when {
+                !enabled -> Dim
+                filled -> Color.White
+                else -> color
+            },
             fontSize = 12.sp, fontWeight = FontWeight.Medium,
             maxLines = 1, softWrap = false)
     }
@@ -1468,6 +1473,12 @@ fun PcControls(
     val target = Wol.targets(ctx).firstOrNull {
         it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
     }
+    // Anti-spam: Wake disabled for this PC while its ladder
+    // (3 min WoL wait + plug cycle) runs; repeat presses are
+    // ignored in Power too (widget presses included).
+    var waking by remember(pc.id) {
+        mutableStateOf(Power.isWaking(pc.id)) }
+    var wakeStatus by remember(pc.id) { mutableStateOf<String?>(null) }
     // FlowRow, not Row: with Wake + Hibernate + Reboot +
     // Advanced + ✕ the chips don't fit one line, and a plain Row
     // squeezes the last chip until its label wraps mid-word.
@@ -1475,19 +1486,50 @@ fun PcControls(
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // No Wake chip while the PC is already awake.
-        if (awake != true) ActionChip(
-            if (pc.plugId.isNotEmpty()) "Wake / Power on" else "Wake",
-            filled = true) {
-            if (target == null) {
+        // No Wake chip while the PC is already awake — unless a
+        // ladder is running, so its disabled state/status show.
+        if (awake != true || waking) ActionChip(
+            when {
+                waking -> "Waking…"
+                pc.plugId.isNotEmpty() -> "Wake / Power on"
+                else -> "Wake"
+            },
+            filled = true, enabled = !waking) {
+            if (waking) {
+                DiagLog.log(ctx, "wake: repeat press ignored for ${pc.name}")
+            } else if (target == null) {
                 run("No Wake-on-LAN target for ${pc.name} — pair again so " +
                     "the desktop sends its MAC address.") {}
-            } else run("Waking ${pc.name}…") {
-                // WoL first; if still offline after 3 min and a
-                // smart plug is associated, cycle it automatically.
-                val note = Power.wakeWithPlugFallback(ctx, target)
-                Widgets.updateAll(ctx)
-                DiagLog.log(ctx, "wake: $note")
+            } else {
+                waking = true
+                wakeStatus = "Waking ${pc.name}…" +
+                    if (pc.plugId.isNotEmpty())
+                        " plug fallback in 3 min if it stays offline"
+                    else ""
+                run("Waking ${pc.name}…") {
+                    try {
+                        // WoL first; if still offline after 3 min
+                        // and a smart plug is associated, cycle it
+                        // automatically (exactly once).
+                        val note = Power.wakeWithPlugFallback(ctx, target) { s ->
+                            android.os.Handler(
+                                android.os.Looper.getMainLooper()).post {
+                                wakeStatus = s
+                            }
+                        }
+                        Widgets.updateAll(ctx)
+                        DiagLog.log(ctx, "wake: $note")
+                        android.os.Handler(
+                            android.os.Looper.getMainLooper()).post {
+                            wakeStatus = note
+                        }
+                    } finally {
+                        android.os.Handler(
+                            android.os.Looper.getMainLooper()).post {
+                            waking = false
+                        }
+                    }
+                }
             }
         }
         val powerTarget = target ?: WolTarget(
@@ -1498,6 +1540,9 @@ fun PcControls(
         onFallback?.let { ActionChip("Advanced", color = Dim, onClick = it) }
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
+    if (waking || wakeStatus != null)
+        Text(wakeStatus ?: "Waking…", color = if (waking) Orange else Dim,
+            fontSize = 11.sp)
     target?.let {
         Wol.lastResult(ctx, it.id)?.let { (ok, label) ->
             Text("Last wake: $label", color = if (ok) Dim else Danger, fontSize = 11.sp)
@@ -1595,7 +1640,8 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
             }.apply { isDaemon = true }.start()
         }
         if (pc.plugId.isNotEmpty())
-            ActionChip("Power cycle plug", color = Danger) {
+            ActionChip("Power cycle plug", color = Danger,
+                enabled = !Power.isWaking(pc.id)) {
                 confirmCycle = true
             }
     }
