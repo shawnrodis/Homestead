@@ -22660,11 +22660,12 @@ mod tests {
             );
         }
         let n = bundled.len();
-        let cands = ffmpeg_candidates(
-            Path::new("/app"),
-            "/opt/ff/ffmpeg.exe",
-            "/usr/bin:/bin",
-        );
+        // PATH separator is platform-specific (';' on Windows).
+        let path_var = std::env::join_paths(["/usr/bin", "/bin"])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let cands = ffmpeg_candidates(Path::new("/app"), "/opt/ff/ffmpeg.exe", &path_var);
         assert_eq!(&cands[..n], &bundled[..]); // bundled first
         assert_eq!(cands[n], PathBuf::from("/opt/ff/ffmpeg.exe")); // override
         assert_eq!(cands[n + 1], Path::new("/usr/bin").join(bin)); // then PATH
