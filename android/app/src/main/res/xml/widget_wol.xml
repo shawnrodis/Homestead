@@ -4,7 +4,6 @@
     android:targetCellWidth="1" android:targetCellHeight="1"
     android:minResizeWidth="40dp" android:minResizeHeight="40dp"
     android:updatePeriodMillis="0"
-    android:previewLayout="@layout/preview_widget_wol"
     android:previewImage="@drawable/preview_widget_wol"
     android:initialLayout="@layout/widget_wol"
     android:configure="com.shawnrodis.homesteadcompanion.WolConfigActivity"

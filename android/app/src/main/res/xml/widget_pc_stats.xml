@@ -4,7 +4,6 @@
     android:targetCellWidth="4" android:targetCellHeight="1"
     android:minResizeWidth="180dp" android:minResizeHeight="40dp"
     android:updatePeriodMillis="1800000"
-    android:previewLayout="@layout/preview_widget_pc_stats"
     android:previewImage="@drawable/preview_widget_pc_stats"
     android:initialLayout="@layout/widget_pc_stats"
     android:resizeMode="horizontal|vertical"

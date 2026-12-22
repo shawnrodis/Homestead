@@ -3,7 +3,7 @@
     android:id="@+id/root" android:layout_width="match_parent" android:layout_height="match_parent"
     android:background="@drawable/widget_bg" android:orientation="vertical"
     android:gravity="center" android:padding="4dp">
-    <TextView android:id="@+id/value" android:layout_width="wrap_content" android:layout_height="wrap_content"
+    <TextView android:id="@+id/value" android:layout_width="match_parent" android:gravity="center" android:autoSizeTextType="uniform" android:autoSizeMinTextSize="11sp" android:autoSizeMaxTextSize="20sp" android:autoSizeStepGranularity="1sp" android:layout_height="wrap_content"
         android:text="72°" android:textColor="#E7EBF2" android:textSize="20sp" android:textStyle="bold"  android:fontFamily="sans-serif" />
     <TextView android:id="@+id/sub" android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:text="Heat · 72°" android:textColor="#8B94A7" android:textSize="10sp" android:maxLines="1"  android:fontFamily="sans-serif" />

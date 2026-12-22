@@ -302,7 +302,7 @@ object Widgets {
         if (target == null) {
             v.setTextViewText(R.id.title, "Wake PC")
             v.setTextViewText(R.id.sub, "Tap to set up")
-            v.setTextColor(R.id.icon, Pal.DIM)
+            v.setImageViewResource(R.id.icon, R.drawable.ic_power_dim)
             v.setOnClickPendingIntent(R.id.root, openApp(ctx, "tab" to "widgets"))
             return v
         }
@@ -320,7 +320,12 @@ object Widgets {
         v.setTextViewText(R.id.sub, sub)
         v.setTextColor(R.id.sub, color)
         // Awake = green power icon, asleep/unknown = accent/dim.
-        v.setTextColor(R.id.icon, when (awake) { true -> Pal.GREEN; false -> Pal.DIM; null -> Pal.ACCENT })
+        // Vector drawables, not the U+23FB glyph (tofu on Samsung).
+        v.setImageViewResource(R.id.icon, when (awake) {
+            true -> R.drawable.ic_power_green
+            false -> R.drawable.ic_power_dim
+            null -> R.drawable.ic_power_accent
+        })
         if (awake == true && target.power) {
             // Putting it back down is puzzle-gated in the app.
             v.setOnClickPendingIntent(R.id.root, openApp(ctx, "power_target" to target.id))

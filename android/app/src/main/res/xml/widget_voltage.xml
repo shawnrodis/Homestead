@@ -4,7 +4,6 @@
     android:targetCellWidth="1" android:targetCellHeight="1"
     android:minResizeWidth="40dp" android:minResizeHeight="40dp"
     android:updatePeriodMillis="1800000"
-    android:previewLayout="@layout/preview_widget_voltage"
     android:previewImage="@drawable/preview_widget_voltage"
     android:initialLayout="@layout/widget_voltage"
     android:resizeMode="horizontal|vertical"
