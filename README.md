@@ -46,24 +46,18 @@ Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Li
   </tr>
 </table>
 
-Widgets:
+#### Widgets
+
+<p align="center">
+  <img src="docs/companion/homestead-widgets-home-v3.jpg" alt="Companion widgets on a phone home screen: car card, car status row, computer stats, car voltage, thermostat, Wake-on-LAN, and thermostat row" width="360">
+</p>
 
 <table>
   <tr>
-    <td><img src="docs/companion/homestead-widget-car-card-v2.png" alt="Car card widget" width="360"></td>
-    <td><img src="docs/companion/homestead-widget-thermostat-card-v2.png" alt="Thermostat card widget" width="300"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/companion/homestead-widget-car-strip-v2.png" alt="Car status strip widget" width="360"></td>
-    <td><img src="docs/companion/homestead-widget-thermostat-strip-v2.png" alt="Thermostat strip widget" width="360"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/companion/homestead-widget-pc-stats-v2.png" alt="Computer stats widget" width="360"></td>
-    <td>
-      <img src="docs/companion/homestead-widget-voltage-v2.png" alt="Car battery voltage widget" width="110">
-      <img src="docs/companion/homestead-widget-thermostat-v2.png" alt="Thermostat widget" width="110">
-      <img src="docs/companion/homestead-widget-wol-v2.png" alt="Wake-on-LAN widget" width="110">
-    </td>
+    <td><img src="docs/companion/homestead-widgets-picker-car-v3.jpg" alt="Widget picker showing the car card and car status row widgets" width="260"></td>
+    <td><img src="docs/companion/homestead-widgets-picker-car-voltage-pc-v3.jpg" alt="Widget picker showing the car voltage and computer stats widgets" width="260"></td>
+    <td><img src="docs/companion/homestead-widgets-picker-thermostat-v3.jpg" alt="Widget picker showing the thermostat and thermostat card widgets" width="260"></td>
+    <td><img src="docs/companion/homestead-widgets-picker-thermostat-wake-v3.jpg" alt="Widget picker showing the thermostat row and Wake-on-LAN widgets" width="260"></td>
   </tr>
 </table>
 
