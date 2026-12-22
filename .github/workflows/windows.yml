@@ -29,6 +29,10 @@ jobs:
           $windres = Get-ChildItem -Path C:\ProgramData\mingw64 -Recurse -Filter windres.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $windres) { throw "windres not found after mingw install" }
           $windres.Directory.FullName >> $env:GITHUB_PATH
+      # Same GNU target as the build below (plain `cargo test` would
+      # use the MSVC host target and the windres resource object).
+      - name: Run the test suite
+        run: cargo test --target x86_64-pc-windows-gnu
       - name: Build the egui app (Windows, GNU target)
         run: cargo build --release --target x86_64-pc-windows-gnu
       # Pinned FFmpeg for the installer bundle: the gyan.dev 7.1.1

@@ -1,0 +1,114 @@
+package com.shawnrodis.homesteadcompanion
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** JVM unit tests for the pure logic (no Android framework calls):
+ *  Wake-on-LAN packet building, gauge math, refresh rates. */
+class WolTest {
+    @Test fun parseMacColon() {
+        assertArrayEquals(
+            byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(),
+                0xDD.toByte(), 0xEE.toByte(), 0xFF.toByte()),
+            Wol.parseMac("AA:BB:CC:DD:EE:FF"))
+    }
+
+    @Test fun parseMacOtherSeparatorsAndBareHex() {
+        val expected = Wol.parseMac("AA:BB:CC:DD:EE:FF")!!
+        assertArrayEquals(expected, Wol.parseMac("aa-bb-cc-dd-ee-ff")!!)
+        assertArrayEquals(expected, Wol.parseMac("aa.bb.cc.dd.ee.ff")!!)
+        assertArrayEquals(expected, Wol.parseMac("aabbccddeeff")!!)
+        assertArrayEquals(expected, Wol.parseMac("  AA:BB:CC:DD:EE:FF  ")!!)
+    }
+
+    @Test fun parseMacRejectsBadInput() {
+        assertNull(Wol.parseMac(""))
+        assertNull(Wol.parseMac("AA:BB:CC:DD:EE"))
+        assertNull(Wol.parseMac("AA:BB:CC:DD:EE:FF:00"))
+        assertNull(Wol.parseMac("GG:BB:CC:DD:EE:FF"))
+        assertNull(Wol.parseMac("not a mac"))
+    }
+
+    @Test fun normalizeMacUppercases() {
+        assertEquals("AA:BB:CC:DD:EE:FF", Wol.normalizeMac("aa-bb-cc-dd-ee-ff"))
+        assertNull(Wol.normalizeMac("nope"))
+    }
+
+    @Test fun magicPacketShape() {
+        val mac = Wol.parseMac("01:02:03:04:05:06")!!
+        val packet = Wol.magicPacket(mac)
+        assertEquals(102, packet.size)
+        assertTrue(packet.copyOfRange(0, 6).all { it == 0xFF.toByte() })
+        for (i in 0 until 16) {
+            assertArrayEquals(mac, packet.copyOfRange(6 + i * 6, 12 + i * 6))
+        }
+    }
+}
+
+class GaugesTest {
+    @Test fun voltageLitEndsAndClamps() {
+        assertEquals(0, Gauges.voltageLit(11.0))
+        assertEquals(0, Gauges.voltageLit(10.0))
+        assertEquals(Gauges.SEGMENTS, Gauges.voltageLit(12.7))
+        assertEquals(Gauges.SEGMENTS, Gauges.voltageLit(14.4))
+        assertEquals(5, Gauges.voltageLit(11.85))
+    }
+
+    @Test fun voltageColorThresholds() {
+        assertEquals(Pal.DANGER, Gauges.voltageColor(11.6))
+        assertEquals(Pal.ORANGE, Gauges.voltageColor(11.7))
+        assertEquals(Pal.GREEN, Gauges.voltageColor(12.0))
+    }
+
+    @Test fun temperatureGauges() {
+        assertEquals(0, Gauges.cabinLit(0.0))
+        assertEquals(7, Gauges.cabinLit(60.0))
+        assertEquals(Gauges.SEGMENTS, Gauges.cabinLit(120.0))
+        assertEquals(0, Gauges.thermoLit(40.0))
+        assertEquals(7, Gauges.thermoLit(70.0))
+        assertEquals(Gauges.SEGMENTS, Gauges.thermoLit(100.0))
+        assertEquals(0f, Gauges.thermoMarker(40.0))
+        assertEquals(0.5f, Gauges.thermoMarker(70.0))
+        assertEquals(1f, Gauges.thermoMarker(100.0))
+    }
+
+    @Test fun gradientEndsAndClamps() {
+        assertEquals(0xFF2563EB.toInt(), Gauges.gradient(0.0))
+        assertEquals(0xFFF43F5E.toInt(), Gauges.gradient(1.0))
+        assertEquals(Gauges.gradient(0.0), Gauges.gradient(-1.0))
+        assertEquals(Gauges.gradient(1.0), Gauges.gradient(2.0))
+    }
+
+    @Test fun agoLabels() {
+        val now = 1_000_000_000_000L
+        assertEquals("just now", Gauges.ago(now, now))
+        assertEquals("just now", Gauges.ago(now + 60_000, now))
+        assertEquals("5 min ago", Gauges.ago(now - 5 * 60_000, now))
+        assertEquals("2 hr ago", Gauges.ago(now - 2 * 3_600_000, now))
+        assertEquals("1 day ago", Gauges.ago(now - 30 * 3_600_000, now))
+        assertEquals("3 days ago", Gauges.ago(now - 3 * 86_400_000, now))
+    }
+}
+
+class RefreshAndThermoTest {
+    @Test fun refreshRates() {
+        assertEquals(30, RefreshRates.valid(30, 60))
+        assertEquals(60, RefreshRates.valid(7, 60))
+        assertEquals("5 min", RefreshRates.label(5))
+        assertEquals("1 hr", RefreshRates.label(60))
+        assertEquals("2 hrs", RefreshRates.label(120))
+    }
+
+    @Test fun thermoModeAndSetpoint() {
+        assertEquals("Off", ThermoState(mode = 0).modeLabel)
+        assertEquals("Cool", ThermoState(mode = 2).modeLabel)
+        assertEquals("Auto", ThermoState(mode = 99).modeLabel)
+        assertEquals(72.0, ThermoState(mode = 2, heatF = 68.0, coolF = 72.0).activeSetpoint)
+        assertEquals(68.0, ThermoState(mode = 1, heatF = 68.0, coolF = 72.0).activeSetpoint)
+        assertEquals(68.0, ThermoState(mode = 2, heatF = 68.0).activeSetpoint)
+        assertNull(ThermoState(mode = 2).activeSetpoint)
+    }
+}
