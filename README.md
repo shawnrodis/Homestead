@@ -563,6 +563,8 @@ cp target/x86_64-pc-windows-gnu/release/Homestead.exe installer/
 cd installer && makensis installer.nsi
 ```
 
+The installer bundles `ffmpeg.exe`, which is not committed to the repo. CI fetches it automatically; for a local installer build, download the pinned [FFmpeg 7.1.1 essentials build](https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip) (SHA-256 `04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4`) and put its `bin/ffmpeg.exe` at `assets/ffmpeg.exe` before running `makensis`.
+
 Settings live at `%APPDATA%\Homestead\config.json` on Windows. The shared design rules for all editions are in [DESIGN.md](DESIGN.md), and the web edition is `web/Homestead.html`.
 
 ## Donations
