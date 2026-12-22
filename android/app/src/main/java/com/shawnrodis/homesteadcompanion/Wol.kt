@@ -561,13 +561,17 @@ object Power {
                 "${target.name} is already awake — not power-cycling its plug.")
         }
         // Direct from the phone when signed in to Smart Life —
-        // works even with every computer off.
+        // works even with every computer off. Exactly one cycle
+        // per Wake press: if the direct cycle fails partway the
+        // plug may already have turned off, so never follow it
+        // with a second cycle via another computer.
         if (Tuya.signedIn(ctx)) {
             try {
                 return Tuya.cyclePlug(ctx, target.plugId, target.plugName)
             } catch (e: Exception) {
                 DiagLog.log(ctx, "plug: direct cycle failed " +
-                    "(${e.message}) — trying via another computer")
+                    "(${e.message}) — not retrying (one cycle per Wake)")
+                throw e
             }
         }
         val executors = Pcs.list(ctx).filter { it.id != target.id }
@@ -579,6 +583,10 @@ object Power {
             "Life app.")
         var lastError: String? = null
         for (executor in executors) {
+            // Exactly one cycle per Wake press: falling through
+            // to the next executor is only allowed while no
+            // cycle has started anywhere.
+            var cycleStarted = false
             try {
                 DiagLog.log(ctx, "plug: power-cycle ${target.plugName} " +
                     "for ${target.name} via ${executor.name} — off, 5s, on")
@@ -588,6 +596,7 @@ object Power {
                         .put("plug_id", target.plugId)
                         .put("plug_name", target.plugName)
                         .put("target_name", target.name))
+                cycleStarted = true
                 val cycleId = started.optString("id")
                 // Poll executor until done/error (~40 s cap: off +
                 // 5 s + on + Tuya retries).
@@ -615,8 +624,10 @@ object Power {
             } catch (e: ApiException) {
                 // A definite executor answer (unknown plug, cycle
                 // error) won't change on another PC with the same
-                // account; only unreachable executors fall through.
-                if (!isUnreachable(e.message)) throw e
+                // account; only unreachable executors fall through,
+                // and only if their cycle never started — one
+                // cycle per Wake press, never a retry loop.
+                if (cycleStarted || !isUnreachable(e.message)) throw e
                 lastError = e.message
                 DiagLog.log(ctx, "plug: executor ${executor.name} " +
                     "unreachable (${e.message}) — trying next")
@@ -692,7 +703,9 @@ object Power {
         }
         onStatus("Cycling ${pc.plugName}…")
         DiagLog.log(ctx, "wake: falling back to plug cycle " +
-            "${pc.plugName} for ${pc.name}")
+            "${pc.plugName} for ${pc.name} (exactly once for this " +
+            "Wake press — no retry loop)")
+        // One cycle, then return — never loop until online.
         val msg = cyclePlug(ctx, pc)
         return "$msg ${pc.name} should boot now (BIOS power-on after AC loss)."
     }
