@@ -56,9 +56,8 @@ jobs:
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
           $env:PATH += ';C:\Program Files (x86)\NSIS'
-          # Clear any stale setup exe first: installer/ carries a
-          # tracked v1.4.0 setup, and the artifact glob below would
-          # otherwise sweep it up alongside the fresh build.
+          # Clear any stale setup exe first so the artifact glob
+          # below only sweeps up the fresh build.
           Remove-Item installer/Homestead-Setup-*.exe -ErrorAction SilentlyContinue
           Copy-Item -Force target/x86_64-pc-windows-gnu/release/Homestead.exe installer/
           cd installer
