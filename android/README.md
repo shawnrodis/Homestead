@@ -6,22 +6,28 @@ battery voltage especially), and my PCs (live stats, Wake,
 Hibernate, Reboot, Find My Phone). Smart Life/Tapo already cover
 lights and cameras on mobile, so this deliberately doesn't.
 
-Tabs: **Home** (thermostat + car + selected PC), **PCs** (every
+Tabs: **Home** (thermostat + car + most recently used PC), **PCs** (every
 paired computer, Wake-on-LAN machines), **Accounts** (pairing,
 sign-ins, OpenVPN, Find My Phone), **Widgets** (widget catalog),
 **Settings** (updates, screenshots, diagnostics). Pull down on
 any tab to refresh everything on it.
 
 PCs: pair as many desktops as you like, no cap. Each keeps its
-own token and stats on/off state. The selected PC
-polls every second, the rest every 5. A computer that cannot be
+own token and stats on/off state. Home and the Computer
+stats widget automatically follow the computer you used most
+recently (keyboard/mouse/trackpad activity reported by each
+desktop; no Select button). That computer polls every second
+on the Computers tab, the rest every 5. A computer that cannot be
 reached shows only "Offline / asleep" — its last stats are not
 kept on the card or widget. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.
 PCs are sorted alphabetically by name, and Accounts lists
-them the same way.
+them the same way. A Mac card also has "Keeping this Mac
+awake": the sleep-preventing processes from
+`pmset -g assertions`, with assertion type and age. Desktop
+Homestead shows the same list in Settings → Accounts on Mac.
 Wake/Hibernate/Sleep/Reboot and removing a PC are puzzle-gated.
 A PC can carry a public fallback address for when the LAN one is
 unreachable, with **Test both routes** to confirm both reach the

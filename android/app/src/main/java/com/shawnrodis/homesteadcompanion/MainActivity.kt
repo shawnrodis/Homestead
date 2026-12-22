@@ -329,10 +329,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     refreshFindPhone()
                 }
                 // Widgets: the data behind every widget (car,
-                // thermostat, selected computer, WoL awake states).
+                // thermostat, most recently active computer,
+                // WoL awake states).
                 3 -> {
                     refreshAccounts()
-                    Pcs.selected(ctx)?.let { refreshPc(it) }
+                    Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshUnpairedWol()
                 }
                 // Settings: update check.
@@ -980,18 +981,59 @@ fun HomeTab(
         }
         store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
     }
-    PcStatsCard(run, selected = true)
+    HomePcStatsCard(run)
 }
 
-/** Computers tab: every paired desktop, unlimited. The selected computer
- *  drives the Home card and widget; tap Select on any PC to switch.
- *  Selected polls every second, the rest every 5 seconds. */
+/** Home computer card: whichever paired computer was used most
+ *  recently. Every computer is checked in parallel every five
+ *  seconds for input-idle activity; there is no Select button. */
+@Composable
+fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
+    val ctx = LocalContext.current
+    var activeId by remember { mutableStateOf(Pcs.active(ctx)?.id) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val threads = Pcs.list(ctx).map { pc ->
+                    Thread {
+                        try {
+                            val st = Power.stats(ctx, pc)
+                            Power.cacheStats(ctx, st, pc)
+                            Pcs.noteHostname(ctx, pc.id, st.hostname)
+                            st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
+                        } catch (e: Exception) {
+                            val unreachable = Power.isUnreachable(e.message)
+                            Power.recordReachable(ctx, pc, !unreachable)
+                            if (!unreachable) Power.clearCachedStats(ctx, pc)
+                        }
+                    }.apply { start() }
+                }
+                threads.forEach { it.join() }
+            }
+            activeId = Pcs.active(ctx)?.id
+            delay(5000)
+        }
+    }
+    val active = Pcs.list(ctx).firstOrNull { it.id == activeId }
+        ?: Pcs.active(ctx)
+    if (active != null) {
+        key(active.id) {
+            PcStatsCard(run, pc = active, selected = true,
+                onActivityChange = { activeId = Pcs.active(ctx)?.id })
+        }
+    }
+}
+
+/** Computers tab: every paired desktop, unlimited and sorted
+ *  alphabetically. The most recently used computer drives the
+ *  Home card and widget automatically; it polls every second,
+ *  the rest every 5 seconds. */
 @Composable
 fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
           onPower: (WolTarget, String) -> Unit = { _, _ -> }) {
     val ctx = LocalContext.current
     var pcs by remember { mutableStateOf(Pcs.list(ctx)) }
-    var selectedId by remember { mutableStateOf(Pcs.selected(ctx)?.id) }
+    var activeId by remember { mutableStateOf(Pcs.active(ctx)?.id) }
     // Removing a paired computer is puzzle-gated like Hibernate —
     // one stray tap on ✕ shouldn't cost a re-pair.
     var removePuzzleFor by remember { mutableStateOf<PairedPc?>(null) }
@@ -1024,29 +1066,25 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     pcs.forEach { pc ->
         key(pc.id) {
             var showFallback by remember(pc.id) { mutableStateOf(false) }
-            // One card per PC; selected gets the accent border.
-            CardBox(borderColor = if (pc.id == selectedId) Accent else Border) {
+            // One card per PC; most recently active gets the accent border.
+            CardBox(borderColor = if (pc.id == activeId) Accent else Border) {
                 PcStatsCard(
-                    run, alwaysShow = true, detailed = pc.id == selectedId,
+                    run, alwaysShow = true, detailed = pc.id == activeId,
                     goAccounts = goAccounts, pc = pc, bare = true,
-                    pollMs = if (pc.id == selectedId) 1000L else 5000L,
+                    pollMs = if (pc.id == activeId) 1000L else 5000L,
                     pollRestart = routeTick,
-                    selected = pc.id == selectedId,
+                    selected = pc.id == activeId,
                     onAwakeChange = { awakeByPc[pc.id] = it },
+                    onActivityChange = { activeId = Pcs.active(ctx)?.id },
                     onIdentityChange = {
                         // A duplicate merged away / a generic name
                         // became real: reload the card list.
                         pcs = Pcs.list(ctx)
-                        selectedId = Pcs.selected(ctx)?.id
+                        activeId = Pcs.active(ctx)?.id
                     },
                 )
                 PcControls(
                     run, pc, onPower, awake = awakeByPc[pc.id],
-                    selected = pc.id == selectedId,
-                    onSelect = {
-                        Pcs.select(ctx, pc.id); selectedId = pc.id
-                        Widgets.updateAll(ctx); run("Selected ${pc.name}.") {}
-                    },
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
                 )
@@ -1080,7 +1118,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
             onConfirm = {
                 removePuzzleFor = null
                 Pcs.remove(ctx, pc.id)
-                pcs = Pcs.list(ctx); selectedId = Pcs.selected(ctx)?.id
+                pcs = Pcs.list(ctx); activeId = Pcs.active(ctx)?.id
                 Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
             },
         )
@@ -1188,8 +1226,6 @@ fun PcControls(
     run: (String, () -> Unit) -> Unit, pc: PairedPc,
     onPower: (WolTarget, String) -> Unit,
     awake: Boolean? = null,
-    selected: Boolean = false,
-    onSelect: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
     onFallback: (() -> Unit)? = null,
 ) {
@@ -1197,14 +1233,13 @@ fun PcControls(
     val target = Wol.targets(ctx).firstOrNull {
         it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
     }
-    // FlowRow, not Row: with Select + Wake + Hibernate + Reboot +
-    // Address + ✕ the chips don't fit one line, and a plain Row
+    // FlowRow, not Row: with Wake + Hibernate + Reboot +
+    // Advanced + ✕ the chips don't fit one line, and a plain Row
     // squeezes the last chip until its label wraps mid-word.
     // Wrapping whole chips to a second line is the clean fallback.
     @OptIn(ExperimentalLayoutApi::class)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (!selected) onSelect?.let { ActionChip("Select", onClick = it) }
         // No Wake chip while the PC is already awake.
         if (awake != true) ActionChip("Wake", filled = true) {
             if (target == null) {
@@ -1258,6 +1293,7 @@ fun PcStatsCard(
     selected: Boolean = false,
     bare: Boolean = false,
     onAwakeChange: ((Boolean?) -> Unit)? = null,
+    onActivityChange: (() -> Unit)? = null,
     onIdentityChange: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
@@ -1286,6 +1322,7 @@ fun PcStatsCard(
     LaunchedEffect(awake) { onAwakeChange?.invoke(awake) }
     var error by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
+    var wakeOpen by remember(thisPc?.id) { mutableStateOf(false) }
     // Most-active drive for the Disk row, with hysteresis: another
     // drive must beat the shown one by 25% + 1 MB/s for 3 polls
     // straight before the card switches, so it doesn't flap when
@@ -1315,7 +1352,7 @@ fun PcStatsCard(
             else -> challengerStreak = 0
         }
     }
-    LaunchedEffect(endpoint.host, endpoint.port, pollRestart) {
+    LaunchedEffect(endpoint.host, endpoint.port, pollRestart, pollMs) {
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -1357,6 +1394,7 @@ fun PcStatsCard(
                 error = result.third
             }
             awake = result.second
+            if (result.first != null) onActivityChange?.invoke()
             delay(pollMs)
         }
     }
@@ -1476,6 +1514,62 @@ fun PcStatsCard(
                             // this gauge's segments smaller.
                             modifier = Modifier.width(if (detailed) 138.dp else 122.dp),
                         )
+                    }
+                }
+                st.userIdleSecs?.let { idle ->
+                    Text(
+                        "Last used " + when {
+                            idle < 60 -> "just now"
+                            idle < 3600 -> "${idle / 60} min ago"
+                            idle < 86400 -> "${idle / 3600} hr ago"
+                            else -> "${idle / 86400} days ago"
+                        },
+                        color = Dim, fontSize = 11.sp,
+                    )
+                }
+                // macOS wake assertions (`pmset -g assertions`):
+                // exactly which processes are preventing sleep.
+                st.wakeAssertions?.let { assertions ->
+                    HorizontalDivider(color = Border)
+                    Text(
+                        (if (wakeOpen) "▾ " else "▸ ") +
+                            "Keeping this Mac awake" +
+                            if (assertions.isEmpty()) " — nothing"
+                            else " (${assertions.size})",
+                        color = Txt, fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { wakeOpen = !wakeOpen }
+                            .padding(vertical = 3.dp),
+                    )
+                    if (wakeOpen) {
+                        if (assertions.isEmpty()) {
+                            Text("No process is holding a sleep-preventing " +
+                                "wake assertion right now.",
+                                color = Dim, fontSize = 11.sp)
+                        } else {
+                            assertions.forEach { a ->
+                                val age = a.ageSecs?.let { secs ->
+                                    when {
+                                        secs < 60 -> "${secs}s"
+                                        secs < 3600 -> "${secs / 60}m"
+                                        else -> "${secs / 3600}h ${(secs % 3600) / 60}m"
+                                    }
+                                }
+                                Text(
+                                    "• ${a.process}" +
+                                        (a.pid?.let { " (pid $it)" } ?: "") +
+                                        " — ${a.type}" +
+                                        (age?.let { " · $it" } ?: "") +
+                                        if (a.name.isNotEmpty() &&
+                                            a.name != a.process)
+                                            "\n  ${a.name}" else "",
+                                    color = Dim, fontSize = 11.sp,
+                                )
+                            }
+                            Text("From pmset -g assertions on the Mac, " +
+                                "refreshed about every 15 seconds.",
+                                color = Dim, fontSize = 10.sp)
+                        }
                     }
                 }
             }

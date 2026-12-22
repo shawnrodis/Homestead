@@ -17,6 +17,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WakeAssertion {
+    pub process: String,
+    pub pid: Option<u32>,
+    pub kind: String,
+    pub name: String,
+    pub age_secs: Option<u64>,
+}
+
 #[derive(Clone, Default)]
 pub struct PcStats {
     pub cpu_pct: Option<f64>,
@@ -36,6 +45,14 @@ pub struct PcStats {
     pub disk_drives: Vec<(String, f64, f64, Option<f64>)>,
     pub sampled_ms: u64,
     pub enabled: bool,
+    /// Seconds since keyboard/mouse/trackpad input in the
+    /// interactive session. Companion uses this to show the
+    /// computer the user most recently actually used, rather
+    /// than whichever always-on machine answered last.
+    pub user_idle_secs: Option<u64>,
+    /// macOS only: sleep-preventing `pmset -g assertions`.
+    /// None on other platforms / when pmset cannot be read.
+    pub wake_assertions: Option<Vec<WakeAssertion>>,
 }
 
 impl PcStats {
@@ -65,6 +82,14 @@ impl PcStats {
             })).collect::<Vec<_>>(),
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
+            "user_idle_secs": self.user_idle_secs,
+            "wake_assertions": self.wake_assertions.as_ref().map(|items| {
+                items.iter().map(|a| json!({
+                    "process": a.process, "pid": a.pid,
+                    "type": a.kind, "name": a.name,
+                    "age_secs": a.age_secs,
+                })).collect::<Vec<_>>()
+            }),
         })
     }
 }
@@ -74,6 +99,101 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Parse the sleep-preventing entries from `pmset -g assertions`.
+/// Typical line:
+/// ` pid 123(coreaudiod): [0x0001] 00:04:12 PreventUserIdleSystemSleep named: "com.apple.audio..."`
+/// BackgroundTask/UserIsActive and similar bookkeeping entries are
+/// omitted: this list answers "what is keeping the Mac awake?"
+pub fn parse_pmset_assertions(text: &str) -> Vec<WakeAssertion> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("pid ") else { continue };
+        let Some(open) = rest.find('(') else { continue };
+        let Some(close_rel) = rest[open..].find("):") else { continue };
+        let close = open + close_rel;
+        let pid = rest[..open].trim().parse::<u32>().ok();
+        let process = rest[open + 1..close].trim().to_string();
+        let tail = &rest[close + 2..];
+        let Some(named_at) = tail.find(" named:") else { continue };
+        let before_named = tail[..named_at].trim();
+        let mut fields = before_named.split_whitespace();
+        let _assertion_id = fields.next();
+        let age = fields.next().and_then(parse_hms);
+        let kind = fields.next().unwrap_or("").to_string();
+        if !(kind.contains("Prevent")
+            || kind.contains("NoIdleSleep")
+            || kind.contains("NoDisplaySleep")
+            || kind.contains("KeepAwake"))
+        {
+            continue;
+        }
+        let named = tail[named_at + " named:".len()..].trim();
+        let name = named
+            .strip_prefix('"')
+            .and_then(|v| v.rsplit_once('"').map(|(n, _)| n))
+            .unwrap_or(named)
+            .trim()
+            .to_string();
+        if process.is_empty() || kind.is_empty() {
+            continue;
+        }
+        out.push(WakeAssertion { process, pid, kind, name, age_secs: age });
+    }
+    out
+}
+
+fn parse_hms(text: &str) -> Option<u64> {
+    let mut parts = text.split(':');
+    let h: u64 = parts.next()?.parse().ok()?;
+    let m: u64 = parts.next()?.parse().ok()?;
+    let sec: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || m >= 60 || sec >= 60 {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + sec)
+}
+
+/// Cached macOS wake assertions for the stats payload and the
+/// desktop Settings view. pmset is cheap, but stats poll every
+/// second in Companion; refresh at most every 15 seconds and
+/// never block a UI/endpoint caller on the first read.
+#[cfg(target_os = "macos")]
+pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<(u64, Option<Vec<WakeAssertion>>)>> =
+        std::sync::OnceLock::new();
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+    let cache = CACHE.get_or_init(|| Mutex::new((0, None)));
+    let (at, value) = cache.lock().map(|g| g.clone()).unwrap_or((0, None));
+    if now_ms().saturating_sub(at) >= 15_000
+        && REFRESHING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    {
+        let cache: &'static Mutex<(u64, Option<Vec<WakeAssertion>>)> =
+            CACHE.get().expect("cache initialized");
+        std::thread::spawn(move || {
+            let fresh = std::process::Command::new("pmset")
+                .args(["-g", "assertions"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| parse_pmset_assertions(&String::from_utf8_lossy(&o.stdout)));
+            if let Ok(mut slot) = cache.lock() {
+                *slot = (now_ms(), fresh);
+            }
+            REFRESHING.store(false, Ordering::SeqCst);
+        });
+    }
+    value
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
+    None
 }
 
 /// Parse one `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
@@ -586,9 +706,68 @@ mod os {
         avail_virtual: u64,
         avail_extended_virtual: u64,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    struct LastInputInfo {
+        size: u32,
+        time: u32,
+    }
+    #[link(name = "wtsapi32")]
     extern "system" {
         fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
         fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        fn GetTickCount64() -> u64;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+        fn WTSQuerySessionInformationW(
+            server: isize,
+            session_id: u32,
+            info_class: i32,
+            buffer: *mut *mut u8,
+            bytes_returned: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(memory: *mut u8);
+    }
+
+    /// Idle seconds in the interactive console session.
+    /// WTSSessionInfo works from the SYSTEM service too;
+    /// GetLastInputInfo is the fallback for the GUI process.
+    fn user_idle_secs() -> Option<u64> {
+        unsafe {
+            let session = WTSGetActiveConsoleSessionId();
+            if session != u32::MAX {
+                let mut buffer: *mut u8 = std::ptr::null_mut();
+                let mut bytes = 0u32;
+                // WTSSessionInfo = 24. WTSINFO (x64): LastInputTime
+                // at +56, CurrentTime at +72, both FILETIME ticks.
+                if WTSQuerySessionInformationW(
+                    0, session, 24, &mut buffer, &mut bytes,
+                ) != 0 && !buffer.is_null() && bytes >= 80 {
+                    let last = std::ptr::read_unaligned(buffer.add(56) as *const i64);
+                    let current = std::ptr::read_unaligned(buffer.add(72) as *const i64);
+                    WTSFreeMemory(buffer);
+                    if last > 0 && current >= last {
+                        return Some(((current - last) / 10_000_000) as u64);
+                    }
+                } else if !buffer.is_null() {
+                    WTSFreeMemory(buffer);
+                }
+            }
+            let mut info = LastInputInfo {
+                size: std::mem::size_of::<LastInputInfo>() as u32,
+                time: 0,
+            };
+            if GetLastInputInfo(&mut info) != 0 {
+                let now = GetTickCount64();
+                // LastInputInfo.time is the low 32 bits of tick count.
+                let mut last = (now & !0xffff_ffffu64) | info.time as u64;
+                if last > now {
+                    last = last.saturating_sub(1u64 << 32);
+                }
+                return Some(now.saturating_sub(last) / 1000);
+            }
+        }
+        None
     }
 
     pub struct Sampler {
@@ -599,6 +778,7 @@ mod os {
             Sampler { prev: None }
         }
         pub fn sample(&mut self, stats: &mut super::PcStats) {
+            stats.user_idle_secs = user_idle_secs();
             unsafe {
                 let (mut idle, mut kernel, mut user) =
                     (FileTime::default(), FileTime::default(), FileTime::default());
@@ -694,6 +874,25 @@ mod os {
             Sampler
         }
         pub fn sample(&mut self, stats: &mut super::PcStats) {
+            stats.wake_assertions = super::mac_wake_assertions();
+            // HIDIdleTime is nanoseconds since keyboard/mouse/
+            // trackpad input.
+            if let Ok(out) = std::process::Command::new("ioreg")
+                .args(["-c", "IOHIDSystem", "-d", "4"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                stats.user_idle_secs = text.lines().find_map(|line| {
+                    let (_, value) = line.split_once("HIDIdleTime")?;
+                    value
+                        .trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                        .map(|ns| ns / 1_000_000_000)
+                });
+            }
             // CPU: second `top` sample is the live one (~1s apart).
             if let Ok(out) = std::process::Command::new("top")
                 .args(["-l", "2", "-n", "0"])
@@ -1117,6 +1316,26 @@ mod tests {
         assert!(demanded_at(1_000_000, 1_000_000));
         assert!(demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS - 1));
         assert!(!demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS));
+    }
+
+    #[test]
+    fn parses_pmset_wake_assertions() {
+        let text = r#"
+Assertion status system-wide:
+   PreventUserIdleSystemSleep     1
+Listed by owning process:
+   pid 123(coreaudiod): [0x000000010001] 00:04:12 PreventUserIdleSystemSleep named: "com.apple.audio.BuiltInSpeakerDevice"
+   pid 456(caffeinate): [0x000000020002] 01:02:03 PreventUserIdleDisplaySleep named: "caffeinate command-line tool"
+   pid 789(powerd): [0x000000030003] 00:00:30 UserIsActive named: "com.apple.powerd.userActive"
+   pid 321(backupd): [0x000000040004] 00:10:00 BackgroundTask named: "Time Machine backup"
+"#;
+        let got = parse_pmset_assertions(text);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].process, "coreaudiod");
+        assert_eq!(got[0].pid, Some(123));
+        assert_eq!(got[0].age_secs, Some(252));
+        assert_eq!(got[1].process, "caffeinate");
+        assert_eq!(got[1].kind, "PreventUserIdleDisplaySleep");
     }
 
     #[test]

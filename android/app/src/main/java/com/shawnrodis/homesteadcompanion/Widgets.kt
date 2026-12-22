@@ -388,7 +388,8 @@ object Widgets {
         return v
     }
 
-    /** Refresh awake state + Computer stats from the paired desktop, then
+    /** Refresh awake/activity state + Computer stats from every
+     *  paired desktop, then
      *  redraw widgets. Blocking; call off-main. */
     private val powerInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -408,33 +409,44 @@ object Widgets {
     }
 
     private fun refreshPowerInner(ctx: Context) {
-        val pc = Pcs.selected(ctx) ?: return
-        val awake = Power.isAwake(ctx, pc)
-        Wol.targets(ctx).filter { it.power && Pcs.forTarget(ctx, it)?.id == pc.id }
-            .forEach { Power.recordAwake(ctx, it.id, awake) }
-        // Unreachable clears cached stats (see recordReachable),
-        // so the redraw below is offline/asleep only.
-        Power.recordReachable(ctx, pc, awake)
-        if (awake) {
-            if (!pc.statsEnabled) {
-                Power.clearCachedStats(ctx, pc)
-            } else {
-                try {
-                    Power.cacheStats(ctx, Power.stats(ctx, pc), pc)
-                } catch (e: Exception) {
-                    Power.clearCachedStats(ctx, pc)
-                    if (Power.isUnreachable(e.message)) {
-                        Power.recordReachable(ctx, pc, false)
-                        Wol.targets(ctx).filter {
-                            it.power && Pcs.forTarget(ctx, it)?.id == pc.id
-                        }.forEach { Power.recordAwake(ctx, it.id, false) }
+        // Check every paired computer's input activity, then the
+        // widget follows the most recently used one automatically.
+        val pcs = Pcs.list(ctx)
+        if (pcs.isEmpty()) return
+        val threads = pcs.map { pc ->
+            Thread {
+                val awake = Power.isAwake(ctx, pc)
+                Wol.targets(ctx).filter {
+                    it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                }.forEach { Power.recordAwake(ctx, it.id, awake) }
+                // Unreachable clears cached stats (see
+                // recordReachable), so redraw is offline/asleep only.
+                Power.recordReachable(ctx, pc, awake)
+                if (awake) {
+                    if (!pc.statsEnabled) {
+                        Power.clearCachedStats(ctx, pc)
+                    } else {
+                        try {
+                            Power.cacheStats(ctx, Power.stats(ctx, pc), pc)
+                        } catch (e: Exception) {
+                            Power.clearCachedStats(ctx, pc)
+                            if (Power.isUnreachable(e.message)) {
+                                Power.recordReachable(ctx, pc, false)
+                                Wol.targets(ctx).filter {
+                                    it.power &&
+                                        Pcs.forTarget(ctx, it)?.id == pc.id
+                                }.forEach {
+                                    Power.recordAwake(ctx, it.id, false)
+                                }
+                            }
+                        }
                     }
                 }
-            }
+            }.apply { start() }
         }
+        threads.forEach { it.join() }
         updateAll(ctx)
     }
-
 }
 
 /** Push one widget's RemoteViews; on any failure log it and push

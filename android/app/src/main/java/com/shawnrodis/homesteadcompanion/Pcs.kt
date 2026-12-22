@@ -7,8 +7,8 @@ import org.json.JSONObject
 /** One paired desktop Homestead. Companion can pair any number of
  *  PCs (main rig, server, …) — there is no cap. Each keeps its own
  *  power endpoint, token (Keystore secret `power_token_<id>`), PC
- *  stats opt-in and cached stats; one is "selected" and drives the
- *  PC tab, Home card and Computer stats widget. */
+ *  stats opt-in and cached stats; the most recently used one
+ *  drives the Home card and Computer stats widget. */
 data class PairedPc(
     val id: String,
     val name: String,
@@ -139,19 +139,57 @@ object Pcs {
         syncLegacy(ctx, ordered)
     }
 
-    fun selected(ctx: Context): PairedPc? {
-        val list = list(ctx)
+    /** Last proven keyboard/mouse/trackpad activity, as epoch ms. */
+    fun lastActiveMs(ctx: Context, pc: PairedPc): Long? =
+        Store(ctx).get("pc_last_active_${pc.id}")?.toLongOrNull()
+            ?.takeIf { it > 0 }
+
+    private fun activeFrom(ctx: Context, list: List<PairedPc>): PairedPc? {
         if (list.isEmpty()) return null
-        val id = Store(ctx).get("power_selected_id")
-        return list.firstOrNull { it.id == id } ?: list.first()
+        val byActivity = list.mapNotNull { pc ->
+            lastActiveMs(ctx, pc)?.let { pc to it }
+        }.maxByOrNull { it.second }?.first
+        if (byActivity != null) return byActivity
+        // Before any updated desktop reports input idle time,
+        // keep the computer that was previously selected.
+        val legacyId = Store(ctx).get("power_selected_id")
+        return list.firstOrNull { it.id == legacyId } ?: list.first()
     }
 
+    /** The computer the user most recently actually used. There
+     *  is deliberately no manual Select control: fresh stats
+     *  carry input idle time and [recordActivity] keeps this
+     *  current automatically. */
+    fun active(ctx: Context): PairedPc? = activeFrom(ctx, list(ctx))
+
+    /** Compatibility name for existing default-target callers;
+     *  now means most recently active, not manually selected. */
+    fun selected(ctx: Context): PairedPc? = active(ctx)
+
+    fun recordActivity(ctx: Context, id: String, lastActiveMs: Long) {
+        if (lastActiveMs <= 0) return
+        val store = Store(ctx)
+        val previousActiveId = active(ctx)?.id
+        val old = store.get("pc_last_active_$id")?.toLongOrNull() ?: 0L
+        if (lastActiveMs > old)
+            store.put("pc_last_active_$id", lastActiveMs.toString())
+        val list = list(ctx)
+        val nowActive = activeFrom(ctx, list) ?: return
+        if (nowActive.id != previousActiveId) {
+            store.put("power_selected_id", nowActive.id)
+            syncLegacy(ctx, list)
+            DiagLog.log(ctx,
+                "pcs: most recently active computer is now ${nowActive.name}")
+        }
+    }
+
+    /** Pairing implies the user is at that computer now. */
     fun select(ctx: Context, id: String) {
         val list = list(ctx)
         if (list.none { it.id == id }) return
         Store(ctx).put("power_selected_id", id)
+        recordActivity(ctx, id, System.currentTimeMillis())
         syncLegacy(ctx, list)
-        DiagLog.log(ctx, "pcs: selected ${list.first { it.id == id }.name}")
     }
 
     fun token(ctx: Context, pc: PairedPc): String? =
@@ -164,7 +202,7 @@ object Pcs {
                 Store(ctx).get("power_host") == pc.host)
                 Store(ctx).secret("power_token") else null
 
-    /** Add or update a computer from pairing, select it, and return it.
+    /** Add or update a computer from pairing, mark it active, and return it.
      *  No limit on count. Matching, strongest first: stable
      *  machine id, then a real hostname, then host. A generic
      *  name ("This computer" from a Mac) matches nothing — two
@@ -332,6 +370,14 @@ object Pcs {
                         Store(ctx).put("pc_stats_json_${winner.id}", it)
                     }
                 Store(ctx).put("pc_stats_json_${loser.id}", null)
+                val loserActive = Store(ctx).get("pc_last_active_${loser.id}")
+                    ?.toLongOrNull() ?: 0L
+                val winnerActive = Store(ctx).get("pc_last_active_${winner.id}")
+                    ?.toLongOrNull() ?: 0L
+                if (loserActive > winnerActive)
+                    Store(ctx).put("pc_last_active_${winner.id}",
+                        loserActive.toString())
+                Store(ctx).put("pc_last_active_${loser.id}", null)
                 // Wake-on-LAN targets follow the survivor; same-MAC
                 // targets collapse to one (power-linked preferred).
                 val targets = Wol.targets(ctx).map {
@@ -367,6 +413,7 @@ object Pcs {
         Store(ctx).putSecret("power_token_$id", null)
         Store(ctx).put("pc_stats_json_$id", null)
         Store(ctx).put("pc_reachable_$id", null)
+        Store(ctx).put("pc_last_active_$id", null)
         Store(ctx).put("presence_$id", null)
         save(ctx, list)
         if (Store(ctx).get("power_selected_id") == id) {
@@ -377,7 +424,8 @@ object Pcs {
     }
 
     /** The PC a Wake-on-LAN target belongs to: explicit link from
-     *  pairing, else host match, else the selected computer (legacy). */
+     *  pairing, else host match, else the most recently active
+     *  computer (legacy). */
     fun forTarget(ctx: Context, target: WolTarget): PairedPc? {
         val list = list(ctx)
         return list.firstOrNull { it.id == target.pcId }
@@ -538,12 +586,11 @@ object Pcs {
             if (on) "allowed" else "refused (LAN only)")
     }
 
-    /** Keep the old single-PC keys mirroring the selected computer so
-     *  anything still reading them sees the selected machine. */
+    /** Keep the old single-PC keys mirroring the most recently
+     *  active computer so anything still reading them sees it. */
     private fun syncLegacy(ctx: Context, list: List<PairedPc>) {
         val store = Store(ctx)
-        val sel = list.firstOrNull { it.id == store.get("power_selected_id") }
-            ?: list.firstOrNull()
+        val sel = activeFrom(ctx, list)
         if (sel == null) {
             store.put("power_host", null); store.put("power_port", null)
             store.put("power_hostname", null); store.putSecret("power_token", null)

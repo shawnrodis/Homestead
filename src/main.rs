@@ -18700,6 +18700,53 @@ impl App {
                                 }
                                 self.settings_details(ui, &pal, "server_help_mac", "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off.");
                                 ui.add_space(6.0);
+                                // What is keeping this Mac awake:
+                                // sleep-preventing pmset assertions,
+                                // cached/refreshed off-thread in
+                                // stats::mac_wake_assertions.
+                                ui.label(RichText::new("Keeping this Mac awake").size(14.0).strong());
+                                match crate::stats::mac_wake_assertions() {
+                                    None => {
+                                        ui.label(RichText::new(
+                                            "Checking pmset assertions…"
+                                        ).size(12.0).color(pal.dim));
+                                        ui.ctx().request_repaint_after(
+                                            Duration::from_millis(500));
+                                    }
+                                    Some(items) if items.is_empty() => {
+                                        ui.label(RichText::new(
+                                            "Nothing is holding a sleep-preventing wake assertion right now."
+                                        ).size(12.0).color(pal.dim));
+                                    }
+                                    Some(items) => {
+                                        for a in items {
+                                            let age = a.age_secs.map(|secs| {
+                                                if secs < 60 { format!(" · {secs}s") }
+                                                else if secs < 3600 {
+                                                    format!(" · {}m", secs / 60)
+                                                } else {
+                                                    format!(" · {}h {}m",
+                                                        secs / 3600,
+                                                        (secs % 3600) / 60)
+                                                }
+                                            }).unwrap_or_default();
+                                            let pid = a.pid.map(|pid| {
+                                                format!(" (pid {pid})")
+                                            }).unwrap_or_default();
+                                            ui.label(RichText::new(format!(
+                                                "• {}{} — {}{}",
+                                                a.process, pid, a.kind, age
+                                            )).size(12.0).color(pal.dim));
+                                            if !a.name.is_empty() && a.name != a.process {
+                                                ui.label(RichText::new(format!(
+                                                    "    {}", a.name
+                                                )).size(11.0).color(pal.dim));
+                                            }
+                                        }
+                                    }
+                                }
+                                self.settings_details(ui, &pal, "wake_assertions_help", "From pmset -g assertions, refreshed about every 15 seconds while this section is open. Companion shows the same list on this Mac's computer card. Only sleep-preventing assertions are listed; background-task and recent-activity bookkeeping entries are omitted.");
+                                ui.add_space(6.0);
                             }
                             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
                             if !pairing_active {

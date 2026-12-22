@@ -254,7 +254,7 @@ object Pairing {
 
         // PC power control (awake status + sleep/hibernate).
         // Unlimited paired computers: this one is added/updated in the
-        // list and selected, others are kept.
+        // list and marked most recently active, others are kept.
         val power = powerObj
         val powerHost = incomingHost
         val powerToken = incomingToken
@@ -277,7 +277,7 @@ object Pairing {
             pairedPc = Pcs.selected(ctx) ?: pairedPc
             items += Item(true, "PC power control",
                 "$hostname at $powerHost:$powerPort — awake status, sleep/hibernate. " +
-                    "${Pcs.list(ctx).size} computer(s) paired; this one is selected in the Computers tab.")
+                    "${Pcs.list(ctx).size} computer(s) paired; Home follows the computer you used most recently.")
             val outsideOn = power.optBoolean("outside", true)
             items += if (outsideOn)
                 Item(true, "Outside-network access",

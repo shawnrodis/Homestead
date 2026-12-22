@@ -210,6 +210,11 @@ object Power {
                      val activePct: Double? = null) {
         val totalMbps get() = readMbps + writeMbps
     }
+    data class WakeAssertion(
+        val process: String, val pid: Int?, val type: String,
+        val name: String, val ageSecs: Long?,
+    )
+
     data class Stats(
         val hostname: String, val cpuPct: Double?, val ramPct: Double?,
         val ramUsedGb: Double?, val ramTotalGb: Double?,
@@ -220,9 +225,12 @@ object Power {
         val diskReadMbps: Double? = null, val diskWriteMbps: Double? = null,
         val diskActivePct: Double? = null,
         val diskDrives: List<Drive> = emptyList(),
+        val os: String? = null,
+        val userIdleSecs: Long? = null,
+        val wakeAssertions: List<WakeAssertion>? = null,
     )
 
-    /** Endpoint for [pc], or the selected paired computer by default. */
+    /** Endpoint for [pc], or the most recently active paired computer by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
         if (pc == null || Pcs.token(ctx, pc) == null) return null
         return Endpoint(pc.host, pc.port, pc.name, pc.fallbackHost, pc.fallbackPort)
@@ -427,7 +435,7 @@ object Power {
     }
 
     /** "hibernate" (primary), "sleep" or "reboot" on [pc]
-     *  (selected default). Reboot reaches the desktop only while
+     *  (most recently active by default). Reboot reaches the desktop only while
      *  Homestead is running in a logged-in session — the Windows
      *  lock screen is fine, logged out / pre-login is not. */
     fun powerAction(ctx: Context, action: String, pc: PairedPc? = Pcs.selected(ctx)): String {
@@ -439,6 +447,25 @@ object Power {
     // that string was showing as the GPU name on integrated PCs.
     private fun cleanStr(o: org.json.JSONObject, k: String): String? =
         o.optString(k).takeIf { it.isNotEmpty() && it != "null" }
+
+    private fun parseWakeAssertions(
+        o: org.json.JSONObject, key: String,
+    ): List<WakeAssertion>? {
+        if (!o.has(key) || o.isNull(key)) return null
+        val arr = o.optJSONArray(key) ?: return null
+        return (0 until arr.length()).mapNotNull { i ->
+            val a = arr.optJSONObject(i) ?: return@mapNotNull null
+            WakeAssertion(
+                process = a.optString("process", "?"),
+                pid = if (a.has("pid") && !a.isNull("pid")) a.optInt("pid") else null,
+                type = a.optString("type", ""),
+                name = a.optString("name", ""),
+                ageSecs = if (a.has("age_secs") && !a.isNull("age_secs"))
+                    a.optLong("age_secs") else a.optLong("ageSecs")
+                        .takeIf { a.has("ageSecs") },
+            )
+        }
+    }
 
     fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
         val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
@@ -456,6 +483,10 @@ object Power {
             diskReadMbps = d("disk_read_mbps"), diskWriteMbps = d("disk_write_mbps"),
             diskActivePct = d("disk_active_pct"),
             diskDrives = parseDrives(o),
+            os = cleanStr(o, "os"),
+            userIdleSecs = if (o.has("user_idle_secs") &&
+                !o.isNull("user_idle_secs")) o.optLong("user_idle_secs") else null,
+            wakeAssertions = parseWakeAssertions(o, "wake_assertions"),
         )
     }
 
@@ -539,8 +570,28 @@ object Power {
                 .apply { d.activePct?.let { put("active_pct", it) } }) }
             o.put("disk_drives", arr)
         }
+        stats.os?.let { o.put("os", it) }
+        stats.userIdleSecs?.let { o.put("user_idle_secs", it) }
+        stats.wakeAssertions?.let { assertions ->
+            val arr = org.json.JSONArray()
+            assertions.forEach { a -> arr.put(org.json.JSONObject()
+                .put("process", a.process)
+                .apply { a.pid?.let { put("pid", it) } }
+                .put("type", a.type).put("name", a.name)
+                .apply { a.ageSecs?.let { put("age_secs", it) } }) }
+            o.put("wake_assertions", arr)
+        }
         o.put("ms", System.currentTimeMillis())
-        if (pc != null) Store(ctx).put("pc_stats_json_${pc.id}", o.toString())
+        if (pc != null) {
+            Store(ctx).put("pc_stats_json_${pc.id}", o.toString())
+            // Input idle time is the activity signal: an always-on
+            // server answering stats must not steal Home from the
+            // computer the user is actually sitting at.
+            stats.userIdleSecs?.let { idle ->
+                Pcs.recordActivity(ctx, pc.id,
+                    System.currentTimeMillis() - idle.coerceAtLeast(0) * 1000)
+            }
+        }
         if (pc == null || pc.id == Pcs.selected(ctx)?.id)
             Store(ctx).put("pc_stats_json", o.toString())
         // A fresh answer proves reachability for tiles/widgets.
@@ -566,7 +617,10 @@ object Power {
                 if (o.has("enabled")) o.optBoolean("enabled") else null,
                 o.optLong("sampled_ms").takeIf { it > 0 },
                 d("disk_read"), d("disk_write"), d("disk_active"),
-                parseDrives(o)) to o.optLong("ms")
+                parseDrives(o), cleanStr(o, "os"),
+                if (o.has("user_idle_secs") && !o.isNull("user_idle_secs"))
+                    o.optLong("user_idle_secs") else null,
+                parseWakeAssertions(o, "wake_assertions")) to o.optLong("ms")
         } catch (e: Exception) { null }
     }
 }
