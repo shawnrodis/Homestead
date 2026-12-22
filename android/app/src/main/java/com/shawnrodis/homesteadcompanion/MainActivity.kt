@@ -149,10 +149,17 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var refreshTick by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
     // Tabs the status/error banner belongs on (0 Home, 1 PCs,
-    // 2 Accounts, 3 Widgets, 4 Settings). A DroneMobile error has no business
+    // 2 Accounts, 3 Settings). A DroneMobile error has no business
     // sitting over the Computers tab.
     var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
+    // True while Capture-all runs: spinners, the status banner and
+    // the update banner/popup are hidden so none of them land in
+    // the screenshots.
+    var capturing by remember { mutableStateOf(false) }
+    // One scroll state shared by every tab (the Column below), so
+    // capture can scroll each tab to the top before shooting it.
+    val scrollState = rememberScrollState()
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
@@ -198,31 +205,61 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             "dronemobile" in t || "resideo" in t || "thermostat" in t ||
                     " car" in t || "car " in t ->
                 setOf(0, 2)
-            "update" in t -> setOf(0, 1, 2, 3, 4)
+            "update" in t -> setOf(0, 1, 2, 3)
             else -> setOf(origin)
         }
     }
 
     fun captureAll() {
         val activity = ctx as? android.app.Activity ?: return
+        if (capturing || busy) return
         val startTab = tab
-        busy = true; status = "Capturing screens…"; statusTabs = setOf(4)
+        val startScroll = scrollState.value
+        // Not `busy`: that drives the header spinner and the
+        // pull-to-refresh indicator, which used to sit in every
+        // shot. `capturing` hides those plus banners instead.
+        capturing = true; status = null; statusTabs = emptySet()
+        DiagLog.log(ctx, "capture-all: start tab=$startTab")
         scope.launch {
             val uris = mutableListOf<android.net.Uri>()
             try {
-                for ((i, name) in listOf("home", "pcs", "accounts", "widgets", "settings").withIndex()) {
-                    tab = i; refreshTick++
-                    delay(700)
-                    Capture.window(activity, name)?.let { uris += it }
+                // The four real tabs, once each. (This used to
+                // loop five names from when Widgets was its own
+                // tab, so Settings was shot twice — once as
+                // "widgets", once as "settings" — wherever the
+                // shared scroll position happened to be.)
+                for ((i, name) in listOf("home", "pcs", "accounts", "settings").withIndex()) {
+                    tab = i
+                    // Let the tab compose, scroll it to the top,
+                    // then wait for scrolling/layout to settle so
+                    // the shot is the complete tab from the top,
+                    // not a mid-scroll slice.
+                    withFrameNanos { }; withFrameNanos { }
+                    scrollState.scrollTo(0)
+                    var waited = 0
+                    while ((scrollState.isScrollInProgress || scrollState.value != 0) && waited < 2_000) {
+                        delay(50); waited += 50
+                    }
+                    delay(600)
+                    withFrameNanos { }; withFrameNanos { }
+                    val uri = Capture.window(activity, name)
+                    if (uri != null) uris += uri
+                    DiagLog.log(ctx, "capture-all: $name ${if (uri != null) "saved" else "FAILED"}")
                 }
-                uris += Capture.widgets(ctx)
+                val widgetUris = Capture.widgets(ctx)
+                uris += widgetUris
+                DiagLog.log(ctx, "capture-all: widgets saved=${widgetUris.size}/8 total=${uris.size}")
                 status = "Saved ${uris.size} screenshots to Pictures/HomesteadCompanion."
-                statusTabs = setOf(4)
+                statusTabs = setOf(3)
                 Capture.share(ctx, uris)
             } catch (e: Exception) {
-                status = e.message ?: "Capture failed."; statusTabs = setOf(4)
+                DiagLog.log(ctx, "capture-all: failed ${e.message}")
+                status = e.message ?: "Capture failed."; statusTabs = setOf(3)
             } finally {
-                tab = startTab; busy = false; refreshTick++
+                tab = startTab
+                capturing = false
+                withFrameNanos { }; withFrameNanos { }
+                scrollState.scrollTo(startScroll)
             }
         }
     }
@@ -251,11 +288,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     // wakes the car. A PC that doesn't answer is simply asleep,
     // not an error banner; a refused token still is.
     fun pullRefresh() {
+        if (capturing) return
         val origin = tab
         val scopeTabs = when (origin) {
             1 -> setOf(1)
             3 -> setOf(3, 0, 2)
-            4 -> setOf(4)
             else -> setOf(0, 2)
         }
         run("Refreshing…", tabs = scopeTabs) {
@@ -332,16 +369,14 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshFindPhone()
                 }
-                // Widgets: the data behind every widget (car,
-                // thermostat, most recently active computer,
-                // WoL awake states).
-                3 -> {
+                // Settings (the widget list lives here now): the
+                // data behind every widget (car, thermostat, most
+                // recently active computer, WoL awake states),
+                // plus the update check.
+                else -> {
                     refreshAccounts()
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshUnpairedWol()
-                }
-                // Settings: update check.
-                else -> {
                     updateBannerSnoozed = null; updatePopupSnoozed = null
                     attempt {
                         val found = Updater.check(ctx, force = true)
@@ -462,22 +497,22 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         },
     ) { pad ->
         PullToRefreshBox(
-            isRefreshing = busy,
+            isRefreshing = busy && !capturing,
             onRefresh = { pullRefresh() },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.fillMaxSize().verticalScroll(scrollState).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Homestead Companion", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Txt)
                 }
-                if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
+                if (busy && !capturing) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
-            if (tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
-            update?.takeIf { updateBannerSnoozed != it.fingerprint }?.let { u ->
+            if (!capturing && tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            update?.takeIf { !capturing && updateBannerSnoozed != it.fingerprint }?.let { u ->
                 CardBox(borderColor = Accent) {
                     Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -543,7 +578,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     // Update popup on Home: once per build per session. Later
     // waves off the popup; banner Later waves off both until
     // the next app opening.
-    update?.takeIf { tab == 0 && updatePopupSnoozed != it.fingerprint &&
+    update?.takeIf { !capturing && tab == 0 && updatePopupSnoozed != it.fingerprint &&
         updateBannerSnoozed != it.fingerprint }?.let { u ->
         AlertDialog(
             onDismissRequest = { updatePopupSnoozed = u.fingerprint },

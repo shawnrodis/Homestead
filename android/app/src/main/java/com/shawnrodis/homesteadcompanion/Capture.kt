@@ -26,6 +26,19 @@ object Capture {
     private fun save(ctx: Context, name: String, bmp: Bitmap): Uri? {
         val fileName = "homestead-$name.png"
         return if (Build.VERSION.SDK_INT >= 29) {
+            // Overwrite the previous capture of the same name
+            // instead of piling up "homestead-home (1).png" copies.
+            try {
+                ctx.contentResolver.delete(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND " +
+                        "${MediaStore.Images.Media.RELATIVE_PATH} = ?",
+                    arrayOf(
+                        fileName,
+                        Environment.DIRECTORY_PICTURES + "/HomesteadCompanion/",
+                    ),
+                )
+            } catch (e: Exception) { /* fall through to insert */ }
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/png")
