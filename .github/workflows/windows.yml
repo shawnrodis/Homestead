@@ -31,6 +31,23 @@ jobs:
           $windres.Directory.FullName >> $env:GITHUB_PATH
       - name: Build the egui app (Windows, GNU target)
         run: cargo build --release --target x86_64-pc-windows-gnu
+      # Pinned FFmpeg for the installer bundle: the gyan.dev 7.1.1
+      # essentials build, fetched instead of committed (it is 84 MB).
+      # Both the archive and the extracted ffmpeg.exe are checksum
+      # verified; the exe hash is the exact binary previously
+      # committed at assets/ffmpeg.exe and shipped in the installer.
+      - name: Fetch the pinned FFmpeg build
+        run: |
+          $zip = "$env:RUNNER_TEMP\ffmpeg-7.1.1-essentials_build.zip"
+          curl.exe -fL --retry 3 -o $zip https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg download failed" }
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($zipHash -ne "04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4") { throw "ffmpeg archive checksum mismatch: $zipHash" }
+          Expand-Archive -Force $zip "$env:RUNNER_TEMP\ffmpeg"
+          Copy-Item -Force "$env:RUNNER_TEMP\ffmpeg\ffmpeg-7.1.1-essentials_build\bin\ffmpeg.exe" assets/ffmpeg.exe
+          $exeHash = (Get-FileHash assets/ffmpeg.exe -Algorithm SHA256).Hash.ToLower()
+          if ($exeHash -ne "b90225987bdd042cca09a1efb5e34e9848f2d1dbf5fbcd388753a44145522997") { throw "ffmpeg.exe checksum mismatch: $exeHash" }
+          Write-Host "ffmpeg.exe verified: $exeHash"
       - name: Build NSIS installer
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }

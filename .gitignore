@@ -1,7 +1,8 @@
 /target/
 *.exe
-# …except the bundled ffmpeg binary, which ships inside the installer.
-!assets/ffmpeg.exe
+# The bundled ffmpeg.exe is fetched pinned in CI (see
+# .github/workflows/windows.yml), not committed.
+assets/ffmpeg.exe
 config.json
 *.log
 .DS_Store
