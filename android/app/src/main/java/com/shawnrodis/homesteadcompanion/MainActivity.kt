@@ -1574,8 +1574,7 @@ fun PcPlugRow(run: (String, () -> Unit) -> Unit, pc: PairedPc,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             if (pc.plugId.isEmpty()) "Smart plug: none"
-            else "Smart plug: ${pc.plugName}" +
-                if (pc.plugPending) " (sync pending)" else "",
+            else "Smart plug: ${pc.plugName}",
             color = Dim, fontSize = 11.sp,
             modifier = Modifier.weight(1f))
         ActionChip(if (pc.plugId.isEmpty()) "Choose plug" else "Change") {

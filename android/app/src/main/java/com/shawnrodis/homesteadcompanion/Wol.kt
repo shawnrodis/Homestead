@@ -524,21 +524,42 @@ object Power {
         return byId.values.sortedBy { it.name.lowercase() }
     }
 
-    /** Assign/clear [pc]'s plug: save locally, sync to that PC
-     *  when reachable (pending flag otherwise). Blocking. */
+    /** Assign/clear [pc]'s plug. The phone's choice is
+     *  authoritative and saved immediately — Wake / Power on
+     *  uses it right away. Telling that PC is best-effort
+     *  background sync only: silent, no pending state, and
+     *  nothing waits on it. */
     fun setPlug(ctx: Context, pc: PairedPc, plugId: String, plugName: String) {
-        var pending = false
-        try {
-            call(ctx, "POST", "/power/plug-association", timeoutMs = 6000,
-                pc = pc, body = org.json.JSONObject()
-                    .put("plug_id", plugId).put("plug_name", plugName))
-            DiagLog.log(ctx, "plug: association synced to ${pc.name}")
-        } catch (e: Exception) {
-            pending = true
-            DiagLog.log(ctx, "plug: association sync to ${pc.name} " +
-                "deferred (${e.message}) — will sync when it answers")
-        }
-        Pcs.setPlug(ctx, pc.id, plugId, plugName, pending)
+        Pcs.setPlug(ctx, pc.id, plugId, plugName)
+        syncPlugInBackground(ctx, pc.copy(plugId = plugId, plugName = plugName), force = true)
+    }
+
+    // Last background plug-sync attempt per PC (in-memory only),
+    // so stats polls don't re-push to an unreachable/old desktop
+    // every refresh. Not a pending state: a missed sync is
+    // simply retried opportunistically, and the phone's choice
+    // works regardless.
+    private val plugSyncAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Best-effort, silent: tell [pc] the phone's plug choice.
+     *  Failure is logged and forgotten — no UI, no pending. */
+    private fun syncPlugInBackground(ctx: Context, pc: PairedPc,
+                                     force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val last = plugSyncAt[pc.id] ?: 0L
+        if (!force && now - last < 5 * 60_000L) return
+        plugSyncAt[pc.id] = now
+        Thread {
+            try {
+                call(ctx, "POST", "/power/plug-association", timeoutMs = 6000,
+                    pc = pc, body = org.json.JSONObject()
+                        .put("plug_id", pc.plugId).put("plug_name", pc.plugName))
+                DiagLog.log(ctx, "plug: association synced to ${pc.name} (background)")
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "plug: background sync to ${pc.name} " +
+                    "skipped (${e.message}) — phone choice stands")
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     /** Power-cycle [target]'s associated plug (off, 5 s, on)
@@ -779,31 +800,23 @@ object Power {
 
     fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
         val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
-        // Plug association sync: a pending local choice pushes
-        // to the PC now that it answered; otherwise the
-        // desktop's association is authoritative.
+        // Plug association: the phone's choice is authoritative
+        // and already in effect. If this PC reports a different
+        // copy, quietly re-tell it in the background (throttled);
+        // never adopt the PC's copy over the phone's, and never
+        // surface a pending state.
         if (pc != null) {
             val plug = o.optJSONObject("plug")
-            if (pc.plugPending) {
-                try {
-                    call(ctx, "POST", "/power/plug-association",
-                        timeoutMs = 6000, pc = pc,
-                        body = org.json.JSONObject()
-                            .put("plug_id", pc.plugId)
-                            .put("plug_name", pc.plugName))
-                    Pcs.setPlug(ctx, pc.id, pc.plugId, pc.plugName, false)
-                    DiagLog.log(ctx, "plug: pending association synced to ${pc.name}")
-                } catch (e: Exception) {
-                    DiagLog.log(ctx, "plug: pending association sync to " +
-                        "${pc.name} failed: ${e.message}")
-                }
-            } else if (plug != null) {
+            if (plug != null) {
+                // Re-read: [pc] may be a stale snapshot from
+                // before the latest phone-side choice.
+                val current = Pcs.list(ctx).firstOrNull { it.id == pc.id } ?: pc
                 val id = plug.optString("plug_id")
                     .takeIf { it != "null" } ?: ""
                 val name = plug.optString("plug_name")
                     .takeIf { it != "null" } ?: ""
-                if (id != pc.plugId || name != pc.plugName)
-                    Pcs.setPlug(ctx, pc.id, id, name, false)
+                if (id != current.plugId || name != current.plugName)
+                    syncPlugInBackground(ctx, current)
             }
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
