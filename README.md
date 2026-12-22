@@ -21,12 +21,12 @@ Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Li
 ## Screenshots
 
 <p align="center">
-  <img src="docs/battlestation-v2.jpg" alt="Homestead running on a second monitor at a real desk setup" width="880">
+  <img src="docs/battlestation-v3.jpg" alt="Homestead running on a second monitor at a real desk setup" width="880">
   <br><em>On a second monitor at my desk. Camera feed and a few details are blurred.</em>
 </p>
 
 <p align="center">
-  <img src="docs/screenshot-dashboard-v2.jpg" alt="The Homestead dashboard: Thermostat, Weather, Car, Cameras, Lighting with group controls, and device cards" width="640">
+  <img src="docs/screenshot-dashboard-v3.jpg" alt="The Homestead dashboard: Thermostat, Weather, Car, Cameras, Lighting with group controls, and device cards" width="640">
   <br><em>Thermostat with the compact Weather tile beside it, Car, Cameras, Lighting, and device cards.</em>
 </p>
 
