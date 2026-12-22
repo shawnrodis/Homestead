@@ -39,6 +39,7 @@ data class CarState(
     val hoodOpen: Boolean? = null,
     val cabinTempF: Double? = null,
     val updatedMs: Long? = null,
+    val fetchedMs: Long? = null,
     val deviceKey: String? = null,
 ) {
     fun toJson() = JSONObject().apply {
@@ -47,6 +48,7 @@ data class CarState(
         armed?.let { put("armed", it) }; doorOpen?.let { put("door", it) }
         trunkOpen?.let { put("trunk", it) }; hoodOpen?.let { put("hood", it) }
         cabinTempF?.let { put("cabin", it) }; updatedMs?.let { put("updated", it) }
+        fetchedMs?.let { put("fetched", it) }
         deviceKey?.let { put("deviceKey", it) }
     }.toString()
 
@@ -63,6 +65,7 @@ data class CarState(
                     doorOpen = b("door"), trunkOpen = b("trunk"), hoodOpen = b("hood"),
                     cabinTempF = d("cabin"),
                     updatedMs = if (o.has("updated")) o.getLong("updated") else null,
+                    fetchedMs = if (o.has("fetched")) o.getLong("fetched") else null,
                     deviceKey = o.optString("deviceKey").ifEmpty { null },
                 )
             } catch (e: Exception) { null }
@@ -169,6 +172,20 @@ object Gauges {
             else -> "${secs / 86400} days ago"
         }
     }
+
+    /** Stale = older than the longest normal refresh gap
+     *  (60 min interval + slack). */
+    fun carStale(fetchedMs: Long?, nowMs: Long = System.currentTimeMillis()) =
+        fetchedMs != null && nowMs - fetchedMs > 75 * 60_000L
+
+    fun clock(ms: Long): String =
+        java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
+            .format(java.util.Date(ms))
+
+    /** "Last refreshed 5 min ago · 1:58 PM" from the actual
+     *  Drone fetch time (not the car's own timestamp). */
+    fun lastRefreshed(fetchedMs: Long, nowMs: Long = System.currentTimeMillis()) =
+        "Last refreshed ${ago(fetchedMs, nowMs)} · ${clock(fetchedMs)}"
 }
 
 /** Refresh intervals: same options as desktop tiles

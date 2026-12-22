@@ -57,6 +57,15 @@ class GaugesTest {
         assertEquals(5, Gauges.voltageLit(11.85))
     }
 
+    @Test fun carStaleAndLastRefreshed() {
+        val now = 1_700_000_000_000L
+        assertEquals(false, Gauges.carStale(null, now))
+        assertEquals(false, Gauges.carStale(now - 60 * 60_000L, now))
+        assertEquals(true, Gauges.carStale(now - 76 * 60_000L, now))
+        assertEquals(true, Gauges.lastRefreshed(now - 5 * 60_000L, now)
+            .startsWith("Last refreshed 5 min ago · "))
+    }
+
     @Test fun voltageColorThresholds() {
         assertEquals(Pal.DANGER, Gauges.voltageColor(11.6))
         assertEquals(Pal.ORANGE, Gauges.voltageColor(11.7))

@@ -7929,6 +7929,8 @@ struct App {
     car_error: Option<String>,
     car_needs_sign_in: bool,
     car_last_attempt: Option<Instant>,
+    /// Wall time of last successful Drone fetch (tile label).
+    car_last_fetch_wall_ms: i64,
     car_poll_interval_secs: u64,
     car_low_battery_state: Option<bool>,
     /// A forced DEVICE_STATUS wake is in flight (v2.0.10): the tile
@@ -8324,6 +8326,7 @@ impl App {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
+            car_last_fetch_wall_ms: 0,
             car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,
@@ -11500,6 +11503,7 @@ impl App {
     }
 
     fn apply_car_vehicles(&mut self, vehicles: Vec<crate::drone::VehicleStatus>) {
+        self.car_last_fetch_wall_ms = now_ms();
         self.car_vehicles = vehicles;
         if let Some(config) = self.cfg.car.as_mut() {
             let chosen_valid = config
@@ -15677,14 +15681,28 @@ impl App {
                             ui.add(egui::Label::new(RichText::new(v.display_name()).size(15.0).strong()).truncate());
                         },
                     );
-                    if let Some(updated) = v.updated_at_ms {
+                    let fetched = if self.car_last_fetch_wall_ms > 0 {
+                        Some(self.car_last_fetch_wall_ms)
+                    } else {
+                        v.updated_at_ms
+                    };
+                    if let Some(fetched) = fetched {
+                        let stale = now_ms() - fetched > 75 * 60_000;
+                        let clock = chrono::DateTime::from_timestamp_millis(fetched)
+                            .map(|t| {
+                                t.with_timezone(&chrono::Local)
+                                    .format("%-I:%M %p")
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
                         ui.label(
                             RichText::new(format!(
-                                "updated {}",
-                                crate::drone::updated_ago(updated, now_ms())
+                                "Last refreshed {} · {}",
+                                crate::drone::updated_ago(fetched, now_ms()),
+                                clock
                             ))
                             .size(12.5)
-                            .color(pal.dim),
+                            .color(if stale { GAUGE_ORANGE } else { pal.dim }),
                         );
                     }
                 });
@@ -27238,6 +27256,7 @@ mod tests {
             car_error: None,
             car_needs_sign_in: false,
             car_last_attempt: None,
+            car_last_fetch_wall_ms: 0,
             car_poll_interval_secs: 3600,
             car_low_battery_state: None,
             car_waking: false,

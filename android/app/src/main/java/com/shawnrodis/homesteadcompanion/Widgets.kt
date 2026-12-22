@@ -165,7 +165,9 @@ object Widgets {
             try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
         if (layout != R.layout.widget_voltage)
             try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
-        val updated = car?.updatedMs?.let { "updated ${Gauges.ago(it)}" } ?: ""
+        val fetchedMs = car?.fetchedMs ?: car?.updatedMs
+        val updated = fetchedMs?.let { Gauges.lastRefreshed(it) } ?: ""
+        val stale = Gauges.carStale(fetchedMs)
         val error = store.get("car_error")
         // Jump-start warning (desktop logic) with outside temp at
         // the car's location — phone GPS unless overridden.
@@ -189,8 +191,11 @@ object Widgets {
                 )
                 if (car?.lowBattery == true || jumpWarning != null)
                     v.setTextColor(R.id.sub, Pal.DANGER)
+                else if (stale) v.setTextColor(R.id.sub, Pal.ORANGE)
             }
             R.layout.widget_car_strip -> {
+                v.setTextViewText(R.id.label1, fetchedMs?.let { Gauges.clock(it) } ?: "Battery")
+                v.setTextColor(R.id.label1, if (stale) Pal.ORANGE else Pal.DIM)
                 v.setTextViewText(R.id.stat_lock, when (car?.armed) { true -> "Locked"; false -> "Unlocked"; null -> "—" })
                 v.setTextViewText(R.id.stat_engine, when (car?.engineOn) { true -> "On"; false -> "Off"; null -> "—" })
                 v.setTextViewText(R.id.stat_doors, when (car?.doorOpen) { true -> "Open"; false -> "Closed"; null -> "—" })
@@ -204,6 +209,7 @@ object Widgets {
             R.layout.widget_car_card -> {
                 v.setTextViewText(R.id.title, car?.name ?: "Car")
                 v.setTextViewText(R.id.sub, error?.take(40) ?: updated)
+                if (error == null && stale) v.setTextColor(R.id.sub, Pal.ORANGE)
                 v.setTextViewText(
                     R.id.cabin,
                     car?.cabinTempF?.let { "Cabin %.0f°F".format(it) } ?: "",

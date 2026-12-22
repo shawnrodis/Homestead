@@ -118,14 +118,15 @@ object Repo {
             saveDroneAuth(store, auth)
             clearDroneBlock(store)
             DiagLog.log(ctx, "drone: refresh ok (device=${if (auth.deviceKey != null) "remembered" else "none"})")
-            store.car = car
+            val stamped = car.copy(fetchedMs = System.currentTimeMillis())
+            store.car = stamped
             store.put("car_error", null)
             // Outside temp where the car is (phone location unless
             // overridden) for the jump-start warning. Best-effort:
             // weather never fails a car refresh.
             CarWeather.refresh(ctx)
             Widgets.updateAll(ctx)
-            return car
+            return stamped
         } catch (e: ApiException) {
             DiagLog.log(ctx, "drone: refresh failed needsSignIn=${e.needsSignIn} transient=${e.transient} blocked=${e.blocked} status=${e.status}: ${e.message}")
             if (e.needsSignIn) {
@@ -166,10 +167,11 @@ object Repo {
             )
             saveDroneAuth(store, auth)
             clearDroneBlock(store)
-            store.car = car
+            val stamped = car.copy(fetchedMs = System.currentTimeMillis())
+            store.car = stamped
             store.put("car_error", null)
             Widgets.updateAll(ctx)
-            car
+            stamped
         } catch (e: ApiException) {
             DiagLog.log(ctx, "drone: command failed needsSignIn=${e.needsSignIn} transient=${e.transient} blocked=${e.blocked} status=${e.status}: ${e.message}")
             if (e.needsSignIn) {
