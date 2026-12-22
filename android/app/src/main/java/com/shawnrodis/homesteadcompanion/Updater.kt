@@ -17,8 +17,9 @@ import java.security.MessageDigest
  *  (name|size|updated_at|digest) = patched build available.
  *  A copy with no recorded fingerprint (installed by hand) is
  *  offered the current build once, so patches shipped before its
- *  first check are not missed; dismissing records that
- *  fingerprint. Android always shows the system installer
+ *  first check are not missed. Later only snoozes the banner
+ *  for this app session; the next opening checks again and
+ *  shows it again. Android always shows the system installer
  *  prompt for sideloaded apps — the download is verified
  *  (size + SHA-256 digest + APK magic) before it is handed over.
  *
@@ -27,9 +28,10 @@ import java.security.MessageDigest
  *  the release list is scanned whole (per_page=100, highest
  *  companion version wins — desktop releases can push the
  *  companion prerelease down the list, and list order is not
- *  version order); automatic checks throttle to 6h with the
- *  last result cached so the banner survives reopens without
- *  burning GitHub's unauthenticated rate limit; the SHA-256
+ *  version order); every app opening checks GitHub (no
+ *  throttle), while Home-tab rechecks use the last result for
+ *  30 minutes so tab switches do not burn GitHub's
+ *  unauthenticated rate limit; the SHA-256
  *  digest in the fingerprint is actually verified; install
  *  permission is checked before downloading; and the
  *  fingerprint is only recorded as installed once the package
@@ -45,36 +47,43 @@ object Updater {
     // throttled with an empty cache (field, 2026-12-21).
     private const val THROTTLE_MS = 30L * 60 * 1000
     private const val PENDING_GRACE_MS = 10L * 60 * 1000
+    private val checkLock = Any()
 
     data class Update(val version: String, val url: String, val fingerprint: String, val patched: Boolean)
 
-    /** Blocking; call off-main. Returns update or null. */
-    fun check(ctx: Context, force: Boolean): Update? {
+    /** Blocking; call off-main. Returns update or null.
+     *  force bypasses the Home-tab throttle. clearPending is
+     *  only for an explicit manual check: an ordinary app
+     *  opening must not cancel the grace period while the
+     *  system installer is still in flight. */
+    fun check(
+        ctx: Context,
+        force: Boolean,
+        clearPending: Boolean = force,
+    ): Update? = synchronized(checkLock) {
         val store = Store(ctx)
-        reconcilePending(ctx, store, force)
+        reconcilePending(ctx, store, clearPending)
         val now = System.currentTimeMillis()
         val last = store.get("update_last_check")?.toLongOrNull() ?: 0L
         if (!force && now - last < THROTTLE_MS) {
-            return cachedUpdate(store)
+            return@synchronized cachedUpdate(store)
         }
         val newest = try {
             fetchNewest()
         } catch (e: Exception) {
-            // Record the attempt so a rate-limited/offline phone
-            // does not hammer GitHub on every open; a manual
-            // check (force) always retries immediately.
-            store.put("update_last_check", now.toString())
+            // Do not record this as a successful check: the next
+            // opening retries, as requested. The caller can still
+            // show the last known update from cache meanwhile.
+            DiagLog.log(ctx, "update: check failed (${e.javaClass.simpleName})")
             throw e
         }
         store.put("update_last_check", now.toString())
         val found = newest?.let { candidate ->
             val installed = store.get("update_installed_fingerprint")
-            val dismissed = store.get("update_dismissed")
             val pending = store.get("update_pending_fingerprint")
             val cmp = compareVersions(candidate.version, VERSION)
             when {
-                candidate.fingerprint == dismissed && !force -> null
-                candidate.fingerprint == pending && !force -> null // installer in flight
+                candidate.fingerprint == pending && !clearPending -> null
                 cmp > 0 -> candidate.copy(patched = false)
                 cmp == 0 && installed != candidate.fingerprint ->
                     candidate.copy(patched = true)
@@ -89,17 +98,21 @@ object Updater {
             DiagLog.log(ctx, "update: ${if (found.patched) "patched build" else "v${found.version}"} available")
         } else {
             store.put("update_cached", null)
+            DiagLog.log(ctx, "update: up to date (v$VERSION)")
         }
-        return found
+        found
     }
 
-    /** Last check's result, revalidated against dismiss/install
-     *  state, for throttled opens. */
+    /** Last known update, for showing the banner if this
+     *  opening's check cannot reach GitHub. */
+    fun cached(ctx: Context): Update? = cachedUpdate(Store(ctx))
+
+    /** Last check's result, revalidated against install state,
+     *  for throttled Home-tab rechecks and failed open checks. */
     private fun cachedUpdate(store: Store): Update? {
         val parts = store.get("update_cached")?.split("\n") ?: return null
         if (parts.size != 4) return null
         val update = Update(parts[0], parts[1], parts[2], parts[3] == "1")
-        if (update.fingerprint == store.get("update_dismissed")) return null
         if (update.fingerprint == store.get("update_pending_fingerprint")) return null
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
@@ -157,12 +170,6 @@ object Updater {
             bestUpdated = updated
         }
         return best
-    }
-
-    fun dismiss(ctx: Context, update: Update) {
-        val store = Store(ctx)
-        store.put("update_dismissed", update.fingerprint)
-        store.put("update_cached", null)
     }
 
     /** A pending install is confirmed only when the package

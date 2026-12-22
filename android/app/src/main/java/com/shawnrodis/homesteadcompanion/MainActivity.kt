@@ -156,9 +156,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
-    // Fingerprint whose Home popup was waved off this session;
-    // the banner stays until Update now or its own Later.
+    // Fingerprint waved off this session. Later hides both the
+    // popup and banner until the next app opening, which checks
+    // again and shows the banner again.
     var updatePopupSnoozed by remember { mutableStateOf<String?>(null) }
+    var updateBannerSnoozed by remember { mutableStateOf<String?>(null) }
     var carInterval by remember { mutableIntStateOf(Store(ctx).carIntervalMin) }
     var thermoInterval by remember { mutableIntStateOf(Store(ctx).thermoIntervalMin) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
@@ -166,6 +168,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
 
     fun checkUpdates() {
         busy = true; updateMsg = "Checking for updates…"
+        updateBannerSnoozed = null; updatePopupSnoozed = null
         Thread {
             try {
                 val found = Updater.check(ctx, force = true)
@@ -306,11 +309,12 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
             when (origin) {
                 // Home: thermostat, car (+ outside temp for the
-                // jump-start warning), selected Computer stats.
+                // jump-start warning), every Computer's activity
+                // so Home can follow the most recently used one.
                 0 -> {
                     refreshAccounts()
                     attempt { CarWeather.refresh(ctx, force = true) }
-                    Pcs.selected(ctx)?.let { refreshPc(it) }
+                    Pcs.list(ctx).forEach { refreshPc(it) }
                 }
                 // PCs: every paired computer's stats/awake state, plus
                 // online checks for unpaired WoL machines.
@@ -338,6 +342,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 }
                 // Settings: update check.
                 else -> {
+                    updateBannerSnoozed = null; updatePopupSnoozed = null
                     attempt {
                         val found = Updater.check(ctx, force = true)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -392,17 +397,24 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             if (Repo.resideoSignedIn(ctx)) try { Repo.refreshThermo(ctx) } catch (e: Exception) {}
             null
         }) { refreshTick++ }
+        // Every app opening checks for an update, with no
+        // throttle, and shows the banner if one is available.
+        // If GitHub cannot be reached, fall back to the last
+        // known update so a known banner does not disappear.
         Thread {
-            val found = try { Updater.check(ctx, force = false) } catch (e: Exception) { null }
+            val found = try {
+                Updater.check(ctx, force = true, clearPending = false)
+            } catch (e: Exception) { Updater.cached(ctx) }
             android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
         }.start()
     }
-    // Re-check (throttled/cached inside Updater) whenever Home
-    // is opened, so an update that lands while the app sits
-    // open still pops up there instead of waiting for a reopen.
+    // Home-tab rechecks are throttled/cached inside Updater so
+    // switching tabs does not hammer GitHub; the opening check
+    // above is the unthrottled one.
     LaunchedEffect(tab) {
         if (tab == 0) Thread {
-            val found = try { Updater.check(ctx, force = false) } catch (e: Exception) { null }
+            val found = try { Updater.check(ctx, force = false) }
+                catch (e: Exception) { Updater.cached(ctx) }
             android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
         }.start()
     }
@@ -465,7 +477,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
             if (tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
-            update?.let { u ->
+            update?.takeIf { updateBannerSnoozed != it.fingerprint }?.let { u ->
                 CardBox(borderColor = Accent) {
                     Row(verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -487,7 +499,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             onClick = { run("Downloading update…") { Updater.downloadAndInstall(ctx, u) } },
                             colors = ButtonDefaults.buttonColors(containerColor = Accent),
                         ) { Text("Update now") }
-                        OutlinedButton(onClick = { Updater.dismiss(ctx, u); update = null }) {
+                        OutlinedButton(onClick = {
+                            updateBannerSnoozed = u.fingerprint
+                            updatePopupSnoozed = u.fingerprint
+                        }) {
                             Text("Later", color = Txt)
                         }
                     }
@@ -526,9 +541,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     }
 
     // Update popup on Home: once per build per session. Later
-    // only waves the popup off — the banner above stays until
-    // it's updated or dismissed there.
-    update?.takeIf { tab == 0 && updatePopupSnoozed != it.fingerprint }?.let { u ->
+    // waves off the popup; banner Later waves off both until
+    // the next app opening.
+    update?.takeIf { tab == 0 && updatePopupSnoozed != it.fingerprint &&
+        updateBannerSnoozed != it.fingerprint }?.let { u ->
         AlertDialog(
             onDismissRequest = { updatePopupSnoozed = u.fingerprint },
             icon = { Icon(Icons.Filled.SystemUpdate, null, tint = Accent) },
@@ -985,33 +1001,79 @@ fun HomeTab(
 }
 
 /** Home computer card: whichever paired computer was used most
- *  recently. Every computer is checked in parallel every five
- *  seconds for input-idle activity; there is no Select button. */
+ *  recently. Reachable computers are checked in parallel every
+ *  five seconds for input-idle activity, offline ones back off;
+ *  there is no Select button. */
 @Composable
 fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
     var activeId by remember { mutableStateOf(Pcs.active(ctx)?.id) }
     LaunchedEffect(Unit) {
+        // Per-computer due times/failure counts. Reachable
+        // computers are checked every 5 s for activity; an
+        // offline/asleep one backs off 15 s -> 30 s -> 60 s ->
+        // 2 min instead of hammering every route (and the relay
+        // mailbox) every five seconds. The active card polls
+        // itself, so after the first round this loop only checks
+        // the others and watches for a more recently used one.
+        val failures = mutableMapOf<String, Int>()
+        val dueAt = mutableMapOf<String, Long>()
+        var firstRound = true
         while (true) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val threads = Pcs.list(ctx).map { pc ->
-                    Thread {
-                        try {
-                            val st = Power.stats(ctx, pc)
-                            Power.cacheStats(ctx, st, pc)
-                            Pcs.noteHostname(ctx, pc.id, st.hostname)
-                            st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
-                        } catch (e: Exception) {
-                            val unreachable = Power.isUnreachable(e.message)
-                            Power.recordReachable(ctx, pc, !unreachable)
-                            if (!unreachable) Power.clearCachedStats(ctx, pc)
-                        }
-                    }.apply { start() }
-                }
-                threads.forEach { it.join() }
+            val now = System.currentTimeMillis()
+            val due = Pcs.list(ctx).filter { pc ->
+                (firstRound || pc.id != activeId) &&
+                    now >= (dueAt[pc.id] ?: 0L)
             }
+            if (due.isNotEmpty()) {
+                val outcomes = java.util.concurrent.ConcurrentHashMap<String, String>()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val threads = due.map { pc ->
+                        Thread {
+                            try {
+                                val st = Power.stats(ctx, pc)
+                                Power.cacheStats(ctx, st, pc)
+                                Pcs.noteHostname(ctx, pc.id, st.hostname)
+                                st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
+                                outcomes[pc.id] = "ok"
+                            } catch (e: Exception) {
+                                val unreachable = Power.isUnreachable(e.message)
+                                Power.recordReachable(ctx, pc, !unreachable)
+                                if (!unreachable) Power.clearCachedStats(ctx, pc)
+                                outcomes[pc.id] =
+                                    if (unreachable) "unreachable" else "error"
+                            }
+                        }.apply { start() }
+                    }
+                    threads.forEach { it.join() }
+                }
+                val after = System.currentTimeMillis()
+                for (pc in due) {
+                    when (outcomes[pc.id]) {
+                        "ok" -> {
+                            failures.remove(pc.id)
+                            dueAt[pc.id] = after + 5_000L
+                        }
+                        "unreachable" -> {
+                            val n = (failures[pc.id] ?: 0) + 1
+                            failures[pc.id] = n
+                            val backoff = when (n) {
+                                1 -> 15_000L
+                                2 -> 30_000L
+                                3 -> 60_000L
+                                else -> 120_000L
+                            }
+                            dueAt[pc.id] = after + backoff
+                            DiagLog.log(ctx, "poll: ${pc.name} unreachable, " +
+                                "Home activity check backing off ${backoff / 1000}s")
+                        }
+                        else -> dueAt[pc.id] = after + 30_000L
+                    }
+                }
+            }
+            firstRound = false
             activeId = Pcs.active(ctx)?.id
-            delay(5000)
+            delay(1000)
         }
     }
     val active = Pcs.list(ctx).firstOrNull { it.id == activeId }
@@ -1353,6 +1415,7 @@ fun PcStatsCard(
         }
     }
     LaunchedEffect(endpoint.host, endpoint.port, pollRestart, pollMs) {
+        var unreachableStreak = 0
         while (true) {
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -1395,7 +1458,31 @@ fun PcStatsCard(
             }
             awake = result.second
             if (result.first != null) onActivityChange?.invoke()
-            delay(pollMs)
+            // Offline/asleep computers back off instead of
+            // paying the full route ladder (relay included) at
+            // the live poll rate: 5 s -> 10 s -> 20 s -> 40 s ->
+            // 60 s. A definitive answer retries in 30 s. Success
+            // resets to the live rate immediately.
+            val nextDelay = when {
+                result.first != null -> {
+                    unreachableStreak = 0
+                    pollMs
+                }
+                result.second == false -> {
+                    unreachableStreak++
+                    val backoff = minOf(60_000L,
+                        5_000L shl minOf(unreachableStreak - 1, 4))
+                    if (unreachableStreak <= 5 && thisPc != null)
+                        DiagLog.log(ctx, "poll: ${thisPc.name} unreachable, " +
+                            "stats polling backing off ${backoff / 1000}s")
+                    maxOf(pollMs, backoff)
+                }
+                else -> {
+                    unreachableStreak = 0
+                    maxOf(pollMs, 30_000L)
+                }
+            }
+            delay(nextDelay)
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1597,19 +1684,31 @@ fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
     }
     var error by remember(metric, pc?.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(metric, pc?.id) {
+        var unreachableStreak = 0
         while (true) {
             val r = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try { Power.topProcesses(ctx, metric, pc) to null }
                 catch (e: Exception) { null to (e.message ?: "Could not load.") }
             }
-            if (r.first != null) { result = r.first; error = null }
-            else {
+            val nextDelay = if (r.first != null) {
+                result = r.first; error = null
+                unreachableStreak = 0
+                2000L
+            } else {
                 // No stale process stats after a failed poll.
                 result = null
-                error = if (Power.isUnreachable(r.second))
-                    "Offline / asleep" else r.second
+                val unreachable = Power.isUnreachable(r.second)
+                error = if (unreachable) "Offline / asleep" else r.second
+                if (unreachable) {
+                    unreachableStreak++
+                    minOf(60_000L,
+                        5_000L shl minOf(unreachableStreak - 1, 4))
+                } else {
+                    unreachableStreak = 0
+                    30_000L
+                }
             }
-            delay(2000)
+            delay(nextDelay)
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Card) {

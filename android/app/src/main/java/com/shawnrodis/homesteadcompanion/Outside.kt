@@ -1281,6 +1281,7 @@ object Routes {
     private val lastRoute = ConcurrentHashMap<String, Rung>()
     private val lastRouteAt = ConcurrentHashMap<String, Long>()
     private val rungFailedAt = ConcurrentHashMap<String, Long>()
+    private val rungCooldownMs = ConcurrentHashMap<String, Long>()
     private val tcpSessions = ConcurrentHashMap<String, TcpHs1Session>()
     private val presenceCache = ConcurrentHashMap<String, Pair<Candidates, Long>>()
     private val presenceFetchedAt = ConcurrentHashMap<String, Long>()
@@ -1311,6 +1312,7 @@ object Routes {
 
     private fun clearCooldown(pcId: String, rung: Rung) {
         rungFailedAt.remove("$pcId|$rung")
+        rungCooldownMs.remove("$pcId|$rung")
     }
 
     /** The tunnel being up invalidates every earlier VPN-rung
@@ -1322,7 +1324,10 @@ object Routes {
         if (OpenVpn.snapshot(ctx).connected) {
             rungFailedAt.keys
                 .filter { it.endsWith("|${Rung.VPN}") }
-                .forEach { rungFailedAt.remove(it) }
+                .forEach {
+                    rungFailedAt.remove(it)
+                    rungCooldownMs.remove(it)
+                }
         }
     }
 
@@ -1808,7 +1813,7 @@ object Routes {
                 // whose failure cooldown applies even when relay
                 // was the last route that worked.
                 val failedAt = rungFailedAt["${pc.id}|$rung"] ?: 0
-                val cooldown = when (rung) {
+                val cooldown = rungCooldownMs["${pc.id}|$rung"] ?: when (rung) {
                     Rung.LAN, Rung.PUNCH, Rung.RELAY -> 60_000L
                     // A failed tunnel must not make 1-second stats
                     // polling pay a connect wait every tick.
@@ -1835,12 +1840,19 @@ object Routes {
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
                         body, requestId, budget)
-                    rungFailedAt.remove("${pc.id}|$rung")
+                    clearCooldown(pc.id, rung)
                     noteRoute(ctx, pc, rung)
                     cacheCandidates(ctx, pc, result)
                     return result
                 } catch (e: RouteFailure) {
                     rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
+                    // A relay/mailbox 429 gets a five-minute
+                    // cooldown: retrying every minute only keeps
+                    // ntfy rate-limiting us. Other failures keep
+                    // the normal per-rung cooldown above.
+                    if (e.message?.contains("429") == true)
+                        rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
+                    else rungCooldownMs.remove("${pc.id}|$rung")
                     failures += "${rung.label}: ${e.message}"
                     DiagLog.log(ctx, "routes: ${pc.name} ${rung.label} failed — ${e.message}")
                 }
@@ -1912,6 +1924,8 @@ object Routes {
                 }
             } catch (e: RouteFailure) {
                 rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
+                if (e.message?.contains("429") == true)
+                    rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
                 var detail = e.message ?: "failed"
                 if (presenceAgeMin != null && presenceAgeMin > 150 &&
                     rung != Rung.LAN && rung != Rung.VPN) {
@@ -1970,6 +1984,8 @@ object OutsideMailbox {
 
     private fun loop(ctx: Context, pcId: String) {
         var since = "2m"
+        var rateLimitStreak = 0
+        var failureStreak = 0
         while (running.containsKey(pcId)) {
             val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
             if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
@@ -1992,13 +2008,25 @@ object OutsideMailbox {
                 if (httpStatus !in 200..299) {
                     // ntfy rate-limiting (429 seen in the field)
                     // or down: back off instead of reconnecting
-                    // tight. Longer for 429.
+                    // tight. 429 backs off exponentially
+                    // 1 min -> 2 min -> 4 min -> 5 min cap.
+                    val backoff = if (httpStatus == 429) {
+                        rateLimitStreak++
+                        minOf(300_000L,
+                            60_000L shl minOf(rateLimitStreak - 1, 3))
+                    } else {
+                        failureStreak++
+                        minOf(120_000L,
+                            20_000L shl minOf(failureStreak - 1, 3))
+                    }
                     DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
-                        "HTTP $httpStatus; backing off")
+                        "HTTP $httpStatus; backing off ${backoff / 1000}s")
                     conn.disconnect()
-                    Thread.sleep(if (httpStatus == 429) 60_000 else 20_000)
+                    Thread.sleep(backoff)
                     continue
                 }
+                rateLimitStreak = 0
+                failureStreak = 0
                 val reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
                 while (running.containsKey(pcId)) {
                     val line = reader.readLine() ?: break
@@ -2020,9 +2048,13 @@ object OutsideMailbox {
                 }
                 conn.disconnect()
             } catch (e: Exception) {
+                failureStreak++
+                val backoff = minOf(120_000L,
+                    20_000L shl minOf(failureStreak - 1, 3))
                 DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
-                    "failed (${e.javaClass.simpleName}); backing off")
-                Thread.sleep(20_000)
+                    "failed (${e.javaClass.simpleName}); " +
+                    "backing off ${backoff / 1000}s")
+                Thread.sleep(backoff)
             }
         }
     }

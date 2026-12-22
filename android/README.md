@@ -17,9 +17,13 @@ own token and stats on/off state. Home and the Computer
 stats widget automatically follow the computer you used most
 recently (keyboard/mouse/trackpad activity reported by each
 desktop; no Select button). That computer polls every second
-on the Computers tab, the rest every 5. A computer that cannot be
-reached shows only "Offline / asleep" — its last stats are not
-kept on the card or widget. Stats are CPU, GPU core,
+on the Computers tab, the rest every 5 while reachable. A
+computer that cannot be reached shows only "Offline / asleep"
+— its last stats are not kept on the card or widget — and its
+polling backs off (up to a minute on the cards, two minutes for
+Home activity checks) instead of hammering every route. Relay
+rate limits (HTTP 429) back off for five minutes, and the Find
+My Phone mailbox listener backs off exponentially. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.
@@ -122,10 +126,12 @@ app.
 Theme follows the Android system light/dark setting; dark is
 OLED true black.
 
-Updates: the app checks GitHub on open and when Home opens, and
-a popup on Home offers a new or patched build in-app. Downloads
-are verified by SHA-256 before install. Companion releases are
-tagged `companion-vX.Y.Z` (prereleases, so the desktop updater
-never sees them) and version independently of desktop.
+Updates: the app checks GitHub on every opening, with no
+throttle, and shows the update banner (plus a popup on Home)
+when a new or patched build is available. Later hides it only
+until the next opening. Downloads are verified by SHA-256
+before install. Companion releases are tagged
+`companion-vX.Y.Z` (prereleases, so the desktop updater never
+sees them) and version independently of desktop.
 
 Build: `./gradlew :app:assembleRelease` (JDK 17, Android SDK 35).
