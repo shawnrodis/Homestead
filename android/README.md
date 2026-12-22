@@ -20,8 +20,8 @@ kept on the card or widget. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.
-Drag the ⠿ handle on a PC card to reorder PCs; the order
-persists and Accounts lists them the same way.
+PCs are sorted alphabetically by name, and Accounts lists
+them the same way.
 Wake/Hibernate/Sleep/Reboot and removing a PC are puzzle-gated.
 A PC can carry a public fallback address for when the LAN one is
 unreachable, with **Test both routes** to confirm both reach the

@@ -91,7 +91,18 @@ fun isRealName(name: String): Boolean {
 }
 
 object Pcs {
-    /** All paired computers, migrating the pre-multi-computer single endpoint
+    /** Canonical computer order: alphabetical by display name,
+     *  ignoring case. Host and id only break exact-name ties so
+     *  the order stays deterministic. */
+    private fun sorted(list: List<PairedPc>): List<PairedPc> =
+        list.sortedWith(
+            compareBy<PairedPc> { it.name.lowercase() }
+                .thenBy { it.host.lowercase() }
+                .thenBy { it.id }
+        )
+
+    /** All paired computers in alphabetical order, migrating the
+     *  pre-multi-computer single endpoint
      *  (power_host/power_token/…) into the list on first read. */
     fun list(ctx: Context): List<PairedPc> {
         val store = Store(ctx)
@@ -99,8 +110,9 @@ object Pcs {
         if (raw != null) {
             return try {
                 val arr = JSONArray(raw)
-                (0 until arr.length()).map { PairedPc.fromJson(arr.getJSONObject(it)) }
-                    .filter { it.id.isNotEmpty() && it.host.isNotEmpty() }
+                sorted((0 until arr.length())
+                    .map { PairedPc.fromJson(arr.getJSONObject(it)) }
+                    .filter { it.id.isNotEmpty() && it.host.isNotEmpty() })
             } catch (e: Exception) { emptyList() }
         }
         val host = store.get("power_host") ?: return emptyList()
@@ -120,10 +132,11 @@ object Pcs {
     }
 
     fun save(ctx: Context, list: List<PairedPc>) {
+        val ordered = sorted(list)
         val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
+        ordered.forEach { arr.put(it.toJson()) }
         Store(ctx).put("paired_pcs", arr.toString())
-        syncLegacy(ctx, list)
+        syncLegacy(ctx, ordered)
     }
 
     fun selected(ctx: Context): PairedPc? {
@@ -348,26 +361,6 @@ object Pcs {
             (if (pc.statsEnabled) 1 else 0) +
             (if (Store(ctx).get("pc_stats_json_${pc.id}") != null) 1 else 0) +
             (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
-
-    /** Move one PC [delta] places in the list (drag reorder
-     *  on the Computers tab). Order is the stored list order, so it
-     *  persists across restarts/updates and every screen that
-     *  lists PCs (PCs, Accounts) shows the same order.
-     *  Selection, tokens and per-computer data are untouched; new
-     *  pairings append at the end and merge/self-heal keeps
-     *  the surviving record's place. Returns the new list. */
-    fun move(ctx: Context, id: String, delta: Int): List<PairedPc> {
-        val list = list(ctx).toMutableList()
-        val from = list.indexOfFirst { it.id == id }
-        if (from < 0 || delta == 0) return list
-        val to = (from + delta).coerceIn(0, list.size - 1)
-        if (to == from) return list
-        val pc = list.removeAt(from)
-        list.add(to, pc)
-        save(ctx, list)
-        DiagLog.log(ctx, "pcs: moved ${pc.name} to position ${to + 1} of ${list.size}")
-        return list
-    }
 
     fun remove(ctx: Context, id: String) {
         val list = list(ctx).filter { it.id != id }

@@ -13,7 +13,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
@@ -34,11 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.zIndex
-import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -1007,10 +1001,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     // Bumped after Test routes so every card re-polls at once
     // through whichever rung just proved itself.
     var routeTick by remember { mutableIntStateOf(0) }
-    // Drag-to-reorder state: card heights measured as laid out.
-    var draggingId by remember { mutableStateOf<String?>(null) }
-    var dragOffsetY by remember { mutableFloatStateOf(0f) }
-    val cardHeights = remember { mutableStateMapOf<String, Int>() }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Computers", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
@@ -1028,58 +1018,14 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
         }
     } else {
         Text("Long-press a stat for the top apps using it. " +
-            "Drag ⠿ to reorder computers.",
+            "Computers are sorted alphabetically.",
             color = Dim, fontSize = 11.sp)
     }
     pcs.forEach { pc ->
         key(pc.id) {
             var showFallback by remember(pc.id) { mutableStateOf(false) }
-            val dragging = draggingId == pc.id
-            Box(
-                Modifier
-                    .offset { IntOffset(0, if (dragging) dragOffsetY.roundToInt() else 0) }
-                    .zIndex(if (dragging) 1f else 0f)
-                    .onSizeChanged { cardHeights[pc.id] = it.height }
-            ) {
             // One card per PC; selected gets the accent border.
-            CardBox(borderColor = if (dragging) Accent
-                else if (pc.id == selectedId) Accent else Border) {
-                if (pcs.size > 1) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("⠿", color = Dim, fontSize = 16.sp,
-                            modifier = Modifier
-                                .pointerInput(pc.id, pcs.size) {
-                                    detectVerticalDragGestures(
-                                        onDragStart = {
-                                            draggingId = pc.id
-                                            dragOffsetY = 0f
-                                        },
-                                        onDragEnd = {
-                                            val heights = pcs.mapNotNull {
-                                                cardHeights[it.id]
-                                            }
-                                            val step = if (heights.isEmpty()) 1f
-                                                else heights.average().toFloat()
-                                            val delta = (dragOffsetY / step)
-                                                .roundToInt()
-                                            if (delta != 0)
-                                                pcs = Pcs.move(ctx, pc.id, delta)
-                                            draggingId = null
-                                            dragOffsetY = 0f
-                                        },
-                                        onDragCancel = {
-                                            draggingId = null
-                                            dragOffsetY = 0f
-                                        },
-                                    ) { change, dragAmount ->
-                                        change.consume()
-                                        dragOffsetY += dragAmount
-                                    }
-                                }
-                                .padding(horizontal = 8.dp, vertical = 2.dp))
-                        Text("Drag to reorder", color = Dim, fontSize = 10.sp)
-                    }
-                }
+            CardBox(borderColor = if (pc.id == selectedId) Accent else Border) {
                 PcStatsCard(
                     run, alwaysShow = true, detailed = pc.id == selectedId,
                     goAccounts = goAccounts, pc = pc, bare = true,
@@ -1123,7 +1069,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                 }
                 if (showFallback)
                     PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
-            }
             }
         }
     }
