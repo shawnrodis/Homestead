@@ -10,7 +10,7 @@ One artwork, adapted per environment:
   tray_template.* macOS menu-bar monochrome template silhouette, 64x64
   icon-mono.png   monochrome silhouette (Android themed icon source)
   icon-readme.png GitHub README tile, smooth transparent rounded edges
-  AppIcon.icon/   Tahoe adaptive layers: light charcoal, dark near-black,
+  AppIcon5.icon/   Tahoe adaptive layers: light charcoal, dark near-black,
                   tinted grayscale (full-bleed; Icon Composer masks)
 
 Companion launcher icons are built by android/tools/make_launcher_icons.py
@@ -135,7 +135,7 @@ def main():
     mac.alpha_composite(light.resize((824,824), Image.LANCZOS), (100,100))
     mac.save(ROOT/"icon5-mac.png")
     # Tahoe adaptive layers are full-bleed; Icon Composer applies the mask.
-    layers = ROOT/"AppIcon.icon"/"Assets"; layers.mkdir(parents=True, exist_ok=True)
+    layers = ROOT/"AppIcon5.icon"/"Assets"; layers.mkdir(parents=True, exist_ok=True)
     tile((42,42,50), (29,29,36), rounded=False).save(layers/"light.png")
     tile((23,23,25), (16,16,19), rounded=False).save(layers/"dark.png")
     tile((40,40,40), (26,26,26), mode="tinted", rounded=False).save(layers/"tinted.png")

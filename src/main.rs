@@ -4055,12 +4055,15 @@ fn macos_clear_dock_icon_override() {
                 // icon-diag: log appearance + whether a runtime
                 // override was pinning the Dock icon, first pass
                 // and whenever the override reappears.
-                let before = send_id(app, sel("applicationIconImage"));
+                // Clear first, then read back: the getter returns
+                // the effective (bundle) image even with no
+                // override set, so reading before clearing always
+                // looked like an override was pinning the icon.
+                send_void_id(app, sel("setApplicationIconImage:"), std::ptr::null_mut());
+                let after = send_id(app, sel("applicationIconImage"));
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                if !before.is_null()
-                    || !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let appearance = send_id(app, sel("effectiveAppearance"));
                     let name = send_id(appearance, sel("name"));
                     let utf8: extern "C" fn(Id, Id) -> *const c_char =
@@ -4072,11 +4075,10 @@ fn macos_clear_dock_icon_override() {
                         std::ffi::CStr::from_ptr(cstr).to_string_lossy().into_owned()
                     };
                     crate::hap::tstat_log(&format!(
-                        "icon-diag: appearance={appearance} runtime_override={} (bundle adaptive icon owns the Dock)",
-                        !before.is_null()
+                        "icon-diag: appearance={appearance} override_cleared image_after_clear={} (bundle adaptive icon owns the Dock)",
+                        !after.is_null()
                     ));
                 }
-                send_void_id(app, sel("setApplicationIconImage:"), std::ptr::null_mut());
             }
         }
         // Keep clearing: eframe/winit may re-write the icon on
