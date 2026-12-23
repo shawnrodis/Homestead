@@ -110,6 +110,11 @@ object Drone {
     private const val VEHICLE_URL = "https://api.dronemobile.com/api/v1/vehicle?limit=100"
     private const val COMMAND_URL = "https://api.dronemobile.com/api/v1/iot/command"
 
+    /** advanced: true = car sent a fresh report (or data was
+     *  already <2 min old, wake skipped); false = wake sent but
+     *  no new report in the wait window; null = cached fetch. */
+    data class Outcome(val car: CarState, val auth: SignIn.Done, val advanced: Boolean? = null)
+
     sealed class SignIn {
         data class Done(
             val refreshToken: String, val idToken: String,
@@ -340,6 +345,28 @@ object Drone {
         throw last ?: ApiException("DroneMobile sign-in expired. Sign in again in Accounts.", needsSignIn = true)
     }
 
+    /** DroneMobile sends last_known_state.timestamp as an ISO-8601
+     *  string ("2026-12-15T20:38:00Z", same fixture as desktop
+     *  drone.rs). Companion only parsed epoch numbers, so
+     *  updatedMs was always null: wake-wait never saw the report
+     *  advance and stale cached data looked freshly fetched. */
+    fun parseTimestampMs(raw: Any?): Long? = when (raw) {
+        is Number -> { val n = raw.toLong(); if (kotlin.math.abs(n) < 10_000_000_000L) n * 1000 else n }
+        is String -> {
+            val t = raw.trim()
+            t.toLongOrNull()?.let { if (kotlin.math.abs(it) < 10_000_000_000L) it * 1000 else it }
+                ?: try { java.time.Instant.parse(t).toEpochMilli() } catch (e: Exception) { null }
+                ?: try { java.time.OffsetDateTime.parse(t).toInstant().toEpochMilli() } catch (e: Exception) { null }
+                ?: try {
+                    java.time.LocalDateTime.parse(
+                        t.replace(' ', 'T'),
+                        java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME,
+                    ).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+                } catch (e: Exception) { null }
+        }
+        else -> null
+    }
+
     private fun parseVehicle(v: JSONObject): CarState {
         val lks = v.optJSONObject("last_known_state")
         val c = lks?.optJSONObject("controller")
@@ -383,12 +410,7 @@ object Drone {
             voltage != null -> voltage <= 11.8
             else -> null
         }
-        val tsRaw = lks?.opt("timestamp") ?: v.opt("last_updated")
-        val ts = when (tsRaw) {
-            is Number -> { val n = tsRaw.toLong(); if (kotlin.math.abs(n) < 10_000_000_000L) n * 1000 else n }
-            is String -> tsRaw.toLongOrNull()?.let { if (kotlin.math.abs(it) < 10_000_000_000L) it * 1000 else it }
-            else -> null
-        }
+        val ts = parseTimestampMs(lks?.opt("timestamp") ?: v.opt("last_updated"))
         return CarState(
             name = display, voltage = voltage, lowBattery = low,
             engineOn = b(c, "engine_on"), armed = b(c, "armed"),
@@ -430,17 +452,17 @@ object Drone {
     fun fetch(
         refreshToken: String, deviceKey: String? = null,
         cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> {
+    ): Outcome {
         if (!cachedId.isNullOrEmpty() && cachedIdExpMs > System.currentTimeMillis() + 120_000L) {
             try {
-                return getVehicle(cachedId) to
-                    SignIn.Done(refreshToken, cachedId, deviceKey, cachedIdExpMs)
+                return Outcome(getVehicle(cachedId),
+                    SignIn.Done(refreshToken, cachedId, deviceKey, cachedIdExpMs))
             } catch (e: ApiException) {
                 if (!e.needsSignIn) throw e // blocked/transient: no refresh attempt
             }
         }
         val auth = refresh(refreshToken, deviceKey)
-        return getVehicle(auth.idToken) to auth
+        return Outcome(getVehicle(auth.idToken), auth)
     }
 
     private fun command(idToken: String, deviceKey: String, cmd: String, deviceType: String) {
@@ -477,21 +499,26 @@ object Drone {
     fun wake(
         refreshToken: String, deviceKey: String? = null,
         cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> =
+    ): Outcome =
         commandAndWait(refreshToken, null, deviceKey, cachedId, cachedIdExpMs)
 
     /** Approved commands only: ARM/DISARM/REMOTE_START/REMOTE_STOP/TRUNK. */
     fun sendCommand(
         refreshToken: String, apiName: String, deviceKey: String? = null,
         cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> =
+    ): Outcome =
         commandAndWait(refreshToken, apiName, deviceKey, cachedId, cachedIdExpMs)
 
     private fun commandAndWait(
         refreshToken: String, apiName: String?, deviceKey: String? = null,
         cachedId: String? = null, cachedIdExpMs: Long = 0L,
-    ): Pair<CarState, SignIn.Done> {
+    ): Outcome {
         var (car, auth) = fetch(refreshToken, deviceKey, cachedId, cachedIdExpMs)
+        // Manual refresh: wake only if needed. Data under 2 min
+        // old is already fresh; don't burn a DEVICE_STATUS.
+        if (apiName == null && car.updatedMs != null &&
+            System.currentTimeMillis() - car.updatedMs < 120_000L)
+            return Outcome(car, auth, advanced = true)
         val deviceKey = car.deviceKey
             ?: throw ApiException("DroneMobile did not provide a device key for this vehicle, so it cannot be commanded.")
         val pre = car.updatedMs
@@ -510,9 +537,10 @@ object Drone {
                 getVehicle(auth.idToken)
             }
             val ts = car.updatedMs
-            if (ts != null && (pre == null || ts > pre)) return car to auth
+            if (ts != null && (pre == null || ts > pre))
+                return Outcome(car, auth, advanced = true)
         }
-        return car to auth
+        return Outcome(car, auth, advanced = false)
     }
 }
 

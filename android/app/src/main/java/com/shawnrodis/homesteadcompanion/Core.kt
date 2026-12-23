@@ -173,19 +173,33 @@ object Gauges {
         }
     }
 
-    /** Stale = older than the longest normal refresh gap
-     *  (60 min interval + slack). */
-    fun carStale(fetchedMs: Long?, nowMs: Long = System.currentTimeMillis()) =
-        fetchedMs != null && nowMs - fetchedMs > 75 * 60_000L
+    /** Stale is about the CAR's data timestamp, not when we
+     *  fetched DroneMobile's cache: a fresh fetch of an hours-old
+     *  last_known_state (engine-running voltage, unlocked) must
+     *  not read as fresh. Unknown data time counts as stale. */
+    fun carDataStale(updatedMs: Long?, nowMs: Long = System.currentTimeMillis()) =
+        updatedMs == null || nowMs - updatedMs > 75 * 60_000L
 
     fun clock(ms: Long): String =
         java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
             .format(java.util.Date(ms))
 
-    /** "Last refreshed 5 min ago · 1:58 PM" from the actual
-     *  Drone fetch time (not the car's own timestamp). */
-    fun lastRefreshed(fetchedMs: Long, nowMs: Long = System.currentTimeMillis()) =
-        "Last refreshed ${ago(fetchedMs, nowMs)} · ${clock(fetchedMs)}"
+    /** "Car data 5 min ago · 1:58 PM" from the car's own report
+     *  time; appends the fetch/check time when the two diverge,
+     *  and says so plainly when DroneMobile sent no timestamp. */
+    fun carDataLabel(
+        updatedMs: Long?, fetchedMs: Long?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String = when {
+        updatedMs != null -> {
+            val base = "Car data ${ago(updatedMs, nowMs)} · ${clock(updatedMs)}"
+            if (fetchedMs != null && fetchedMs - updatedMs > 15 * 60_000L)
+                "$base · checked ${clock(fetchedMs)}" else base
+        }
+        fetchedMs != null ->
+            "Car data time unknown · checked ${ago(fetchedMs, nowMs)}"
+        else -> "Car data time unknown"
+    }
 }
 
 /** Refresh intervals: same options as desktop tiles

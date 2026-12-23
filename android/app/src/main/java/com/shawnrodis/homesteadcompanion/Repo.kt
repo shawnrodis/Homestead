@@ -106,6 +106,18 @@ object Repo {
         }
     }
 
+    /** One diagnostic line per Drone fetch: values + data age,
+     *  never location. This is what tells cached-stale apart
+     *  from fresh in a pasted log. */
+    private fun logCar(ctx: Context, what: String, car: CarState, advanced: Boolean?) {
+        val now = System.currentTimeMillis()
+        val ageMin = car.updatedMs?.let { ((now - it) / 60_000L).coerceAtLeast(0) }
+        DiagLog.log(ctx, "drone: $what ok advanced=$advanced " +
+            "voltage=${car.voltage} locked=${car.armed} engine=${car.engineOn} " +
+            "cabinF=${car.cabinTempF?.let { "%.0f".format(it) }} " +
+            "data_age_min=${ageMin ?: "unknown"} updated_ms=${car.updatedMs} fetched_ms=$now")
+    }
+
     private fun refreshCarLocked(ctx: Context, store: Store, wake: Boolean): CarState {
         val token = store.secret("drone_refresh")
             ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
@@ -113,14 +125,16 @@ object Repo {
         val cachedId = store.secret("drone_id")
         val cachedExp = store.get("drone_id_exp")?.toLongOrNull() ?: 0L
         try {
-            val (car, auth) = if (wake) Drone.wake(token, store.secret("drone_device"), cachedId, cachedExp)
+            val out = if (wake) Drone.wake(token, store.secret("drone_device"), cachedId, cachedExp)
                 else Drone.fetch(token, store.secret("drone_device"), cachedId, cachedExp)
+            val (car, auth) = out.car to out.auth
             saveDroneAuth(store, auth)
             clearDroneBlock(store)
-            DiagLog.log(ctx, "drone: refresh ok (device=${if (auth.deviceKey != null) "remembered" else "none"})")
+            logCar(ctx, if (wake) "wake refresh" else "refresh", car, out.advanced)
             val stamped = car.copy(fetchedMs = System.currentTimeMillis())
             store.car = stamped
-            store.put("car_error", null)
+            store.put("car_error", if (wake && out.advanced == false)
+                "Car didn't send a fresh report — showing last known status." else null)
             // Outside temp where the car is (phone location unless
             // overridden) for the jump-start warning. Best-effort:
             // weather never fails a car refresh.
@@ -161,15 +175,18 @@ object Repo {
             ?: throw ApiException("Not signed in to DroneMobile. Sign in in Accounts.", needsSignIn = true)
         store.put("drone_last_attempt_ms", System.currentTimeMillis().toString())
         try {
-            val (car, auth) = Drone.sendCommand(
+            val out = Drone.sendCommand(
                 token, apiName, store.secret("drone_device"),
                 store.secret("drone_id"), store.get("drone_id_exp")?.toLongOrNull() ?: 0L,
             )
+            val (car, auth) = out.car to out.auth
             saveDroneAuth(store, auth)
             clearDroneBlock(store)
+            logCar(ctx, "command $apiName", car, out.advanced)
             val stamped = car.copy(fetchedMs = System.currentTimeMillis())
             store.car = stamped
-            store.put("car_error", null)
+            store.put("car_error", if (out.advanced == false)
+                "Car didn't send a fresh report — showing last known status." else null)
             Widgets.updateAll(ctx)
             stamped
         } catch (e: ApiException) {

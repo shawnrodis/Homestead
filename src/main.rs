@@ -11519,6 +11519,25 @@ impl App {
             }
         }
         self.note_car_low_battery_transition();
+        // One diagnostic line per Drone fetch: values + data age,
+        // never location. Tells cached-stale apart from fresh.
+        if let Some(v) = self.selected_car_vehicle() {
+            let now = now_ms();
+            let age_min = v
+                .updated_at_ms
+                .map(|u| ((now - u) / 60_000).max(0).to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            crate::hap::tstat_log(&format!(
+                "drone: refresh ok voltage={:?} locked={:?} engine={:?} cabinF={:?} data_age_min={} updated_ms={:?} fetched_ms={}",
+                v.battery_voltage,
+                v.armed,
+                v.engine_on,
+                v.cabin_temp_c.map(|c| crate::drone::cabin_temp_f(c).round() as i64),
+                age_min,
+                v.updated_at_ms,
+                self.car_last_fetch_wall_ms,
+            ));
+        }
     }
 
     fn poll_car(&mut self) {
@@ -15681,25 +15700,35 @@ impl App {
                             ui.add(egui::Label::new(RichText::new(v.display_name()).size(15.0).strong()).truncate());
                         },
                     );
-                    let fetched = if self.car_last_fetch_wall_ms > 0 {
-                        Some(self.car_last_fetch_wall_ms)
-                    } else {
-                        v.updated_at_ms
-                    };
-                    if let Some(fetched) = fetched {
-                        let stale = now_ms() - fetched > 75 * 60_000;
-                        let clock = chrono::DateTime::from_timestamp_millis(fetched)
+                    {
+                        // Label from the car's data timestamp, not
+                        // fetch time: fresh fetch of stale cache
+                        // must not read as fresh.
+                        let fetched = if self.car_last_fetch_wall_ms > 0 {
+                            Some(self.car_last_fetch_wall_ms)
+                        } else {
+                            None
+                        };
+                        let stale =
+                            crate::drone::car_data_stale(v.updated_at_ms, now_ms());
+                        let clock = v
+                            .updated_at_ms
+                            .and_then(chrono::DateTime::from_timestamp_millis)
                             .map(|t| {
                                 t.with_timezone(&chrono::Local)
-                                    .format("%-I:%M %p")
+                                    .format(" · %-I:%M %p")
                                     .to_string()
                             })
                             .unwrap_or_default();
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "Last refreshed {} · {}",
-                                    crate::drone::updated_ago(fetched, now_ms()),
+                                    "{}{}",
+                                    crate::drone::car_data_label(
+                                        v.updated_at_ms,
+                                        fetched,
+                                        now_ms()
+                                    ),
                                     clock
                                 ))
                                 .size(12.5)
@@ -24893,7 +24922,7 @@ mod tests {
             "Locked · alarm armed",
             "Doors closed",
             "Cabin 77°F",
-            "Last refreshed 5 min ago",
+            "Car data 5 min ago",
         ] {
             assert!(
                 texts.iter().any(|t| t.0.contains(expected)),

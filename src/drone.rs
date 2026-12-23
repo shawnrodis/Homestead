@@ -1656,6 +1656,40 @@ pub fn cabin_temp_f(temp_c: f64) -> f64 {
     temp_c * 9.0 / 5.0 + 32.0
 }
 
+/// Stale is about the car's data timestamp, not when we fetched
+/// DroneMobile's cache. Unknown data time counts as stale.
+pub fn car_data_stale(updated_at_ms: Option<i64>, now_ms: i64) -> bool {
+    match updated_at_ms {
+        Some(u) => now_ms - u > 75 * 60 * 1000,
+        None => true,
+    }
+}
+
+/// "Car data 5 min ago" from the car's own report time (clock
+/// appended by caller), checked-time appended when fetch and
+/// data diverge; plain about a missing timestamp.
+pub fn car_data_label(
+    updated_at_ms: Option<i64>,
+    fetched_ms: Option<i64>,
+    now_ms: i64,
+) -> String {
+    match updated_at_ms {
+        Some(u) => {
+            let base = format!("Car data {}", updated_ago(u, now_ms));
+            match fetched_ms {
+                Some(f) if f - u > 15 * 60 * 1000 => {
+                    format!("{base} · checked {}", updated_ago(f, now_ms))
+                }
+                _ => base,
+            }
+        }
+        None => match fetched_ms {
+            Some(f) => format!("Car data time unknown · checked {}", updated_ago(f, now_ms)),
+            None => "Car data time unknown".to_string(),
+        },
+    }
+}
+
 pub fn updated_ago(updated_at_ms: i64, now_ms: i64) -> String {
     let secs = ((now_ms - updated_at_ms) / 1000).max(0);
     if secs < 60 {
@@ -2005,6 +2039,20 @@ mod tests {
         .err()
         .unwrap();
         assert!(err.message.contains("WeirdException: nope"), "{}", err.message);
+    }
+
+    #[test]
+    fn car_data_stale_uses_car_timestamp() {
+        let now = 1_700_000_000_000i64;
+        assert!(car_data_stale(None, now));
+        assert!(!car_data_stale(Some(now - 60 * 60_000), now));
+        assert!(car_data_stale(Some(now - 76 * 60_000), now));
+        assert!(car_data_label(Some(now - 5 * 60_000), Some(now), now)
+            .starts_with("Car data 5 min ago"));
+        assert!(car_data_label(Some(now - 180 * 60_000), Some(now), now)
+            .contains("checked"));
+        assert!(car_data_label(None, Some(now), now)
+            .starts_with("Car data time unknown"));
     }
 
     #[test]

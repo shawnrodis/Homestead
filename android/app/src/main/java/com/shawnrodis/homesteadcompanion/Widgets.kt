@@ -165,9 +165,9 @@ object Widgets {
             try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
         if (layout != R.layout.widget_voltage)
             try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
-        val fetchedMs = car?.fetchedMs ?: car?.updatedMs
-        val updated = fetchedMs?.let { Gauges.lastRefreshed(it) } ?: ""
-        val stale = Gauges.carStale(fetchedMs)
+        val updated = if (car != null)
+            Gauges.carDataLabel(car.updatedMs, car.fetchedMs) else ""
+        val stale = car != null && Gauges.carDataStale(car.updatedMs)
         val error = store.get("car_error")
         // Jump-start warning (desktop logic) with outside temp at
         // the car's location — phone GPS unless overridden.
@@ -194,7 +194,7 @@ object Widgets {
                 else if (stale) v.setTextColor(R.id.sub, Pal.ORANGE)
             }
             R.layout.widget_car_strip -> {
-                v.setTextViewText(R.id.label1, fetchedMs?.let { Gauges.clock(it) } ?: "Battery")
+                v.setTextViewText(R.id.label1, car?.updatedMs?.let { Gauges.clock(it) } ?: "Battery")
                 v.setTextColor(R.id.label1, if (stale) Pal.ORANGE else Pal.DIM)
                 v.setTextViewText(R.id.stat_lock, when (car?.armed) { true -> "Locked"; false -> "Unlocked"; null -> "—" })
                 v.setTextViewText(R.id.stat_engine, when (car?.engineOn) { true -> "On"; false -> "Off"; null -> "—" })
@@ -536,7 +536,10 @@ class WidgetActionReceiver : BroadcastReceiver() {
         Thread {
             try {
                 when (val a = intent.action ?: "") {
-                    "refresh_car" -> Repo.refreshCar(ctx)
+                    // Widget refresh button is a manual refresh:
+                    // wake the car for a fresh report, same as
+                    // the in-app Refresh chip.
+                    "refresh_car" -> Repo.refreshCar(ctx, wake = true)
                     "wol_wake" -> {
                         val widgetId = intent.getIntExtra("widget_id", -1)
                         val target = Wol.targetForWidget(ctx, widgetId)

@@ -57,13 +57,29 @@ class GaugesTest {
         assertEquals(5, Gauges.voltageLit(11.85))
     }
 
-    @Test fun carStaleAndLastRefreshed() {
+    @Test fun carDataStaleUsesCarTimestampNotFetch() {
         val now = 1_700_000_000_000L
-        assertEquals(false, Gauges.carStale(null, now))
-        assertEquals(false, Gauges.carStale(now - 60 * 60_000L, now))
-        assertEquals(true, Gauges.carStale(now - 76 * 60_000L, now))
-        assertEquals(true, Gauges.lastRefreshed(now - 5 * 60_000L, now)
-            .startsWith("Last refreshed 5 min ago · "))
+        // Unknown car timestamp is stale even if just fetched:
+        // cached engine-running data must not read as fresh.
+        assertEquals(true, Gauges.carDataStale(null, now))
+        assertEquals(false, Gauges.carDataStale(now - 60 * 60_000L, now))
+        assertEquals(true, Gauges.carDataStale(now - 76 * 60_000L, now))
+        assertEquals(true, Gauges.carDataLabel(now - 5 * 60_000L, now, now)
+            .startsWith("Car data 5 min ago · "))
+        assertEquals(true, Gauges.carDataLabel(now - 180 * 60_000L, now, now)
+            .contains("· checked "))
+        assertEquals(true, Gauges.carDataLabel(null, now, now)
+            .startsWith("Car data time unknown"))
+    }
+
+    @Test fun droneTimestampParsing() {
+        // Real API shape (desktop fixture): ISO-8601 string.
+        assertEquals(1797367080000L,
+            Drone.parseTimestampMs("2026-12-15T20:38:00Z"))
+        assertEquals(1797367080000L, Drone.parseTimestampMs(1797367080L))
+        assertEquals(1797367080000L, Drone.parseTimestampMs("1797367080000"))
+        assertNull(Drone.parseTimestampMs(null))
+        assertNull(Drone.parseTimestampMs("garbage"))
     }
 
     @Test fun voltageColorThresholds() {

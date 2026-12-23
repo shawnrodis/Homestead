@@ -94,7 +94,7 @@ The desktop installers are around 47 MB because they bundle FFmpeg for live came
 
 The tile prefers HomeKit when this computer is paired, uses the cloud otherwise, and says which. Your Resideo app and Alexa control keep working either way.
 
-**Car (DroneMobile, Windows and Mac).** Battery voltage with a low-battery warning, lock and alarm state, a diagram showing any open door, hood, or trunk, cabin temperature, and how fresh the reading is. Lock, Unlock, Remote start, Stop engine, and Open trunk sit behind a collapsed Controls section, and each command asks you to solve a small arithmetic puzzle in a confirmation naming the action and vehicle. There are no panic, aux, or location commands, and the hood is sensor-only.
+**Car (DroneMobile, Windows and Mac).** Battery voltage with a low-battery warning, lock and alarm state, a diagram showing any open door, hood, or trunk, cabin temperature, and how old the car's own report is ("Car data … ago", orange when stale or untimestamped — a fresh fetch of DroneMobile's cached last-known state no longer reads as fresh). Lock, Unlock, Remote start, Stop engine, and Open trunk sit behind a collapsed Controls section, and each command asks you to solve a small arithmetic puzzle in a confirmation naming the action and vehicle. There are no panic, aux, or location commands, and the hood is sensor-only.
 
 Refreshing wakes the car for a fresh report, as does opening Homestead, and it auto-wakes every 2 hours while running when the reading is stale. Each wake counts against DroneMobile's monthly command allowance (community-reported around 500 per month, account-wide). Cached status reads are free.
 
@@ -129,6 +129,14 @@ Desktop-only features say so in the web edition instead of showing dead controls
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
 ## What's new in 2.3.0
+
+- **Patched 2026-12-22 (desktop v2.3.0 + Companion v0.7.0):**
+  car freshness now uses the car's report timestamp, not fetch
+  time. Companion never parsed DroneMobile's ISO timestamp, so
+  stale cached data (engine-running voltage, unlocked) could
+  show as just refreshed; manual/widget Refresh wakes the car
+  (skipped if data is under 2 minutes old) and says so when no
+  fresh report arrives. Diagnostics log voltage/lock/data age.
 
 - **Patched 2026-12-21 (desktop v2.3.0 + Companion v0.7.0):** new
   flat geometric house icon everywhere — charcoal tile with a

@@ -1060,14 +1060,11 @@ fun HomeTab(
             Row {
                 Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt,
                     modifier = Modifier.weight(1f))
-                val fetched = car.fetchedMs ?: car.updatedMs
-                fetched?.let {
-                    Text(
-                        Gauges.lastRefreshed(it),
-                        color = if (Gauges.carStale(it)) Orange else Dim,
-                        fontSize = 12.sp,
-                    )
-                }
+                Text(
+                    Gauges.carDataLabel(car.updatedMs, car.fetchedMs),
+                    color = if (Gauges.carDataStale(car.updatedMs)) Orange else Dim,
+                    fontSize = 12.sp,
+                )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
