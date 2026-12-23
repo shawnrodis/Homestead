@@ -1057,15 +1057,18 @@ fun HomeTab(
         } else if (car == null) {
             Text("No reading yet — press ↻ Refresh.", color = Dim, fontSize = 13.sp)
         } else {
-            Row {
-                Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt,
-                    modifier = Modifier.weight(1f))
-                Text(
-                    Gauges.carDataLabel(car.updatedMs, car.fetchedMs),
-                    color = if (Gauges.carDataStale(car.updatedMs)) Orange else Dim,
-                    fontSize = 12.sp,
-                )
-            }
+            // Title gets the full row; the (long) data-age label
+            // sits below it, right-aligned — sharing a row squeezed
+            // the title into per-letter wrapping.
+            Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt,
+                modifier = Modifier.fillMaxWidth())
+            Text(
+                Gauges.carDataLabel(car.updatedMs, car.fetchedMs),
+                color = if (Gauges.carDataStale(car.updatedMs)) Orange else Dim,
+                fontSize = 12.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                modifier = Modifier.fillMaxWidth(),
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     car.voltage?.let { "%.1f V".format(it) } ?: "Battery voltage unavailable",
