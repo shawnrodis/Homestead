@@ -24,16 +24,21 @@ class WolTest {
 
     @Test fun homeShowsOnlyConfirmedAwake() {
         val ids = listOf("mac", "desktop", "server")
+        val activity = mapOf("mac" to 300L, "desktop" to 200L,
+            "server" to 100L)
         // Nothing confirmed yet: no card, no checking flash.
-        assertNull(Power.homeComputer(ids, emptySet(), "mac"))
-        // Active offline, another awake: show the awake one.
-        assertEquals("desktop",
-            Power.homeComputer(ids, setOf("desktop", "server"), "mac"))
-        // Active awake wins.
-        assertEquals("server",
-            Power.homeComputer(ids, setOf("desktop", "server"), "server"))
+        assertNull(Power.homeComputer(ids, emptySet(), activity))
+        // Most recent awake auto-chosen.
+        assertEquals("desktop", Power.homeComputer(
+            ids, setOf("desktop", "server"), activity))
+        // Most recent overall awake wins even if listed last.
+        assertEquals("mac", Power.homeComputer(
+            ids, setOf("mac", "server"), activity))
+        // Most recent goes offline: fall to next most recent.
+        assertEquals("server", Power.homeComputer(
+            ids, setOf("server"), activity))
         // All offline: no computer section.
-        assertNull(Power.homeComputer(ids, emptySet(), "desktop"))
+        assertNull(Power.homeComputer(ids, emptySet(), activity))
     }
 
     @Test fun parseMacColon() {

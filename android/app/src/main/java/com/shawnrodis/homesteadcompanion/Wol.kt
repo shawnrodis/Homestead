@@ -255,14 +255,15 @@ object Power {
 
     private val wattsLogged = mutableMapOf<String, String>()
 
-    /** Which computer (if any) the Home tab shows: only one
-     *  confirmed awake this session — offline/asleep and
-     *  still-checking computers get no Home card at all, and
-     *  with none awake Home has no computer section. */
+    /** Which computer (if any) the Home tab shows: the awake
+     *  one with the most recent input activity, auto-chosen.
+     *  Offline/asleep and still-checking computers get no Home
+     *  card; if the most recent goes offline the next most
+     *  recent awake one takes over; none awake = no section. */
     fun homeComputer(ids: List<String>, reachable: Set<String>,
-                     activeId: String?): String? =
-        ids.firstOrNull { it == activeId && it in reachable }
-            ?: ids.firstOrNull { it in reachable }
+                     lastActiveMs: Map<String, Long>): String? =
+        ids.filter { it in reachable }
+            .maxByOrNull { lastActiveMs[it] ?: 0L }
 
     /** Endpoint for [pc], or the most recently active paired computer by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {

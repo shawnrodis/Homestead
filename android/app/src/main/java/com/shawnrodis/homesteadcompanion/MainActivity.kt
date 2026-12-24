@@ -1268,8 +1268,14 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
         }
     }
     val pcs = Pcs.list(ctx)
-    val active = Power.homeComputer(pcs.map { it.id }, reachable, activeId)
+    val active = Power.homeComputer(
+        pcs.map { it.id }, reachable,
+        pcs.associate { it.id to (Pcs.lastActiveMs(ctx, it) ?: 0L) })
         ?.let { id -> pcs.firstOrNull { it.id == id } }
+    LaunchedEffect(active?.id) {
+        DiagLog.log(ctx, "home: computer card = " +
+            (active?.name ?: "none (no awake computer)"))
+    }
     if (active != null) {
         key(active.id) {
             PcStatsCard(run, pc = active, selected = true,
