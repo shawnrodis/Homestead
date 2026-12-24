@@ -1215,13 +1215,6 @@ function changelogSnippet(body) {
   }
   return "";
 }
-/* TriMedx shift quiet window Tue-Sat 12:30-21:00 local:
-   downloads/checks continue, the reload waits. */
-function inShiftQuietWindow(date) {
-  var day = date.getDay(); /* Sun=0 */
-  var mins = date.getHours() * 60 + date.getMinutes();
-  return day >= 2 && day <= 6 && mins >= 750 && mins < 1260;
-}
 /* Extract what's needed from a GitHub "latest release" response. */
 function pickReleaseAssets(json) {
   if (Array.isArray(json)) {
@@ -1739,7 +1732,7 @@ var SLC_API = {
   applyOptimistic: applyOptimistic,
   APP_VERSION: APP_VERSION, parseVersionParts: parseVersionParts,
   isNewerVersion: isNewerVersion, pickReleaseAssets: pickReleaseAssets,
-  changelogSnippet: changelogSnippet, inShiftQuietWindow: inShiftQuietWindow,
+  changelogSnippet: changelogSnippet,
   filterDevices: filterDevices,
   newCameraId: newCameraId, repairCameraIds: repairCameraIds,
   camSizeOf: camSizeOf, effectiveSectionSeq: effectiveSectionSeq,
@@ -2327,9 +2320,9 @@ async function snapToScreen(screen) {
    Checks on every page load, about hourly while open, when
    the tab becomes visible again, and when the network
    returns. Hosted copy: a newer/patched build reloads the
-   page automatically once it is safe (tab hidden, or no
-   input for a minute, and outside the TriMedx shift quiet
-   window) — nothing to press. A local file copy cannot
+   page automatically as soon as it is detected (only a
+   fullscreen app in this tab defers the reload) — nothing
+   to press. A local file copy cannot
    overwrite itself, so it downloads the new HTML instead.
    Manual Check / download buttons remain as override. */
 function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "", installedFingerprint: "", dismissedPatch: "", etag: "", lastResult: "", reloadFingerprint: "", reloadAt: 0, changelogVersion: "", changelogNotes: "", changelogShown: "" }); }
@@ -2345,12 +2338,6 @@ function patchAvailable(info, st) {
     && !baselineStale(st) && info.fingerprint !== st.installedFingerprint);
 }
 function saveUpdateStore(u) { slcSet("update", u); }
-var lastInputAt = Date.now();
-if (typeof document !== "undefined") {
-  ["pointerdown", "keydown", "wheel", "touchstart"].forEach(function (ev) {
-    document.addEventListener(ev, function () { lastInputAt = Date.now(); }, { passive: true });
-  });
-}
 function updateLog(msg) { try { diagLog("update: " + msg); } catch (e) {} }
 function fleetLine() {
   var st = loadUpdateStore();
@@ -2397,7 +2384,7 @@ function scheduleUpdateRetry(ms, why) {
   if (updateRetryTimer) clearTimeout(updateRetryTimer);
   updateRetryTimer = setTimeout(function () { checkForUpdate(false); }, ms);
 }
-/* Quiet-deferral retry: re-run the reload decision for the
+/* Fullscreen-deferral retry: re-run the reload decision for the
    build already found, without a fresh GitHub check every
    minute (rate limit) — the hourly check still runs. */
 function scheduleReloadRetry(info, ms, why) {
@@ -2436,15 +2423,14 @@ function maybeAutoReload(info, manual) {
       "hosted copy not updated yet");
     return;
   }
-  /* No staged-rollout delay: reload as soon as a new build
-     is detected, subject only to the quiet deferrals below. */
-  var idle = document.hidden || Date.now() - lastInputAt > 60000;
-  if (!manual && !idle) {
-    scheduleReloadRetry(info, 60000, "reload deferred while in active use");
-    return;
-  }
-  if (!manual && inShiftQuietWindow(new Date())) {
-    scheduleReloadRetry(info, 300000, "reload deferred until shift window ends (21:00)");
+  /* No staged-rollout delay and no schedule/active-use wait:
+     reload as soon as a new build is detected. The only
+     deferral is a fullscreen app in this tab (a game/video);
+     the reload then happens when fullscreen ends. */
+  if (!manual && (document.fullscreenElement ||
+      document.webkitFullscreenElement)) {
+    scheduleReloadRetry(info, 30000,
+      "reload deferred while fullscreen");
     return;
   }
   st.reloadFingerprint = info.fingerprint; st.reloadAt = Date.now();
