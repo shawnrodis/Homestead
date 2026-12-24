@@ -131,6 +131,23 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 ## What's new in 2.7.0
 
 - **Patched 2026-12-24 (desktop + web v2.7.0, Companion
+  v0.10.0):** auto-install audit fixes. Desktop: a landed
+  same-version patch is now confirmed on the post-relaunch
+  check even when GitHub answers "not modified" — before, it
+  could download and reinstall itself in a loop; a staged
+  build is never re-downloaded while its install is landing,
+  and the automatic retry timer now wakes the app even hidden
+  in the tray. Web: a fingerprint recorded for an older
+  version no longer reads as a phantom patch, quiet-deferral
+  retries no longer spend a GitHub check every minute, the
+  shift window defers a hidden tab's reload too, and a
+  dismissed local-file download is offered again. Companion:
+  a fresh/hand install of the current version is a baseline,
+  not a phantom patch reinstall; a failed download no longer
+  arms the re-prompt guard, and size verification is
+  fail-closed like the digest already was.
+
+- **Patched 2026-12-24 (desktop + web v2.7.0, Companion
   v0.10.0):** removed the staged-rollout delay. Updates now
   download and install as soon as they are detected on every
   machine and on Companion — no more server-first, 30-minute

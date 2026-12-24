@@ -134,10 +134,21 @@ object Updater {
             val installed = store.get("update_installed_fingerprint")
             val pending = store.get("update_pending_fingerprint")
             val cmp = compareVersions(candidate.version, VERSION)
+            // Baseline: no recorded fingerprint, or one naming
+            // another version's APK (fresh or hand install of
+            // this version) — record it instead of reinstalling
+            // the running build once as a phantom patch.
+            val baselineStale = installed == null ||
+                installed.substringBefore("|") !=
+                    "Homestead-Companion-v$VERSION.apk"
+            if (cmp == 0 && baselineStale) {
+                store.put("update_installed_fingerprint", candidate.fingerprint)
+            }
             when {
                 candidate.fingerprint == pending && !clearPending -> null
                 cmp > 0 -> candidate.copy(patched = false)
-                cmp == 0 && installed != candidate.fingerprint ->
+                cmp == 0 && !baselineStale &&
+                    installed != candidate.fingerprint ->
                     candidate.copy(patched = true)
                 else -> null
             }
@@ -174,7 +185,11 @@ object Updater {
         if (update.fingerprint == store.get("update_pending_fingerprint")) return null
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
-        if (cmp == 0 && update.fingerprint == store.get("update_installed_fingerprint")) return null
+        val installed = store.get("update_installed_fingerprint")
+        if (cmp == 0 && (update.fingerprint == installed ||
+            installed == null ||
+            installed.substringBefore("|") !=
+                "Homestead-Companion-v$VERSION.apk")) return null
         return update
     }
 
@@ -314,15 +329,28 @@ object Updater {
                 DiagLog.log(ctx, "update: v${update.version} prompt already shown recently — re-presents on next opening")
                 return false
             }
-            store.put("update_auto_attempt_fp", update.fingerprint)
-            store.put("update_auto_attempt_at", System.currentTimeMillis().toString())
         }
         if (!manual && !ctx.packageManager.canRequestPackageInstalls()) {
             DiagLog.log(ctx, "update: install permission not granted — " +
                 "open Companion once and allow installing apps; will retry automatically after")
             return false
         }
-        downloadAndInstall(ctx, update)
+        if (!manual) {
+            store.put("update_auto_attempt_fp", update.fingerprint)
+            store.put("update_auto_attempt_at", System.currentTimeMillis().toString())
+        }
+        try {
+            downloadAndInstall(ctx, update)
+        } catch (e: Exception) {
+            // A failed download/verify never presented a
+            // prompt, so it must not arm the 6 h re-prompt
+            // guard — the worker's backoff retries untouched.
+            if (!manual) {
+                store.put("update_auto_attempt_fp", null)
+                store.put("update_auto_attempt_at", null)
+            }
+            throw e
+        }
         return true
     }
 
@@ -349,7 +377,8 @@ object Updater {
             val digestOk = expectedDigest != null &&
                 sha256(file).equals(expectedDigest, ignoreCase = true)
             if (file.length() == 0L ||
-                (expectedSize != null && expectedSize > 0 && file.length() != expectedSize) ||
+                expectedSize == null || expectedSize <= 0 ||
+                file.length() != expectedSize ||
                 magicLen < 2 || magic[0] != 'P'.code.toByte() || magic[1] != 'K'.code.toByte() ||
                 !digestOk
             ) {

@@ -6653,6 +6653,21 @@ fn staged_verdict(staged_at_ms: i64, exe_mtime_ms: i64, now_ms: i64) -> StagedVe
     else if staged_at_ms > 0 && now_ms - staged_at_ms > 15 * 60 * 1000 { StagedVerdict::Failed }
     else { StagedVerdict::Waiting }
 }
+/// A build already staged for install must never be
+/// downloaded again while its install is landing or has
+/// landed: after the relaunch the release list is unchanged,
+/// so the on-open check is a 304 and the pending same-version
+/// patch still looks "available" against the old installed
+/// fingerprint — re-downloading there reinstalls the same
+/// patch in a loop. Only a Failed verdict (staged install
+/// provably never landed) re-offers the download.
+fn staged_blocks_redownload(staged_fingerprint: &str,
+                            info_fingerprint: &str,
+                            verdict: StagedVerdict) -> bool {
+    !staged_fingerprint.is_empty()
+        && staged_fingerprint == info_fingerprint
+        && verdict != StagedVerdict::Failed
+}
 /// TriMedx shift quiet window (Shawn, 2026-12-24): Tue–Sat
 /// 12:30–21:00 local (his machines are on Eastern). A staged
 /// restart waits for the shift to end; downloads still happen.
@@ -9376,6 +9391,11 @@ impl App {
         }
         if manual || reinstall {
             self.update_manual_install = true;
+        } else if trigger != "retry" {
+            // A hand press bypasses the quiet deferrals for
+            // that install (and its automatic retries) only;
+            // a later periodic/resume find defers normally.
+            self.update_manual_install = false;
         }
         self.update_checking = true;
         crate::hap::tstat_log(&format!("Update check started ({trigger})"));
@@ -9481,6 +9501,61 @@ impl App {
             self.update_auto_retries));
     }
 
+    /// Confirm a staged install after the relaunch: promote
+    /// the fingerprint, clear pending, toast the changelog
+    /// once. Runs on BOTH check outcomes — a 200 and a 304
+    /// (release list unchanged since detection, the normal
+    /// post-update case). Waiting = helper/marker not proven
+    /// yet; Failed = staged install never landed, re-offer.
+    fn confirm_staged_install(&mut self, info: &ReleaseInfo) -> StagedVerdict {
+        if self.cfg.update.staged_fingerprint.is_empty()
+            || self.cfg.update.staged_fingerprint != info.fingerprint() {
+            return StagedVerdict::Failed;
+        }
+        // The update-ok marker is the reliable proof (a Mac
+        // bundle's exe mtime predates staging); exe mtime is
+        // the fallback.
+        let marker_ok = std::fs::read_to_string(
+            update_marker_path("update-ok.txt"))
+            .map(|c| c.trim() == info.fingerprint())
+            .unwrap_or(false);
+        let verdict = if marker_ok { StagedVerdict::Confirmed }
+            else { staged_verdict(self.cfg.update.staged_at_ms,
+                                  exe_mtime_ms(), now_ms()) };
+        match verdict {
+            StagedVerdict::Confirmed => {
+                crate::hap::tstat_log(&format!(
+                    "update: install of {} confirmed after relaunch",
+                    info.version));
+                self.cfg.update.installed_fingerprint = info.fingerprint();
+                self.cfg.update.staged_fingerprint.clear();
+                self.cfg.update.staged_at_ms = 0;
+                if self.cfg.update.changelog_toast_fingerprint
+                    != info.fingerprint() {
+                    self.cfg.update.changelog_toast_fingerprint =
+                        info.fingerprint();
+                    let note = if info.notes.is_empty() {
+                        format!("Updated to {} automatically", info.version)
+                    } else {
+                        format!("Updated to {}: {}", info.version, info.notes)
+                    };
+                    self.toast(note, false);
+                }
+                self.clear_pending_update();
+            }
+            StagedVerdict::Failed => {
+                crate::hap::tstat_log(&format!(
+                    "update: staged install of {} did not land — will retry automatically",
+                    info.version));
+                self.cfg.update.staged_fingerprint.clear();
+                self.cfg.update.staged_at_ms = 0;
+                self.save();
+            }
+            StagedVerdict::Waiting => {}
+        }
+        verdict
+    }
+
     /// Gate for AUTOMATIC install: quarantine only (a build
     /// that rolled back after crashing on first launch).
     /// No staged-rollout delay — a detected update downloads
@@ -9525,6 +9600,9 @@ impl App {
         // update file this release is supposed to ship for THIS
         // platform (the Setup .exe on Windows, the .dmg on macOS).
         if info.asset_name != expected_update_asset_name(&info.version) {
+            crate::hap::tstat_log(&format!(
+                "update: refusing unexpected asset name {} for {} — not downloading; hourly check will re-look",
+                info.asset_name, info.version));
             self.update_error = Some(format!(
                 "Unexpected update file name “{}” — refusing to download it. Use the releases page instead.",
                 info.asset_name
@@ -13555,10 +13633,26 @@ impl App {
                             self.update_auto_retries = 0;
                             self.update_retry_at = None;
                             if let Some(info) = self.pending_update() {
+                                // Post-relaunch this is the normal
+                                // path (release list unchanged):
+                                // confirm the staged install here
+                                // too, or a landed same-version
+                                // patch re-downloads and
+                                // reinstalls itself in a loop.
+                                let verdict = self.confirm_staged_install(&info);
                                 let newer = version_newer(&info.version, APP_VERSION);
                                 let patched = patch_available(&info,
                                     &self.cfg.update.installed_fingerprint, "");
-                                if newer || patched {
+                                if staged_blocks_redownload(
+                                    &self.cfg.update.staged_fingerprint,
+                                    &info.fingerprint(), verdict) {
+                                    crate::hap::tstat_log(&format!(
+                                        "update: {} already staged/installed — not re-downloading; rechecking shortly to confirm",
+                                        info.version));
+                                    self.update_info = Some(info.clone());
+                                    self.update_retry_at = Some(
+                                        Instant::now() + Duration::from_secs(60));
+                                } else if newer || patched {
                                     self.update_info = Some(info.clone());
                                     if self.auto_install_gate(&info, manual) {
                                         self.spawn_update_download();
@@ -13579,53 +13673,8 @@ impl App {
                             // A staged install from before a
                             // relaunch: confirm it (new binary in
                             // place) or give up and re-offer.
-                            if !self.cfg.update.staged_fingerprint.is_empty()
-                                && self.cfg.update.staged_fingerprint == info.fingerprint()
-                            {
-                                // The update-ok marker is the
-                                // reliable proof (a Mac bundle's
-                                // exe mtime predates staging);
-                                // exe mtime is the fallback.
-                                let marker_ok = std::fs::read_to_string(
-                                    update_marker_path("update-ok.txt"))
-                                    .map(|c| c.trim() == info.fingerprint())
-                                    .unwrap_or(false);
-                                match if marker_ok { StagedVerdict::Confirmed }
-                                    else { staged_verdict(
-                                    self.cfg.update.staged_at_ms,
-                                    exe_mtime_ms(), now_ms()) } {
-                                    StagedVerdict::Confirmed => {
-                                        crate::hap::tstat_log(&format!(
-                                            "update: install of {} confirmed after relaunch",
-                                            info.version));
-                                        self.cfg.update.installed_fingerprint =
-                                            info.fingerprint();
-                                        self.cfg.update.staged_fingerprint.clear();
-                                        self.cfg.update.staged_at_ms = 0;
-                                        if self.cfg.update.changelog_toast_fingerprint
-                                            != info.fingerprint() {
-                                            self.cfg.update.changelog_toast_fingerprint =
-                                                info.fingerprint();
-                                            let note = if info.notes.is_empty() {
-                                                format!("Updated to {} automatically", info.version)
-                                            } else {
-                                                format!("Updated to {}: {}", info.version, info.notes)
-                                            };
-                                            self.toast(note, false);
-                                        }
-                                        self.clear_pending_update();
-                                    }
-                                    StagedVerdict::Failed => {
-                                        crate::hap::tstat_log(&format!(
-                                            "update: staged install of {} did not land — will retry automatically",
-                                            info.version));
-                                        self.cfg.update.staged_fingerprint.clear();
-                                        self.cfg.update.staged_at_ms = 0;
-                                        self.save();
-                                    }
-                                    StagedVerdict::Waiting => {}
-                                }
-                            }
+                            let staged_verdict_now =
+                                self.confirm_staged_install(&info);
                             // Classify BEFORE the baseline write below,
                             // or a first check logs as up-to-date.
                             let outcome = update_outcome(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch, &self.cfg.update.dismissed);
@@ -13682,6 +13731,17 @@ impl App {
                                     self.remember_pending_update(&info);
                                     self.spawn_update_download();
                                 }
+                            } else if (newer || patched) && staged_blocks_redownload(
+                                &self.cfg.update.staged_fingerprint,
+                                &info.fingerprint(), staged_verdict_now) {
+                                // Already staged/landed, proof
+                                // pending: never re-download the
+                                // same build; recheck to confirm.
+                                crate::hap::tstat_log(&format!(
+                                    "update: {} already staged/installed — not re-downloading; rechecking shortly to confirm",
+                                    info.version));
+                                self.update_retry_at = Some(
+                                    Instant::now() + Duration::from_secs(60));
                             } else if newer || patched {
                                 // Fully automatic (v2.6.0): no
                                 // banner press, no dismissal. The
@@ -22076,6 +22136,12 @@ impl eframe::App for App {
         if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.update_retry_at = None;
             self.spawn_update_check_inner(false, false, "retry");
+        } else if let Some(t) = self.update_retry_at {
+            // Wake for the retry even hidden in the tray —
+            // without this the 45 s backoff waits for the
+            // next unrelated repaint (up to the hourly check).
+            ui.ctx().request_repaint_after(
+                t.saturating_duration_since(Instant::now()));
         }
         self.maybe_periodic_update_check(ui.ctx());
         // Track real input so a staged update's restart can
@@ -25768,6 +25834,14 @@ mod tests {
         assert_eq!(staged_verdict(1000, 500, 2000), StagedVerdict::Waiting);
         assert_eq!(staged_verdict(1000, 500, 1000 + 16 * 60 * 1000),
                    StagedVerdict::Failed);
+        // A staged build is never re-downloaded while its
+        // install lands/has landed (the 304 reinstall loop);
+        // only a provably failed staged install re-offers.
+        assert!(staged_blocks_redownload("fp", "fp", StagedVerdict::Waiting));
+        assert!(staged_blocks_redownload("fp", "fp", StagedVerdict::Confirmed));
+        assert!(!staged_blocks_redownload("fp", "fp", StagedVerdict::Failed));
+        assert!(!staged_blocks_redownload("", "fp", StagedVerdict::Waiting));
+        assert!(!staged_blocks_redownload("fp", "other", StagedVerdict::Waiting));
         assert_eq!(changelog_snippet("## What's new\n\n- **Automatic updates** everywhere\n"),
                    "Automatic updates everywhere");
         assert_eq!(changelog_snippet(""), "");
