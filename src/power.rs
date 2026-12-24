@@ -1535,21 +1535,3 @@ pub fn outside_status_via_owner(token: &str) -> Option<String> {
     let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
     body["outside"]["status"].as_str().map(|s| s.to_string())
 }
-
-/// This computer's stats JSON from whoever owns the endpoint
-/// (SYSTEM service or this process), for the desktop wattage
-/// gauge in Settings. Loopback + bearer token, same as
-/// outside_status_via_owner. Reading stats also stamps demand
-/// on the owner, so its sampler runs while Settings is open.
-pub fn stats_via_owner(token: &str) -> Option<Value> {
-    let mut stream = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{POWER_PORT}").parse().ok()?,
-        Duration::from_millis(900)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let req = format!(
-        "GET /power/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).ok()?;
-    serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()
-}

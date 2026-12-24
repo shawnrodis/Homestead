@@ -162,7 +162,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   session-peak based so it never jitters, 50 W steps; the
   N100 server's CPU-only gauge scales to tens of watts, not
   the desktop's ~450 W. Desktop and Companion show the same
-  payload value.
+  payload value. The gauge lives in Companion's Computers
+  card with the other gauges; the desktop apps only measure
+  and serve the numbers, they do not display them.
 
 ## What's new in 2.4.0
 
