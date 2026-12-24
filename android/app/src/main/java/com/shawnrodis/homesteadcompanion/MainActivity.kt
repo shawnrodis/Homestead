@@ -2072,6 +2072,33 @@ fun PcStatsCard(
                                 color = Dim, fontSize = 10.sp)
                         }
                     }
+                // Wattage gauge (v0.8.0): measured CPU+GPU
+                // watts only, scaled to this machine's gauge
+                // max; hidden entirely with no sensor.
+                if (st.wattsTotal != null && st.wattsMax != null && st.wattsMax > 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
+                        Text(when { st.wattsCpu != null && st.wattsGpu != null -> "CPU+GPU"; st.wattsCpu != null -> "CPU W"; else -> "GPU W" }, color = Dim,
+                            fontSize = if (detailed) 14.sp else 13.sp,
+                            modifier = Modifier.width(72.dp))
+                        Box(Modifier.weight(1f)) {
+                            GaugeImage(Draw.pctGauge(
+                                st.wattsTotal / st.wattsMax * 100),
+                                Modifier.height(if (detailed) 24.dp else 18.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text("%.0f W".format(st.wattsTotal),
+                            color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            maxLines = 1, softWrap = false,
+                            modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
+                    }
+                    fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
+                    Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
+                        " \u00b7 gauge to %.0f W \u00b7 not total PC draw".format(st.wattsMax),
+                        color = Dim, fontSize = 11.sp)
+                }
                 }
             }
         }

@@ -393,11 +393,24 @@ object Widgets {
         v.setViewVisibility(R.id.vram_col, if (vramPct != null) android.view.View.VISIBLE else android.view.View.GONE)
         v.setTextViewText(R.id.vram, "VRAM ${pct(vramPct)}")
         v.setTextViewText(R.id.ram, "RAM ${pct(stats.ramPct)}")
+        v.setViewVisibility(R.id.watts_col,
+            if (stats.wattsTotal != null) android.view.View.VISIBLE
+            else android.view.View.GONE)
+        val wattsLabel = when {
+            stats.wattsCpu != null && stats.wattsGpu != null -> "CPU+GPU"
+            stats.wattsCpu != null -> "CPU"
+            else -> "GPU"
+        }
+        v.setTextViewText(R.id.watts,
+            stats.wattsTotal?.let { "$wattsLabel %.0f W".format(it) } ?: "-- W")
         try {
             v.setImageViewBitmap(R.id.cpu_gauge, Draw.pctGauge(stats.cpuPct))
             v.setImageViewBitmap(R.id.gpu_gauge, Draw.pctGauge(stats.gpuPct))
             v.setImageViewBitmap(R.id.vram_gauge, Draw.pctGauge(vramPct))
             v.setImageViewBitmap(R.id.ram_gauge, Draw.pctGauge(stats.ramPct))
+            val wattsPct = if (stats.wattsTotal != null && stats.wattsMax != null && stats.wattsMax > 0)
+                stats.wattsTotal / stats.wattsMax * 100 else null
+            v.setImageViewBitmap(R.id.watts_gauge, Draw.pctGauge(wattsPct))
         } catch (e: Exception) {}
         return v
     }

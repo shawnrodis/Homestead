@@ -128,6 +128,25 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.4.0
+
+- **CPU+GPU wattage gauge.** Computer stats now include
+  measured CPU package + GPU board watts — only concrete
+  sensor numbers, no estimated allowance and no total-PC
+  claim. GPU board power comes from NVIDIA's own reporting;
+  CPU package power from Linux RAPL or, on Windows,
+  LibreHardwareMonitor/OpenHardwareMonitor WMI if you run
+  one (Windows has no driverless CPU package-power API and
+  Homestead installs no kernel driver for a gauge; macOS
+  powermetrics needs root). A component with no sensor
+  hides, and with no sensor at all the gauge hides. Shown
+  as another 14-segment gauge in Companion's Computers tab
+  and computer-stats widget and in desktop Settings
+  \u2192 Accounts, scaled from the GPU power limit and
+  observed peaks. Sampling stays demand-gated. Companion
+  is **v0.8.0** alongside this; update both ends for the
+  gauge.
+
 ## What's new in 2.3.0
 
 - **Patched 2026-12-22 (desktop v2.3.0 + Companion v0.7.0):**

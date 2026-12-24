@@ -228,6 +228,11 @@ object Power {
         val os: String? = null,
         val userIdleSecs: Long? = null,
         val wakeAssertions: List<WakeAssertion>? = null,
+        // Wattage (v0.8.0): measured CPU package + GPU board
+        // watts only; a component with no sensor is null and
+        // hides, never estimated.
+        val wattsTotal: Double? = null, val wattsMax: Double? = null,
+        val wattsCpu: Double? = null, val wattsGpu: Double? = null,
     )
 
     /** Endpoint for [pc], or the most recently active paired computer by default. */
@@ -837,6 +842,14 @@ object Power {
             userIdleSecs = if (o.has("user_idle_secs") &&
                 !o.isNull("user_idle_secs")) o.optLong("user_idle_secs") else null,
             wakeAssertions = parseWakeAssertions(o, "wake_assertions"),
+            wattsTotal = o.optJSONObject("watts")?.let {
+                if (it.has("total") && !it.isNull("total")) it.getDouble("total") else null },
+            wattsMax = o.optJSONObject("watts")?.let {
+                if (it.has("max") && !it.isNull("max")) it.getDouble("max") else null },
+            wattsCpu = o.optJSONObject("watts")?.let {
+                if (it.has("cpu") && !it.isNull("cpu")) it.getDouble("cpu") else null },
+            wattsGpu = o.optJSONObject("watts")?.let {
+                if (it.has("gpu") && !it.isNull("gpu")) it.getDouble("gpu") else null },
         )
     }
 
@@ -912,6 +925,10 @@ object Power {
         stats.diskReadMbps?.let { o.put("disk_read", it) }
         stats.diskWriteMbps?.let { o.put("disk_write", it) }
         stats.diskActivePct?.let { o.put("disk_active", it) }
+        stats.wattsTotal?.let { o.put("watts_total", it) }
+        stats.wattsMax?.let { o.put("watts_max", it) }
+        stats.wattsCpu?.let { o.put("watts_cpu", it) }
+        stats.wattsGpu?.let { o.put("watts_gpu", it) }
         if (stats.diskDrives.isNotEmpty()) {
             val arr = org.json.JSONArray()
             stats.diskDrives.forEach { d -> arr.put(org.json.JSONObject()
@@ -970,7 +987,9 @@ object Power {
                 parseDrives(o), cleanStr(o, "os"),
                 if (o.has("user_idle_secs") && !o.isNull("user_idle_secs"))
                     o.optLong("user_idle_secs") else null,
-                parseWakeAssertions(o, "wake_assertions")) to o.optLong("ms")
+                parseWakeAssertions(o, "wake_assertions"),
+                d("watts_total"), d("watts_max"),
+                d("watts_cpu"), d("watts_gpu")) to o.optLong("ms")
         } catch (e: Exception) { null }
     }
 }

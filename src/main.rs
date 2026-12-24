@@ -7996,6 +7996,10 @@ struct App {
     /// prefs) + association-adoption poll timer.
     plug_net: Arc<Mutex<Option<(Session, Option<(Creds, String)>, Prefs)>>>,
     plug_poll_at: Option<Instant>,
+    /// Wattage gauge (v2.4.0): stats JSON fetched from the
+    /// endpoint owner while Settings -> Accounts is open.
+    watts_remote: Arc<Mutex<Option<serde_json::Value>>>,
+    watts_fetched: Option<Instant>,
     /// An install/uninstall thread is in flight (UAC pending).
     service_busy: bool,
     /// Extra brands (v2.0.15) inputs + async results.
@@ -8359,6 +8363,8 @@ impl App {
             outside_state: crate::outside::OutsideState::new(
                 crate::outside::Mode::Auto, false),
             outside_status_remote: Arc::new(Mutex::new(None)),
+            watts_remote: Arc::new(Mutex::new(None)),
+            watts_fetched: None,
             outside_status_fetched: None,
             plug_net: Arc::new(Mutex::new(None)),
             plug_poll_at: None,
@@ -18750,6 +18756,58 @@ impl App {
                             ).size(12.5).color(pal.dim));
                             self.settings_details(ui, &pal, "pairing_help", "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions. Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop.");
                             ui.add_space(6.0);
+                            // Wattage gauge (v2.4.0): this
+                            // computer's measured CPU+GPU watts, fetched from the
+                            // endpoint owner every few seconds
+                            // while this page is open.
+                            {
+                                let due = self.watts_fetched
+                                    .map(|t| t.elapsed() > Duration::from_secs(3))
+                                    .unwrap_or(true);
+                                if due {
+                                    self.watts_fetched = Some(Instant::now());
+                                    let slot = self.watts_remote.clone();
+                                    let token = self.cfg.companion_token.clone();
+                                    std::thread::spawn(move || {
+                                        if let Some(stats) =
+                                            crate::power::stats_via_owner(&token) {
+                                            if let Ok(mut g) = slot.lock() {
+                                                *g = Some(stats);
+                                            }
+                                        }
+                                    });
+                                }
+                                let watts = self.watts_remote.lock().ok()
+                                    .and_then(|g| g.clone())
+                                    .map(|v| v["watts"].clone());
+                                if let Some(w) = watts {
+                                    if let (Some(total), Some(max)) =
+                                        (w["total"].as_f64(), w["max"].as_f64()) {
+                                        let frac = (total / max).clamp(0.0, 1.0);
+                                        let lit = (frac * 14.0) as usize;
+                                        let color = if frac >= 0.9 { DANGER }
+                                            else if frac >= 0.75 { GAUGE_ORANGE }
+                                            else { OK_GREEN };
+                                        let label = match (w["cpu"].as_f64(), w["gpu"].as_f64()) {
+                                            (Some(_), Some(_)) => "CPU+GPU watts",
+                                            (Some(_), None) => "CPU watts",
+                                            _ => "GPU watts",
+                                        };
+                                        ui.label(RichText::new(format!(
+                                            "{label} {total:.0} W (measured, gauge to {max:.0} W)"))
+                                            .size(12.5).color(pal.text));
+                                        Self::segmented_gauge(ui, &pal, lit, color, &[], 320.0);
+                                        let part = |k: &str| w[k].as_f64()
+                                            .map(|v| format!("{v:.0} W"))
+                                            .unwrap_or_else(|| "--".into());
+                                        ui.label(RichText::new(format!(
+                                            "CPU {} \u{b7} GPU {} \u{2014} measured sensors only, not total PC draw",
+                                            part("cpu"), part("gpu")))
+                                            .size(11.5).color(pal.dim));
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            }
                             // Outside-network access (v2.2.0): route
                             // ladder LAN -> IPv6 -> router mapping ->
                             // hole-punch -> manual, HS1-encrypted
@@ -22324,7 +22382,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.3.0");
+        assert_eq!(APP_VERSION, "2.4.0");
     }
 
     #[test]
@@ -27319,6 +27377,8 @@ mod tests {
             outside_state: crate::outside::OutsideState::new(
                 crate::outside::Mode::Auto, false),
             outside_status_remote: Arc::new(Mutex::new(None)),
+            watts_remote: Arc::new(Mutex::new(None)),
+            watts_fetched: None,
             outside_status_fetched: None,
             plug_net: Arc::new(Mutex::new(None)),
             plug_poll_at: None,

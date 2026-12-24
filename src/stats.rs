@@ -43,6 +43,21 @@ pub struct PcStats {
     pub disk_active_pct: Option<f64>,
     /// (drive label, read MB/s, write MB/s, active %) per disk.
     pub disk_drives: Vec<(String, f64, f64, Option<f64>)>,
+    /// Wattage (v2.4.0): measured CPU package + GPU board
+    /// watts only — no estimated allowance, no PSU curve.
+    /// CPU measured via Linux RAPL or Libre/OpenHardwareMonitor
+    /// WMI on Windows when present; GPU via nvidia-smi
+    /// power.draw. A component with no sensor is None and
+    /// hides; total is None (gauge hidden) when neither is
+    /// measured. Windows has no driverless CPU package-power
+    /// API and we install no kernel driver for a gauge; macOS
+    /// powermetrics needs root, so Macs hide the gauge.
+    pub cpu_watts: Option<f64>,
+    pub gpu_watts: Option<f64>,
+    pub gpu_watts_limit: Option<f64>,
+    pub total_watts: Option<f64>,
+    pub watts_max: Option<f64>,
+    pub watts_source: Option<String>,
     pub sampled_ms: u64,
     pub enabled: bool,
     /// Seconds since keyboard/mouse/trackpad input in the
@@ -80,6 +95,14 @@ impl PcStats {
                 "name": n, "read_mbps": r, "write_mbps": w,
                 "active_pct": a,
             })).collect::<Vec<_>>(),
+            "watts": {
+                "cpu": self.cpu_watts,
+                "gpu": self.gpu_watts,
+                "gpu_limit": self.gpu_watts_limit,
+                "total": self.total_watts,
+                "max": self.watts_max,
+                "source": self.watts_source,
+            },
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
             "user_idle_secs": self.user_idle_secs,
@@ -197,18 +220,44 @@ pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
 }
 
 /// Parse one `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
-/// line: "name, util, mem_used_mib, mem_total_mib".
-pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64)> {
+/// line: "name, util, mem_used_mib, mem_total_mib[, power_w,
+/// power_limit_w]". Power fields may be "[N/A]" on some cards.
+pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>)> {
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() != 6 {
         return None;
     }
+    let watts = |i: usize| parts.get(i).and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
     Some((
         parts[0].to_string(),
         parts[1].parse().ok()?,
         parts[2].parse::<f64>().ok()? / 1024.0,
         parts[3].parse::<f64>().ok()? / 1024.0,
+        watts(4),
+        watts(5),
     ))
+}
+
+/// Gauge full-scale from measured limits/peaks only: GPU power
+/// limit when known plus observed CPU peak headroom, else
+/// observed total peak headroom. Rounded up to 50 W steps.
+pub fn watts_gauge_max(gpu_limit: Option<f64>, cpu_peak: f64, total_peak: f64) -> f64 {
+    let base = match gpu_limit {
+        Some(limit) => limit + cpu_peak * 1.2,
+        None => total_peak * 1.5,
+    };
+    ((base / 50.0).ceil() * 50.0).max(50.0)
+}
+
+/// Measured total: CPU package + GPU board, only the parts a
+/// sensor actually reported. None when neither is measured —
+/// the gauge hides rather than estimating.
+pub fn combine_watts(cpu: Option<f64>, gpu: Option<f64>) -> Option<f64> {
+    match (cpu, gpu) {
+        (None, None) => None,
+        (c, g) => Some(c.unwrap_or(0.0) + g.unwrap_or(0.0)),
+    }
 }
 
 /// LUID embedded in a GPU performance-counter instance name, e.g.
@@ -317,20 +366,22 @@ impl GpuSampler {
 fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit",
         "--format=csv,noheader,nounits",
     ]);
     crate::hide_console(&mut cmd);
     if let Ok(out) = cmd.output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((name, util, used, total)) =
+            if let Some((name, util, used, total, watts, limit)) =
                 text.lines().next().and_then(parse_nvidia_smi)
             {
                 stats.gpu_name = Some(name);
                 stats.gpu_pct = Some(util);
                 stats.gpu_mem_used_gb = Some(used);
                 stats.gpu_mem_total_gb = Some(total);
+                stats.gpu_watts = watts;
+                stats.gpu_watts_limit = limit;
                 stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
                 return;
             }
@@ -343,6 +394,8 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     stats.gpu_mem_total_gb = None;
     stats.gpu_name = None;
     stats.gpu_util_source = None;
+    stats.gpu_watts = None;
+    stats.gpu_watts_limit = None;
     #[cfg(target_os = "windows")]
     sampler.win.sample(stats);
     #[cfg(not(target_os = "windows"))]
@@ -1032,6 +1085,8 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
                         slot.gpu_name = gpu.gpu_name;
                         slot.gpu_util_source = gpu.gpu_util_source;
+                        slot.gpu_watts = gpu.gpu_watts;
+                        slot.gpu_watts_limit = gpu.gpu_watts_limit;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(if active { 1000 } else { 250 }));
@@ -1065,6 +1120,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     let shared = cache.clone();
     std::thread::spawn(move || {
         let mut sampler = os::Sampler::new();
+        let mut power = power::PowerSampler::new();
         loop {
             if !enabled.load(Ordering::Relaxed) {
                 if let Ok(mut slot) = shared.write() {
@@ -1085,6 +1141,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
             }
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
             sampler.sample(&mut stats);
+            power.sample(&mut stats);
             stats.sampled_ms = now_ms();
             stats.enabled = true;
             if let Ok(mut slot) = shared.write() {
@@ -1095,6 +1152,8 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
                 stats.gpu_name = slot.gpu_name.clone();
                 stats.gpu_util_source = slot.gpu_util_source.clone();
+                stats.gpu_watts = slot.gpu_watts;
+                stats.gpu_watts_limit = slot.gpu_watts_limit;
                 stats.disk_read_mbps = slot.disk_read_mbps;
                 stats.disk_write_mbps = slot.disk_write_mbps;
                 stats.disk_active_pct = slot.disk_active_pct;
@@ -1105,6 +1164,149 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
         }
     });
     cache
+}
+
+
+// ---- Wattage -----------------------------------------------------
+// Measured CPU package + GPU board watts only (Shawn,
+// 2026-12-23): no estimated allowance, no PSU curve, no
+// calibration. CPU measured where a driverless source exists
+// (Linux RAPL; Libre/OpenHardwareMonitor WMI on Windows when
+// running), GPU via nvidia-smi power.draw. Anything without
+// a sensor hides; no sensor at all hides the gauge.
+
+mod power {
+    use std::time::Instant;
+
+    pub struct PowerSampler {
+        /// Linux RAPL: (energy_uj, at).
+        rapl_prev: Option<(u64, Instant)>,
+        rapl_path: Option<String>,
+        rapl_probed: bool,
+        /// Windows LHM/OHM WMI: None = unprobed, Some(false) =
+        /// absent (never spawn PowerShell again), Some(true) =
+        /// poll it (cached, it is not cheap).
+        wmi_ok: Option<bool>,
+        wmi_cache: Option<(f64, Instant)>,
+        logged_source: Option<String>,
+        cpu_peak: f64,
+        total_peak: f64,
+    }
+
+    impl PowerSampler {
+        pub fn new() -> Self {
+            PowerSampler {
+                rapl_prev: None,
+                rapl_path: None,
+                rapl_probed: false,
+                wmi_ok: None,
+                wmi_cache: None,
+                logged_source: None,
+                cpu_peak: 0.0,
+                total_peak: 0.0,
+            }
+        }
+
+        fn log_once(&mut self, source: &str) {
+            if self.logged_source.as_deref() != Some(source) {
+                crate::hap::tstat_log(&format!("wattage source: {source}"));
+                self.logged_source = Some(source.to_string());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
+            if !self.rapl_probed {
+                self.rapl_probed = true;
+                // intel-rapl:0 is the package domain on Intel;
+                // AMD exposes the same powercap tree on newer
+                // kernels. First readable energy_uj wins.
+                for i in 0..4 {
+                    let path = format!("/sys/class/powercap/intel-rapl:{i}/energy_uj");
+                    if std::fs::read_to_string(&path).is_ok() {
+                        self.rapl_path = Some(path);
+                        break;
+                    }
+                }
+            }
+            let path = self.rapl_path.clone()?;
+            let energy: u64 = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+            let now = Instant::now();
+            let prev = self.rapl_prev.replace((energy, now));
+            let (prev_energy, prev_at) = prev?;
+            let dt = now.duration_since(prev_at).as_secs_f64();
+            if dt < 0.5 { return None; }
+            // Counter wraps at max_energy_range_uj; a wrap shows
+            // as a negative delta — skip that sample.
+            let delta = energy.checked_sub(prev_energy)? as f64;
+            Some((delta / 1_000_000.0 / dt, "cpu rapl measured"))
+        }
+
+        #[cfg(target_os = "windows")]
+        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
+            if self.wmi_ok == Some(false) { return None; }
+            if let Some((w, at)) = self.wmi_cache {
+                if at.elapsed() < std::time::Duration::from_secs(6) {
+                    return Some((w, "cpu libre/openhardwaremonitor wmi measured"));
+                }
+            }
+            // One PowerShell probe; absent namespace = absent
+            // forever (no repeated spawns). Present = poll on
+            // the 6 s cache above. Demand-gated by the sampler
+            // loop, so this never runs unobserved.
+            let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') {                 try { $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop |                 Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'Package' } |                 Select-Object -First 1; if ($s) { [Console]::Out.Write($s.Value); exit 0 } } catch {} }";
+            let mut cmd = std::process::Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+            crate::hide_console(&mut cmd);
+            let out = cmd.output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            match text.trim().parse::<f64>() {
+                Ok(w) if w.is_finite() && w >= 0.0 => {
+                    self.wmi_ok = Some(true);
+                    self.wmi_cache = Some((w, Instant::now()));
+                    Some((w, "cpu libre/openhardwaremonitor wmi measured"))
+                }
+                _ => {
+                    if self.wmi_ok.is_none() {
+                        crate::hap::tstat_log(
+                            "wattage: no Libre/OpenHardwareMonitor WMI sensor; cpu watts hidden (no driverless Windows package-power API)");
+                    }
+                    self.wmi_ok = Some(false);
+                    None
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
+            // macOS: powermetrics needs root; no driverless
+            // package-power counter for a normal app.
+            None
+        }
+
+        pub fn sample(&mut self, stats: &mut super::PcStats) {
+            let (cpu, cpu_source) = match self.cpu_measured() {
+                Some((w, src)) => (Some(w), src),
+                None => (None, "cpu sensor unavailable"),
+            };
+            let gpu = stats.gpu_watts;
+            let gpu_source = if gpu.is_some() { "gpu measured" }
+                else { "gpu sensor unavailable" };
+            stats.cpu_watts = cpu;
+            stats.total_watts = super::combine_watts(cpu, gpu);
+            if let Some(c) = cpu { self.cpu_peak = self.cpu_peak.max(c); }
+            if let Some(t) = stats.total_watts {
+                self.total_peak = self.total_peak.max(t);
+            }
+            stats.watts_max = stats.total_watts.map(|_| {
+                super::watts_gauge_max(stats.gpu_watts_limit,
+                    self.cpu_peak, self.total_peak)
+            });
+            let source = format!("{cpu_source}, {gpu_source}");
+            self.log_once(&source);
+            stats.watts_source = Some(source);
+        }
+    }
 }
 
 // ---- Disk read/write -------------------------------------------------
@@ -1340,12 +1542,17 @@ Listed by owning process:
 
     #[test]
     fn parses_nvidia_smi_line() {
-        let (name, util, used, total) =
-            parse_nvidia_smi("NVIDIA GeForce RTX 3080 Ti, 37, 5120, 12288").unwrap();
+        let (name, util, used, total, watts, limit) =
+            parse_nvidia_smi("NVIDIA GeForce RTX 3080 Ti, 37, 5120, 12288, 121.5, 350").unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 3080 Ti");
         assert_eq!(util, 37.0);
         assert_eq!(used, 5.0);
         assert_eq!(total, 12.0);
+        assert_eq!(watts, Some(121.5));
+        assert_eq!(limit, Some(350.0));
+        let (_, _, _, _, w2, l2) =
+            parse_nvidia_smi("Some GPU, 0, 0, 8192, [N/A], [N/A]").unwrap();
+        assert_eq!((w2, l2), (None, None));
         assert!(parse_nvidia_smi("garbage").is_none());
     }
 
@@ -1365,6 +1572,17 @@ Listed by owning process:
         let (_, _, a2, _) = combine_disk(&[], &[], &[("0 C:".into(), 130.0)]);
         assert_eq!(a2, Some(0.0));
         assert_eq!(drive_label("1 D: E:"), "D: E:");
+    }
+
+    #[test]
+    fn wattage_measured_only_math() {
+        assert_eq!(combine_watts(Some(50.0), Some(120.0)), Some(170.0));
+        assert_eq!(combine_watts(None, Some(120.0)), Some(120.0));
+        assert_eq!(combine_watts(Some(50.0), None), Some(50.0));
+        assert_eq!(combine_watts(None, None), None);
+        // 3080 Ti limit 350 + CPU peak headroom -> 450 gauge.
+        assert_eq!(watts_gauge_max(Some(350.0), 80.0, 300.0), 450.0);
+        assert_eq!(watts_gauge_max(None, 0.0, 20.0), 50.0);
     }
 
     #[test]

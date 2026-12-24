@@ -25,10 +25,15 @@
                 android:text="VRAM --%" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:fontFamily="sans-serif" />
             <ImageView android:id="@+id/vram_gauge" android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="2dp" android:scaleType="fitXY" />
         </LinearLayout>
-        <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+        <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical" android:paddingEnd="6dp">
             <TextView android:id="@+id/ram" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="1" android:ellipsize="end"
                 android:text="RAM --%" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:fontFamily="sans-serif" />
             <ImageView android:id="@+id/ram_gauge" android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="2dp" android:scaleType="fitXY" />
+        </LinearLayout>
+        <LinearLayout android:id="@+id/watts_col" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView android:id="@+id/watts" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="-- W" android:textColor="#E7EBF2" android:textSize="13sp" android:textStyle="bold" android:maxLines="1" android:fontFamily="sans-serif" />
+            <ImageView android:id="@+id/watts_gauge" android:layout_width="match_parent" android:layout_height="10dp" android:layout_marginTop="2dp" android:scaleType="fitXY" />
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>
