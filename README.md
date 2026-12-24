@@ -130,6 +130,20 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-24 (desktop v2.7.0, Companion
+  v0.10.0):** fixed Computer stats showing "power endpoint
+  error (HTTP 404)" with no gauges on the LAN route. The
+  delta-stats request carried a JSON body on a GET, and
+  Android's HTTP stack silently rewrites GET-with-body to
+  POST, which the desktop didn't answer — so the first poll
+  worked and every delta poll after it 404ed. Companion now
+  sends delta stats as an explicit POST and refetches full
+  stats if an older desktop 404s; the desktop answers POST
+  stats on every route, plug-association sync works over
+  the relay rung too, and power-endpoint requests are
+  logged by method/path/status (never the token) so this
+  class of failure is provable from diagnostics.
+
 - **Patched 2026-12-24 (desktop v2.7.0):** hidden-tray
   rendering gate. Outside Server mode the dashboard used to
   keep rendering twice a second while hidden in the tray or

@@ -745,7 +745,10 @@ fn dispatch_inner(
             }), None)
         }
         ("GET", "/power/identity") => (200, identity_json(ctx), None),
-        ("GET", "/power/stats") => {
+        // POST too: delta-stats carries a JSON body, and
+        // HttpURLConnection silently turns GET+body into POST
+        // on the LAN rung — that 404ed every delta poll.
+        ("GET" | "POST", "/power/stats") => {
             crate::stats::note_demand();
             let mut full = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             if let Some(o) = full.as_object_mut() {
@@ -1053,6 +1056,26 @@ fn handle(
         if request_id.is_empty() { None } else { Some(&request_id) },
         &stats, &phone, &ctx,
     );
+    // Request log (path/status/auth only, never the token or
+    // body): a 404 here is provable from diagnostics instead
+    // of guessed at. Stats successes throttle to 1/min — the
+    // 1 s poll would drown the log; failures always log.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_STATS_LOG: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let stats_ok = status == 200 && path == "/power/stats";
+        if !stats_ok
+            || now.saturating_sub(LAST_STATS_LOG.load(Ordering::Relaxed)) >= 60
+        {
+            if stats_ok { LAST_STATS_LOG.store(now, Ordering::Relaxed); }
+            let safe_path: String = path.chars().take(80).collect();
+            crate::hap::tstat_log(&format!(
+                "power: {method} {safe_path} -> {status} (auth ok, {peer_class:?})"));
+        }
+    }
     reply_keep(&mut stream, status, &resp_body, keep_alive);
     if let Some(action) = action {
         // Act after the reply is on its way so the phone can
@@ -1290,6 +1313,20 @@ mod tests {
         // Candidates ride authenticated contact so Companion can
         // cache the mapped/IPv6 route without mailbox presence.
         assert!(body["outside"].get("candidates").is_some());
+    }
+
+    #[test]
+    fn dispatch_stats_accepts_post_delta_body() {
+        // Regression: Companion delta-stats sends a JSON body;
+        // HttpURLConnection turns GET+body into POST on LAN,
+        // which used to 404 every poll after the first.
+        use crate::outside::PeerClass;
+        let (stats, phone, ctx) = test_dispatch_ctx();
+        let (status, body, _) = dispatch("POST", "/power/stats",
+            &json!({"_delta_base_seq": 1, "_delta_version": "x"}),
+            PeerClass::Private, false, None, &stats, &phone, &ctx);
+        assert_eq!(status, 200);
+        assert!(body.get("hostname").is_some() || body.get("awake").is_some());
     }
 
     #[test]

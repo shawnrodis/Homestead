@@ -902,8 +902,25 @@ object Power {
             org.json.JSONObject().put("_delta_base_seq", base.seq)
                 .put("_delta_version", base.version)
             else null
-        var o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc,
-            body = reqBody, urgency = urgency)
+        // Explicit POST when a delta body rides along:
+        // HttpURLConnection silently rewrites GET+body to POST
+        // on the LAN/VPN rungs, and older desktops 404 that.
+        // On a 404 (desktop not yet patched) drop the delta
+        // base and refetch full with a plain GET, so stats
+        // recover immediately instead of erroring every poll.
+        var o = try {
+            call(ctx, if (reqBody != null) "POST" else "GET",
+                "/power/stats", timeoutMs = 3000, pc = pc,
+                body = reqBody, urgency = urgency)
+        } catch (e: Exception) {
+            if (reqBody == null ||
+                e.message?.contains("404") != true) throw e
+            DiagLog.log(ctx, "stats: delta POST 404 from " +
+                "${pc?.name} (older desktop) — refetching full")
+            pc?.let { deltaBases.remove(it.id) }
+            call(ctx, "GET", "/power/stats", timeoutMs = 3000,
+                pc = pc, body = null, urgency = urgency)
+        }
         // A delta naming a base we no longer hold (relay cache
         // replay, reconnect race) must never be merged or
         // stored as a base: drop the base and refetch full.

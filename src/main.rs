@@ -10449,8 +10449,10 @@ impl App {
         // repaint timer.
         if Instant::now() >= self.stat_pass_window_start + Duration::from_secs(10) {
             crate::hap::tstat_log(&format!(
-                "ui pass: 10 s — max pass gap {} ms, max drain {} ms",
+                "ui pass: 10 s — max pass gap {} ms, max drain {} ms, on_screen={}, server_mode={}",
                 self.stat_max_pass_gap_ms, self.stat_max_drain_ms,
+                window_on_screen(ctx, self.window_hidden),
+                self.cfg.server_mode,
             ));
             self.stat_pass_window_start = Instant::now();
             self.stat_max_pass_gap_ms = 0;

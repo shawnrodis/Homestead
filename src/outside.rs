@@ -1075,9 +1075,14 @@ pub fn relay_allowed(method: &str, path: &str) -> bool {
         ("GET", "/power/status")
             | ("GET", "/power/identity")
             | ("GET", "/power/stats")
+            | ("POST", "/power/stats")
             | ("POST", "/power/hibernate")
             | ("POST", "/power/sleep")
             | ("POST", "/power/reboot")
+            // Plug association sync is best-effort background;
+            // without this it 404ed whenever the ladder fell
+            // through to relay.
+            | ("POST", "/power/plug-association")
     )
 }
 
@@ -3943,13 +3948,15 @@ mod tests {
     fn relay_allowlist_and_frame_validation() {
         for (method, path) in [
             ("GET", "/power/status"), ("GET", "/power/identity"),
-            ("GET", "/power/stats"), ("POST", "/power/hibernate"),
+            ("GET", "/power/stats"), ("POST", "/power/stats"),
+            ("POST", "/power/hibernate"),
             ("POST", "/power/sleep"), ("POST", "/power/reboot"),
+            ("POST", "/power/plug-association"),
         ] {
             assert!(relay_allowed(method, path), "{method} {path}");
         }
         for (method, path) in [
-            ("POST", "/power/stats"), ("GET", "/power/reboot"),
+            ("GET", "/power/reboot"),
             ("GET", "/power/processes"), ("POST", "/power/register-phone"),
             ("POST", "/power/service-config"), ("POST", "/find/ring"),
             ("GET", "/find/location"), ("DELETE", "/power/status"),
