@@ -25,12 +25,37 @@ data class HttpResult(val status: Int, val body: String, val headers: Map<String
 }
 
 object Http {
+    /** Keep-alive pooled requests: the body is always fully
+     *  read and disconnect() is never called, so HttpURLConnection
+     *  returns the socket to its pool for the next request to
+     *  the same host (1 s stats polling reuses one LAN
+     *  connection instead of a TCP handshake per poll). A GET
+     *  that fails on a reused-but-dead pooled connection is
+     *  retried exactly once on a fresh connection; non-GETs
+     *  are never auto-retried (they may have acted). */
     fun request(
         method: String, url: String,
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         followRedirects: Boolean = true,
         timeoutMs: Int = 30000,
+    ): HttpResult {
+        try {
+            return requestOnce(method, url, headers, body,
+                followRedirects, timeoutMs)
+        } catch (e: java.io.IOException) {
+            if (method != "GET") throw e
+            return requestOnce(method, url, headers, body,
+                followRedirects, timeoutMs)
+        }
+    }
+
+    private fun requestOnce(
+        method: String, url: String,
+        headers: Map<String, String>,
+        body: String?,
+        followRedirects: Boolean,
+        timeoutMs: Int,
     ): HttpResult {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = method
@@ -46,7 +71,8 @@ object Http {
         val stream = if (status >= 400) conn.errorStream else conn.inputStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
         val hdrs = conn.headerFields.filterKeys { it != null }
-        conn.disconnect()
+        // No disconnect(): fully-read responses return the
+        // connection to the keep-alive pool.
         return HttpResult(status, text, hdrs)
     }
 

@@ -232,6 +232,31 @@ object OpenVpn {
 
     private val handler = Handler(Looper.getMainLooper())
     private var disconnectLater: Runnable? = null
+    private var lanProbeLater: Runnable? = null
+
+    private fun onWifi(ctx: Context): Boolean = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager
+        cm.allNetworks.any { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
+        }
+    } catch (e: Exception) { false }
+
+    /** LAN route just failed while a LAN-first deferral was
+     *  pending: start the tunnel NOW, exactly as the old
+     *  auto-connect would have. Called by the route ladder. */
+    fun lanProbeFailed(ctx: Context) {
+        val pending = lanProbeLater ?: return
+        handler.removeCallbacks(pending)
+        lanProbeLater = null
+        if (foreground) {
+            DiagLog.log(ctx, "openvpn: LAN-first probe failed; " +
+                "starting tunnel now")
+            start(ctx, "LAN-first probe failed")
+        }
+    }
 
     fun snapshot(ctx: Context): VpnSnapshot {
         val store = Store(ctx)
@@ -420,12 +445,60 @@ object OpenVpn {
     fun appForeground(ctx: Context) {
         foreground = true
         cancelDisconnectLater()
+        // Foreground transition resets asleep backoffs instantly.
+        Routes.resetBackoff(why = "foreground")
         val snap = snapshot(ctx)
         if (snap.hasProfile &&
             snap.state != VpnState.CONNECTED &&
             snap.state != VpnState.CONNECTING &&
             snap.state != VpnState.AUTH_FAILED
         ) {
+            // LAN-first (conservative): defer the tunnel start
+            // ONLY when a paired computer answered over LAN in
+            // the last 10 minutes AND we are on Wi-Fi. Away from
+            // home (5G, stale/no LAN proof) this is START_NOW —
+            // byte-for-byte the old auto-connect. When deferred,
+            // the route ladder still starts the tunnel on demand
+            // if LAN fails, and the probe window expires into a
+            // normal start if nothing proves LAN either way.
+            val decision = LanFirst.decide(
+                hasProfile = snap.hasProfile,
+                tunnelUpOrConnecting = false,
+                authFailed = snap.state == VpnState.AUTH_FAILED,
+                permissionNeeded =
+                    snap.state == VpnState.PERMISSION_NEEDED,
+                onWifi = onWifi(ctx),
+                lastLanSuccessMs = Routes.lastLanSuccessMs(),
+                nowMs = System.currentTimeMillis(),
+            )
+            if (decision == LanFirstDecision.DEFER_LAN_PROBE) {
+                setState(ctx, VpnState.OFF,
+                    "Tunnel off — home network reachable; starts " +
+                        "automatically if needed.")
+                DiagLog.log(ctx, "openvpn: LAN-first deferral " +
+                    "(LAN proven recently, on Wi-Fi); tunnel " +
+                    "starts on demand or after " +
+                    "${LanFirst.PROBE_WINDOW_MS / 1000}s probe")
+                val appCtx = ctx.applicationContext
+                val probe = Runnable {
+                    lanProbeLater = null
+                    // Still foreground and LAN never re-proved
+                    // itself during the window: start as before.
+                    if (foreground &&
+                        System.currentTimeMillis() -
+                            Routes.lastLanSuccessMs() >
+                            LanFirst.PROBE_WINDOW_MS) {
+                        DiagLog.log(appCtx, "openvpn: LAN-first " +
+                            "probe window expired without LAN " +
+                            "proof; starting tunnel")
+                        start(appCtx, "LAN-first probe expired")
+                    }
+                }
+                lanProbeLater?.let { handler.removeCallbacks(it) }
+                lanProbeLater = probe
+                handler.postDelayed(probe, LanFirst.PROBE_WINDOW_MS)
+                return
+            }
             val reason = start(ctx, "Companion opened")
             if (reason?.contains("disconnecting") == true) {
                 // Reopened while the background disconnect was
@@ -440,6 +513,8 @@ object OpenVpn {
 
     fun appBackground(ctx: Context) {
         foreground = false
+        lanProbeLater?.let { handler.removeCallbacks(it) }
+        lanProbeLater = null
         if (state != VpnState.CONNECTED && state != VpnState.CONNECTING)
             return
         cancelDisconnectLater()

@@ -1,0 +1,584 @@
+package com.shawnrodis.homesteadcompanion
+
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Pure optimization logic (v0.9.0): route-ladder backoff, stats
+ * request coalescing, change-only log throttling, LAN-first VPN
+ * decision, wakeup alignment, delta-stats merge, relay payload
+ * compression, TTL caches, write debounce, DNS/STUN cache.
+ * No Android framework calls in here, so JVM unit tests cover
+ * every decision; callers supply the clock and the I/O.
+ */
+
+/** Why a route-ladder call is happening. Manual work (commands,
+ *  pull-to-refresh, wake, test routes) is never backed off;
+ *  polling is, with a longer cap in the background. */
+enum class RouteUrgency { MANUAL, POLL_FOREGROUND, POLL_BACKGROUND }
+
+/**
+ * Exponential backoff after a FULL route-ladder failure for one
+ * computer (every rung failed — it is asleep/off). 30 s doubling
+ * to a 2-minute cap while the app is in the foreground (someone
+ * may be watching it wake) and 15 minutes in the background.
+ * Any success, manual action, foreground transition, network
+ * change, wake press, or fresh presence resets it instantly —
+ * callers invoke [reset] for those.
+ */
+class LadderBackoff {
+    @Volatile var failures: Int = 0
+        private set
+    @Volatile var untilMs: Long = 0L
+        private set
+    @Volatile var lastMessage: String? = null
+        private set
+
+    fun delayFor(failureCount: Int, urgency: RouteUrgency): Long {
+        if (urgency == RouteUrgency.MANUAL || failureCount <= 0) return 0L
+        val cap = if (urgency == RouteUrgency.POLL_BACKGROUND)
+            BG_CAP_MS else FG_CAP_MS
+        var d = BASE_MS
+        repeat(failureCount - 1) { d = minOf(d * 2, cap) }
+        return minOf(d, cap)
+    }
+
+    /** True when a polling call should skip the network and
+     *  replay the last failure instead of climbing the ladder. */
+    fun shouldSkip(nowMs: Long, urgency: RouteUrgency): Boolean =
+        urgency != RouteUrgency.MANUAL && failures > 0 && nowMs < untilMs
+
+    /** Record a full-ladder failure; returns the backoff delay
+     *  now in force (0 for manual calls, which never arm it). */
+    @Synchronized
+    fun noteFailure(nowMs: Long, urgency: RouteUrgency, message: String): Long {
+        lastMessage = message
+        if (urgency == RouteUrgency.MANUAL) return 0L
+        failures++
+        val delay = delayFor(failures, urgency)
+        untilMs = nowMs + delay
+        return delay
+    }
+
+    @Synchronized
+    fun reset() {
+        failures = 0
+        untilMs = 0L
+        lastMessage = null
+    }
+
+    companion object {
+        const val BASE_MS = 30_000L
+        const val FG_CAP_MS = 120_000L
+        const val BG_CAP_MS = 15 * 60_000L
+    }
+}
+
+/**
+ * Shared stats sampler per computer: concurrent subscribers
+ * (Computers card, Home card, activity check, widget) share ONE
+ * in-flight request, and a result younger than the caller's TTL
+ * is reused instead of refetched. An entry is only reused while
+ * younger than BOTH the TTL it was fetched under and the
+ * caller's TTL, so a background widget's long TTL can never
+ * serve stale stats to the 1-second foreground card, while the
+ * widget happily reuses the card's fresh result. Counters make
+ * the saving measurable in the diagnostics log.
+ */
+class StatsCoalescer<T> {
+    private class Entry<T>(val value: T, val atMs: Long, val ttlMs: Long)
+    private class Flight<T> {
+        val latch = CountDownLatch(1)
+        @Volatile var value: T? = null
+        @Volatile var error: Throwable? = null
+    }
+
+    private val entries = ConcurrentHashMap<String, Entry<T>>()
+    private val flights = ConcurrentHashMap<String, Flight<T>>()
+    val fetches = AtomicLong(0)
+    val coalesced = AtomicLong(0)
+    val cacheHits = AtomicLong(0)
+
+    /** Blocking. [fetch] runs at most once per key at a time;
+     *  waiters share its result (or its failure). */
+    fun get(key: String, ttlMs: Long, nowMs: () -> Long, fetch: () -> T): T {
+        entries[key]?.let { e ->
+            if (nowMs() - e.atMs < minOf(e.ttlMs, ttlMs)) {
+                cacheHits.incrementAndGet()
+                return e.value
+            }
+        }
+        val mine = Flight<T>()
+        val existing = flights.putIfAbsent(key, mine)
+        if (existing != null) {
+            coalesced.incrementAndGet()
+            // Bounded wait: a wedged fetch must not wedge every
+            // subscriber forever; fall through to our own fetch.
+            if (existing.latch.await(30, TimeUnit.SECONDS)) {
+                existing.error?.let { throw it }
+                existing.value?.let { return it }
+            }
+            return get(key, ttlMs, nowMs, fetch)
+        }
+        try {
+            // Another flight may have landed while we registered.
+            entries[key]?.let { e ->
+                if (nowMs() - e.atMs < minOf(e.ttlMs, ttlMs)) {
+                    cacheHits.incrementAndGet()
+                    mine.value = e.value
+                    return e.value
+                }
+            }
+            fetches.incrementAndGet()
+            val v = fetch()
+            entries[key] = Entry(v, nowMs(), ttlMs)
+            mine.value = v
+            return v
+        } catch (t: Throwable) {
+            mine.error = t
+            throw t
+        } finally {
+            flights.remove(key, mine)
+            mine.latch.countDown()
+        }
+    }
+
+    fun invalidate(key: String) { entries.remove(key) }
+    fun counters(): String =
+        "fetches=${fetches.get()} coalesced=${coalesced.get()} " +
+            "cacheHits=${cacheHits.get()}"
+}
+
+/**
+ * Change-only logging with a periodic summary. The first
+ * occurrence of a message logs immediately (first failure,
+ * recovery, hidden-reason — whatever the caller keys), repeats
+ * of the SAME message are counted silently, and every
+ * [SUMMARY_MS] a summary line reports how many repeats were
+ * suppressed. A different message under the same key logs at
+ * once, so state changes are never swallowed.
+ */
+class LogThrottle(private val summaryMs: Long = SUMMARY_MS) {
+    private class Slot(
+        var message: String, var lastLogMs: Long, var suppressed: Int,
+    )
+    private val slots = ConcurrentHashMap<String, Slot>()
+
+    /** True = log this line now. */
+    @Synchronized
+    fun shouldLog(key: String, message: String, nowMs: Long): Boolean {
+        val slot = slots[key]
+        if (slot == null || slot.message != message) {
+            slots[key] = Slot(message, nowMs, 0)
+            return true
+        }
+        slot.suppressed++
+        return false
+    }
+
+    /** Summary lines due at [nowMs] (suppressed repeats older
+     *  than the summary window). Calling this resets those
+     *  counters; the message itself stays the current state. */
+    @Synchronized
+    fun summaries(nowMs: Long): List<String> {
+        val out = mutableListOf<String>()
+        for ((key, slot) in slots) {
+            if (slot.suppressed > 0 && nowMs - slot.lastLogMs >= summaryMs) {
+                out += "$key: still \"${slot.message}\" " +
+                    "(${slot.suppressed} repeat(s) suppressed in " +
+                    "${summaryMs / 60_000} min)"
+                slot.suppressed = 0
+                slot.lastLogMs = nowMs
+            }
+        }
+        return out
+    }
+
+    fun suppressedCount(key: String): Int = slots[key]?.suppressed ?: 0
+
+    companion object { const val SUMMARY_MS = 5 * 60_000L }
+}
+
+/** LAN-first OpenVPN decision (conservative). The tunnel start
+ *  on app-open is deferred ONLY when a paired computer was
+ *  proven reachable over LAN very recently AND we are on Wi-Fi;
+ *  in every other case the tunnel starts exactly as before.
+ *  Even when deferred, the route ladder's VPN rung still starts
+ *  the tunnel on demand if LAN fails, and the deferral window
+ *  itself expires into a normal start — so the worst case is a
+ *  few seconds' delay at home, never a missing tunnel away. */
+enum class LanFirstDecision { START_NOW, DEFER_LAN_PROBE, ALREADY_UP, BLOCKED }
+
+object LanFirst {
+    const val LAN_PROOF_FRESH_MS = 10 * 60_000L
+    const val PROBE_WINDOW_MS = 2_500L
+
+    fun decide(
+        hasProfile: Boolean,
+        tunnelUpOrConnecting: Boolean,
+        authFailed: Boolean,
+        permissionNeeded: Boolean,
+        onWifi: Boolean,
+        lastLanSuccessMs: Long,
+        nowMs: Long,
+    ): LanFirstDecision = when {
+        !hasProfile -> LanFirstDecision.BLOCKED
+        tunnelUpOrConnecting -> LanFirstDecision.ALREADY_UP
+        // Auth/permission states keep today's behaviour exactly:
+        // no start attempt, no deferral bookkeeping.
+        authFailed || permissionNeeded -> LanFirstDecision.BLOCKED
+        onWifi && lastLanSuccessMs > 0 &&
+            nowMs - lastLanSuccessMs in 0..LAN_PROOF_FRESH_MS ->
+            LanFirstDecision.DEFER_LAN_PROBE
+        else -> LanFirstDecision.START_NOW
+    }
+}
+
+/** Align periodic background work to a shared epoch grid so
+ *  car/thermostat/widget wakeups land in the same window
+ *  instead of scattering across the hour. Returns the initial
+ *  delay that puts the first run on the next grid boundary for
+ *  [periodMs] (never negative, always < period). */
+object WakeBatch {
+    fun initialDelayMs(nowMs: Long, periodMs: Long): Long {
+        if (periodMs <= 0) return 0L
+        val into = ((nowMs % periodMs) + periodMs) % periodMs
+        return if (into == 0L) 0L else periodMs - into
+    }
+
+    /** Estimated device wakeups per day for a set of periodic
+     *  jobs, before (independent phases) vs after (aligned to
+     *  the shared grid: jobs whose periods divide the longest
+     *  period coincide with it). */
+    fun wakeupsPerDay(periodsMin: List<Long>, aligned: Boolean): Long {
+        if (periodsMin.isEmpty()) return 0L
+        val perDay = periodsMin.map { 1440L / it.coerceAtLeast(1) }
+        if (!aligned) return perDay.sum()
+        // Aligned: every job fires on grid boundaries of its own
+        // period; boundaries of a shorter period that coincide
+        // with a longer one are shared. The union count is the
+        // shortest period's count when periods divide each
+        // other (the common 15/30/60 case).
+        val shortest = periodsMin.min()
+        return if (periodsMin.all { it % shortest == 0L })
+            1440L / shortest
+        else perDay.sum()
+    }
+}
+
+/**
+ * Delta stats payloads: the desktop sends only fields that
+ * changed since the last payload THIS client acked by sequence
+ * number; Companion merges onto its last full snapshot. A full
+ * snapshot is sent on connect, on version change, on reconnect
+ * (sequence gap / unknown base), and periodically as a
+ * backstop. Merge is plain field replacement (nested objects
+ * like "watts" merge field-wise too), so delta-merge == full
+ * by construction — the tests prove it on generated payloads.
+ */
+object DeltaStats {
+    const val FULL_EVERY = 60
+
+    /** Changed top-level fields of [next] vs [prev]; nested
+     *  objects recurse so watts.cpu alone can change. A field
+     *  present in [prev] but absent in [next] is emitted as
+     *  JSON null (deletion == null in this payload's schema). */
+    fun diff(prev: JSONObject, next: JSONObject): JSONObject {
+        val out = JSONObject()
+        val keys = mutableSetOf<String>()
+        prev.keys().forEach { keys += it }
+        next.keys().forEach { keys += it }
+        for (k in keys) {
+            val a = if (prev.has(k)) prev.get(k) else JSONObject.NULL
+            val b = if (next.has(k)) next.get(k) else JSONObject.NULL
+            if (jsonEquals(a, b)) continue
+            if (a is JSONObject && b is JSONObject) {
+                val sub = diff(a, b)
+                if (sub.length() > 0) out.put(k, sub)
+            } else {
+                out.put(k, b)
+            }
+        }
+        return out
+    }
+
+    /** Merge [delta] onto [base], returning a new object.
+     *  Nested objects merge field-wise; anything else replaces. */
+    fun merge(base: JSONObject, delta: JSONObject): JSONObject {
+        val out = JSONObject(base.toString())
+        delta.keys().forEach { k ->
+            val d = delta.get(k)
+            val cur = if (out.has(k)) out.get(k) else null
+            if (d is JSONObject && cur is JSONObject) {
+                out.put(k, merge(cur, d))
+            } else {
+                out.put(k, d)
+            }
+        }
+        return out
+    }
+
+    fun jsonEquals(a: Any?, b: Any?): Boolean = when {
+        a === b -> true
+        a == null || b == null -> false
+        a is JSONObject && b is JSONObject -> {
+            val ka = a.keys().asSequence().toSet()
+            val kb = b.keys().asSequence().toSet()
+            ka == kb && ka.all { jsonEquals(a.get(it), b.get(it)) }
+        }
+        a is JSONArray && b is JSONArray ->
+            a.length() == b.length() &&
+                (0 until a.length()).all { jsonEquals(a.get(it), b.get(it)) }
+        a is Number && b is Number -> a.toDouble() == b.toDouble()
+        else -> a == b
+    }
+}
+
+/**
+ * Relay payload compression, inside the sealed envelope only:
+ * the frame JSON is deflated BEFORE AEAD sealing, never sent
+ * compressed-but-plain. Negotiation is by capability flag in
+ * the (sealed) presence/offer handshake: a peer that never
+ * advertised "relay_z" only ever receives plain frames, and a
+ * receiver accepts both, so old peers keep working untouched.
+ * Decompression is capped — a frame that inflates past
+ * [MAX_INFLATED] is rejected whole (bomb guard), as is any
+ * frame whose declared size disagrees with the actual.
+ */
+object RelayCodec {
+    const val MAX_INFLATED = 64 * 1024
+    const val CAPABILITY = "relay_z"
+
+    /** Sealed-frame plaintext marker: compressed frames carry
+     *  "z":1 and the deflated JSON base64'd in "d"; plain
+     *  frames are the JSON itself. The marker lives INSIDE the
+     *  AEAD envelope, so it leaks nothing on the wire. */
+    fun encode(frame: JSONObject, peerSupportsZ: Boolean): JSONObject {
+        if (!peerSupportsZ) return frame
+        val raw = frame.toString().toByteArray(Charsets.UTF_8)
+        val deflated = deflate(raw)
+        // Only compress when it actually wins; tiny frames stay
+        // plain even between capable peers.
+        if (deflated.size + 24 >= raw.size) return frame
+        return JSONObject()
+            .put("z", 1)
+            .put("n", raw.size)
+            .put("d", java.util.Base64.getEncoder()
+                .encodeToString(deflated))
+    }
+
+    /** Inverse of [encode]; plain frames pass through. Returns
+     *  null on any inconsistency (oversize, bad base64, size
+     *  mismatch, trailing garbage). */
+    fun decode(frame: JSONObject): JSONObject? {
+        if (frame.optInt("z", 0) != 1) return frame
+        val declared = frame.optInt("n", -1)
+        if (declared !in 1..MAX_INFLATED) return null
+        val packed = try {
+            java.util.Base64.getDecoder()
+                .decode(frame.optString("d"))
+        } catch (e: Exception) { return null }
+        if (packed.size > MAX_INFLATED) return null
+        val raw = inflateCapped(packed, declared) ?: return null
+        if (raw.size != declared) return null
+        return try {
+            JSONObject(String(raw, Charsets.UTF_8))
+        } catch (e: Exception) { null }
+    }
+
+    fun deflate(raw: ByteArray): ByteArray {
+        val d = java.util.zip.Deflater(
+            java.util.zip.Deflater.BEST_COMPRESSION, true)
+        d.setInput(raw)
+        d.finish()
+        val out = java.io.ByteArrayOutputStream(raw.size / 2 + 32)
+        val buf = ByteArray(4096)
+        while (!d.finished()) {
+            val n = d.deflate(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        d.end()
+        return out.toByteArray()
+    }
+
+    /** Inflate with a hard output cap: returns null the moment
+     *  output would exceed [cap], without allocating past it. */
+    fun inflateCapped(packed: ByteArray, cap: Int): ByteArray? {
+        if (cap !in 1..MAX_INFLATED) return null
+        val inf = java.util.zip.Inflater(true)
+        inf.setInput(packed)
+        val out = ByteArray(cap)
+        return try {
+            var total = 0
+            while (!inf.finished()) {
+                if (total >= cap) {
+                    // One more byte would exceed the cap: bomb
+                    // or corrupt — reject unless exactly done.
+                    val extra = ByteArray(1)
+                    return if (inf.inflate(extra) == 0 && inf.finished())
+                        out else null
+                }
+                val n = inf.inflate(out, total, cap - total)
+                if (n == 0) {
+                    if (inf.needsInput() || inf.needsDictionary())
+                        return null
+                    if (!inf.finished()) return null
+                }
+                total += n
+            }
+            if (total == cap) out else out.copyOf(total)
+        } catch (e: Exception) {
+            null
+        } finally {
+            inf.end()
+        }
+    }
+}
+
+/** Small TTL cache with hit/miss counters and explicit
+ *  invalidation (weather readings, icon/thumbnail bytes, DNS
+ *  answers, STUN reflexive candidates). Expiry is lazy: an
+ *  entry past its TTL is a miss and is dropped on read. */
+class TtlCache<K, V>(private val ttlMs: Long) {
+    private class Slot<V>(val value: V, val atMs: Long)
+    private val map = ConcurrentHashMap<K, Slot<V>>()
+    val hits = AtomicLong(0)
+    val misses = AtomicLong(0)
+
+    fun get(key: K, nowMs: Long): V? {
+        val slot = map[key]
+        if (slot == null || nowMs - slot.atMs >= ttlMs) {
+            if (slot != null) map.remove(key, slot)
+            misses.incrementAndGet()
+            return null
+        }
+        hits.incrementAndGet()
+        return slot.value
+    }
+
+    fun put(key: K, value: V, nowMs: Long) {
+        map[key] = Slot(value, nowMs)
+    }
+
+    fun invalidate(key: K) { map.remove(key) }
+    fun invalidateAll() { map.clear() }
+    fun counters(): String =
+        "hits=${hits.get()} misses=${misses.get()}"
+}
+
+/**
+ * Write debounce/batching for high-frequency state (activity
+ * timestamps, layout, cached stats): writes coalesce inside a
+ * quiet window, the latest value per key wins, and [flush]
+ * (shutdown/quit/background) persists everything pending.
+ * The sink decides durability (SharedPreferences apply is
+ * already crash-safe for process death; the desktop side uses
+ * atomic rename). Nothing is ever dropped silently: pending
+ * keys are enumerable for the flush-on-quit path.
+ */
+class WriteBatcher(
+    private val quietMs: Long = 2_000L,
+    private val sink: (Map<String, String?>) -> Unit,
+) {
+    private val pending = LinkedHashMap<String, String?>()
+    private var firstPendingMs: Long = 0L
+    private var lastWriteMs: Long = 0L
+    val batches = AtomicLong(0)
+    val writesCoalesced = AtomicLong(0)
+
+    @Synchronized
+    fun put(key: String, value: String?, nowMs: Long) {
+        if (pending.isEmpty()) firstPendingMs = nowMs
+        if (pending.put(key, value) != null || pending.size > 1)
+            writesCoalesced.incrementAndGet()
+        lastWriteMs = nowMs
+        // A steady stream must not starve persistence forever:
+        // flush at 5x the quiet window even without a pause.
+        if (nowMs - firstPendingMs >= quietMs * 5) flushLocked()
+    }
+
+    /** Flush if the quiet window has elapsed. Returns true if
+     *  a batch was written. Callers tick this from an existing
+     *  timer; it never spawns its own thread/wakeup. */
+    @Synchronized
+    fun tick(nowMs: Long): Boolean {
+        if (pending.isEmpty()) return false
+        if (nowMs - lastWriteMs < quietMs) return false
+        flushLocked()
+        return true
+    }
+
+    @Synchronized
+    fun flush() {
+        if (pending.isNotEmpty()) flushLocked()
+    }
+
+    private fun flushLocked() {
+        val batch = LinkedHashMap(pending)
+        pending.clear()
+        batches.incrementAndGet()
+        sink(batch)
+    }
+
+    @Synchronized
+    fun pendingCount(): Int = pending.size
+}
+
+/** Display-size image decode math: the power-of-two sample
+ *  factor that brings a decoded bitmap to at most ~2x the view
+ *  size (never below the view size, contain-fit unchanged —
+ *  the view still letterboxes exactly as before). */
+object ImageSizing {
+    fun sampleSize(srcW: Int, srcH: Int, viewW: Int, viewH: Int): Int {
+        if (srcW <= 0 || srcH <= 0 || viewW <= 0 || viewH <= 0) return 1
+        var sample = 1
+        while (srcW / (sample * 2) >= viewW &&
+            srcH / (sample * 2) >= viewH) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    /** RGBA bytes for a decode at [sample] — the memory the
+     *  downsample actually saves, for the audit numbers. */
+    fun decodedBytes(srcW: Int, srcH: Int, sample: Int): Long =
+        (srcW / sample).toLong() * (srcH / sample).toLong() * 4L
+}
+
+/** Recomposition guard: a gauge row only needs to recompose
+ *  when its displayed (rounded) value changes. Polls arrive
+ *  every second with float noise; the row shows whole percents
+ *  and one-decimal details, so equality is judged at display
+ *  precision. Pure, so the audit claim is testable. */
+object GaugeStability {
+    fun displayKey(pct: Double?, detail: String): String =
+        "${pct?.let { Math.round(it) } ?: -1}|$detail"
+
+    fun needsRecompose(
+        oldPct: Double?, oldDetail: String,
+        newPct: Double?, newDetail: String,
+    ): Boolean = displayKey(oldPct, oldDetail) !=
+        displayKey(newPct, newDetail)
+}
+
+/** DNS cache (5-min TTL) for STUN servers and mapped hosts.
+ *  Failures are never cached; network change invalidates.
+ *  Literal IPs bypass. Counters via [counters]. */
+object DnsCache {
+    private val cache = TtlCache<String, java.net.InetAddress>(5 * 60_000L)
+    fun resolve(host: String): java.net.InetAddress {
+        if (host.all { it.isDigit() || it == '.' } || host.contains(':'))
+            return java.net.InetAddress.getByName(host)
+        cache.get(host, System.currentTimeMillis())?.let { return it }
+        val addr = java.net.InetAddress.getByName(host)
+        cache.put(host, addr, System.currentTimeMillis())
+        return addr
+    }
+    fun invalidateAll() { cache.invalidateAll() }
+    fun counters(): String = cache.counters()
+}

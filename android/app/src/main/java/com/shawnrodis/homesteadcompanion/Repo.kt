@@ -295,8 +295,17 @@ object Repo {
             Triple("companion-refresh-car", "car", store.carIntervalMin),
             Triple("companion-refresh-thermo", "thermo", store.thermoIntervalMin),
         )) {
+            val periodMs = mins.coerceAtLeast(15).toLong() * 60_000L
             val req = PeriodicWorkRequestBuilder<RefreshWorker>(
                 mins.coerceAtLeast(15).toLong(), TimeUnit.MINUTES,
+            // Shared wakeup grid: car + thermostat (+ widget
+            // refresh, same 30-min grid) land in one window
+            // instead of scattering wakeups across the hour.
+            // Periods are the user's chosen intervals, unchanged.
+            ).setInitialDelay(
+                WakeBatch.initialDelayMs(
+                    System.currentTimeMillis(), periodMs),
+                TimeUnit.MILLISECONDS,
             ).setConstraints(
                 Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
             ).setInputData(workDataOf("kind" to kind)).build()

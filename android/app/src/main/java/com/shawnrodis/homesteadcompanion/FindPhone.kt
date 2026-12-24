@@ -143,7 +143,8 @@ object FindPhone {
             try {
                 Power.call(ctx, "POST", "/power/register-phone", timeoutMs = 5000,
                     pc = pc,
-                    body = org.json.JSONObject().put("host", host).put("port", PORT))
+                    body = org.json.JSONObject().put("host", host).put("port", PORT)
+                        .put("caps", org.json.JSONArray().put(RelayCodec.CAPABILITY)))
                 DiagLog.log(ctx, "find-phone: registered $host:$PORT with ${pc.name} " +
                     "via ${Power.lastRouteLabel(pc) ?: "?"}")
                 ok++

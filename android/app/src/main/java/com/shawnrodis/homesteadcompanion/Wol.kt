@@ -297,11 +297,29 @@ object Power {
      *  per-computer refusal toggle is off. */
     fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
              pc: PairedPc? = Pcs.selected(ctx),
-             body: org.json.JSONObject? = null): org.json.JSONObject {
+             body: org.json.JSONObject? = null,
+             urgency: RouteUrgency = RouteUrgency.MANUAL): org.json.JSONObject {
         val target = pc ?: throw ApiException(
             "No paired desktop power endpoint — pair with desktop in Accounts.")
-        return Routes.call(ctx, target, method, path, body, timeoutMs)
+        return Routes.call(ctx, target, method, path, body, timeoutMs, urgency)
     }
+
+    // Shared stats sampler: Computers card (1 s), Home card,
+    // Home activity check (5 s) and the widget all subscribe
+    // through one coalescer per computer — one in-flight
+    // request, TTL reuse at the fastest subscriber's rate.
+    private val statsCoalescer = StatsCoalescer<Stats>()
+    fun statsCounters(): String = statsCoalescer.counters()
+    // Delta-stats base per computer: last full payload + its
+    // sequence + desktop version. Any mismatch -> full snapshot.
+    private class DeltaBase(
+        val payload: org.json.JSONObject, val seq: Long,
+        val version: String,
+    )
+    private val deltaBases =
+        java.util.concurrent.ConcurrentHashMap<String, DeltaBase>()
+    val deltaBytes = java.util.concurrent.atomic.AtomicLong(0)
+    val fullBytesEstimate = java.util.concurrent.atomic.AtomicLong(0)
 
     /** Route-in-use label for the Computers tab chip. */
     fun lastRouteLabel(pc: PairedPc): String? = Routes.lastRouteLabel(pc.id)
@@ -433,8 +451,10 @@ object Power {
     }
 
     /** True = that PC answered (awake), false = unreachable. Blocking. */
-    fun isAwake(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean = try {
-        call(ctx, "GET", "/power/status", timeoutMs = 2500, pc = pc).optBoolean("awake")
+    fun isAwake(ctx: Context, pc: PairedPc? = Pcs.selected(ctx),
+                urgency: RouteUrgency = RouteUrgency.POLL_BACKGROUND): Boolean = try {
+        call(ctx, "GET", "/power/status", timeoutMs = 2500, pc = pc,
+            urgency = urgency).optBoolean("awake")
     } catch (e: Exception) { false }
 
     fun recordAwake(ctx: Context, targetId: String, awake: Boolean) {
@@ -743,6 +763,9 @@ object Power {
                              waitSecs: Int = 180,
                              onStatus: (String) -> Unit = {}): String {
         val key = Pcs.forTarget(ctx, target)?.id ?: target.id
+        // Wake press: asleep backoff ends instantly so the
+        // first post-wake poll climbs the ladder immediately.
+        Routes.resetBackoff(key, "wake press")
         if (!waking.add(key)) {
             DiagLog.log(ctx, "wake: repeat press ignored — ladder " +
                 "already running for ${target.name}")
@@ -853,8 +876,62 @@ object Power {
         }
     }
 
-    fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Stats {
-        val o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc)
+    fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx),
+              urgency: RouteUrgency = RouteUrgency.POLL_FOREGROUND,
+              ttlMs: Long = 900L): Stats {
+        val target = pc ?: Pcs.selected(ctx)
+        if (target == null) return statsUncoalesced(ctx, pc, urgency)
+        // Manual refresh always fetches fresh (ttl 0) and resets
+        // the asleep backoff; polling subscribers coalesce.
+        val effectiveTtl = if (urgency == RouteUrgency.MANUAL) 0L else ttlMs
+        if (urgency == RouteUrgency.MANUAL) Routes.resetBackoff(target.id)
+        return statsCoalescer.get(target.id, effectiveTtl,
+            { System.currentTimeMillis() }) {
+            statsUncoalesced(ctx, target, urgency)
+        }
+    }
+
+    private fun statsUncoalesced(ctx: Context, pc: PairedPc?,
+                                 urgency: RouteUrgency): Stats {
+        // Delta request: name the base sequence we hold; the
+        // desktop replies changed-fields-only when it still
+        // holds that base, full snapshot otherwise (connect,
+        // version change, reconnect, periodic backstop).
+        val base = pc?.let { deltaBases[it.id] }
+        val reqBody = if (base != null && urgency != RouteUrgency.MANUAL)
+            org.json.JSONObject().put("_delta_base_seq", base.seq)
+                .put("_delta_version", base.version)
+            else null
+        var o = call(ctx, "GET", "/power/stats", timeoutMs = 3000, pc = pc,
+            body = reqBody, urgency = urgency)
+        // A delta naming a base we no longer hold (relay cache
+        // replay, reconnect race) must never be merged or
+        // stored as a base: drop the base and refetch full.
+        if (o.optBoolean("_delta", false) &&
+            (base == null || o.optLong("_base_seq", -2) != base.seq)) {
+            pc?.let { deltaBases.remove(it.id) }
+            o = call(ctx, "GET", "/power/stats", timeoutMs = 3000,
+                pc = pc, body = null, urgency = urgency)
+        }
+        if (pc != null) {
+            val seq = o.optLong("_seq", -1)
+            val version = o.optString("version", base?.version ?: "")
+            if (o.optBoolean("_delta", false) && base != null &&
+                o.optLong("_base_seq", -2) == base.seq) {
+                deltaBytes.addAndGet(o.toString().length.toLong())
+                fullBytesEstimate.addAndGet(
+                    base.payload.toString().length.toLong())
+                o = DeltaStats.merge(base.payload, o)
+                o.remove("_delta"); o.remove("_base_seq")
+                if (seq >= 0) o.put("_seq", seq)
+            }
+            if (seq >= 0) {
+                deltaBases[pc.id] = DeltaBase(
+                    org.json.JSONObject(o.toString()), seq, version)
+            } else {
+                deltaBases.remove(pc.id)
+            }
+        }
         // Plug association: the phone's choice is authoritative
         // and already in effect. If this PC reports a different
         // copy, quietly re-tell it in the background (throttled);
@@ -914,11 +991,14 @@ object Power {
             w == null -> "hidden: no watts object in stats payload"
             gauge.first == null ->
                 "hidden: cpu/gpu/total all null (no sensor)"
-            else -> "parsed total=%.0fW cpu=%s gpu=%s max=%.0fW".format(
-                gauge.first,
-                cpu?.let { "%.0fW".format(it) } ?: "--",
-                gpu?.let { "%.0fW".format(it) } ?: "--",
-                gauge.second)
+            // State only, NO values: embedding rounded watts
+            // here logged nearly every 1 s poll (the value
+            // changes constantly). Rendered/hidden transitions
+            // and the hidden reason are the diagnostic signal;
+            // values live on the gauge itself.
+            else -> "rendered (cpu=%s gpu=%s)".format(
+                if (cpu != null) "measured" else "hidden",
+                if (gpu != null) "measured" else "hidden")
         }
         synchronized(wattsLogged) {
             if (wattsLogged[name] != state) {
@@ -1026,7 +1106,7 @@ object Power {
         }
         o.put("ms", System.currentTimeMillis())
         if (pc != null) {
-            Store(ctx).put("pc_stats_json_${pc.id}", o.toString())
+            Store(ctx).putBatched("pc_stats_json_${pc.id}", o.toString())
             // Input idle time is the activity signal: an always-on
             // server answering stats must not steal Home from the
             // computer the user is actually sitting at.
@@ -1049,7 +1129,7 @@ object Power {
     }
 
     fun cachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Pair<Stats, Long>? {
-        val raw = (pc?.let { Store(ctx).get("pc_stats_json_${it.id}") })
+        val raw = (pc?.let { Store(ctx).getBatched("pc_stats_json_${it.id}") })
             ?: Store(ctx).get("pc_stats_json") ?: return null
         return try {
             val o = org.json.JSONObject(raw)

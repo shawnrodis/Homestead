@@ -20,10 +20,20 @@ desktop; no Select button). That computer polls every second
 on the Computers tab, the rest every 5 while reachable. A
 computer that cannot be reached shows only "Offline / asleep"
 — its last stats are not kept on the card or widget — and its
-polling backs off (up to a minute on the cards, two minutes for
-Home activity checks) instead of hammering every route. Relay
-rate limits (HTTP 429) back off for five minutes, and the Find
-My Phone mailbox listener backs off exponentially. Stats are CPU, GPU core,
+polling backs off exponentially instead of hammering every
+route (30 s doubling to a 2-minute cap in the foreground,
+15 minutes in the background; pull-to-refresh, Wake, test
+routes, network changes, and fresh presence reset it
+instantly). Relay rate limits (HTTP 429) honor Retry-After,
+and the Find My Phone mailbox listener backs off
+exponentially. Stats polls from Home, PCs, and widgets are
+coalesced into one request per computer and travel as
+changed-fields-only deltas after the first full snapshot;
+relay frames compress inside their sealed envelope when the
+desktop supports it. On home Wi-Fi with a computer already
+proven reachable over LAN, the OpenVPN tunnel waits instead
+of starting on open — any LAN failure starts it exactly as
+before, and away from home nothing changes. Stats are CPU, GPU core,
 VRAM, RAM, and Disk (active-time % like Task Manager, with
 read/write rates; the card follows the most active drive).
 Long-press any stat for the top apps using it on that PC.

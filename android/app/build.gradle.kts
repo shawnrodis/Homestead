@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 16
-        versionName = "0.8.2"
+        versionCode = 17
+        versionName = "0.9.0"
     }
 
     lint { checkReleaseBuilds = false }
@@ -31,7 +31,15 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 shrink (v0.9.0): material-icons-extended alone
+            // is megabytes for five icons. Keep rules in
+            // proguard-rules.pro cover OpenVPN JNI, ML Kit,
+            // CameraX and WorkManager entry points.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("release")
         }
     }
@@ -73,4 +81,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM unit tests (android.jar's is stubbed);
+    // delta/relay codec tests exercise JSONObject directly.
+    testImplementation("org.json:json:20240303")
 }
