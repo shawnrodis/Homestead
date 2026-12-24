@@ -71,7 +71,7 @@ Get the latest build from [Releases](https://github.com/shawnrodis/Homestead/rel
 
 **Web:** use the hosted copy above, or the `Homestead-vX.Y.Z.html` asset on the release.
 
-The desktop installers are around 47 MB because they bundle FFmpeg for live camera video. See [Cameras](#cameras).
+The desktop installers are around 45 MB because they bundle FFmpeg for live camera video. See [Cameras](#cameras).
 
 ## What it does
 
@@ -82,7 +82,7 @@ The desktop installers are around 47 MB because they bundle FFmpeg for live came
 - **Themes and density.** Dark, Light, and true-black themes, 7 accent colours, comfortable or compact cards, and search. Settings are remembered locally.
 - **Desktop extras.** Start with the OS, closing minimizes to the tray/menu bar by default, and (Windows only) snap the window to a chosen monitor from the header. Settings → Diagnostics log can save the full dashboard and Settings as tall PNGs in Downloads, for documentation. Those files stay on your machine.
 - **Backups.** Export your layout and settings to JSON, or let the desktop keep automatic daily backups (last 7) and restore from the list in Settings. Backups never contain passwords or tokens, and restoring never signs anyone out.
-- **Companion link (Windows).** Pair Homestead Companion by QR code for Computer stats, Wake/Hibernate/Reboot, and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). A small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
+- **Companion link.** Pair Homestead Companion by QR code for Computer stats, Wake/Hibernate/Reboot, and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). The wattage gauge (measured CPU+GPU watts, scaled dynamically per machine) lives in Companion's Computers card; the desktop apps only measure and serve the numbers, they do not display them. On Windows, a small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
 - **More brands.** Settings → Accounts also has Philips Hue, TP-Link Kasa, Belkin Wemo, and ecobee. Untested — I don't own this hardware, so I can't officially support it.
 
 ## Thermostat, car, and weather
@@ -123,7 +123,7 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - Tuya credentials go only to Tuya's servers over HTTPS. If you choose "Keep me logged in", they are stored only on your device (browser local storage on web, a JSON config in your user profile on desktop) so the app can sign back in when the session expires.
 - DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
-- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. Computer stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-computer token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
+- Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. Computer stats/power/Find My Phone run over your LAN first, then the outside route ladder (OpenVPN, IPv6, router mapping, hole-punching, relay), with a per-computer token; outside traffic is encrypted and authenticated from that token. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
 - Homestead updates itself. It checks GitHub on every fresh opening, about hourly while running (tray and Server mode included), and on wake from sleep; Companion checks hourly in the background too. A newer version or a same-version patch then downloads, verifies (name, size, SHA-256; Companion also checks the APK signer), installs and relaunches with nothing to press. The restart waits out active use and my Tue–Sat 12:30–21:00 shift window, and rollout is staged — server first, then Mac/Companion, then the main PC about an hour after publish — so a bad build never lands everywhere at once. If a new desktop build crashes on first launch, the previous version is restored automatically and that build is quarantined. Settings → App updates still has **Check for updates** and **Reinstall latest** as a manual override that bypasses staging. On Windows the service grants signed-in users start/stop so updates need no admin prompt (one prompt may appear on the first update from an older version); silent installs never prompt for the PawnIO driver. Companion uses Android's silent self-update where Android allows it and otherwise surfaces Android's own install confirmation directly. The hosted web copy reloads itself; a local HTML file downloads the new file instead.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
@@ -146,7 +146,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   on Wi-Fi with a computer already proven reachable over LAN,
   the OpenVPN tunnel waits instead of starting on open — any
   LAN failure starts it exactly as before, and away from home
-  nothing changes. Logs are change-only with periodic
+  nothing changes. Companion is also smaller (24.3 MB APK,
+  down from 35.3 MB) with display-size camera decode and
+  batched writes. Logs are change-only with periodic
   summaries instead of repeating every poll.
 
 ## What's new in 2.6.0
@@ -238,7 +240,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   hides, and with no sensor at all the gauge hides. Shown
   as another 14-segment gauge in Companion's Computers tab
   and computer-stats widget and in desktop Settings
-  \u2192 Accounts, scaled from the GPU power limit and
+  → Accounts, scaled from the GPU power limit and
   observed peaks. Sampling stays demand-gated. Companion
   is **v0.8.0** alongside this; update both ends for the
   gauge.
