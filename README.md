@@ -171,9 +171,8 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   build is never re-downloaded while its install is landing,
   and the automatic retry timer now wakes the app even hidden
   in the tray. Web: a fingerprint recorded for an older
-  version no longer reads as a phantom patch, quiet-deferral
-  retries no longer spend a GitHub check every minute, the
-  shift window defers a hidden tab's reload too, and a
+  version no longer reads as a phantom patch, deferral
+  retries no longer spend a GitHub check every minute, and a
   dismissed local-file download is offered again. Companion:
   a fresh/hand install of the current version is a baseline,
   not a phantom patch reinstall; a failed download no longer
@@ -189,13 +188,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   verification, and staging still happen silently in the
   background during a fullscreen game (low-priority thread,
   no window or focus steal) and only the restart/swap waits
-  until the game ends; the restart also waits out active use
-  and the Tue–Sat 12:30–21:00 shift window. Companion still
+  until the game ends. Companion still
   uses Android's install confirmation where Android requires
   it — presented automatically as soon as the download
   verifies, on opening and from the hourly background check
-  alike, with no in-app press and no shift-window deferral
-  on Android (if Android blocks the prompt from the
+  alike, with no in-app press (if Android blocks the prompt from the
   background, a notification is posted and the next opening
   re-presents it; the one tap is Android's). The manual
   Check/Reinstall buttons still bypass the deferrals.
@@ -232,8 +229,8 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Server mode, and Companion background included), plus on
   wake/network return — then download, verify, install and
   relaunch with no button press. Same-version patches
-  included. Restarts defer out of active use and the
-  Tue–Sat 12:30–21:00 shift window; rollout is staged
+  included. Restarts defer out of a fullscreen app;
+  rollout is staged
   (server first, main PC ~1 h later); a build that crashes
   on first launch rolls back automatically and is
   quarantined; a small changelog note shows after an
