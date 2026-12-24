@@ -249,14 +249,19 @@ pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64
     ))
 }
 
-/// Gauge full-scale from measured limits/peaks only: GPU power
-/// limit when known plus observed CPU peak headroom, else
-/// observed total peak headroom. Rounded up to 50 W steps.
+/// Dynamic gauge full-scale from measured limits/peaks only —
+/// never a fixed number. GPU power limit when known plus
+/// observed CPU peak headroom; observed total peak headroom
+/// always counts too, so the scale expands fast when the total
+/// approaches it. Peaks are session peaks, so the max only
+/// grows within a session (no sample-to-sample jitter, no
+/// shrink flapping) and resets on restart. Rounded up to 50 W
+/// steps, minimum 50 W — an N100 CPU-only gauge sits at 50 W,
+/// a 350 W GPU + CPU desktop around 450 W. The same value rides
+/// the stats payload, so desktop Settings and Companion agree.
 pub fn watts_gauge_max(gpu_limit: Option<f64>, cpu_peak: f64, total_peak: f64) -> f64 {
-    let base = match gpu_limit {
-        Some(limit) => limit + cpu_peak * 1.2,
-        None => total_peak * 1.5,
-    };
+    let from_limit = gpu_limit.map(|limit| limit + cpu_peak * 1.2).unwrap_or(0.0);
+    let base = from_limit.max(total_peak * 1.15);
     ((base / 50.0).ceil() * 50.0).max(50.0)
 }
 
@@ -1641,6 +1646,22 @@ mod tests {
         // No sensor at all still hides.
         let w = &PcStats::default().to_json()["watts"];
         assert!(w["total"].is_null() && w["max"].is_null());
+    }
+
+    #[test]
+    fn watts_gauge_max_is_dynamic() {
+        // Desktop: 350 W GPU limit + 63 W CPU peak -> 450 W.
+        assert_eq!(watts_gauge_max(Some(350.0), 63.0, 161.0), 450.0);
+        // Server CPU-only (N100-class peak): small scale.
+        assert_eq!(watts_gauge_max(None, 15.0, 15.0), 50.0);
+        assert_eq!(watts_gauge_max(None, 40.0, 40.0), 50.0);
+        // Peak expansion: total approaching the limit-based max
+        // pushes the scale up.
+        assert_eq!(watts_gauge_max(Some(350.0), 63.0, 420.0), 500.0);
+        assert_eq!(watts_gauge_max(None, 90.0, 90.0), 150.0);
+        // No jitter: small peak wiggles stay in the same step.
+        assert_eq!(watts_gauge_max(Some(350.0), 60.0, 150.0),
+                   watts_gauge_max(Some(350.0), 63.0, 161.0));
     }
 
     #[test]

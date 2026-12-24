@@ -156,7 +156,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   could carry GPU watts with a null total. Total/max are now
   derived at emission on the desktop and again on parse in
   Companion, and both ends log the watts they emit/receive
-  (or why the gauge hides) once per change.
+  (or why the gauge hides) once per change. The gauge max is
+  dynamic per machine — GPU power limit plus observed CPU peak
+  headroom, expanding when the observed total approaches it,
+  session-peak based so it never jitters, 50 W steps; the
+  N100 server's CPU-only gauge scales to tens of watts, not
+  the desktop's ~450 W. Desktop and Companion show the same
+  payload value.
 
 ## What's new in 2.4.0
 
