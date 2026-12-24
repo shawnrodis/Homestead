@@ -1247,7 +1247,6 @@ function pickReleaseAssets(json) {
     htmlName: html.name,
     htmlUrl: html.browser_download_url || "",
     fingerprint: [html.name, html.size || 0, html.updated_at || "", html.digest || ""].join("|"),
-    updatedAt: html.updated_at || "",
     notes: changelogSnippet(json.body || ""),
     exeName: exe ? exe.name : null
   };
@@ -2419,14 +2418,8 @@ function maybeAutoReload(info, manual) {
     scheduleUpdateRetry(3600000, "hosted copy not updated yet");
     return;
   }
-  /* Staged rollout: web follows the server by 30 min from
-     when the asset was published. Manual check bypasses. */
-  var published = Date.parse(info.updatedAt || "") || 0;
-  if (!manual && published && Date.now() < published + 30 * 60000) {
-    scheduleUpdateRetry(published + 30 * 60000 - Date.now(),
-      "staged rollout for web");
-    return;
-  }
+  /* No staged-rollout delay: reload as soon as a new build
+     is detected, subject only to the quiet deferrals below. */
   var idle = document.hidden || Date.now() - lastInputAt > 60000;
   if (!manual && !idle) {
     scheduleUpdateRetry(60000, "reload deferred while in active use");
