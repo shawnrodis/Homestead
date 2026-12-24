@@ -6,7 +6,7 @@
 //!
 //! No new dependencies: OS counters directly where cheap
 //! (GetSystemTimes/GlobalMemoryStatusEx on Windows, /proc on Linux),
-//! `top`/`vm_stat` on macOS, and `nvidia-smi` for GPU where present.
+//! Mach host_statistics on macOS (no spawns; pmset cached 15 s), and `nvidia-smi` for GPU where present.
 //! On Windows without NVIDIA (integrated graphics, AMD), GPU core /
 //! memory come from the Windows GPU Engine + GPU Adapter Memory
 //! performance counters and the adapter name/memory sizes from DXGI
@@ -1154,94 +1154,164 @@ mod os {
     }
 }
 
+
+/// CPU % from two Mach host_cpu_load_info tick snapshots
+/// (user, system, idle, nice), wrapping u32 counters. Pure so
+/// the math is testable off-Mac; the old code spawned
+/// `top -l 2` (a full second of sampling) every 3 s sample.
+pub fn cpu_pct_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> Option<f64> {
+    let d: Vec<u64> = cur.iter().zip(prev.iter())
+        .map(|(c, p)| c.wrapping_sub(*p) as u64).collect();
+    let total: u64 = d.iter().sum();
+    if total == 0 { return None; }
+    Some((100.0 * (1.0 - d[2] as f64 / total as f64)).clamp(0.0, 100.0))
+}
+
+/// RAM (used_gb, pct) the same way the old vm_stat parse
+/// computed it: used = total - (free + inactive +
+/// speculative) pages. Pure; counts come from
+/// host_statistics64 on macOS now, no vm_stat spawn.
+pub fn ram_from_pages(total_gb: f64, page_size: f64,
+                      free: u64, inactive: u64,
+                      speculative: u64) -> Option<(f64, f64)> {
+    if total_gb <= 0.0 || page_size <= 0.0 { return None; }
+    let free_gb = (free + inactive + speculative) as f64
+        * page_size / 1_073_741_824.0;
+    let used = (total_gb - free_gb).clamp(0.0, total_gb);
+    Some((used, 100.0 * used / total_gb))
+}
+
 #[cfg(target_os = "macos")]
 mod os {
-    pub struct Sampler;
+    // Native counters, no process spawns (patched
+    // 2026-12-24): the old sampler spawned ioreg + top +
+    // sysctl + vm_stat on every 3 s sample while demanded
+    // (80 spawns/min, and `top -l 2` burned a second
+    // sampling). CPU/RAM now come from Mach
+    // host_statistics/host_statistics64, total RAM from
+    // sysctlbyname (cached), idle from CoreGraphics. The
+    // only remaining spawn in the mac stats path is pmset,
+    // already cached to once per 15 s (~4/min).
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(
+            state: i32, event_type: u32) -> f64;
+    }
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32,
+                           info: *mut c_void,
+                           count: *mut u32) -> i32;
+        fn sysctlbyname(name: *const u8, old: *mut c_void,
+                        old_len: *mut usize,
+                        new: *mut c_void, new_len: usize) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    const HOST_VM_INFO64: i32 = 4;
+
+    fn cpu_ticks() -> Option<[u32; 4]> {
+        let mut ticks = [0u32; 4];
+        let mut count = 4u32;
+        let rc = unsafe {
+            host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO,
+                            ticks.as_mut_ptr() as *mut c_void,
+                            &mut count)
+        };
+        (rc == 0 && count >= 4).then_some(ticks)
+    }
+
+    /// (free, inactive, speculative) page counts from
+    /// vm_statistics64. Layout (natural_t = u32 slots):
+    /// free/active/inactive/wire at 0..4, then nine u64
+    /// counters (18 slots), purgeable_count at 22,
+    /// speculative_count at 23. Oversized buffer + count
+    /// in/out, so a future struct growth cannot overflow.
+    fn vm_pages() -> Option<(u64, u64, u64)> {
+        let mut buf = [0u32; 64];
+        let mut count = 64u32;
+        let rc = unsafe {
+            host_statistics(mach_host_self(), HOST_VM_INFO64,
+                            buf.as_mut_ptr() as *mut c_void,
+                            &mut count)
+        };
+        if rc != 0 || count < 24 { return None; }
+        Some((buf[0] as u64, buf[2] as u64, buf[23] as u64))
+    }
+
+    fn sysctl_u64(name: &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        let mut len = 8usize;
+        let rc = unsafe {
+            sysctlbyname(name.as_ptr(),
+                         &mut value as *mut u64 as *mut c_void,
+                         &mut len, std::ptr::null_mut(), 0)
+        };
+        // hw.memsize is u64, hw.pagesize is int: accept
+        // either width into the zeroed buffer.
+        (rc == 0 && (len == 4 || len == 8)).then_some(value)
+    }
+
+    pub struct Sampler {
+        prev_ticks: Option<[u32; 4]>,
+        prev_at: Option<std::time::Instant>,
+        /// hw.memsize / hw.pagesize never change mid-run.
+        ram_total_gb: Option<f64>,
+        page_size: Option<f64>,
+    }
     impl Sampler {
         pub fn new() -> Self {
-            Sampler
+            Sampler { prev_ticks: None, prev_at: None,
+                      ram_total_gb: None, page_size: None }
         }
         pub fn sample(&mut self, stats: &mut super::PcStats) {
             stats.wake_assertions = super::mac_wake_assertions();
-            // HIDIdleTime is nanoseconds since keyboard/mouse/
-            // trackpad input.
-            if let Ok(out) = std::process::Command::new("ioreg")
-                .args(["-c", "IOHIDSystem", "-d", "4"])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                stats.user_idle_secs = text.lines().find_map(|line| {
-                    let (_, value) = line.split_once("HIDIdleTime")?;
-                    value
-                        .trim_start_matches(|c: char| !c.is_ascii_digit())
-                        .split(|c: char| !c.is_ascii_digit())
-                        .next()?
-                        .parse::<u64>()
-                        .ok()
-                        .map(|ns| ns / 1_000_000_000)
-                });
+            // Seconds since last keyboard/mouse/trackpad
+            // input (combined session state, any input type)
+            // — the HIDIdleTime value ioreg used to print.
+            let idle = unsafe {
+                CGEventSourceSecondsSinceLastEventType(0, u32::MAX)
+            };
+            if idle.is_finite() && idle >= 0.0 {
+                stats.user_idle_secs = Some(idle as u64);
             }
-            // CPU: second `top` sample is the live one (~1s apart).
-            if let Ok(out) = std::process::Command::new("top")
-                .args(["-l", "2", "-n", "0"])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(line) = text.lines().filter(|l| l.contains("CPU usage")).last() {
-                    // "CPU usage: 12.3% user, 4.5% sys, 83.2% idle"
-                    if let Some(idle) = line
-                        .split(',')
-                        .find(|p| p.contains("idle"))
-                        .and_then(|p| p.trim().trim_end_matches("% idle").parse::<f64>().ok())
-                    {
-                        stats.cpu_pct = Some((100.0 - idle).clamp(0.0, 100.0));
+            if let Some(ticks) = cpu_ticks() {
+                // Delta only over a fresh interval: after an
+                // undemanded gap the ticks span the whole
+                // gap and would report a stale average.
+                let fresh = self.prev_at
+                    .map(|at| at.elapsed()
+                        < std::time::Duration::from_secs(30))
+                    .unwrap_or(false);
+                if fresh {
+                    if let Some(prev) = self.prev_ticks {
+                        if let Some(pct) =
+                            super::cpu_pct_from_ticks(prev, ticks) {
+                            stats.cpu_pct = Some(pct);
+                        }
                     }
                 }
+                self.prev_ticks = Some(ticks);
+                self.prev_at = Some(std::time::Instant::now());
             }
-            let total = std::process::Command::new("sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                })
-                .map(|b| b / 1_073_741_824.0);
-            if let (Some(total), Ok(out)) = (
-                total,
-                std::process::Command::new("vm_stat").output(),
-            ) {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let page_size = text
-                    .lines()
-                    .next()
-                    .and_then(|l| {
-                        l.split("page size of ")
-                            .nth(1)?
-                            .split(' ')
-                            .next()?
-                            .parse::<f64>()
-                            .ok()
-                    })
-                    .unwrap_or(16384.0);
-                let pages = |key: &str| -> f64 {
-                    text.lines()
-                        .find(|l| l.starts_with(key))
-                        .and_then(|l| {
-                            l.split(':').nth(1)?.trim().trim_end_matches('.').parse::<f64>().ok()
-                        })
-                        .unwrap_or(0.0)
-                };
-                let free_gb = (pages("Pages free")
-                    + pages("Pages inactive")
-                    + pages("Pages speculative"))
-                    * page_size
-                    / 1_073_741_824.0;
-                stats.ram_total_gb = Some(total);
-                stats.ram_used_gb = Some((total - free_gb).max(0.0));
-                stats.ram_pct = Some(100.0 * (total - free_gb).max(0.0) / total);
+            if self.ram_total_gb.is_none() {
+                self.ram_total_gb = sysctl_u64(b"hw.memsize\0")
+                    .map(|b| b as f64 / 1_073_741_824.0);
+                self.page_size = sysctl_u64(b"hw.pagesize\0")
+                    .map(|b| b as f64);
+            }
+            if let (Some(total), Some(page)) =
+                (self.ram_total_gb, self.page_size) {
+                if let Some((free, inactive, speculative)) =
+                    vm_pages() {
+                    if let Some((used, pct)) = super::ram_from_pages(
+                        total, page, free, inactive, speculative) {
+                        stats.ram_total_gb = Some(total);
+                        stats.ram_used_gb = Some(used);
+                        stats.ram_pct = Some(pct);
+                    }
+                }
             }
         }
     }
@@ -2103,5 +2173,31 @@ Listed by owning process:
             Some(1.0)
         );
         assert_eq!(adapter_memory_used_gb(&[], &[], Some((0x2a, 0))), None);
+    }
+
+    #[test]
+    fn mac_native_cpu_and_ram_math() {
+        // 25 user + 25 sys + 50 idle ticks -> 50% busy.
+        assert_eq!(cpu_pct_from_ticks([0, 0, 0, 0], [25, 25, 50, 0]),
+                   Some(50.0));
+        // Wrapping counters still delta correctly.
+        assert_eq!(cpu_pct_from_ticks(
+            [u32::MAX, 0, u32::MAX, 0], [24, 25, 49, 0]), Some(50.0));
+        // No elapsed ticks -> no reading (never a fake 0/100).
+        assert_eq!(cpu_pct_from_ticks([1, 2, 3, 4], [1, 2, 3, 4]), None);
+        // 16 GiB total, 16 KiB pages, 262144 free-ish pages
+        // (= 4 GiB) -> 12 GiB used, 75%.
+        assert_eq!(ram_from_pages(16.0, 16384.0, 131072, 131072, 0),
+                   Some((12.0, 75.0)));
+        assert_eq!(ram_from_pages(0.0, 16384.0, 1, 1, 1), None);
+        // The mac sampler must not spawn per-sample tools:
+        // only the 15 s-cached pmset remains in this file's
+        // macOS path (80/min -> ~4/min while demanded).
+        let src = include_str!("stats.rs");
+        for tool in ["\"ioreg\"", "\"top\"", "\"sysctl\"",
+                     "\"vm_stat\""] {
+            assert!(!src.contains(&format!("Command::new({tool})")),
+                    "mac stats spawn regressed: {tool}");
+        }
     }
 }

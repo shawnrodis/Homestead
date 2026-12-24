@@ -15,6 +15,12 @@ android {
         // Companion has its own version line, separate from desktop.
         versionCode = 18
         versionName = "0.10.0"
+        // arm64-only (patched 2026-12-24): every phone this
+        // runs on is arm64; the OpenVPN3/ML Kit/CameraX native
+        // libs for armeabi-v7a/x86/x86_64 were dead download
+        // weight. Same signer/versionCode, so it installs
+        // over the universal build as a normal update.
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     lint { checkReleaseBuilds = false }
@@ -53,8 +59,8 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     packaging {
         // Compress native libraries in the APK. The OpenVPN3
-        // engine ships four ABIs; stored uncompressed they added
-        // ~28 MB to the download for no benefit here.
+        // engine ships native libs; stored uncompressed they
+        // added megabytes to the download for no benefit here.
         jniLibs { useLegacyPackaging = true }
     }
 }

@@ -96,7 +96,13 @@ pub struct WidgetFrame {
     pub seq: u64,
     /// PNG (base64) cache for `seq`, filled by the first poll that
     /// needs it so repeat polls of the same frame never re-encode.
+    /// Legacy path: old Picket builds read frame_png from
+    /// GET /widgets; new builds use the binary JPEG endpoint.
     pub encoded: Option<(u64, String)>,
+    /// JPEG cache for `seq` (binary frame endpoint), same
+    /// fill-once rule. Arc so a 12-30 fps poll clones a
+    /// pointer, not the frame.
+    pub jpeg: Option<(u64, Arc<Vec<u8>>)>,
 }
 
 #[derive(Default)]
@@ -137,19 +143,34 @@ pub fn new_shared_widgets() -> SharedWidgets {
 /// — Stream 1 HD pumps are 960x540, never a downscaled mini
 /// frame) encoded as PNG. Returns None until the UI has published
 /// its first snapshot, so the caller can fall back to the UI job.
-pub fn widgets_response(shared: &SharedWidgets) -> Option<Value> {
+/// Stamp widget-host demand (camera pumps decode only while
+/// a host polls) and wake the UI after an idle stretch so
+/// suspended pumps restart immediately. Every widget route
+/// — snapshot and binary frame alike — must call this, or
+/// the preview would starve its own pump.
+fn touch_widget_demand(g: &mut WidgetShared) {
+    let was_idle = g
+        .last_poll
+        .map(|t| t.elapsed() >= Duration::from_secs(15))
+        .unwrap_or(true);
+    g.last_poll = Some(Instant::now());
+    if was_idle {
+        if let Some(ctx) = &g.wake_ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// `include_frames=false` (GET /widgets?frames=none) omits
+/// the base64 PNG per camera — new Picket builds fetch
+/// frames from the binary JPEG endpoint instead and only
+/// need frame_seq/frame_url here. The default (no query)
+/// is byte-for-byte the old behaviour for old Picket builds.
+pub fn widgets_response(shared: &SharedWidgets, include_frames: bool)
+    -> Option<Value> {
     let mut body = {
         let mut g = shared.lock().ok()?;
-        let was_idle = g
-            .last_poll
-            .map(|t| t.elapsed() >= Duration::from_secs(15))
-            .unwrap_or(true);
-        g.last_poll = Some(Instant::now());
-        if was_idle {
-            if let Some(ctx) = &g.wake_ctx {
-                ctx.request_repaint();
-            }
-        }
+        touch_widget_demand(&mut g);
         if g.snapshot.is_null() {
             return None;
         }
@@ -183,7 +204,7 @@ pub fn widgets_response(shared: &SharedWidgets) -> Option<Value> {
                 None => continue,
             }
         };
-        let encoded = match (cached, rgba) {
+        let encoded = if !include_frames { None } else { match (cached, rgba) {
             (Some(e), _) => Some(e),
             (None, Some(rgba)) => {
                 let e = encode_frame_png(w, h, &rgba);
@@ -197,15 +218,125 @@ pub fn widgets_response(shared: &SharedWidgets) -> Option<Value> {
                 e
             }
             (None, None) => None,
-        };
+        } };
         if let Some(obj) = cam.as_object_mut() {
             obj.insert("frame_png".into(), json!(encoded));
             obj.insert("frame_w".into(), json!(w));
             obj.insert("frame_h".into(), json!(h));
             obj.insert("frame_seq".into(), json!(seq));
+            obj.insert("frame_url".into(), json!(format!(
+                "/widgets/camera/frame?id={id}")));
         }
     }
     Some(body)
+}
+
+fn encode_frame_jpeg(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > u16::MAX as usize
+        || h > u16::MAX as usize || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    // Quality 80: preview-grade, roughly a tenth of the PNG.
+    jpeg_encoder::Encoder::new(&mut out, 80)
+        .encode(&rgba[..w * h * 4], w as u16, h as u16,
+                jpeg_encoder::ColorType::Rgba)
+        .ok()?;
+    Some(out)
+}
+
+/// Binary camera frame for widget hosts (patched
+/// 2026-12-24). Protocol, loopback + Windows only like
+/// /widgets:
+///   GET /widgets/camera/frame?id=<camera id>&seq=<last seq>
+///   - 200 image/jpeg, body is the raw JPEG; headers
+///     X-Frame-Seq / X-Frame-W / X-Frame-H and
+///     ETag: "<seq>".
+///   - 304, empty body, when `seq` (or If-None-Match)
+///     already equals the current frame seq — the poll
+///     that used to download a whole base64 PNG to learn
+///     "unchanged" now costs a header round-trip.
+///   - 404 JSON when the camera has no frame yet (or the
+///     id is unknown); clients fall back to frame_png in
+///     GET /widgets, which old Homestead builds still send
+///     and this build still sends by default.
+pub fn camera_frame_response(shared: &SharedWidgets, id: &str,
+                             since_seq: Option<u64>) -> HttpReply {
+    let (w, h, seq, cached, rgba) = {
+        let Ok(mut g) = shared.lock() else {
+            return err_reply(503, "widget state unavailable");
+        };
+        touch_widget_demand(&mut g);
+        match g.frames.get(id) {
+            Some(f) => (
+                f.w, f.h, f.seq,
+                f.jpeg.as_ref().filter(|(s, _)| *s == f.seq)
+                    .map(|(_, j)| j.clone()),
+                if f.jpeg.as_ref().map(|(s, _)| *s) == Some(f.seq) {
+                    None
+                } else {
+                    Some(f.rgba.clone())
+                },
+            ),
+            None => return err_reply(404, "no frame for that camera yet"),
+        }
+    };
+    let headers = vec![
+        ("ETag".to_string(), format!("\"{seq}\"")),
+        ("X-Frame-Seq".to_string(), seq.to_string()),
+        ("X-Frame-W".to_string(), w.to_string()),
+        ("X-Frame-H".to_string(), h.to_string()),
+        ("Cache-Control".to_string(), "no-cache".to_string()),
+    ];
+    if since_seq == Some(seq) {
+        return HttpReply { status: 304, body: Vec::new(),
+                           content_type: "image/jpeg", headers };
+    }
+    let jpeg = match (cached, rgba) {
+        (Some(j), _) => Some(j),
+        (None, Some(rgba)) => {
+            let enc = encode_frame_jpeg(w, h, &rgba).map(Arc::new);
+            if let (Some(j), Ok(mut g)) = (&enc, shared.lock()) {
+                if let Some(f) = g.frames.get_mut(id) {
+                    if f.seq == seq { f.jpeg = Some((seq, j.clone())); }
+                }
+            }
+            enc
+        }
+        (None, None) => None,
+    };
+    match jpeg {
+        Some(j) => HttpReply { status: 200, body: (*j).clone(),
+                               content_type: "image/jpeg", headers },
+        None => err_reply(503, "frame encode failed"),
+    }
+}
+
+/// Query-string lookup with percent-decoding (camera ids
+/// are simple, but never trust the wire).
+pub fn query_param<'a>(path: &'a str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == key {
+            let bytes = v.as_bytes();
+            let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'%' if i + 2 < bytes.len() => {
+                        let hex = std::str::from_utf8(&bytes[i+1..i+3]).ok()?;
+                        out.push(u8::from_str_radix(hex, 16).ok()?);
+                        i += 3;
+                    }
+                    b'+' => { out.push(b' '); i += 1; }
+                    b => { out.push(b); i += 1; }
+                }
+            }
+            return String::from_utf8(out).ok();
+        }
+    }
+    None
 }
 
 fn encode_frame_png(w: usize, h: usize, rgba: &[u8]) -> Option<String> {
@@ -368,27 +499,37 @@ pub fn devices_to_json(devs: &[DiscoveredDevice]) -> Value {
 // unit-testable seam: tests drive it with a stub backend, no socket.
 // ---------------------------------------------------------------------------
 
-/// One HTTP reply: status + already-serialized JSON body (empty for
-/// 204). CORS headers are added by the socket writer, not here.
+/// One HTTP reply: status + raw body bytes (JSON text, or a
+/// binary JPEG for the frame endpoint; empty for 204/304).
+/// CORS headers are added by the socket writer, not here.
 pub struct HttpReply {
     pub status: u16,
-    pub body: String,
+    pub body: Vec<u8>,
+    pub content_type: &'static str,
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpReply {
+    pub fn json(status: u16, body: String) -> Self {
+        HttpReply { status, body: body.into_bytes(),
+                    content_type: "application/json",
+                    headers: Vec::new() }
+    }
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
 }
 
 fn err_reply(status: u16, msg: &str) -> HttpReply {
-    HttpReply {
-        status,
-        body: serde_json::to_string(&json!({ "error": msg }))
-            .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string()),
-    }
+    HttpReply::json(status,
+        serde_json::to_string(&json!({ "error": msg }))
+            .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string()))
 }
 
 fn backend_reply(resp: BridgeResponse) -> HttpReply {
-    HttpReply {
-        status: resp.status,
-        body: serde_json::to_string(&resp.body)
-            .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string()),
-    }
+    HttpReply::json(resp.status,
+        serde_json::to_string(&resp.body)
+            .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string()))
 }
 
 /// CORS headers every response carries, including the Private-Network
@@ -397,7 +538,7 @@ fn cors_header_block() -> String {
     [
         "Access-Control-Allow-Origin: *",
         "Access-Control-Allow-Methods: GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers: Content-Type",
+        "Access-Control-Allow-Headers: Content-Type, If-None-Match",
         "Access-Control-Allow-Private-Network: true",
     ]
     .join("\r\n")
@@ -407,6 +548,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -572,10 +714,7 @@ pub fn handle_http(
     // Browsers preflight cross-origin POSTs (and private-network
     // fetches) with OPTIONS; answer it before any routing.
     if method == "OPTIONS" {
-        return HttpReply {
-            status: 204,
-            body: String::new(),
-        };
+        return HttpReply::json(204, String::new());
     }
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     match (method, path) {
@@ -599,10 +738,8 @@ pub fn handle_http(
                     )
                 } else {
                     match begin_session(sessions, &device_id) {
-                        Ok(pending_id) => HttpReply {
-                            status: 200,
-                            body: json!({ "pending_id": pending_id }).to_string(),
-                        },
+                        Ok(pending_id) => HttpReply::json(200,
+                            json!({ "pending_id": pending_id }).to_string()),
                         Err((status, msg)) => err_reply(status, &msg),
                     }
                 }
@@ -644,10 +781,8 @@ pub fn handle_http(
             Err(m) => err_reply(400, m),
             Ok(pending_id) => match sessions.take(&pending_id) {
                 // Dropping the taken session closes its socket.
-                Some(_) => HttpReply {
-                    status: 200,
-                    body: json!({ "ok": true }).to_string(),
-                },
+                Some(_) => HttpReply::json(200,
+                    json!({ "ok": true }).to_string()),
                 None => err_reply(404, "no such pairing session"),
             },
         },
@@ -660,15 +795,14 @@ pub fn handle_http(
         // buffer — no UI-thread round trip, no backend job. The
         // buffer holds outcomes/temperatures/modes/ids/statuses
         // only, never codes, keys, or credentials (see hap).
-        ("GET", "/thermostat/log") => HttpReply {
-            status: 200,
-            body: json!({ "log": crate::hap::tstat_log_text() }).to_string(),
-        },
+        ("GET", "/thermostat/log") => HttpReply::json(200,
+            json!({ "log": crate::hap::tstat_log_text() }).to_string()),
         _ => {
             let known = matches!(
                 path,
                 "/widgets"
                     | "/widgets/camera"
+                    | "/widgets/camera/frame"
                     | "/thermostat/status"
                     | "/thermostat/discover"
                     | "/thermostat/pair/begin"
@@ -753,15 +887,13 @@ fn process_connection(
     match stream.peer_addr() {
         Ok(a) if is_loopback_peer(&a) => {}
         _ => {
-            return HttpReply {
-                status: 403,
-                body: "{\"error\":\"forbidden: loopback only\"}".to_string(),
-            }
+            return HttpReply::json(403,
+                "{\"error\":\"forbidden: loopback only\"}".to_string());
         }
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let (method, path, body) = match read_request(stream) {
+    let (method, path, body, if_none_match) = match read_request(stream) {
         Ok(t) => t,
         Err(m) => return err_reply(400, m),
     };
@@ -788,18 +920,34 @@ fn process_connection(
     // Widget snapshot: answered here from shared state, never via
     // the UI thread — a minimized window's repaint throttle must
     // not cap the widget camera frame rate (see WidgetShared).
+    if cfg!(windows) && method == "GET"
+        && path.split('?').next() == Some("/widgets/camera/frame") {
+        let Some(id) = query_param(&path, "id")
+            .filter(|s| !s.trim().is_empty()) else {
+            return err_reply(400, "frame needs an id query parameter");
+        };
+        // seq query param wins; If-None-Match: "<seq>" is the
+        // standard spelling of the same thing.
+        let since = query_param(&path, "seq")
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| if_none_match.as_deref()
+                .map(|v| v.trim().trim_start_matches("W/")
+                    .trim_matches('"').to_string())
+                .and_then(|s| s.parse::<u64>().ok()));
+        return camera_frame_response(widgets, &id, since);
+    }
     if cfg!(windows) && method == "GET" && path.split('?').next() == Some("/widgets") {
-        if let Some(body) = widgets_response(widgets) {
-            return HttpReply {
-                status: 200,
-                body: body.to_string(),
-            };
+        let include_frames =
+            query_param(&path, "frames").as_deref() != Some("none");
+        if let Some(body) = widgets_response(widgets, include_frames) {
+            return HttpReply::json(200, body.to_string());
         }
     }
     handle_http(&method, &path, &body, &backend, sessions)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), &'static str> {
+fn read_request(stream: &mut TcpStream)
+    -> Result<(String, String, Vec<u8>, Option<String>), &'static str> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -822,8 +970,12 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), &'s
     let method = parts.next().ok_or("missing method")?.to_string();
     let path = parts.next().ok_or("missing path")?.to_string();
     let mut content_length = 0usize;
+    let mut if_none_match: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(v.trim().to_string());
+            }
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v
                     .trim()
@@ -847,19 +999,24 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), &'s
         }
     }
     body.truncate(content_length);
-    Ok((method, path, body))
+    Ok((method, path, body, if_none_match))
 }
 
 fn write_response(stream: &mut TcpStream, reply: &HttpReply) -> std::io::Result<()> {
-    let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}\r\n",
         reply.status,
         reason_phrase(reply.status),
+        reply.content_type,
         reply.body.len(),
         cors_header_block()
     );
-    out.push_str(&reply.body);
-    stream.write_all(out.as_bytes())
+    for (k, v) in &reply.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&reply.body)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,7 +1043,7 @@ mod tests {
         // Minimized-window regression: /widgets is built from
         // shared state (no UI thread), at full pump resolution.
         let shared = new_shared_widgets();
-        assert!(widgets_response(&shared).is_none());
+        assert!(widgets_response(&shared, true).is_none());
         {
             let mut g = shared.lock().unwrap();
             g.snapshot = json!({"app":"Homestead","cameras":[
@@ -900,17 +1057,18 @@ mod tests {
                     rgba: vec![128; 960 * 540 * 4],
                     seq: 7,
                     encoded: None,
+                    jpeg: None,
                 },
             );
         }
-        let body = widgets_response(&shared).unwrap();
+        let body = widgets_response(&shared, true).unwrap();
         let cam = &body["cameras"][0];
         assert_eq!(cam["frame_w"], 960);
         assert_eq!(cam["frame_h"], 540);
         assert_eq!(cam["frame_seq"], 7);
         assert!(cam["frame_png"].as_str().unwrap().len() > 100);
         // Second poll reuses the cached encoding.
-        let body2 = widgets_response(&shared).unwrap();
+        let body2 = widgets_response(&shared, true).unwrap();
         assert_eq!(body2["cameras"][0]["frame_png"], cam["frame_png"]);
     }
 
@@ -941,7 +1099,7 @@ mod tests {
             &PairSessions::new(),
         );
         assert_eq!(r.status, 200);
-        assert_eq!(r.body, "{\"paired\":false}");
+        assert_eq!(r.body_text(), "{\"paired\":false}");
     }
 
     #[test]
@@ -959,7 +1117,7 @@ mod tests {
             &PairSessions::new(),
         );
         assert_eq!(r.status, 200);
-        assert!(r.body.contains("Fetch ok: Cool"));
+        assert!(r.body_text().contains("Fetch ok: Cool"));
         let r = handle_http(
             "POST",
             "/thermostat/log",
@@ -996,10 +1154,10 @@ mod tests {
             &PairSessions::new(),
         );
         assert_eq!(r.status, 204);
-        assert_eq!(r.body, "");
+        assert_eq!(r.body_text(), "");
         let cors = cors_header_block();
         assert!(cors.contains("Access-Control-Allow-Origin: *"));
-        assert!(cors.contains("Access-Control-Allow-Headers: Content-Type"));
+        assert!(cors.contains("Access-Control-Allow-Headers: Content-Type, If-None-Match"));
         assert!(cors.contains("Access-Control-Allow-Private-Network: true"));
     }
 
@@ -1039,7 +1197,7 @@ mod tests {
                 &sessions,
             );
             assert_eq!(r.status, 400, "body {:?}", String::from_utf8_lossy(body));
-            assert!(!r.body.contains("123-45-678"));
+            assert!(!r.body_text().contains("123-45-678"));
         }
         // Cancel: garbage, missing pending_id.
         for body in [&b"{not json"[..], b"{}"] {
@@ -1104,7 +1262,7 @@ mod tests {
             &sessions,
         );
         assert_eq!(r.status, 404);
-        assert!(!r.body.contains("123-45-678"));
+        assert!(!r.body_text().contains("123-45-678"));
         // Query strings do not break routing.
         let r = handle_http(
             "GET",
@@ -1162,6 +1320,69 @@ mod tests {
         assert_eq!(j["fan_on"], true);
         assert_eq!(j["mode"], "Cool");
         assert_eq!(j["current_mode"], "Cool");
+    }
+
+
+    #[test]
+    fn camera_frame_binary_jpeg_seq_and_304() {
+        let shared = new_shared_widgets();
+        // No frame yet: 404 JSON, client falls back to PNG.
+        let r = camera_frame_response(&shared, "c1", None);
+        assert_eq!(r.status, 404);
+        {
+            let mut g = shared.lock().unwrap();
+            g.snapshot = json!({"app":"Homestead","cameras":[
+                {"id":"c1","name":"Parking Lot","frame_png":null}]});
+            // Gradient frame so PNG-vs-JPEG size is realistic.
+            let (w, h) = (960usize, 540usize);
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h { for x in 0..w {
+                let i = (y * w + x) * 4;
+                rgba[i] = (x * 255 / w) as u8;
+                rgba[i+1] = (y * 255 / h) as u8;
+                rgba[i+2] = ((x + y) % 256) as u8;
+                rgba[i+3] = 255;
+            } }
+            g.frames.insert("c1".to_string(), WidgetFrame {
+                w, h, rgba, seq: 7, encoded: None, jpeg: None });
+        }
+        let r = camera_frame_response(&shared, "c1", None);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.content_type, "image/jpeg");
+        assert_eq!(&r.body[..2], &[0xFF, 0xD8]); // JPEG SOI
+        assert!(r.headers.iter().any(|(k, v)|
+            k == "X-Frame-Seq" && v == "7"));
+        assert!(r.headers.iter().any(|(k, v)|
+            k == "ETag" && v == "\"7\""));
+        // Same seq: 304, no body to download or decode.
+        let r304 = camera_frame_response(&shared, "c1", Some(7));
+        assert_eq!(r304.status, 304);
+        assert!(r304.body.is_empty());
+        // Older seq: fresh frame again (cache hit, same bytes).
+        let r2 = camera_frame_response(&shared, "c1", Some(6));
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, r.body);
+        // frames=none: snapshot carries seq/url, no PNG; the
+        // default still carries frame_png for old Picket.
+        let slim = widgets_response(&shared, false).unwrap();
+        let cam = &slim["cameras"][0];
+        assert!(cam["frame_png"].is_null());
+        assert_eq!(cam["frame_seq"], 7);
+        assert_eq!(cam["frame_url"], "/widgets/camera/frame?id=c1");
+        let full = widgets_response(&shared, true).unwrap();
+        let png_b64 = full["cameras"][0]["frame_png"]
+            .as_str().unwrap().len();
+        eprintln!("frame bytes: jpeg={} png-b64={}",
+                  r.body.len(), png_b64);
+        assert!(r.body.len() * 3 < png_b64,
+            "jpeg {} vs png-b64 {}", r.body.len(), png_b64);
+        // Demand stamped: pumps stay alive on frame polls.
+        assert!(widget_polled_recently(
+            &shared, Duration::from_secs(15)));
+        assert_eq!(query_param("/x?id=a%20b&seq=7", "id"),
+                   Some("a b".to_string()));
+        assert_eq!(query_param("/x?frames=none", "frames"),
+                   Some("none".to_string()));
     }
 
     #[test]
@@ -1306,7 +1527,7 @@ mod tests {
             &sessions,
         );
         assert_eq!(r.status, 404);
-        assert!(!r.body.contains("123-45-678"));
+        assert!(!r.body_text().contains("123-45-678"));
         let r = handle_http(
             "POST",
             "/thermostat/pair/cancel",
@@ -1333,7 +1554,7 @@ mod tests {
             &sessions,
         );
         assert_eq!(r.status, 404);
-        assert!(!r.body.contains("123-45-678"));
+        assert!(!r.body_text().contains("123-45-678"));
         server1.join().unwrap();
         server2.join().unwrap();
     }

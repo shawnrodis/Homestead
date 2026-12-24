@@ -23,6 +23,11 @@ flate2 = "1.1"
 # PNG encoding for the dashboard screenshot (Settings ->
 # Diagnostics). Already in the tree transitively via eframe.
 png = "0.18"
+# JPEG encoding for the binary Picket camera-frame endpoint
+# (GET /widgets/camera/frame): a 960x540 frame is ~10x smaller
+# as JPEG than as the base64 PNG the /widgets snapshot carried
+# at 12-30 fps. Pure Rust, no dependencies.
+jpeg-encoder = "0.6"
 # Real user Downloads folder (Windows known-folder
 # redirection via SHGetKnownFolderPath; ~/Downloads on macOS)
 # for screenshots/recordings. Already transitive via eframe.

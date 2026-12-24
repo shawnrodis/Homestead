@@ -13,6 +13,12 @@ OutFile "Homestead-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Homestead"
 RequestExecutionLevel user
 ShowInstDetails show
+; Solid LZMA (patched 2026-12-24): the payload is mostly two
+; large exes (Homestead + FFmpeg); solid compression across
+; them shrinks the download well past the old per-file zlib.
+; Install time grows a little; silent auto-update is unaffected.
+SetCompressor /SOLID lzma
+SetCompressorDictSize 64
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING

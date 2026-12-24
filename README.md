@@ -130,6 +130,26 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-24 (desktop v2.7.0, Companion
+  v0.10.0):** size and idle-cost optimizations. The Windows
+  installer uses solid LZMA compression and the Mac DMG
+  uses LZMA (ULMO; mounting needs macOS 10.15+, the app
+  already needs 11.0), so both downloads shrink. Companion
+  is arm64-only now — the 32-bit/x86 native libraries no
+  phone here can load are gone; same signer and version,
+  installs over the old build as a normal update. On macOS,
+  Computer stats read CPU/RAM/idle from native Mach and
+  CoreGraphics counters instead of spawning
+  ioreg/top/sysctl/vm_stat every sample (80 process spawns
+  a minute while watched down to the wake-assertion check
+  cached at about 4 a minute). For Picket, camera frames
+  are served as binary JPEG at
+  `GET /widgets/camera/frame?id=<id>&seq=<last seq>` —
+  an unchanged frame answers 304 with no body — and
+  `GET /widgets?frames=none` omits the base64 PNG from the
+  snapshot. Plain `GET /widgets` is unchanged, so older
+  Picket builds keep working exactly as before.
+
 - **Patched 2026-12-24 (desktop + web v2.7.0, Companion
   v0.10.0):** auto-install audit fixes. Desktop: a landed
   same-version patch is now confirmed on the post-relaunch

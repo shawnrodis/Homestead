@@ -216,8 +216,12 @@ jobs:
           mkdir dmgroot
           cp -R dist/Homestead.app dmgroot/
           ln -s /Applications dmgroot/Applications
+          # ULMO (LZMA, patched 2026-12-24) instead of UDZO
+          # (zlib): much smaller DMG for the two-arch app +
+          # ffmpeg. Needs macOS 10.15+ to mount; the app
+          # itself already requires 11.0.
           hdiutil create -volname "Homestead" \
-            -srcfolder dmgroot -ov -format UDZO "$DMG"
+            -srcfolder dmgroot -ov -format ULMO "$DMG"
           ls -la "$DMG"
           echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
 

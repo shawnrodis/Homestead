@@ -5436,6 +5436,7 @@ fn spawn_pump(
                                             rgba: buf.clone(),
                                             seq,
                                             encoded: None,
+                                            jpeg: None,
                                         },
                                     );
                                 }
@@ -13158,7 +13159,7 @@ impl App {
                 self.publish_widget_snapshot(true);
                 let _ = reply.send(bridge::BridgeResponse {
                     status: 200,
-                    body: bridge::widgets_response(&self.widget_shared)
+                    body: bridge::widgets_response(&self.widget_shared, true)
                         .unwrap_or_else(|| self.widgets_snapshot()),
                 });
             }
@@ -13187,7 +13188,7 @@ impl App {
                 self.publish_widget_snapshot(true);
                 let _ = reply.send(bridge::BridgeResponse {
                     status: 200,
-                    body: bridge::widgets_response(&self.widget_shared)
+                    body: bridge::widgets_response(&self.widget_shared, true)
                         .unwrap_or_else(|| self.widgets_snapshot()),
                 });
             }
