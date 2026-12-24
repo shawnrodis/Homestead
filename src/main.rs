@@ -1157,13 +1157,87 @@ fn load_config() -> Config {
     Config::default()
 }
 
-fn save_config(cfg: &Config) {
-    let path = config_path();
+/// Crash-safe write: temp file in the same directory, flush,
+/// rename over the target. A crash mid-write leaves either the
+/// old file or the new one, never a torn config.
+fn write_file_atomic(path: &std::path::Path, text: &str)
+    -> std::io::Result<()>
+{
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn save_config(cfg: &Config) {
+    // Immediate save (accounts, tokens, service state): also
+    // supersedes any debounced pending save.
+    if let Ok(mut pending) = pending_config_save().lock() {
+        *pending = None;
     }
     if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(&path, text);
+        let _ = write_file_atomic(&config_path(), &text);
+    }
+}
+
+/// Debounced config saves: layout/activity churn calls
+/// App::save() constantly (drag frames, cache refreshes);
+/// coalesce to one atomic write after 2 s quiet, at most 5 s
+/// behind under a steady stream. Flushed on quit and before
+/// an update install. A crash loses at most the last few
+/// seconds of layout churn — never a torn file.
+fn pending_config_save()
+    -> &'static std::sync::Mutex<Option<(Config, Instant, Instant)>>
+{
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<Option<(Config, Instant, Instant)>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn queue_config_save(cfg: &Config) {
+    if let Ok(mut pending) = pending_config_save().lock() {
+        let now = Instant::now();
+        let first = pending.as_ref().map(|(_, f, _)| *f).unwrap_or(now);
+        *pending = Some((cfg.clone(), first, now));
+    }
+}
+
+/// Pure debounce decision: flush when quiet for 2 s or the
+/// oldest pending change is 5 s old.
+fn config_save_due(first: Instant, last: Instant, now: Instant) -> bool {
+    now.duration_since(last) >= Duration::from_secs(2)
+        || now.duration_since(first) >= Duration::from_secs(5)
+}
+
+fn flush_pending_config_save(force: bool) {
+    let due = {
+        let Ok(mut pending) = pending_config_save().lock() else {
+            return;
+        };
+        match pending.as_ref() {
+            None => None,
+            Some((cfg, first, last))
+                if force || config_save_due(*first, *last, Instant::now()) =>
+            {
+                let cfg = cfg.clone();
+                *pending = None;
+                Some(cfg)
+            }
+            Some(_) => None,
+        }
+    };
+    if let Some(cfg) = due {
+        if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+            let _ = write_file_atomic(&config_path(), &text);
+        }
     }
 }
 
@@ -2381,10 +2455,10 @@ const CLOSE_TO_TRAY_LABEL: &str =
     "Closing the window always hides Homestead — quit from the tray/menu-bar icon's Quit.";
 
 #[cfg(not(target_os = "macos"))]
-const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Start minimized” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. Start minimized starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh and camera previews keep running in the background — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Start minimized” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. Start minimized starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh keeps running in the background and camera previews pause while hidden unless Picket is polling them — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
-const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Start minimized” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. Start minimized starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh and camera previews keep running in the background, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Start minimized” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. Start minimized starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh keeps running in the background and camera previews pause while hidden unless Picket is polling them, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
 
 // ---------------------------------------------------------------------------
 // Snap to monitor (v1.3.0; mechanism replaced in v1.3.1): a
@@ -7225,10 +7299,19 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
 }
 
 fn http_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    // One pooled client process-wide: keep-alive connections
+    // are reused across update checks / Tuya / weather calls
+    // instead of a fresh TLS handshake per request. Callers
+    // needing a different bound set a per-request timeout.
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+        std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    }).clone()
 }
 
 /// Plain-English version of Tuya's auth errors. The rate-limit
@@ -8227,6 +8310,11 @@ struct App {
     /// Last automatic-backup check; re-checked hourly so a
     /// Homestead left running across midnight still backs up.
     auto_backup_checked_at: Instant,
+    /// Cold-start instrumentation + deferral (v2.6.0):
+    /// launch instant, first-frame log, deferred init done.
+    launch_started: Instant,
+    first_frame_logged: bool,
+    deferred_init_done: bool,
     /// Companion QR pairing (v2.0.13): live one-shot session + QR texture.
     pairing: Option<crate::pairing::PairingSession>,
     pairing_qr: Option<egui::TextureHandle>,
@@ -8615,6 +8703,10 @@ impl App {
                 .unwrap_or_else(|| "Homestead-backup.json".to_string()),
             backup_status: None,
             auto_backup_checked_at: Instant::now(),
+            launch_started: *process_start()
+                .get_or_init(Instant::now),
+            first_frame_logged: false,
+            deferred_init_done: false,
             pairing: None,
             pairing_qr: None,
             pairing_sent: Vec::new(),
@@ -8712,8 +8804,9 @@ impl App {
         // registered. No exposure before pairing either way.
         app.outside_state.set_mode(
             crate::outside::Mode::from_config(app.cfg.outside_enabled));
-        start_plug_watcher(app.plug_net.clone());
-        app.publish_plugs();
+        // Plug watcher/publish deferred to after first frame
+        // (cold-start): nothing on the first dashboard frame
+        // needs the smart-plug cycle. See deferred_init.
         crate::power::refresh_phone_registration(&app.phone_addr);
         if app.phone_addr.read().map(|slot| slot.is_some()).unwrap_or(false) {
             app.outside_state.note_paired();
@@ -8722,7 +8815,7 @@ impl App {
         app.cfg.diag_log_enabled = true;
         app.cfg.auto_backup_enabled = true;
         crate::hap::DIAG_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
-        app.maybe_auto_backup();
+        // Auto-backup deferred to after first frame.
         // Port coexistence: if the SYSTEM service already owns
         // 18781 (it starts at boot, before sign-in), desktop
         // yields — one endpoint, same token/machine id. Without
@@ -8850,8 +8943,9 @@ impl App {
             let _ = std::fs::remove_file(update_marker_path("update-rollback.txt"));
         }
         crate::hap::tstat_log(&app.fleet_status_line());
-        app.spawn_update_check(false);
-        crate::hap::tstat_log("Update check on open started");
+        // The on-open update check itself is deferred to
+        // after the first frame (see deferred_init in ui());
+        // the rollback quarantine above must land first.
         // Restore: fresh saved session → dashboard; else saved creds → silent login
         // in the background. The dashboard is the entry point either way —
         // Tuya sign-in is optional (weather/car/thermostat/brands work without it).
@@ -8973,7 +9067,7 @@ impl App {
     }
 
     fn save(&self) {
-        save_config(&self.cfg);
+        queue_config_save(&self.cfg);
     }
 
     /// Write today's automatic layout backup if due (toggle on,
@@ -9796,8 +9890,12 @@ impl App {
         let on_screen = window_on_screen(ctx, self.window_hidden);
         let widget_recent =
             bridge::widget_polled_recently(&self.widget_shared, Duration::from_secs(15));
-        let demand = !self.cfg.server_mode
-            || pump_demand(on_screen, widget_recent, self.player_for.is_some());
+        // v2.6.0: demand gate in every mode, not just Server
+        // mode. Hidden in tray with no Picket polling and no
+        // player open suspends decode; showing the window or a
+        // widget poll restarts pumps on the next pass.
+        let demand =
+            pump_demand(on_screen, widget_recent, self.player_for.is_some());
         if !demand {
             if !self.pumps.is_empty() {
                 crate::hap::tstat_log(
@@ -9811,8 +9909,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
         for p in self.pumps.values() {
-            p.ui_wants_frames
-                .store(!self.cfg.server_mode || on_screen, Ordering::Relaxed);
+            p.ui_wants_frames.store(on_screen, Ordering::Relaxed);
         }
         if let Ok(mut g) = self.widget_shared.lock() {
             if g.wake_ctx.is_none() {
@@ -10247,7 +10344,7 @@ impl App {
             // directly, the UI only drains at 1 s so the frame
             // channel cannot grow — no 20 passes/s rendering an
             // invisible dashboard.
-            let tick = if !self.cfg.server_mode || window_on_screen(ctx, self.window_hidden) {
+            let tick = if window_on_screen(ctx, self.window_hidden) {
                 Duration::from_millis(50)
             } else {
                 Duration::from_secs(1)
@@ -10520,6 +10617,7 @@ impl App {
             p.stop();
         }
         self.save();
+        flush_pending_config_save(true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -11091,15 +11189,12 @@ impl App {
             }
         }
         if self.window_hidden {
-            // Server mode's tray shell is meant to sit there
-            // cheaply: tray actions arrive on their own thread
-            // and poke a repaint, so the hidden heartbeat only
-            // needs to be a slow backstop, not 5 frames/s.
-            ctx.request_repaint_after(if self.cfg.server_mode {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_millis(200)
-            });
+            // Tray actions arrive on their own thread and poke
+            // a repaint (and show the window directly), so the
+            // hidden heartbeat is only a slow backstop in every
+            // mode — not 5 frames/s rendering an invisible
+            // dashboard. Visible UI cadence is untouched.
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
     }
 
@@ -12961,8 +13056,7 @@ impl App {
         // the JSON snapshot 5x/s is pure waste — 30 s keeps it
         // fresh enough for a first poll, and that poll wakes us
         // for an immediate republish on the next pass.
-        let throttle = if !self.cfg.server_mode
-            || bridge::widget_polled_recently(
+        let throttle = if bridge::widget_polled_recently(
             &self.widget_shared,
             Duration::from_secs(15),
         ) {
@@ -14327,8 +14421,9 @@ impl App {
 
     /// Configured cadence (default 30 min) while dashboard is up.
     fn maybe_weather(&mut self, ctx: &egui::Context) {
-        // Server mode: no background polling while hidden.
-        if self.cfg.server_mode && !window_on_screen(ctx, self.window_hidden) {
+        // No weather polling while hidden (display-only data);
+        // on show, a stale cache refreshes immediately below.
+        if !window_on_screen(ctx, self.window_hidden) {
             ctx.request_repaint_after(Duration::from_secs(60));
             return;
         }
@@ -21945,6 +22040,25 @@ fn auto_ui_scale(unzoomed_width: f32) -> f32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            crate::hap::tstat_log(&format!(
+                "startup: first frame in {} ms",
+                self.launch_started.elapsed().as_millis()));
+        }
+        if !self.deferred_init_done {
+            // Non-first-frame init, one pass after launch:
+            // plug watcher/publish, daily layout backup, and
+            // the on-open update check. Tray, power endpoint,
+            // config and style were NOT deferred — minimized
+            // launch and Companion need them immediately.
+            self.deferred_init_done = true;
+            start_plug_watcher(self.plug_net.clone());
+            self.publish_plugs();
+            self.maybe_auto_backup();
+            self.spawn_update_check(false);
+            crate::hap::tstat_log("Update check on open started");
+        }
         self.check_resume(ui.ctx());
         self.poll_plug_association();
         // Auto-scale with window size: unzoomed width is invariant
@@ -22034,6 +22148,7 @@ impl eframe::App for App {
         if self.auto_backup_checked_at.elapsed() >= Duration::from_secs(3600) {
             self.maybe_auto_backup();
         }
+        flush_pending_config_save(false);
         self.poll_net();
         self.poll_screenshot(ui.ctx());
         self.poll_recordings(ui.ctx());
@@ -22143,6 +22258,7 @@ impl eframe::App for App {
                 Ok(_) => {
                     self.update_manual_install = false;
                     crate::hap::tstat_log("self-update helper spawned; quitting to install");
+                    flush_pending_config_save(true);
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -22165,6 +22281,7 @@ impl eframe::App for App {
                     // installer can replace this app while it isn't
                     // running. An installer exit is a real exit —
                     // close-to-tray must not turn it into a hide.
+                    flush_pending_config_save(true);
                     self.quitting = true;
                     match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
                         Ok(_) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
@@ -22323,7 +22440,15 @@ impl Drop for App {
     }
 }
 
+/// Process start, for the first-frame timing log.
+fn process_start() -> &'static std::sync::OnceLock<Instant> {
+    static START: std::sync::OnceLock<Instant> =
+        std::sync::OnceLock::new();
+    &START
+}
+
 fn main() -> eframe::Result<()> {
+    let _ = process_start().set(Instant::now());
     // Server mode: same exe under SCM (--service) or elevated
     // install/uninstall. Before single-instance/GUI, always.
     if let Some(code) = crate::service::main_mode(&std::env::args().collect::<Vec<String>>()) {
@@ -22897,7 +23022,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.6.0");
+        assert_eq!(APP_VERSION, "2.7.0");
     }
 
     #[test]
@@ -23496,6 +23621,33 @@ mod tests {
         let off: Config = serde_json::from_str(
             r#"{"service_enabled":false,"service_prompted":true}"#).unwrap();
         assert!(!off.service_enabled && off.service_prompted);
+    }
+
+    #[test]
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir()
+            .join(format!("homestead-atomic-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        write_file_atomic(&path, "{\"a\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+        write_file_atomic(&path, "{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_save_debounce_windows() {
+        let t0 = Instant::now();
+        // Quiet 2 s -> due; steady stream capped at 5 s.
+        assert!(!config_save_due(t0, t0, t0 + Duration::from_secs(1)));
+        assert!(config_save_due(t0, t0, t0 + Duration::from_secs(2)));
+        assert!(config_save_due(t0,
+            t0 + Duration::from_secs(4), t0 + Duration::from_secs(5)));
+        assert!(!config_save_due(t0,
+            t0 + Duration::from_secs(4), t0 + Duration::from_millis(4500)));
     }
 
     #[test]
@@ -27936,6 +28088,9 @@ mod tests {
             backup_path: "Homestead-backup.json".to_string(),
             backup_status: None,
             auto_backup_checked_at: Instant::now(),
+            launch_started: Instant::now(),
+            first_frame_logged: true,
+            deferred_init_done: true,
             pairing: None,
             pairing_qr: None,
             pairing_sent: Vec::new(),

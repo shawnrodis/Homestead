@@ -285,11 +285,22 @@ object Hs1 {
     }
 
     /** Relay frame: JSON padded to 2048, AES-256-GCM under
-     *  k_relay, AAD "hs1 relay", base64url(nonce12 || ct). */
-    fun sealRelay(keys: Hs1Keys, v: JSONObject): String {
+     *  k_relay, AAD "hs1 relay", base64url(nonce12 || ct).
+     *  When the peer advertised relay_z, the frame is deflated
+     *  INSIDE the envelope first (RelayCodec) and padded to the
+     *  next 512-byte bucket instead of the full 2048 — smaller
+     *  on ntfy, still padded. Peers that never advertised the
+     *  capability only ever receive the plain 2048 form. */
+    fun sealRelay(keys: Hs1Keys, v: JSONObject,
+                  peerSupportsZ: Boolean = false): String {
+        val encoded = RelayCodec.encode(v, peerSupportsZ)
+        val pad = if (encoded.optInt("z", 0) == 1) {
+            val approx = encoded.toString().length
+            ((approx + 511) / 512) * 512
+        } else RELAY_PAD
         val nonce = randomBytes(12)
         val ct = aeadSeal(keys.kRelay, nonce,
-            "hs1 relay".toByteArray(Charsets.UTF_8), paddedJson(v, RELAY_PAD))
+            "hs1 relay".toByteArray(Charsets.UTF_8), paddedJson(encoded, pad))
         return Base64.getUrlEncoder().withoutPadding().encodeToString(nonce + ct)
     }
 
@@ -305,7 +316,12 @@ object Hs1 {
         val plain = aeadOpen(keys.kRelay, raw.copyOf(12),
             "hs1 relay".toByteArray(Charsets.UTF_8),
             raw.copyOfRange(12, raw.size)) ?: return null
-        return try { JSONObject(String(plain, Charsets.UTF_8)) } catch (e: Exception) { null }
+        val frame = try {
+            JSONObject(String(plain, Charsets.UTF_8))
+        } catch (e: Exception) { return null }
+        // Accept compressed and plain alike; a corrupt/bomb
+        // compressed frame decodes to null and is dropped.
+        return RelayCodec.decode(frame)
     }
 }
 
@@ -1055,6 +1071,14 @@ object UdpEndpoint {
 // ---- STUN (hand-rolled, from the punch socket) ----
 
 object Stun {
+    // Reflexive-candidate cache: STUN answers are stable for a
+    // NAT mapping's life; 5-minute TTL, invalidated on network
+    // change (ReverseChannel.kick). Saves two UDP round trips
+    // per punch offer / presence refresh.
+    private val cache = TtlCache<String, Pair<InetSocketAddress?, String>>(
+        5 * 60_000L)
+    fun invalidateCache() { cache.invalidateAll() }
+    fun cacheCounters(): String = cache.counters()
     fun query(socket: DatagramSocket, serverHost: String, serverPort: Int): InetSocketAddress? {
         val txid = randomBytes(12)
         val req = ByteArray(20)
@@ -1062,7 +1086,7 @@ object Stun {
         req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42
         System.arraycopy(txid, 0, req, 8, 12)
         val server = try {
-            InetSocketAddress(InetAddress.getByName(serverHost), serverPort)
+            InetSocketAddress(DnsCache.resolve(serverHost), serverPort)
         } catch (e: Exception) {
             return null
         }
@@ -1136,16 +1160,20 @@ object Stun {
      *  traffic will use. Two servers: same mapped port = cone,
      *  different = symmetric (punch unlikely; say so). */
     fun srflx(ctx: Context): Pair<InetSocketAddress?, String> {
+        cache.get("srflx", System.currentTimeMillis())?.let { return it }
         val socket = UdpEndpoint.ensure(ctx, rebind = true)
         val a = query(socket, "stun.l.google.com", 19302)
         val b = query(socket, "stun.cloudflare.com", 3478)
-        return when {
+        val result = when {
             a != null && b != null ->
                 a to if (a.port == b.port && a.address == b.address) "cone" else "symmetric"
             a != null -> a to "unknown"
             b != null -> b to "unknown"
             else -> null to "unknown"
         }
+        if (result.first != null)
+            cache.put("srflx", result, System.currentTimeMillis())
+        return result
     }
 }
 
@@ -1162,7 +1190,16 @@ object Mailbox {
      *  network and say so plainly. Topic never logged. */
     fun publishStatus(
         topic: String, sealed: String, timeoutMs: Int = 15_000,
-    ): Int? {
+    ): Int? = publishOutcome(topic, sealed, timeoutMs).first
+
+    /** (status, Retry-After seconds) — a 429's own backoff
+     *  instruction, honored by relay/presence instead of a
+     *  guessed fixed cooldown. Body fully read and no
+     *  disconnect(): the connection returns to the keep-alive
+     *  pool for the next publish/poll. */
+    fun publishOutcome(
+        topic: String, sealed: String, timeoutMs: Int = 15_000,
+    ): Pair<Int?, Long?> {
         return try {
             val conn = URL("$BASE/$topic").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
@@ -1171,10 +1208,14 @@ object Mailbox {
             conn.doOutput = true
             conn.outputStream.use { it.write(sealed.toByteArray(Charsets.UTF_8)) }
             val status = conn.responseCode
-            conn.disconnect()
-            status
+            val retry = retryAfterSecs(conn)
+            try {
+                (if (status >= 400) conn.errorStream else conn.inputStream)
+                    ?.use { it.readBytes() }
+            } catch (e: Exception) { /* pool reuse is best-effort */ }
+            status to retry
         } catch (e: Exception) {
-            null
+            null to null
         }
     }
 
@@ -1185,7 +1226,14 @@ object Mailbox {
     class PollOutcome(
         val messages: List<Triple<String, Long, String>>,
         val httpStatus: Int?,
+        val retryAfterSecs: Long? = null,
     )
+
+    /** Retry-After in seconds (delta-seconds form; ntfy's
+     *  form). Capped by callers, never trusted unbounded. */
+    fun retryAfterSecs(conn: HttpURLConnection): Long? =
+        conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()
+            ?.takeIf { it in 0..3600 }
 
     /** Cached messages since a duration ("4h") or message id:
      *  (id, time, sealed). Topic never logged. [timeoutMs] bounds
@@ -1205,13 +1253,14 @@ object Mailbox {
             conn.connectTimeout = minOf(10_000, timeoutMs)
             conn.readTimeout = timeoutMs
             val status = conn.responseCode
+            val retry = retryAfterSecs(conn)
             if (status !in 200..299) {
-                conn.disconnect()
-                return PollOutcome(emptyList(), status)
+                try { conn.errorStream?.use { it.readBytes() } }
+                catch (e: Exception) { /* best-effort pool reuse */ }
+                return PollOutcome(emptyList(), status, retry)
             }
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
-            PollOutcome(parseLines(text), status)
+            PollOutcome(parseLines(text), status, retry)
         } catch (e: Exception) {
             PollOutcome(emptyList(), null)
         }
@@ -1291,6 +1340,47 @@ object Routes {
     // publish a sealed frame every tick. Commands and find
     // requests are never throttled — only stats.
     private val relayStatsCache = ConcurrentHashMap<String, Pair<Long, JSONObject>>()
+    // Full-ladder-failure backoff per computer (asleep/off):
+    // polling skips the network entirely inside the window and
+    // replays the last failure; manual work never waits.
+    private val ladderBackoff = ConcurrentHashMap<String, LadderBackoff>()
+    @Volatile private var lastLanSuccessMs = 0L
+    // Change-only route/reverse logging + 5-minute summaries.
+    val logThrottle = LogThrottle()
+    // Desktops that advertised relay compression (presence /
+    // status caps). Absent = plain frames only, forever safe.
+    private val relayZPeers = ConcurrentHashMap<String, Boolean>()
+
+    fun backoffFor(pcId: String): LadderBackoff =
+        ladderBackoff.getOrPut(pcId) { LadderBackoff() }
+
+    /** Instant backoff reset: foreground, pull-to-refresh,
+     *  wake press, network change, fresh presence, test routes. */
+    fun resetBackoff(pcId: String? = null, why: String = "") {
+        if (pcId != null) ladderBackoff[pcId]?.reset()
+        else ladderBackoff.values.forEach { it.reset() }
+    }
+
+    fun lastLanSuccessMs(): Long = lastLanSuccessMs
+    fun peerSupportsRelayZ(pcId: String): Boolean =
+        relayZPeers[pcId] == true
+
+    fun noteCaps(pcId: String, body: JSONObject?) {
+        val caps = body?.optJSONArray("caps") ?: return
+        for (i in 0 until caps.length()) {
+            if (caps.optString(i) == RelayCodec.CAPABILITY)
+                relayZPeers[pcId] = true
+        }
+    }
+
+    /** Log through the change-only throttle; summaries flush
+     *  opportunistically from ladder calls (no extra timer). */
+    fun logThrottled(ctx: Context, key: String, message: String) {
+        if (logThrottle.shouldLog(key, message, System.currentTimeMillis()))
+            DiagLog.log(ctx, message)
+        logThrottle.summaries(System.currentTimeMillis())
+            .forEach { DiagLog.log(ctx, "log-summary: $it") }
+    }
 
     fun lastRouteLabel(pcId: String): String? = lastRoute[pcId]?.label
 
@@ -1334,6 +1424,10 @@ object Routes {
     private fun noteRoute(ctx: Context, pc: PairedPc, rung: Rung) {
         val previous = lastRoute.put(pc.id, rung)
         lastRouteAt[pc.id] = System.currentTimeMillis()
+        if (rung == Rung.LAN)
+            lastLanSuccessMs = System.currentTimeMillis()
+        // Any proven route ends the asleep backoff instantly.
+        ladderBackoff[pc.id]?.reset()
         if (previous != rung)
             DiagLog.log(ctx, "routes: ${pc.name} now reached via ${rung.label}")
     }
@@ -1344,6 +1438,7 @@ object Routes {
      *  server from 5G without a mailbox presence publish —
      *  ntfy 429s starved presence while mapped HS1 worked. */
     fun cacheCandidates(ctx: Context, pc: PairedPc, body: JSONObject?) {
+        noteCaps(pc.id, body)
         val candJson = body?.optJSONObject("outside")
             ?.optJSONObject("candidates") ?: return
         val cand = Candidates.fromJson(candJson)
@@ -1385,7 +1480,7 @@ object Routes {
         if (!force && cached != null &&
             (cached.first.mappedHost.isNotEmpty() ||
              cached.first.ipv6.isNotEmpty()) &&
-            nowSecs() - cached.second < 2 * 3600) {
+            nowSecs() - cached.second < 8 * 3600) {
             return cached
         }
         if (!force && now - fetched < 10 * 60_000) {
@@ -1394,7 +1489,22 @@ object Routes {
         }
         presenceFetchedAt[pc.id] = now
         val keys = Hs1Keys(token)
-        val messages = Mailbox.poll(keys.topic(toDesktop = false), "4h")
+        // Desktop presence heartbeat is 6 h (change-driven
+        // otherwise); look back 12 h so a heartbeat is never
+        // missed, and a cached copy is trusted for 8 h above.
+        val outcome = Mailbox.pollOutcome(keys.topic(toDesktop = false), "12h")
+        if (outcome.httpStatus == 429) {
+            // Honor Retry-After (capped 15 min) before polling
+            // presence again; cached candidates keep working.
+            val waitMs = minOf(15 * 60_000L,
+                maxOf(60_000L, (outcome.retryAfterSecs ?: 300) * 1000))
+            presenceFetchedAt[pc.id] =
+                now + waitMs - 10 * 60_000L
+            logThrottled(ctx, "presence-429-${pc.id}",
+                "routes: presence poll for ${pc.name} rate-limited " +
+                    "(HTTP 429); backing off ${waitMs / 1000}s")
+        }
+        val messages = outcome.messages
         var best: Pair<Candidates, Long>? = null
         for ((_, _, sealed) in messages) {
             val v = Hs1.openMailbox(keys, sealed) ?: continue
@@ -1411,11 +1521,16 @@ object Routes {
                     "belongs to another paired computer — ignoring")
                 continue
             }
+            noteCaps(pc.id, v)
             val ts = v.optLong("ts")
             if (best == null || ts > best.second)
                 best = Candidates.fromJson(v.optJSONObject("candidates")) to ts
         }
         if (best != null) {
+            // Fresh presence = the desktop is awake: any asleep
+            // backoff for it ends now.
+            if (nowSecs() - best.second < 600)
+                ladderBackoff[pc.id]?.reset()
             presenceCache[pc.id] = best
             Store(ctx).put("presence_${pc.id}", JSONObject()
                 .put("candidates", best.first.toJson()).put("ts", best.second).toString())
@@ -1460,6 +1575,7 @@ object Routes {
                         body = body?.toString(),
                         timeoutMs = timeoutMs)
                 } catch (e: Exception) {
+                    OpenVpn.lanProbeFailed(ctx)
                     throw RouteFailure(rung,
                         "LAN unreachable (${e.javaClass.simpleName})")
                 }
@@ -1536,7 +1652,7 @@ object Routes {
                     val udpPort = if (cand.mappedUdpPort != 0)
                         cand.mappedUdpPort else cand.mappedPort
                     val target = InetSocketAddress(
-                        InetAddress.getByName(cand.mappedHost), udpPort)
+                        DnsCache.resolve(cand.mappedHost), udpPort)
                     val session = UdpEndpoint.punch(ctx, pc, token,
                         listOf(target), timeoutMs.toLong().coerceAtLeast(3000))
                         ?: throw RouteFailure(rung,
@@ -1645,7 +1761,13 @@ object Routes {
             .put("machine_id", pc.machineId)
             .put("method", method).put("path", path)
             .put("body", body ?: JSONObject.NULL)
-        val sealed = Hs1.sealRelay(keys, frame)
+            // Capability advertisement inside the sealed frame:
+            // the desktop compresses its reply only when this
+            // is present, so older Companions get plain frames.
+            .put("caps", org.json.JSONArray()
+                .put(RelayCodec.CAPABILITY))
+        val sealed = Hs1.sealRelay(keys, frame,
+            peerSupportsZ = peerSupportsRelayZ(pc.id))
         if (sealed.length > Hs1.RELAY_MAX_SEALED)
             throw RouteFailure(Rung.RELAY,
                 "request too large for the relay mailbox (last resort)")
@@ -1653,9 +1775,13 @@ object Routes {
             "(last resort via mailbox)")
         // The budget covers publish + polling together.
         val deadline = System.currentTimeMillis() + timeoutMs
-        val publishStatus = Mailbox.publishStatus(
+        val (publishStatus, publishRetryAfter) = Mailbox.publishOutcome(
             keys.topic(toDesktop = true), sealed,
             minOf(10_000, maxOf(1_000, timeoutMs / 2)))
+        if (publishStatus == 429 && publishRetryAfter != null)
+            rungCooldownMs["${pc.id}|${Rung.RELAY}"] =
+                minOf(15 * 60_000L, maxOf(5 * 60_000L,
+                    publishRetryAfter * 1000))
         if (publishStatus == null || publishStatus !in 200..299)
             throw RouteFailure(Rung.RELAY, when (publishStatus) {
                 429 -> "relay mailbox rate-limited (HTTP 429) — relay is " +
@@ -1711,7 +1837,13 @@ object Routes {
             val left = deadline - System.currentTimeMillis()
             if (left <= 0) break
             val sleepMs = if (outcome.httpStatus == 429)
-                maxOf(backoffMs, 5_000L) else backoffMs
+                maxOf(backoffMs, 5_000L,
+                    minOf(60_000L, (outcome.retryAfterSecs ?: 0) * 1000))
+                else backoffMs
+            if (outcome.httpStatus == 429 && outcome.retryAfterSecs != null)
+                rungCooldownMs["${pc.id}|${Rung.RELAY}"] =
+                    minOf(15 * 60_000L, maxOf(5 * 60_000L,
+                        outcome.retryAfterSecs * 1000))
             backoffMs = if (backoffMs < 2_000L) 2_000L else 5_000L
             try {
                 Thread.sleep(minOf(sleepMs, left))
@@ -1774,9 +1906,19 @@ object Routes {
     fun call(
         ctx: Context, pc: PairedPc, method: String, path: String,
         body: JSONObject? = null, timeoutMs: Int = 4000,
+        urgency: RouteUrgency = RouteUrgency.MANUAL,
     ): JSONObject {
         val token = Pcs.token(ctx, pc)
             ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
+        // Asleep backoff: polling inside the window replays the
+        // last full-ladder failure with zero network traffic
+        // (no LAN timeout, no punch, no relay publish). Manual
+        // calls always climb the ladder immediately.
+        val backoff = backoffFor(pc.id)
+        if (backoff.shouldSkip(System.currentTimeMillis(), urgency)) {
+            throw ApiException(backoff.lastMessage
+                ?: "${pc.name} unreachable — asleep, off, or Homestead not running.")
+        }
         val lock = callLocks.getOrPut(pc.id) { Any() }
         synchronized(lock) {
             val requestId = UUID.randomUUID().toString()
@@ -1854,13 +1996,23 @@ object Routes {
                         rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
                     else rungCooldownMs.remove("${pc.id}|$rung")
                     failures += "${rung.label}: ${e.message}"
-                    DiagLog.log(ctx, "routes: ${pc.name} ${rung.label} failed — ${e.message}")
+                    logThrottled(ctx, "rung-${pc.id}-${rung.label}",
+                        "routes: ${pc.name} ${rung.label} failed — ${e.message}")
                 }
             }
-            throw ApiException(
-                "${pc.name} unreachable — asleep, off, or Homestead not running." +
-                    if (failures.isNotEmpty())
-                        " (${failures.joinToString("; ")})" else "")
+            val message = "${pc.name} unreachable — asleep, off, or Homestead not running." +
+                if (failures.isNotEmpty())
+                    " (${failures.joinToString("; ")})" else ""
+            val delay = backoff.noteFailure(
+                System.currentTimeMillis(), urgency, message)
+            if (delay > 0) {
+                // State change only: each escalation logs once,
+                // repeats inside the window never reach here.
+                DiagLog.log(ctx, "routes: ${pc.name} full ladder failed " +
+                    "(${backoff.failures}x); polling backoff ${delay / 1000}s " +
+                    "(${urgency.name.lowercase()})")
+            }
+            throw ApiException(message)
         }
     }
 
@@ -1869,6 +2021,8 @@ object Routes {
     /** Test routes: one row per rung, plain reasons. Identity
      *  check per rung (same PC proof), bypassing cooldowns. */
     fun testRoutes(ctx: Context, pc: PairedPc): List<RouteRow> {
+        // Explicit test: instant backoff reset, full ladder.
+        resetBackoff(pc.id, "test routes")
         val token = Pcs.token(ctx, pc)
             ?: return listOf(RouteRow(Rung.LAN, false, "no power token — pair again"))
         if (!pc.outsideEnabled) {
@@ -1927,7 +2081,7 @@ object Routes {
                 if (e.message?.contains("429") == true)
                     rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
                 var detail = e.message ?: "failed"
-                if (presenceAgeMin != null && presenceAgeMin > 150 &&
+                if (presenceAgeMin != null && presenceAgeMin > 7 * 60 &&
                     rung != Rung.LAN && rung != Rung.VPN) {
                     detail += " (desktop presence is ${presenceAgeMin / 60}h old — " +
                         "it may be asleep or off)"
@@ -2019,8 +2173,9 @@ object OutsideMailbox {
                         minOf(120_000L,
                             20_000L shl minOf(failureStreak - 1, 3))
                     }
-                    DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
-                        "HTTP $httpStatus; backing off ${backoff / 1000}s")
+                    Routes.logThrottled(ctx, "mailbox-${pc.id}",
+                        "outside: mailbox poll for ${pc.name} " +
+                            "HTTP $httpStatus; backing off ${backoff / 1000}s")
                     conn.disconnect()
                     Thread.sleep(backoff)
                     continue
@@ -2051,9 +2206,10 @@ object OutsideMailbox {
                 failureStreak++
                 val backoff = minOf(120_000L,
                     20_000L shl minOf(failureStreak - 1, 3))
-                DiagLog.log(ctx, "outside: mailbox poll for ${pc.name} " +
-                    "failed (${e.javaClass.simpleName}); " +
-                    "backing off ${backoff / 1000}s")
+                Routes.logThrottled(ctx, "mailbox-${pc.id}",
+                    "outside: mailbox poll for ${pc.name} " +
+                        "failed (${e.javaClass.simpleName}); " +
+                        "backing off ${backoff / 1000}s")
                 Thread.sleep(backoff)
             }
         }
@@ -2079,6 +2235,7 @@ object OutsideMailbox {
                 .put("kind", "offer").put("v", 1).put("ts", nowSecs())
                 .put("id", UUID.randomUUID().toString())
                 .put("purpose", "find-ready")
+                .put("caps", org.json.JSONArray().put(RelayCodec.CAPABILITY))
                 .put("candidates", phoneCandidates(ctx).toJson())
             Mailbox.publish(keys.topic(toDesktop = true),
                 Hs1.sealMailbox(keys, ready, Hs1.OFFER_PAD))
@@ -2226,8 +2383,10 @@ object OutsideMailbox {
  * ring never waits on a mailbox publish — ntfy rate limits
  * (HTTP 429 in the field) starved offers while the phone was
  * already re-registering over HS1. Mailbox offer/relay stays
- * as fallback only. Keepalive is one small status request a
- * minute; reconnect backs off 5 s -> 60 s.
+ * as fallback only. Keepalive is one small status request
+ * every 45 s (unchanged — Find My Phone depends on it);
+ * reconnect to an asleep computer backs off 5 s -> 5 min,
+ * reset instantly by a network change (kick).
  */
 object ReverseChannel {
     private val running = ConcurrentHashMap<String, Boolean>()
@@ -2251,6 +2410,11 @@ object ReverseChannel {
     fun kick(ctx: Context, why: String) {
         DiagLog.log(ctx, "outside: reverse channels kicked ($why); " +
             "reconnecting on the new network")
+        // Network change: asleep backoffs and cached STUN/DNS
+        // answers from the old network are void instantly.
+        Routes.resetBackoff(why = why)
+        Stun.invalidateCache()
+        DnsCache.invalidateAll()
         sessions.values.forEach { try { it.close() } catch (e: Exception) {} }
         sessions.clear()
         threads.values.forEach { it.interrupt() }
@@ -2280,8 +2444,15 @@ object ReverseChannel {
             }
             val session = connect(ctx, pc, token)
             if (session == null) {
+                // Asleep/off: exponential backoff to 5 min so a
+                // sleeping desktop costs ~12 attempts/hour, not
+                // one a minute forever. Kick (network change)
+                // interrupts the sleep and resets via reconnect.
+                Routes.logThrottled(ctx, "reverse-backoff-${pc.id}",
+                    "outside: reverse channel to ${pc.name} unreachable; " +
+                        "retrying in ${backoffMs / 1000}s")
                 sleepQuiet(backoffMs)
-                backoffMs = minOf(backoffMs * 2, 60_000L)
+                backoffMs = minOf(backoffMs * 2, 300_000L)
                 continue
             }
             backoffMs = 5_000L
@@ -2324,9 +2495,10 @@ object ReverseChannel {
         }
         targets += Triple("lan", pc.host, pc.port)
         val distinct = targets.distinctBy { it.second to it.third }
-        DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
-            "trying ${distinct.joinToString(",") { it.first }}" +
-            if (cand == null) " (no cached candidates)" else "")
+        Routes.logThrottled(ctx, "reverse-try-${pc.id}",
+            "outside: reverse channel to ${pc.name} " +
+                "trying ${distinct.joinToString(",") { it.first }}" +
+                if (cand == null) " (no cached candidates)" else "")
         for ((kind, host, port) in distinct) {
             try {
                 val session = TcpHs1Session.connect(ctx, host, port, token,
@@ -2335,8 +2507,9 @@ object ReverseChannel {
                     "${pc.name} connected via $kind")
                 return session
             } catch (e: Exception) {
-                DiagLog.log(ctx, "outside: reverse channel to " +
-                    "${pc.name} $kind failed (${e.javaClass.simpleName})")
+                Routes.logThrottled(ctx, "reverse-fail-${pc.id}-$kind",
+                    "outside: reverse channel to " +
+                        "${pc.name} $kind failed (${e.javaClass.simpleName})")
             }
         }
         return null

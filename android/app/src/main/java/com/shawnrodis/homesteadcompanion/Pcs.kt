@@ -154,7 +154,7 @@ object Pcs {
 
     /** Last proven keyboard/mouse/trackpad activity, as epoch ms. */
     fun lastActiveMs(ctx: Context, pc: PairedPc): Long? =
-        Store(ctx).get("pc_last_active_${pc.id}")?.toLongOrNull()
+        Store(ctx).getBatched("pc_last_active_${pc.id}")?.toLongOrNull()
             ?.takeIf { it > 0 }
 
     private fun activeFrom(ctx: Context, list: List<PairedPc>): PairedPc? {
@@ -183,9 +183,10 @@ object Pcs {
         if (lastActiveMs <= 0) return
         val store = Store(ctx)
         val previousActiveId = active(ctx)?.id
-        val old = store.get("pc_last_active_$id")?.toLongOrNull() ?: 0L
+        val old = store.getBatched("pc_last_active_$id")
+            ?.toLongOrNull() ?: 0L
         if (lastActiveMs > old)
-            store.put("pc_last_active_$id", lastActiveMs.toString())
+            store.putBatched("pc_last_active_$id", lastActiveMs.toString())
         val list = list(ctx)
         val nowActive = activeFrom(ctx, list) ?: return
         if (nowActive.id != previousActiveId) {

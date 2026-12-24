@@ -217,6 +217,7 @@ object RefreshRates {
  *  passwords are never stored, same rule as desktop. */
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("companion", Context.MODE_PRIVATE)
+    init { batcherPrefs = prefs }
 
     private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -257,6 +258,50 @@ class Store(context: Context) {
 
     fun put(name: String, value: String?) =
         prefs.edit().apply { if (value == null) remove(name) else putString(name, value) }.apply()
+
+    /** Batched put for high-frequency state (activity
+     *  timestamps, cached stats — written every poll): writes
+     *  coalesce in a 2 s quiet window into one editor batch.
+     *  Reads see pending values immediately; [flushBatched]
+     *  on background/quit persists everything. SharedPreferences
+     *  apply() is itself crash-safe for process death. */
+    fun putBatched(name: String, value: String?) {
+        // ConcurrentHashMap rejects nulls: removals tracked apart.
+        if (value == null) {
+            batchedValues.remove(name); batchedRemovals.add(name)
+        } else {
+            batchedRemovals.remove(name); batchedValues[name] = value
+        }
+        batcher.put(name, value, System.currentTimeMillis())
+        batcher.tick(System.currentTimeMillis())
+    }
+
+    fun getBatched(name: String): String? = when {
+        batchedRemovals.contains(name) -> null
+        batchedValues.containsKey(name) -> batchedValues[name]
+        else -> get(name)
+    }
+
+    companion object {
+        private val batchedValues =
+            java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val batchedRemovals =
+            java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        @Volatile private var batcherPrefs:
+            android.content.SharedPreferences? = null
+        private val batcher = WriteBatcher(quietMs = 2_000L) { batch ->
+            val prefs = batcherPrefs ?: return@WriteBatcher
+            val editor = prefs.edit()
+            for ((k, v) in batch) {
+                if (v == null) editor.remove(k) else editor.putString(k, v)
+            }
+            editor.apply()
+        }
+        fun flushBatched() { batcher.flush() }
+        fun batchCounters(): String =
+            "batches=${batcher.batches.get()} " +
+                "coalesced=${batcher.writesCoalesced.get()}"
+    }
 
     fun get(name: String): String? = prefs.getString(name, null)
 

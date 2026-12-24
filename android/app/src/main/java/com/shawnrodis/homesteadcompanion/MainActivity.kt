@@ -84,6 +84,9 @@ class MainActivity : ComponentActivity() {
     private var pendingTab by mutableStateOf<String?>(null)
     private var pendingPower by mutableStateOf<String?>(null)
 
+    private val launchStartedMs = System.currentTimeMillis()
+    private var firstFrameLogged = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingCommand = intent?.getStringExtra("car_command")
@@ -107,6 +110,16 @@ class MainActivity : ComponentActivity() {
                     onBackground = Txt, onSurface = Txt,
                 )
             ) {
+                // Cold-start instrumentation: first composition
+                // time. Car/thermostat/update/reconcile work is
+                // already deferred to LaunchedEffect threads
+                // after this frame.
+                if (!firstFrameLogged) {
+                    firstFrameLogged = true
+                    DiagLog.log(this@MainActivity,
+                        "startup: first frame in " +
+                        "${System.currentTimeMillis() - launchStartedMs} ms")
+                }
                 App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
             }
         }
@@ -127,6 +140,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        // Flush batched activity/cache writes before background.
+        Store.flushBatched()
         OpenVpn.appBackground(this)
         super.onStop()
     }
@@ -436,7 +451,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
             fun refreshPc(pc: PairedPc) {
                 try {
-                    val st = Power.stats(ctx, pc)
+                    val st = Power.stats(ctx, pc,
+                        urgency = RouteUrgency.MANUAL)
                     Power.cacheStats(ctx, st, pc)
                     Pcs.noteHostname(ctx, pc.id, st.hostname)
                     st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
@@ -596,7 +612,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
 
     // Auto-refresh while open at the chosen intervals (desktop options).
     LaunchedEffect(carInterval) {
-        delay(17_000) // staggered phase vs thermostat/stats pollers
+        // Aligned to the shared wakeup grid (same boundary the
+        // background worker uses); the chosen interval itself
+        // is unchanged, only the phase.
+        delay(WakeBatch.initialDelayMs(System.currentTimeMillis(),
+            carInterval * 60_000L).coerceAtLeast(17_000))
         while (true) {
             delay(carInterval * 60_000L)
             if (Repo.droneSignedIn(ctx)) async({
@@ -606,7 +626,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         }
     }
     LaunchedEffect(thermoInterval) {
-        delay(41_000) // staggered phase vs car/stats pollers
+        delay(WakeBatch.initialDelayMs(System.currentTimeMillis(),
+            thermoInterval * 60_000L).coerceAtLeast(41_000))
         while (true) {
             delay(thermoInterval * 60_000L)
             if (Repo.resideoSignedIn(ctx)) async({
@@ -1193,7 +1214,7 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
                     val threads = due.map { pc ->
                         Thread {
                             try {
-                                val st = Power.stats(ctx, pc)
+                                val st = Power.stats(ctx, pc, ttlMs = 4_500L)
                                 Power.cacheStats(ctx, st, pc)
                                 Pcs.noteHostname(ctx, pc.id, st.hostname)
                                 st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
@@ -1236,8 +1257,9 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
                                 else -> 120_000L
                             }
                             dueAt[pc.id] = after + backoff
-                            DiagLog.log(ctx, "poll: ${pc.name} unreachable, " +
-                                "Home activity check backing off ${backoff / 1000}s")
+                            Routes.logThrottled(ctx, "poll-home-${pc.id}",
+                                "poll: ${pc.name} unreachable, " +
+                                    "Home activity check backing off ${backoff / 1000}s")
                         }
                         else -> dueAt[pc.id] = after + 30_000L
                     }
@@ -1843,7 +1865,8 @@ fun PcStatsCard(
             while (Capture.frozen) delay(400)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
-                    val st = Power.stats(ctx, thisPc)
+                    val st = Power.stats(ctx, thisPc,
+                        ttlMs = (pollMs - 100).coerceAtLeast(400L))
                     Power.cacheStats(ctx, st, thisPc)
                     if (thisPc != null &&
                         Pcs.noteHostname(ctx, thisPc.id, st.hostname))
@@ -1897,8 +1920,9 @@ fun PcStatsCard(
                     val backoff = minOf(60_000L,
                         5_000L shl minOf(unreachableStreak - 1, 4))
                     if (unreachableStreak <= 5 && thisPc != null)
-                        DiagLog.log(ctx, "poll: ${thisPc.name} unreachable, " +
-                            "stats polling backing off ${backoff / 1000}s")
+                        Routes.logThrottled(ctx, "poll-card-${thisPc.id}",
+                            "poll: ${thisPc.name} unreachable, " +
+                                "stats polling backing off ${backoff / 1000}s")
                     maxOf(pollMs, backoff)
                 }
                 else -> {
@@ -1978,16 +2002,26 @@ fun PcStatsCard(
                         )
                     }
                 }
-                statRow("CPU", st.cpuPct, "", "cpu")
-                if (st.gpuPct != null)
-                    statRow("GPU core", st.gpuPct, "", "gpu")
-                if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
-                    statRow("VRAM", st.gpuMemUsedGb / st.gpuMemTotalGb * 100,
-                        " \u00b7 %.1f/%.0f GB".format(st.gpuMemUsedGb, st.gpuMemTotalGb), "vram")
+                key("cpu", GaugeStability.displayKey(st.cpuPct, "")) {
+                    statRow("CPU", st.cpuPct, "", "cpu")
                 }
-                statRow("RAM", st.ramPct,
-                    if (st.ramUsedGb != null && st.ramTotalGb != null)
-                        " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else "", "ram")
+                if (st.gpuPct != null)
+                    key("gpu", GaugeStability.displayKey(st.gpuPct, "")) {
+                        statRow("GPU core", st.gpuPct, "", "gpu")
+                    }
+                if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
+                    val vramPct = st.gpuMemUsedGb / st.gpuMemTotalGb * 100
+                    val vramDetail = " \u00b7 %.1f/%.0f GB"
+                        .format(st.gpuMemUsedGb, st.gpuMemTotalGb)
+                    key("vram", GaugeStability.displayKey(vramPct, vramDetail)) {
+                        statRow("VRAM", vramPct, vramDetail, "vram")
+                    }
+                }
+                val ramDetail = if (st.ramUsedGb != null && st.ramTotalGb != null)
+                    " \u00b7 %.1f/%.0f GB".format(st.ramUsedGb, st.ramTotalGb) else ""
+                key("ram", GaugeStability.displayKey(st.ramPct, ramDetail)) {
+                    statRow("RAM", st.ramPct, ramDetail, "ram")
+                }
                 // Disk: active-time % meter (Task Manager style)
                 // for the most active drive (hysteresis above),
                 // read/write rates beside it; overall + every
@@ -2036,9 +2070,8 @@ fun PcStatsCard(
                     // while this row sat inside the macOS-only
                     // wake-assertions block (field 2026-12-24).
                     LaunchedEffect(st.hostname) {
-                        DiagLog.log(ctx, "wattage ${st.hostname}: row composed " +
-                            "total=%.0fW max=%.0fW".format(
-                                st.wattsTotal, st.wattsMax))
+                        DiagLog.log(ctx,
+                            "wattage ${st.hostname}: row composed")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)

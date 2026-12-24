@@ -323,6 +323,9 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "pre_login": ctx.service,
         "outside": outside_json(ctx),
         "plug": plug_assoc_json(ctx),
+        // Capability advertisement: relay frames may be
+        // deflated inside the sealed envelope (v2.6.0).
+        "caps": ["relay_z"],
     })
 }
 
@@ -420,6 +423,11 @@ pub fn run_power_action_pub(action: &str) -> Result<(), String> {
 }
 
 fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
+    reply_keep(stream, status, body, false);
+}
+
+fn reply_keep(stream: &mut TcpStream, status: u16, body: &Value,
+              keep_alive: bool) {
     let text = body.to_string();
     let reason = match status {
         200 => "OK",
@@ -430,8 +438,9 @@ fn reply(stream: &mut TcpStream, status: u16, body: &Value) {
     };
     let _ = stream.write_all(
         format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-            text.len()
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{text}",
+            text.len(),
+            if keep_alive { "keep-alive" } else { "close" }
         )
         .as_bytes(),
     );
@@ -578,6 +587,55 @@ fn dedupe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String,
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Delta stats state: the last full payload sent (with its
+/// sequence). One paired phone polls stats, so one slot is
+/// enough; a base-sequence mismatch (reconnect, version
+/// change, another client, periodic backstop) always answers
+/// with a full snapshot. Correctness: Companion merges the
+/// delta onto exactly the base it named, and merge(diff)==full
+/// is test-proven on both sides.
+fn delta_state() -> &'static std::sync::Mutex<(u64, Option<Value>, u64)> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Mutex<(u64, Option<Value>, u64)>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new((0, None, 0)))
+}
+
+fn delta_stats_reply(full: Value, request: &Value) -> Value {
+    let mut state = delta_state().lock().unwrap();
+    state.0 += 1;
+    let seq = state.0;
+    state.2 += 1;
+    let base_seq = request["_delta_base_seq"].as_u64();
+    let base_version_ok = request["_delta_version"].as_str()
+        .map(|v| v == env!("CARGO_PKG_VERSION"))
+        .unwrap_or(false);
+    // Full snapshot on connect (no base), version change,
+    // unknown base (reconnect), and every 60th reply.
+    let can_delta = base_version_ok
+        && base_seq == Some(seq - 1)
+        && state.1.is_some()
+        && state.2 % 60 != 0;
+    let reply = if can_delta {
+        let prev = state.1.as_ref().unwrap();
+        let mut delta = crate::stats::delta_diff(prev, &full);
+        if let Some(o) = delta.as_object_mut() {
+            o.insert("_delta".into(), json!(true));
+            o.insert("_base_seq".into(), json!(seq - 1));
+            o.insert("_seq".into(), json!(seq));
+        }
+        delta
+    } else {
+        let mut f = full.clone();
+        if let Some(o) = f.as_object_mut() {
+            o.insert("_seq".into(), json!(seq));
+        }
+        f
+    };
+    state.1 = Some(full);
+    reply
+}
+
 /// The route semantics shared by LAN HTTP and HS1 (outside
 /// routes): same paths, same JSON, same opt-ins. Auth is done
 /// by the caller (bearer token / HS1 handshake). Returns
@@ -683,17 +741,21 @@ fn dispatch_inner(
             "pre_login": ctx.service,
             "outside": outside_json(ctx),
             "plug": plug_assoc_json(ctx),
+            "caps": ["relay_z"],
             }), None)
         }
         ("GET", "/power/identity") => (200, identity_json(ctx), None),
         ("GET", "/power/stats") => {
             crate::stats::note_demand();
-            let mut body = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
-            if let Some(o) = body.as_object_mut() {
+            let mut full = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
+            if let Some(o) = full.as_object_mut() {
                 o.insert("outside".into(), outside_json(ctx));
                 o.insert("plug".into(), plug_assoc_json(ctx));
+                o.insert("version".into(),
+                    json!(env!("CARGO_PKG_VERSION")));
+                o.insert("caps".into(), json!(["relay_z"]));
             }
-            (200, body, None)
+            (200, delta_stats_reply(full, body), None)
         }
         ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
             let action = path.trim_start_matches("/power/").to_string();
@@ -765,6 +827,7 @@ fn dispatch_inner(
             // Companion tells us where its Find My Phone listener
             // is. Registration also proves a phone is paired,
             // which is what arms outside access in Auto mode.
+            crate::outside::note_phone_caps(body);
             let host = body["host"].as_str().unwrap_or("").to_string();
             let port = body["port"].as_u64().unwrap_or(18782) as u16;
             if host.is_empty() {
@@ -917,7 +980,16 @@ fn handle(
             peer_addr.map(|a| a.ip().to_string()).unwrap_or_default()));
         return; // drop: silent refusal
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    // HTTP/1.1 keep-alive: Companion polls stats ~1/s over LAN;
+    // one pooled connection replaces a TCP handshake per poll.
+    // Idle pooled connections time out in 30 s; the client
+    // retries a GET once on a reused-but-dead connection.
+    // Auth is checked on EVERY request, keep-alive or not.
+    let mut first_request = true;
+    loop {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(
+        if first_request { 5 } else { 30 })));
+    first_request = false;
     // Read headers + body (register-phone / service-config carry
     // JSON); cap total so a LAN peer cannot stream forever.
     let mut raw = Vec::new();
@@ -942,6 +1014,7 @@ fn handle(
             Err(_) => break,
         }
     }
+    if raw.is_empty() { return; } // pooled connection idled out
     let req = String::from_utf8_lossy(&raw).to_string();
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
@@ -965,20 +1038,22 @@ fn handle(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let request_id = header("x-homestead-request-id");
+    let keep_alive = !header("connection")
+        .eq_ignore_ascii_case("close");
     let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
     let body: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
     let expected = token.read().map(|t| t.clone()).unwrap_or_default();
     if !token_matches(&bearer, &expected) {
         crate::hap::tstat_log(&format!("power: {method} {path} REFUSED (bad token)"));
         reply(&mut stream, 401, &json!({"error": "unauthorized — pair the phone again"}));
-        return;
+        return; // bad token: never keep the connection
     }
     let (status, resp_body, action) = dispatch(
         &method, &path, &body, peer_class, false,
         if request_id.is_empty() { None } else { Some(&request_id) },
         &stats, &phone, &ctx,
     );
-    reply(&mut stream, status, &resp_body);
+    reply_keep(&mut stream, status, &resp_body, keep_alive);
     if let Some(action) = action {
         // Act after the reply is on its way so the phone can
         // confirm before the machine goes down.
@@ -989,6 +1064,8 @@ fn handle(
             }
         });
     }
+    if !keep_alive { return; }
+    } // keep-alive loop
 }
 
 /// Start the LAN power server. `token` is shared so Settings can

@@ -71,6 +71,10 @@ data class CarWeatherReading(
 
 object CarWeather {
     private const val CACHE_MS = 30 * 60 * 1000L
+    // Cache effectiveness counters (30-min TTL, invalidated
+    // on override change / force refresh).
+    val cacheHits = java.util.concurrent.atomic.AtomicLong(0)
+    val cacheMisses = java.util.concurrent.atomic.AtomicLong(0)
 
     fun cached(ctx: Context): CarWeatherReading? =
         CarWeatherReading.fromJson(Store(ctx).get("car_weather_json"))
@@ -96,7 +100,11 @@ object CarWeather {
         val existing = cached(ctx)
         if (!force && existing != null &&
             System.currentTimeMillis() - existing.fetchedMs < CACHE_MS
-        ) return existing
+        ) {
+            cacheHits.incrementAndGet()
+            return existing
+        }
+        cacheMisses.incrementAndGet()
         return try {
             val place = resolvePlace(ctx, store) ?: return existing
             val url = "https://api.open-meteo.com/v1/forecast" +

@@ -1,6 +1,6 @@
 [package]
 name = "homestead"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Homestead - a clean dashboard for Smart Life / Tuya devices (native desktop editions: Windows & macOS)"
@@ -85,6 +85,12 @@ windows-sys = { version = "0.59", features = [
 
 [profile.release]
 opt-level = 3
+# Size/speed tuning (v2.6.0): thin LTO + single codegen unit
+# + stripped symbols. Panic stays unwind so diagnostics keep
+# useful backtraces from the panic hook.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [patch.crates-io]
 # Vendored winit 0.30.13 + the Win11 WM_DPICHANGED suggested-rect fix

@@ -128,6 +128,27 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.7.0
+
+- **Optimization pass.** Asleep computers back off instead of
+  being polled on a fixed cadence (manual refresh, wake, and
+  network changes still act instantly); stats polling is
+  coalesced per computer and sent as changed-fields-only
+  deltas; relay frames compress inside their sealed envelope
+  when both ends support it; presence publishes on change
+  with a 6-hour heartbeat. Wattage/stats sampling is strictly
+  on demand — no sensor reads while nobody is looking — and
+  NVIDIA stats come from NVML instead of spawning nvidia-smi
+  when the driver library is present. Hidden in the tray,
+  camera decode and UI timers suspend until the window shows
+  or Picket polls; cold start defers plug/backup/update work
+  past the first frame. Companion **v0.10.0** alongside: at home
+  on Wi-Fi with a computer already proven reachable over LAN,
+  the OpenVPN tunnel waits instead of starting on open — any
+  LAN failure starts it exactly as before, and away from home
+  nothing changes. Logs are change-only with periodic
+  summaries instead of repeating every poll.
+
 ## What's new in 2.6.0
 
 - **Patched 2026-12-24 (desktop v2.6.0 Windows):** the

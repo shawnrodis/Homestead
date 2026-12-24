@@ -16,6 +16,21 @@ import android.widget.RemoteViews
 import android.widget.Toast
 
 object Draw {
+    // Gauge bitmap cache: a 1120x128 supersampled gauge is
+    // ~0.5 MB and was redrawn for every row on every 1 s poll.
+    // Only (lit, color) matter, so cache those; bounded to 20
+    // entries (~11 MB worst, typically 6). Hits/misses counted
+    // for the diagnostics audit.
+    private val gaugeCache =
+        java.util.Collections.synchronizedMap(
+            object : LinkedHashMap<String, Bitmap>(24, 0.75f, true) {
+                override fun removeEldestEntry(
+                    e: MutableMap.MutableEntry<String, Bitmap>) = size > 20
+            })
+    val gaugeCacheHits = java.util.concurrent.atomic.AtomicLong(0)
+    val gaugeCacheMisses = java.util.concurrent.atomic.AtomicLong(0)
+    fun gaugeCacheCounters(): String =
+        "hits=${gaugeCacheHits.get()} misses=${gaugeCacheMisses.get()}"
     private fun paint(color: Int) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG).apply { this.color = color }
 
     /** 14-segment gauge, same as desktop. litColors per segment. */
@@ -48,7 +63,14 @@ object Draw {
             p >= 75 -> Pal.ORANGE
             else -> Pal.GREEN
         }
-        return gauge(((p / 100.0) * Gauges.SEGMENTS).toInt().coerceIn(0, Gauges.SEGMENTS), { color })
+        val lit = ((p / 100.0) * Gauges.SEGMENTS).toInt()
+            .coerceIn(0, Gauges.SEGMENTS)
+        val key = "pct|$lit|$color"
+        gaugeCache[key]?.let {
+            gaugeCacheHits.incrementAndGet(); return it
+        }
+        gaugeCacheMisses.incrementAndGet()
+        return gauge(lit, { color }).also { gaugeCache[key] = it }
     }
 
     fun voltageGauge(v: Double): Bitmap {
@@ -454,7 +476,9 @@ object Widgets {
                         Power.clearCachedStats(ctx, pc)
                     } else {
                         try {
-                            Power.cacheStats(ctx, Power.stats(ctx, pc), pc)
+                            Power.cacheStats(ctx, Power.stats(ctx, pc,
+                                urgency = RouteUrgency.POLL_BACKGROUND,
+                                ttlMs = 60_000L), pc)
                         } catch (e: Exception) {
                             Power.clearCachedStats(ctx, pc)
                             if (Power.isUnreachable(e.message)) {
