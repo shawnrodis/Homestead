@@ -36,6 +36,8 @@ mod weather;
 mod pairing;
 mod power;
 mod processes;
+#[cfg(target_os = "windows")]
+mod pawnio;
 mod stats;
 mod brands;
 mod service;
@@ -22382,7 +22384,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.4.0");
+        assert_eq!(APP_VERSION, "2.5.0");
     }
 
     #[test]

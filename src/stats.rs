@@ -43,15 +43,14 @@ pub struct PcStats {
     pub disk_active_pct: Option<f64>,
     /// (drive label, read MB/s, write MB/s, active %) per disk.
     pub disk_drives: Vec<(String, f64, f64, Option<f64>)>,
-    /// Wattage (v2.4.0): measured CPU package + GPU board
-    /// watts only — no estimated allowance, no PSU curve.
-    /// CPU measured via Linux RAPL or Libre/OpenHardwareMonitor
-    /// WMI on Windows when present; GPU via nvidia-smi
-    /// power.draw. A component with no sensor is None and
-    /// hides; total is None (gauge hidden) when neither is
-    /// measured. Windows has no driverless CPU package-power
-    /// API and we install no kernel driver for a gauge; macOS
-    /// powermetrics needs root, so Macs hide the gauge.
+    /// Wattage (v2.4.0, bundled sensors v2.5.0): measured CPU
+    /// package + GPU board watts only — no estimated allowance,
+    /// no PSU curve. CPU via Linux RAPL, the bundled PawnIO
+    /// signed-driver MSR read on Windows (LHM/OHM WMI fallback),
+    /// or IOReport energy counters on Apple Silicon; GPU via
+    /// nvidia-smi power.draw or IOReport. A component with no
+    /// sensor is None and hides; total is None (gauge hidden)
+    /// when neither is measured.
     pub cpu_watts: Option<f64>,
     pub gpu_watts: Option<f64>,
     pub gpu_watts_limit: Option<f64>,
@@ -1183,11 +1182,18 @@ mod power {
         rapl_prev: Option<(u64, Instant)>,
         rapl_path: Option<String>,
         rapl_probed: bool,
-        /// Windows LHM/OHM WMI: None = unprobed, Some(false) =
-        /// absent (never spawn PowerShell again), Some(true) =
-        /// poll it (cached, it is not cheap).
+        /// Windows PawnIO MSR reader (bundled signed driver +
+        /// signed module; see assets/pawnio). None = unprobed.
+        #[cfg(target_os = "windows")]
+        pawn: Option<Option<crate::pawnio::MsrEnergy>>,
+        /// Windows LHM/OHM WMI fallback: None = unprobed,
+        /// Some(false) = absent (never spawn PowerShell again),
+        /// Some(true) = poll it (cached, it is not cheap).
         wmi_ok: Option<bool>,
         wmi_cache: Option<(f64, Instant)>,
+        /// macOS IOReport energy counters via macmon (MIT).
+        #[cfg(target_os = "macos")]
+        mac: Option<Option<macmon::Sampler>>,
         logged_source: Option<String>,
         cpu_peak: f64,
         total_peak: f64,
@@ -1199,8 +1205,12 @@ mod power {
                 rapl_prev: None,
                 rapl_path: None,
                 rapl_probed: false,
+                #[cfg(target_os = "windows")]
+                pawn: None,
                 wmi_ok: None,
                 wmi_cache: None,
+                #[cfg(target_os = "macos")]
+                mac: None,
                 logged_source: None,
                 cpu_peak: 0.0,
                 total_peak: 0.0,
@@ -1215,12 +1225,9 @@ mod power {
         }
 
         #[cfg(target_os = "linux")]
-        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
+        fn cpu_measured(&mut self) -> (Option<f64>, &'static str) {
             if !self.rapl_probed {
                 self.rapl_probed = true;
-                // intel-rapl:0 is the package domain on Intel;
-                // AMD exposes the same powercap tree on newer
-                // kernels. First readable energy_uj wins.
                 for i in 0..4 {
                     let path = format!("/sys/class/powercap/intel-rapl:{i}/energy_uj");
                     if std::fs::read_to_string(&path).is_ok() {
@@ -1229,80 +1236,151 @@ mod power {
                     }
                 }
             }
-            let path = self.rapl_path.clone()?;
-            let energy: u64 = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
+            let Some(path) = self.rapl_path.clone() else {
+                return (None, "cpu sensor unavailable");
+            };
+            let Ok(energy) = std::fs::read_to_string(&path)
+                .and_then(|s| s.trim().parse::<u64>().map_err(std::io::Error::other))
+            else {
+                return (None, "cpu sensor unavailable");
+            };
             let now = Instant::now();
             let prev = self.rapl_prev.replace((energy, now));
-            let (prev_energy, prev_at) = prev?;
+            let Some((prev_energy, prev_at)) = prev else {
+                return (None, "cpu rapl measured (priming)");
+            };
             let dt = now.duration_since(prev_at).as_secs_f64();
-            if dt < 0.5 { return None; }
-            // Counter wraps at max_energy_range_uj; a wrap shows
-            // as a negative delta — skip that sample.
-            let delta = energy.checked_sub(prev_energy)? as f64;
-            Some((delta / 1_000_000.0 / dt, "cpu rapl measured"))
+            if dt < 0.5 {
+                return (None, "cpu rapl measured (priming)");
+            }
+            match energy.checked_sub(prev_energy) {
+                Some(delta) => (
+                    Some(delta as f64 / 1_000_000.0 / dt),
+                    "cpu rapl measured",
+                ),
+                None => (None, "cpu rapl measured (counter wrap)"),
+            }
         }
 
         #[cfg(target_os = "windows")]
-        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
-            if self.wmi_ok == Some(false) { return None; }
+        fn cpu_measured(&mut self) -> (Option<f64>, &'static str) {
+            // First choice: the bundled PawnIO path — signed
+            // driver (installed by our installer) + signed
+            // module embedded in this exe, reading the CPU's
+            // own package-energy MSR. No separate app needed.
+            if self.pawn.is_none() {
+                self.pawn = Some(crate::pawnio::MsrEnergy::open());
+            }
+            if let Some(Some(msr)) = self.pawn.as_mut() {
+                return msr.sample();
+            }
+            // Fallback: Libre/OpenHardwareMonitor WMI if the
+            // user runs one (pre-2.5.0 behaviour).
+            if self.wmi_ok == Some(false) {
+                return (None, "cpu sensor unavailable");
+            }
             if let Some((w, at)) = self.wmi_cache {
                 if at.elapsed() < std::time::Duration::from_secs(6) {
-                    return Some((w, "cpu libre/openhardwaremonitor wmi measured"));
+                    return (Some(w), "cpu libre/openhardwaremonitor wmi measured");
                 }
             }
-            // One PowerShell probe; absent namespace = absent
-            // forever (no repeated spawns). Present = poll on
-            // the 6 s cache above. Demand-gated by the sampler
-            // loop, so this never runs unobserved.
             let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') {                 try { $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop |                 Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'Package' } |                 Select-Object -First 1; if ($s) { [Console]::Out.Write($s.Value); exit 0 } } catch {} }";
             let mut cmd = std::process::Command::new("powershell");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
             crate::hide_console(&mut cmd);
-            let out = cmd.output().ok()?;
+            let Ok(out) = cmd.output() else {
+                self.wmi_ok = Some(false);
+                return (None, "cpu sensor unavailable");
+            };
             let text = String::from_utf8_lossy(&out.stdout);
             match text.trim().parse::<f64>() {
                 Ok(w) if w.is_finite() && w >= 0.0 => {
                     self.wmi_ok = Some(true);
                     self.wmi_cache = Some((w, Instant::now()));
-                    Some((w, "cpu libre/openhardwaremonitor wmi measured"))
+                    (Some(w), "cpu libre/openhardwaremonitor wmi measured")
                 }
                 _ => {
                     if self.wmi_ok.is_none() {
                         crate::hap::tstat_log(
-                            "wattage: no Libre/OpenHardwareMonitor WMI sensor; cpu watts hidden (no driverless Windows package-power API)");
+                            "wattage: no PawnIO driver and no Libre/OpenHardwareMonitor WMI sensor; cpu watts hidden");
                     }
                     self.wmi_ok = Some(false);
-                    None
+                    (None, "cpu sensor unavailable")
                 }
             }
         }
 
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        fn cpu_measured(&mut self) -> Option<(f64, &'static str)> {
-            // macOS: powermetrics needs root; no driverless
-            // package-power counter for a normal app.
-            None
+        #[cfg(target_os = "macos")]
+        fn mac_measured(&mut self) -> (Option<f64>, Option<f64>, &'static str) {
+            // IOReport "Energy Model" counters, unprivileged on
+            // Apple Silicon — the same data powermetrics shows,
+            // without root. Intel Macs / VMs report nothing and
+            // the gauge hides; no estimate is substituted.
+            if self.mac.is_none() {
+                self.mac = Some(match macmon::Sampler::new() {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        crate::hap::tstat_log(&format!(
+                            "wattage: IOReport sampler unavailable ({e}); mac watts hidden"
+                        ));
+                        None
+                    }
+                });
+            }
+            let Some(Some(sampler)) = self.mac.as_mut() else {
+                return (None, None, "cpu+gpu sensor unavailable");
+            };
+            match sampler.get_metrics_now() {
+                Ok(m) => {
+                    let cpu = (m.cpu_power > 0.0).then_some(m.cpu_power as f64);
+                    let gpu = (m.gpu_power > 0.0).then_some(m.gpu_power as f64);
+                    if cpu.is_none() && gpu.is_none() {
+                        (None, None, "cpu+gpu ioreport counters idle/unavailable")
+                    } else {
+                        (cpu, gpu, "cpu+gpu ioreport measured")
+                    }
+                }
+                Err(_) => (None, None, "cpu+gpu sensor unavailable"),
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        fn cpu_measured(&mut self) -> (Option<f64>, &'static str) {
+            (None, "cpu sensor unavailable")
         }
 
         pub fn sample(&mut self, stats: &mut super::PcStats) {
-            let (cpu, cpu_source) = match self.cpu_measured() {
-                Some((w, src)) => (Some(w), src),
-                None => (None, "cpu sensor unavailable"),
+            #[cfg(target_os = "macos")]
+            let (cpu, gpu, source) = {
+                let (cpu, gpu, src) = self.mac_measured();
+                (cpu, gpu, src.to_string())
             };
-            let gpu = stats.gpu_watts;
-            let gpu_source = if gpu.is_some() { "gpu measured" }
-                else { "gpu sensor unavailable" };
+            #[cfg(not(target_os = "macos"))]
+            let (cpu, gpu, source) = {
+                let (cpu, cpu_source) = self.cpu_measured();
+                let gpu = stats.gpu_watts;
+                let gpu_source = if gpu.is_some() {
+                    "gpu measured"
+                } else {
+                    "gpu sensor unavailable"
+                };
+                (cpu, gpu, format!("{cpu_source}, {gpu_source}"))
+            };
             stats.cpu_watts = cpu;
+            #[cfg(target_os = "macos")]
+            {
+                stats.gpu_watts = gpu;
+            }
             stats.total_watts = super::combine_watts(cpu, gpu);
-            if let Some(c) = cpu { self.cpu_peak = self.cpu_peak.max(c); }
+            if let Some(c) = cpu {
+                self.cpu_peak = self.cpu_peak.max(c);
+            }
             if let Some(t) = stats.total_watts {
                 self.total_peak = self.total_peak.max(t);
             }
             stats.watts_max = stats.total_watts.map(|_| {
-                super::watts_gauge_max(stats.gpu_watts_limit,
-                    self.cpu_peak, self.total_peak)
+                super::watts_gauge_max(stats.gpu_watts_limit, self.cpu_peak, self.total_peak)
             });
-            let source = format!("{cpu_source}, {gpu_source}");
             self.log_once(&source);
             stats.watts_source = Some(source);
         }

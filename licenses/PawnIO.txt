@@ -1,0 +1,34 @@
+PawnIO driver and modules — third-party notices
+================================================
+
+Homestead's CPU wattage gauge reads the processor's own
+package-energy counter, which on Windows only ring 0 can reach.
+For that it uses PawnIO, the signed, HVCI/Memory-Integrity
+compatible driver that LibreHardwareMonitor, FanControl and
+OpenRGB use in place of the blocklisted WinRing0.
+
+Driver: PawnIO 2.2.0 by namazso, GNU General Public License
+version 2. The official installer (PawnIO_setup.exe) is bundled
+unmodified, as its license and redistribution terms allow, and
+run only if PawnIO is not already installed. Source code:
+https://github.com/namazso/PawnIO
+Installer releases: https://github.com/namazso/PawnIO.Setup
+
+Only the restricted edition is installed: it runs
+cryptographically signed modules only. Homestead embeds two
+signed modules from PawnIO.Modules 0.2.11 (IntelMSR.bin and
+AMDFamily17.bin), GNU Lesser General Public License version
+2.1 — full text in the COPYING file installed beside this
+notice and kept in the source tree at assets/pawnio/COPYING.
+Module source: https://github.com/namazso/PawnIO.Modules
+
+Homestead only reads the CPU energy-unit and package-energy
+registers through these modules. It writes nothing to hardware.
+
+If Homestead installed PawnIO, uninstalling Homestead removes
+it again. If PawnIO was already present (another tool put it
+there), Homestead leaves it alone on uninstall.
+
+macOS wattage uses the macmon library (MIT License,
+https://github.com/vladkens/macmon) to read IOReport energy
+counters. No driver or privileged helper is installed on macOS.

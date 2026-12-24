@@ -52,6 +52,16 @@ jobs:
           $exeHash = (Get-FileHash assets/ffmpeg.exe -Algorithm SHA256).Hash.ToLower()
           if ($exeHash -ne "b90225987bdd042cca09a1efb5e34e9848f2d1dbf5fbcd388753a44145522997") { throw "ffmpeg.exe checksum mismatch: $exeHash" }
           Write-Host "ffmpeg.exe verified: $exeHash"
+      # Pinned official PawnIO driver installer for the bundle:
+      # signed, GPL-2.0, redistributed unmodified (its terms say
+      # so). Fetched and checksum-verified like FFmpeg above.
+      - name: Fetch the pinned PawnIO driver installer
+        run: |
+          curl.exe -fL --retry 3 -o assets/PawnIO_setup.exe https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "PawnIO download failed" }
+          $hash = (Get-FileHash assets/PawnIO_setup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032") { throw "PawnIO_setup.exe checksum mismatch: $hash" }
+          Write-Host "PawnIO_setup.exe verified: $hash"
       - name: Build NSIS installer
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }

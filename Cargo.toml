@@ -1,6 +1,6 @@
 [package]
 name = "homestead"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Homestead - a clean dashboard for Smart Life / Tuya devices (native desktop editions: Windows & macOS)"
@@ -77,6 +77,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Services",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -89,3 +91,8 @@ opt-level = 3
 # (upstream winit#4341, not yet in a 0.30.x release). See
 # vendor/winit/TUYA-PATCH-README.md. Drop when upstream ships it.
 winit = { path = "vendor/winit" }
+
+# Apple Silicon CPU/GPU watts from IOReport energy counters,
+# unprivileged (the powermetrics data without root). MIT.
+[target.'cfg(target_os = "macos")'.dependencies]
+macmon = { version = "0.12", default-features = false }

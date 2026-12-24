@@ -4,7 +4,7 @@
 ; Add/Remove Programs entry.
 
 !define APP_NAME "Homestead"
-!define APP_VERSION "2.4.0"
+!define APP_VERSION "2.5.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Homestead"
 
@@ -56,8 +56,17 @@ Section "Homestead" SecApp
   ; licenses folder): installed NEXT TO the app exe, which is where
   ; the app looks for it first, so live camera previews just work.
   File "..\assets\ffmpeg.exe"
+  ; Bundled official PawnIO driver installer (signed, GPL-2.0,
+  ; redistributed unmodified — see licenses\PawnIO.txt). CPU
+  ; package watts live in an MSR only ring 0 can read; PawnIO is
+  ; the signed HVCI-compatible driver LibreHardwareMonitor uses
+  ; instead of blocklisted WinRing0. Restricted edition only
+  ; (signed modules only; never -unrestricted).
+  File "..\assets\PawnIO_setup.exe"
   SetOutPath "$INSTDIR\licenses"
   File "..\licenses\FFmpeg-LICENSE.txt"
+  File "..\licenses\PawnIO.txt"
+  File "..\assets\pawnio\COPYING"
   File "..\LICENSE"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -69,12 +78,34 @@ Section "Homestead" SecApp
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "URLInfoAbout" "${APP_URL}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "DisplayIcon" "$INSTDIR\Homestead5.ico"
-  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "EstimatedSize" 104923
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Homestead" "EstimatedSize" 108323
 
   ; Start Menu shortcuts (per-user).
   CreateDirectory "$SMPROGRAMS\Homestead"
   CreateShortcut "$SMPROGRAMS\Homestead\Homestead.lnk" "$INSTDIR\Homestead.exe" "" "$INSTDIR\Homestead5.ico" 0
   CreateShortcut "$SMPROGRAMS\Homestead\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+  ; PawnIO driver: install only if absent (one admin prompt,
+  ; same as the service stop/start above). Failure or a declined
+  ; prompt is not fatal — the app installs and CPU watts hide.
+  ; The marker records that WE installed it, so uninstall only
+  ; removes a driver we put there, never another tool's.
+  ReadRegStr $2 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" "DisplayVersion"
+  StrCmp $2 "" 0 pawnio_present
+    DetailPrint "Installing PawnIO driver for CPU wattage (admin prompt)..."
+    ExecShellWait "runas" "$INSTDIR\PawnIO_setup.exe" "-install -silent" SW_HIDE
+    ReadRegStr $2 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" "DisplayVersion"
+    StrCmp $2 "" pawnio_failed
+      FileOpen $3 "$INSTDIR\pawnio-by-homestead.txt" w
+      FileWrite $3 "PawnIO $2 installed by Homestead for CPU wattage.$\r$\n"
+      FileClose $3
+      DetailPrint "PawnIO $2 installed."
+      Goto pawnio_done
+    pawnio_failed:
+      DetailPrint "PawnIO not installed (declined or failed) - CPU wattage will hide; everything else works."
+      Goto pawnio_done
+  pawnio_present:
+    DetailPrint "PawnIO $2 already installed - leaving it as is."
+  pawnio_done:
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1
@@ -87,11 +118,17 @@ Section "Desktop Icon" SecDesktop
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "Installs the application and adds Start Menu shortcuts."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "Installs the application and Start Menu shortcuts. Also installs the signed PawnIO driver (one admin prompt) if absent, so CPU wattage can be measured; declining is fine, the gauge just hides CPU watts."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Adds a Homestead icon to your desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  ; Remove PawnIO only if Homestead installed it (marker file);
+  ; a pre-existing driver belongs to other tools and stays.
+  IfFileExists "$INSTDIR\pawnio-by-homestead.txt" 0 pawnio_keep
+    ExecShellWait "runas" "$INSTDIR\PawnIO_setup.exe" "-uninstall -silent" SW_HIDE
+    Delete "$INSTDIR\pawnio-by-homestead.txt"
+  pawnio_keep:
   ; Remove the Companion service too (one admin prompt).
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
@@ -106,7 +143,10 @@ Section "Uninstall"
   Delete "$INSTDIR\Homestead4.ico"
   Delete "$INSTDIR\Homestead5.ico"
   Delete "$INSTDIR\ffmpeg.exe"
+  Delete "$INSTDIR\PawnIO_setup.exe"
   Delete "$INSTDIR\licenses\FFmpeg-LICENSE.txt"
+  Delete "$INSTDIR\licenses\PawnIO.txt"
+  Delete "$INSTDIR\licenses\COPYING"
   Delete "$INSTDIR\licenses\LICENSE"
   RMDir "$INSTDIR\licenses"
   Delete "$INSTDIR\Uninstall.exe"

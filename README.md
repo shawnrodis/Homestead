@@ -128,6 +128,27 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.5.0
+
+- **CPU wattage works out of the box.** The 2.4.0 gauge needed
+  LibreHardwareMonitor running on Windows and hid entirely on
+  Mac. Now the Windows installer bundles the official signed
+  **PawnIO** driver (the HVCI-compatible driver
+  LibreHardwareMonitor itself uses instead of blocklisted
+  WinRing0; GPL-2.0, redistributed unmodified, restricted
+  edition — signed modules only) and installs it with one admin
+  prompt if it is absent, so CPU package watts are measured
+  straight from the processor's own energy counter on Intel
+  and AMD. Declining the prompt is fine: the app installs and
+  CPU watts hide. If Homestead installed PawnIO, uninstalling
+  Homestead removes it; a pre-existing PawnIO is left alone.
+  On Apple Silicon Macs, CPU+GPU watts now come from IOReport
+  energy counters (the powermetrics data, no root, no helper
+  installed; via the MIT-licensed macmon library). Intel iGPU
+  board watts still hide — no measured sensor exists — so an
+  N100 shows CPU watts only. Still measured numbers only, no
+  estimates. Companion stays **v0.8.0**; update the desktops.
+
 ## What's new in 2.4.0
 
 - **CPU+GPU wattage gauge.** Computer stats now include
