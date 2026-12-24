@@ -20,7 +20,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
-import java.util.Calendar
 import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import java.io.File
@@ -32,9 +31,13 @@ import java.security.MessageDigest
  *  install via a PackageInstaller session with no in-app
  *  press. Android 12+ allows a silent self-update under the
  *  conditions in installViaSession; otherwise Android's own
- *  confirmation is surfaced directly. Staged rollout (45 min
- *  after publish), shift-quiet deferral for prompts, and a
- *  manual Check/Update-now override mirror the desktop.
+ *  confirmation is surfaced directly and as soon as the
+ *  download verifies — no staged-rollout delay, no in-app
+ *  press, and no shift-window deferral on Android (that
+ *  quiet rule is desktop-only); the one tap on Android's
+ *  own prompt is Android's. If Android blocks the prompt
+ *  from the background, a high-priority notification is
+ *  posted instead and the next opening re-presents it.
  *  Companion releases are prereleases tagged companion-vX.Y.Z.
  *  Patch detection: same version, different asset fingerprint
  *  (name|size|updated_at|digest) = patched build available.
@@ -59,22 +62,7 @@ object Updater {
     data class Update(
         val version: String, val url: String, val fingerprint: String,
         val patched: Boolean, val notes: String = "",
-        val updatedAtMs: Long = 0L,
     )
-
-    /** TriMedx shift quiet window Tue-Sat 12:30-21:00 local.
-     *  dayOfWeek: Calendar.MONDAY..SUNDAY. Pure, unit-tested. */
-    fun inShiftQuietWindow(dayOfWeek: Int, mins: Int): Boolean =
-        dayOfWeek in Calendar.TUESDAY..Calendar.SATURDAY && mins in 750 until 1260
-    fun inShiftQuietWindow(now: Calendar = Calendar.getInstance()): Boolean =
-        inShiftQuietWindow(now.get(Calendar.DAY_OF_WEEK),
-            now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE))
-
-    /** Staged rollout: Companion follows the server by 45 min
-     *  from when the asset was published. Manual bypasses. */
-    const val STAGED_DELAY_MS = 45L * 60 * 1000
-    fun stagedReady(updatedAtMs: Long, nowMs: Long): Boolean =
-        updatedAtMs <= 0 || nowMs >= updatedAtMs + STAGED_DELAY_MS
 
     fun changelogSnippet(body: String): String {
         for (line in body.lines()) {
@@ -158,7 +146,7 @@ object Updater {
             store.put("update_cached", listOf(
                 found.version, found.url, found.fingerprint,
                 if (found.patched) "1" else "0",
-                found.notes.replace("\n", " "), found.updatedAtMs.toString(),
+                found.notes.replace("\n", " "),
             ).joinToString("\n"))
             store.put("update_last_result",
                 "${if (found.patched) "patched" else "newer"} v${found.version} (installed v$VERSION)")
@@ -182,7 +170,7 @@ object Updater {
         val parts = store.get("update_cached")?.split("\n") ?: return null
         if (parts.size < 4) return null
         val update = Update(parts[0], parts[1], parts[2], parts[3] == "1",
-            parts.getOrNull(4) ?: "", parts.getOrNull(5)?.toLongOrNull() ?: 0L)
+            parts.getOrNull(4) ?: "")
         if (update.fingerprint == store.get("update_pending_fingerprint")) return null
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
@@ -247,8 +235,7 @@ object Updater {
                 updated, a.optString("digest"),
             ).joinToString("|")
             best = Update(version, a.optString("browser_download_url"), fp, false,
-                changelogSnippet(rel.optString("body")),
-                parseIsoMs(updated))
+                changelogSnippet(rel.optString("body")))
             bestUpdated = updated
         }
         return best
@@ -303,32 +290,28 @@ object Updater {
             else "Updated to v$v: $notes"
     }
 
-    /** Automatic install gate + entry: staged rollout, shift
-     *  quiet window (only when a system prompt would appear;
-     *  a silent self-update proceeds), quarantine. Manual
-     *  bypasses every gate. Returns true if installing. */
-    fun autoInstall(ctx: Context, update: Update, manual: Boolean = false): Boolean {
+    /** Automatic install entry: download, verify, and present
+     *  Android's install prompt (or silent self-update) as
+     *  soon as a build is detected — opening check and hourly
+     *  background worker alike, no in-app press. Only a
+     *  quarantined (rolled-back) build is held; manual
+     *  bypasses that too. A background re-prompt of a build
+     *  whose prompt was waved off waits 6 h so it cannot nag
+     *  hourly, but the next app opening (fromOpening)
+     *  re-presents it immediately. Returns true if installing. */
+    fun autoInstall(ctx: Context, update: Update, manual: Boolean = false,
+                    fromOpening: Boolean = false): Boolean {
         val store = Store(ctx)
         if (!manual) {
             if (store.get("update_quarantined") == update.fingerprint) {
                 DiagLog.log(ctx, "update: v${update.version} quarantined — not auto-installing")
                 return false
             }
-            if (!stagedReady(update.updatedAtMs, System.currentTimeMillis())) {
-                DiagLog.log(ctx, "update: v${update.version} found — staged rollout (45 min after publish)")
-                return false
-            }
-            val silentLikely = Build.VERSION.SDK_INT >= 31 &&
-                ctx.packageManager.canRequestPackageInstalls()
-            if (!silentLikely && inShiftQuietWindow()) {
-                DiagLog.log(ctx, "update: install prompt deferred until shift window ends (21:00)")
-                return false
-            }
-            // Don't re-prompt the same build more than every 6h
-            // if the system prompt was waved off.
             val lastAttempt = store.get("update_auto_attempt_at")?.toLongOrNull() ?: 0L
-            if (store.get("update_auto_attempt_fp") == update.fingerprint &&
+            if (!fromOpening &&
+                store.get("update_auto_attempt_fp") == update.fingerprint &&
                 System.currentTimeMillis() - lastAttempt < 6 * 3600_000L) {
+                DiagLog.log(ctx, "update: v${update.version} prompt already shown recently — re-presents on next opening")
                 return false
             }
             store.put("update_auto_attempt_fp", update.fingerprint)
@@ -460,10 +443,6 @@ object Updater {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun parseIsoMs(iso: String): Long = try {
-        java.time.Instant.parse(iso).toEpochMilli()
-    } catch (e: Exception) { 0L }
-
     private fun compareVersions(a: String, b: String): Int {
         fun parts(v: String) = v.split(".").map {
             it.takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 0
@@ -511,6 +490,11 @@ class UpdateInstallReceiver : BroadcastReceiver() {
                     try {
                         context.startActivity(confirm)
                     } catch (e: Exception) {
+                        // Background activity-launch restriction:
+                        // earliest allowed surface is a
+                        // high-priority notification now, and
+                        // the next opening re-presents the prompt.
+                        DiagLog.log(context, "update: system prompt blocked from background (${e.javaClass.simpleName}) — notification posted; next opening re-presents it")
                         notifyInstallReady(context, confirm)
                     }
                 }

@@ -6666,21 +6666,6 @@ fn shift_quiet_now() -> bool {
     in_shift_quiet_window(now.weekday().num_days_from_monday(),
         now.hour() * 60 + now.minute())
 }
-/// Staged rollout delay by machine role: the Server-mode box
-/// (N100) goes first, the Mac after 30 min, the main Windows
-/// PC after ~1 h — a bad build never lands everywhere at
-/// once. Counted from when the asset was published, so a
-/// machine that was off catches up immediately. Manual
-/// Check/Reinstall bypasses staging entirely.
-fn staged_rollout_delay_ms(server_mode: bool, os: &str) -> i64 {
-    if server_mode { 0 }
-    else if os == "macos" { 30 * 60 * 1000 }
-    else { 60 * 60 * 1000 }
-}
-fn staged_not_before_ms(asset_updated_at: &str, delay_ms: i64) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(asset_updated_at)
-        .map(|t| t.timestamp_millis() + delay_ms).unwrap_or(0)
-}
 /// First meaningful line of the release notes, markdown
 /// stripped, for the post-update toast.
 fn changelog_snippet(body: &str) -> String {
@@ -6742,6 +6727,19 @@ fn external_fullscreen_active() -> bool {
 }
 #[cfg(not(target_os = "windows"))]
 fn external_fullscreen_active() -> bool { false }
+/// Background update download/verify runs below normal
+/// priority on Windows so it never competes with a game.
+#[cfg(target_os = "windows")]
+fn lower_download_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    unsafe { SetThreadPriority(GetCurrentThread(), -1); } // BELOW_NORMAL
+}
+#[cfg(not(target_os = "windows"))]
+fn lower_download_thread_priority() {}
 fn exe_mtime_ms() -> i64 {
     std::env::current_exe().ok()
         .and_then(|e| std::fs::metadata(e).ok())
@@ -8102,7 +8100,7 @@ struct App {
     last_input_at: Option<Instant>,
     update_deferred_since: Option<Instant>,
     /// This install came from the manual button: bypasses
-    /// staged rollout and the quiet-shift deferral.
+    /// the quiet-shift/fullscreen restart deferrals.
     update_manual_install: bool,
     update_ok_written: bool,
     // dashboard grid (workstream B): measured row heights per signature
@@ -9483,9 +9481,12 @@ impl App {
             self.update_auto_retries));
     }
 
-    /// Gate for AUTOMATIC install: quarantine (rolled-back
-    /// build) and staged-rollout delay. Manual Check /
-    /// Reinstall bypass both — the button is the override.
+    /// Gate for AUTOMATIC install: quarantine only (a build
+    /// that rolled back after crashing on first launch).
+    /// No staged-rollout delay — a detected update downloads
+    /// and installs as soon as it is found, subject only to
+    /// the quiet-restart deferrals. Manual Check / Reinstall
+    /// bypasses quarantine too — the button is the override.
     fn auto_install_gate(&mut self, info: &ReleaseInfo, manual: bool) -> bool {
         if manual { return true; }
         if !self.cfg.update.quarantined_fingerprint.is_empty()
@@ -9493,20 +9494,6 @@ impl App {
             crate::hap::tstat_log(&format!(
                 "update: {} is quarantined (rolled back after a bad first launch) — not auto-installing; Check for updates overrides",
                 info.version));
-            return false;
-        }
-        let delay = staged_rollout_delay_ms(self.cfg.server_mode, std::env::consts::OS);
-        let not_before = staged_not_before_ms(&info.asset_updated_at, delay);
-        if delay > 0 && now_ms() < not_before {
-            let wait_s = ((not_before - now_ms()) / 1000).max(1);
-            crate::hap::tstat_log(&format!(
-                "update: {} found — staged rollout for this machine in {} min (server first)",
-                info.version, (wait_s + 59) / 60));
-            self.update_stage = Some(format!(
-                "Version {} found — staged rollout, installing automatically in {} min",
-                info.version, (wait_s + 59) / 60));
-            self.update_retry_at = Some(Instant::now()
-                + Duration::from_secs(wait_s as u64 + 5));
             return false;
         }
         true
@@ -9551,6 +9538,7 @@ impl App {
         let url = info.asset_url.clone();
         let name = info.asset_name.clone();
         std::thread::spawn(move || {
+            lower_download_thread_priority();
             let result: Result<std::path::PathBuf, String> = (|| {
                 let mut resp = http_client()
                     .get(&url)
@@ -22181,11 +22169,14 @@ impl eframe::App for App {
         // A staged self-update: spawn the helper (waits for
         // this pid, installs, relaunches; rollback on failure),
         // then quit for real — close-to-tray must not hide.
-        // The restart defers briefly while the window is in
-        // active use (focused/fullscreen + recent input), at
-        // most 30 minutes; a hidden tray/Server-mode shell
-        // installs immediately. Settings/layout/sessions are
-        // untouched by the swap either way.
+        // Download/verify/stage already ran in the background
+        // (low-priority thread, no window/focus steal, even
+        // mid-game); only this restart/swap defers: while
+        // another app is fullscreen until it ends, during the
+        // shift window, or briefly while this window is in
+        // active use (at most 30 minutes); a hidden
+        // tray/Server-mode shell installs immediately.
+        // Settings/layout/sessions are untouched either way.
         let update_deferred = if self.update_launch_plan.is_some() {
             let (fullscreen, focused) = ui.ctx().input(|i| (
                 i.viewport().fullscreen.unwrap_or(false),
@@ -22195,8 +22186,12 @@ impl eframe::App for App {
             let secs_deferred = self.update_deferred_since
                 .map(|t| t.elapsed().as_secs()).unwrap_or(0);
             let shift_quiet = !self.update_manual_install && shift_quiet_now();
+            // Another app fullscreen (a game): no cap — the
+            // download/verify/stage already happened in the
+            // background, only this restart waits until the
+            // game ends, however long that takes.
             let external_fullscreen = !self.update_manual_install
-                && secs_deferred < 1800 && external_fullscreen_active();
+                && external_fullscreen_active();
             let defer = shift_quiet || external_fullscreen
                 || (!self.window_hidden
                     && update_restart_deferred(fullscreen, focused, secs_input, secs_deferred));
@@ -25745,7 +25740,7 @@ mod tests {
     }
 
     #[test]
-    fn update_backoff_and_defer_and_staging() {
+    fn update_backoff_and_defer() {
         assert_eq!(update_backoff_secs(1), 45);
         assert_eq!(update_backoff_secs(2), 120);
         assert_eq!(update_backoff_secs(3), 300);
@@ -25763,13 +25758,6 @@ mod tests {
         assert!(!in_shift_quiet_window(0, 15 * 60));
         assert!(!in_shift_quiet_window(6, 15 * 60));
         assert!(!in_shift_quiet_window(2, 12 * 60 + 29));
-        // Staged rollout: server first, Mac 30m, main PC 1h.
-        assert_eq!(staged_rollout_delay_ms(true, "windows"), 0);
-        assert_eq!(staged_rollout_delay_ms(false, "macos"), 30 * 60 * 1000);
-        assert_eq!(staged_rollout_delay_ms(false, "windows"), 60 * 60 * 1000);
-        let t = staged_not_before_ms("2026-12-24T00:00:00Z", 3600_000);
-        assert_eq!(t, 1_798_070_400_000 + 3600_000);
-        assert_eq!(staged_not_before_ms("garbage", 5), 0);
         assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
     }

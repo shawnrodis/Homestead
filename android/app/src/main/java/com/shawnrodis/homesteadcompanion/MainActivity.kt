@@ -587,7 +587,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 Updater.check(ctx, force = true, clearPending = false)
             } catch (e: Exception) { Updater.cached(ctx) }
             if (found != null) {
-                try { Updater.autoInstall(ctx, found) } catch (e: Exception) {
+                try { Updater.autoInstall(ctx, found, fromOpening = true) } catch (e: Exception) {
                     DiagLog.log(ctx, "update: auto-install on open failed (${e.message})")
                 }
             }
