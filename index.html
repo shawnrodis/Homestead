@@ -2333,9 +2333,16 @@ async function snapToScreen(screen) {
    overwrite itself, so it downloads the new HTML instead.
    Manual Check / download buttons remain as override. */
 function loadUpdateStore() { return slcGet("update", { lastCheck: 0, dismissed: "", installedFingerprint: "", dismissedPatch: "", etag: "", lastResult: "", reloadFingerprint: "", reloadAt: 0, changelogVersion: "", changelogNotes: "", changelogShown: "" }); }
+function baselineStale(st) {
+  /* Fingerprint names another version's asset (or none): it
+     says nothing about this version, so it is a baseline to
+     record, not a phantom patch to reload for hourly. */
+  return String(st.installedFingerprint || "").split("|")[0]
+    !== "Homestead-v" + APP_VERSION + ".html";
+}
 function patchAvailable(info, st) {
   return !!(info && !isNewerVersion(info.version, APP_VERSION) && !isNewerVersion(APP_VERSION, info.version)
-    && st.installedFingerprint && info.fingerprint !== st.installedFingerprint);
+    && !baselineStale(st) && info.fingerprint !== st.installedFingerprint);
 }
 function saveUpdateStore(u) { slcSet("update", u); }
 var lastInputAt = Date.now();
@@ -2390,6 +2397,14 @@ function scheduleUpdateRetry(ms, why) {
   if (updateRetryTimer) clearTimeout(updateRetryTimer);
   updateRetryTimer = setTimeout(function () { checkForUpdate(false); }, ms);
 }
+/* Quiet-deferral retry: re-run the reload decision for the
+   build already found, without a fresh GitHub check every
+   minute (rate limit) — the hourly check still runs. */
+function scheduleReloadRetry(info, ms, why) {
+  updateLog(why + " — retry in " + Math.round(ms / 1000) + "s");
+  if (updateRetryTimer) clearTimeout(updateRetryTimer);
+  updateRetryTimer = setTimeout(function () { maybeAutoReload(info, false); }, ms);
+}
 var updateFailures = 0;
 
 function maybeAutoReload(info, manual) {
@@ -2399,7 +2414,8 @@ function maybeAutoReload(info, manual) {
     /* Local file: a page cannot overwrite its own file.
        Download the new HTML once per build; settings stay
        in this browser either way. */
-    if (st.reloadFingerprint === info.fingerprint) return;
+    if (!manual && st.reloadFingerprint === info.fingerprint
+        && Date.now() - (st.reloadAt || 0) < 3600000) return;
     st.reloadFingerprint = info.fingerprint; st.reloadAt = Date.now();
     st.changelogVersion = info.version; st.changelogNotes = info.notes || "";
     saveUpdateStore(st);
@@ -2415,18 +2431,20 @@ function maybeAutoReload(info, manual) {
   if (st.reloadFingerprint === info.fingerprint &&
       Date.now() - (st.reloadAt || 0) < 3600000) {
     updateLog("reload for " + info.version + " already tried this hour — waiting");
-    scheduleUpdateRetry(3600000, "hosted copy not updated yet");
+    scheduleReloadRetry(info,
+      Math.max(60000, 3600000 - (Date.now() - (st.reloadAt || 0))),
+      "hosted copy not updated yet");
     return;
   }
   /* No staged-rollout delay: reload as soon as a new build
      is detected, subject only to the quiet deferrals below. */
   var idle = document.hidden || Date.now() - lastInputAt > 60000;
   if (!manual && !idle) {
-    scheduleUpdateRetry(60000, "reload deferred while in active use");
+    scheduleReloadRetry(info, 60000, "reload deferred while in active use");
     return;
   }
-  if (!manual && !document.hidden && inShiftQuietWindow(new Date())) {
-    scheduleUpdateRetry(300000, "reload deferred until shift window ends (21:00)");
+  if (!manual && inShiftQuietWindow(new Date())) {
+    scheduleReloadRetry(info, 300000, "reload deferred until shift window ends (21:00)");
     return;
   }
   st.reloadFingerprint = info.fingerprint; st.reloadAt = Date.now();
@@ -2473,7 +2491,7 @@ async function checkForUpdate(manual, reinstall) {
     if (etag) st.etag = etag;
     var newer = isNewerVersion(info.version, APP_VERSION);
     var older = isNewerVersion(APP_VERSION, info.version);
-    if (!newer && !older && !st.installedFingerprint) {
+    if (!newer && !older && baselineStale(st)) {
       st.installedFingerprint = info.fingerprint;
     }
     var patched = patchAvailable(info, st);
