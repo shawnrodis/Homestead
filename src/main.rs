@@ -4717,6 +4717,40 @@ fn window_on_screen(ctx: &egui::Context, window_hidden: bool) -> bool {
     !window_hidden && ctx.input(|i| i.viewport().visible()) != Some(false)
 }
 
+/// Slow wake cadence while the window is off screen (tray or
+/// minimized, Server mode or not). Tray/menu actions and widget
+/// polls poke a repaint directly and show the window from their
+/// own threads, so reopening never waits for this heartbeat; it
+/// only backstops the background pollers.
+const HIDDEN_HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// Whether this pass skips rendering entirely: off screen there
+/// is nobody to see the dashboard, so composing it (the old
+/// hidden behaviour outside Server mode, twice a second) is
+/// pure waste. A screenshot capture in flight is the exception
+/// — it needs a rendered frame to capture.
+fn skip_hidden_render(on_screen: bool, screenshot_in_flight: bool) -> bool {
+    !on_screen && !screenshot_in_flight
+}
+
+/// Wake cadence for the background pollers (device refresh,
+/// thermostat): 500 ms while visible for result latency, the
+/// slow heartbeat off screen — their refresh intervals are
+/// tens of seconds or more either way, so no rate changes.
+fn background_poll_tick(on_screen: bool) -> Duration {
+    if on_screen {
+        Duration::from_millis(500)
+    } else {
+        HIDDEN_HEARTBEAT
+    }
+}
+
+/// Passes a day a fixed wake cadence produces — the arithmetic
+/// behind the hidden-render numbers (500 ms = 172,800/day).
+fn passes_per_day(tick: Duration) -> u64 {
+    (86_400_000 / tick.as_millis() as u64).max(1)
+}
+
 /// How long to wait before the next frame is needed purely to fire
 /// a lapsed pump retry — clamped so a Backoff pump restarts on
 /// schedule even when nothing else is repainting the window
@@ -9948,7 +9982,11 @@ impl App {
                     g.frames.clear();
                 }
             }
-            ctx.request_repaint_after(Duration::from_secs(2));
+            // No demand means off screen with no widget host and
+            // no player; a widget poll or a window show pokes a
+            // repaint directly, so the slow hidden heartbeat is
+            // wake enough to re-check demand.
+            ctx.request_repaint_after(HIDDEN_HEARTBEAT);
         }
         for p in self.pumps.values() {
             p.ui_wants_frames.store(on_screen, Ordering::Relaxed);
@@ -11234,9 +11272,8 @@ impl App {
             // Tray actions arrive on their own thread and poke
             // a repaint (and show the window directly), so the
             // hidden heartbeat is only a slow backstop in every
-            // mode — not 5 frames/s rendering an invisible
-            // dashboard. Visible UI cadence is untouched.
-            ctx.request_repaint_after(Duration::from_secs(5));
+            // mode. Visible UI cadence is untouched.
+            ctx.request_repaint_after(HIDDEN_HEARTBEAT);
         }
     }
 
@@ -16671,13 +16708,11 @@ impl App {
         }
     }
 
-    /// Companion pairing confirmation popup: once a pairing
-    /// session finishes (paired, expired, or failed — not when
-    /// cancelled here), list everything that was sent with a
-    /// \u{2713}/\u{2717} per item, plus whether the phone has
-    /// registered for Find My Phone (read live, it registers
-    /// just after fetching the payload).
-    fn pairing_popup_window(&mut self, ctx: &egui::Context) {
+    /// Pairing outcome side effects (popup contents, outside
+    /// access arming, service sync) without the window itself,
+    /// so a pairing that finishes while hidden in the tray
+    /// still lands; the popup shows on reopen.
+    fn poll_pairing_outcome(&mut self) {
         if !self.pairing_popup_shown {
             if let Some(session) = &self.pairing {
                 if let Some(ok) = session.outcome() {
@@ -16706,6 +16741,16 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Companion pairing confirmation popup: once a pairing
+    /// session finishes (paired, expired, or failed — not when
+    /// cancelled here), list everything that was sent with a
+    /// ✓/✗ per item, plus whether the phone has registered
+    /// for Find My Phone (read live, it registers just after
+    /// fetching the payload).
+    fn pairing_popup_window(&mut self, ctx: &egui::Context) {
+        self.poll_pairing_outcome();
         let Some((ok, lines)) = self.pairing_popup.clone() else { return };
         let pal = self.pal();
         let phone = self.phone_addr.read().ok().and_then(|slot| slot.clone());
@@ -21654,6 +21699,33 @@ impl App {
         }
     }
 
+    /// Thermostat autorefresh — independent of the Tuya session:
+    /// piggybacks the same interval while on the dashboard.
+    /// Cloud-sourced tiles poll the Resideo shadow every ~90 s
+    /// instead (backing off on failures). Runs on hidden passes
+    /// too (outside Server mode), so the tile and the widget
+    /// snapshot stay fresh in the tray; only the wake cadence
+    /// slows off screen.
+    fn maybe_poll_thermostat(&mut self, ctx: &egui::Context) {
+        let on_screen = window_on_screen(ctx, self.window_hidden);
+        if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy
+            && !(self.cfg.server_mode && !on_screen) {
+            let interval = if self.tstat_source() == TstatSource::Cloud {
+                self.resideo_poll_interval_secs
+            } else {
+                self.cfg.prefs.interval
+            };
+            let due = self
+                .tstat_last_fetch
+                .map(|t| t.elapsed() >= Duration::from_secs(interval + 13))
+                .unwrap_or(true);
+            if due {
+                self.spawn_tstat_fetch();
+            }
+            ctx.request_repaint_after(background_poll_tick(on_screen));
+        }
+    }
+
     /// Automatic-refresh driver (v2.0.5): the timer is the only
     /// Tuya refresh path and it is always on — no toggle, no
     /// manual button. Paused while editing, dragging, or typing.
@@ -21691,15 +21763,12 @@ impl App {
                 self.spawn_discovery(false);
             }
             // 500 ms poll only while visible (net-result latency);
-            // off screen the refresh intervals are >=30 s, so a
-            // 5 s wake fires them on schedule without 2 passes/s
+            // off screen the refresh intervals are >=30 s, so the
+            // hidden heartbeat fires them on time without
             // rendering an invisible dashboard. Rates unchanged.
-            let tick = if !self.cfg.server_mode || window_on_screen(ctx, self.window_hidden) {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_secs(5)
-            };
-            ctx.request_repaint_after(tick);
+            ctx.request_repaint_after(background_poll_tick(
+                window_on_screen(ctx, self.window_hidden),
+            ));
         }
     }
 }
@@ -22316,13 +22385,31 @@ impl eframe::App for App {
                 }
             }
         }
-        // Server-mode tray shell: while off screen, do not
-        // render the invisible dashboard or run its pollers.
+        // Hidden-render gate, every mode: while off screen
+        // (tray or minimized) do not render the invisible
+        // dashboard — outside Server mode it used to compose
+        // twice a second, ~172,800 passes a day nobody saw.
         // Tray actions, bridge/Picket snapshot, camera demand
-        // and update-launch handling above still ran; the slow
-        // heartbeat plus tray/bridge wake pokes bring us back.
-        if self.cfg.server_mode && !window_on_screen(ui.ctx(), self.window_hidden) {
-            ui.ctx().request_repaint_after(Duration::from_secs(5));
+        // and update-launch handling above still ran. Outside
+        // Server mode the background pollers below still run on
+        // the slow heartbeat, so device/thermostat/car data
+        // stays fresh in the tray exactly as before (weather
+        // already pauses hidden); Server mode keeps pausing
+        // them. Tray/menu reopen pokes a repaint and shows the
+        // window from its own thread, so it never waits for
+        // the heartbeat.
+        if skip_hidden_render(
+            window_on_screen(ui.ctx(), self.window_hidden),
+            self.screenshot_job.is_some(),
+        ) {
+            if !self.cfg.server_mode {
+                self.maybe_autorefresh(ui.ctx());
+                self.maybe_poll_thermostat(ui.ctx());
+                self.maybe_poll_car(ui.ctx());
+                self.maybe_weather(ui.ctx());
+                self.poll_pairing_outcome();
+            }
+            ui.ctx().request_repaint_after(HIDDEN_HEARTBEAT);
             return;
         }
         let pal = self.pal();
@@ -22359,33 +22446,7 @@ impl eframe::App for App {
         // manual button; the timer is the only Tuya refresh path).
         // Paused while editing, dragging, or typing.
         self.maybe_autorefresh(ui.ctx());
-        // Thermostat autorefresh — independent of the Tuya session:
-        // piggybacks the same interval while on the dashboard.
-        // Cloud-sourced tiles poll the Resideo shadow every ~90 s
-        // instead (backing off on failures).
-        if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy
-            && !(self.cfg.server_mode && !window_on_screen(ui.ctx(), self.window_hidden)) {
-            let interval = if self.tstat_source() == TstatSource::Cloud {
-                self.resideo_poll_interval_secs
-            } else {
-                self.cfg.prefs.interval
-            };
-            let due = self
-                .tstat_last_fetch
-                .map(|t| t.elapsed() >= Duration::from_secs(interval + 13))
-                .unwrap_or(true);
-            if due {
-                self.spawn_tstat_fetch();
-            }
-            let tick = if !self.cfg.server_mode
-                || window_on_screen(ui.ctx(), self.window_hidden)
-            {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_secs(5)
-            };
-            ui.ctx().request_repaint_after(tick);
-        }
+        self.maybe_poll_thermostat(ui.ctx());
         // DroneMobile cached-status poll — gentle (~5 min, backoff
         // on errors), independent of Tuya, and read-only.
         self.maybe_poll_car(ui.ctx());
@@ -23666,6 +23727,39 @@ mod tests {
         assert!(pump_demand(false, true, false), "Picket polling while minimized");
         assert!(pump_demand(false, false, true), "big player open");
         assert!(!pump_demand(false, false, false), "tray/minimized, nobody watching");
+    }
+
+    #[test]
+    fn hidden_tray_skips_render_and_slows_wakeups() {
+        // Off screen (tray/minimized) in any mode: no dashboard
+        // render. On screen: render exactly as before. A
+        // screenshot capture in flight still needs its frame.
+        assert!(skip_hidden_render(false, false), "hidden in tray");
+        assert!(!skip_hidden_render(true, false), "visible");
+        assert!(!skip_hidden_render(false, true), "screenshot capturing");
+        assert!(!skip_hidden_render(true, true), "visible + screenshot");
+        // Poll cadence: visible keeps the 500 ms tick; hidden
+        // background polling wakes on the slow heartbeat.
+        assert_eq!(background_poll_tick(true), Duration::from_millis(500));
+        assert_eq!(background_poll_tick(false), HIDDEN_HEARTBEAT);
+        assert_eq!(HIDDEN_HEARTBEAT, Duration::from_secs(5));
+        // Measured cadence math: the old hidden 500 ms tick
+        // rendered the invisible dashboard 172,800 times a day;
+        // the heartbeat wakes 17,280 times a day and renders
+        // none of them.
+        assert_eq!(passes_per_day(Duration::from_millis(500)), 172_800);
+        assert_eq!(passes_per_day(HIDDEN_HEARTBEAT), 17_280);
+        // Camera demand rules are untouched by the render gate.
+        assert!(!pump_demand(false, false, false));
+        assert!(pump_demand(false, true, false), "widget host polling");
+        // The visible dashboard still composes for real.
+        let mut app = test_app(name_fixture());
+        let ctx = egui::Context::default();
+        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1200.0), 3);
+        assert!(
+            texts.iter().any(|t| t.0.contains("Desk Light")),
+            "visible dashboard did not compose: {texts:?}"
+        );
     }
 
     #[test]

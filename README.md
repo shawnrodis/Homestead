@@ -130,6 +130,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-24 (desktop v2.7.0):** hidden-tray
+  rendering gate. Outside Server mode the dashboard used to
+  keep rendering twice a second while hidden in the tray or
+  minimized — about 172,800 invisible passes a day. Now an
+  off-screen window renders nothing in any mode and wakes on
+  a slow 5-second heartbeat (17,280 light passes a day);
+  device, thermostat, and car background refresh keep their
+  usual rates in the tray, camera decode still suspends
+  while nobody is watching and still runs while Picket
+  polls, and tray/menu-bar reopen is instant as before.
+  Visible behaviour is unchanged. Web and Companion
+  v0.10.0 are unchanged.
+
 - **Patched 2026-12-24 (desktop + web v2.7.0):** removed
   the remaining restart deferrals. A detected update now downloads, verifies,
   installs and relaunches right away; the only
