@@ -98,8 +98,19 @@ impl PcStats {
                 "cpu": self.cpu_watts,
                 "gpu": self.gpu_watts,
                 "gpu_limit": self.gpu_watts_limit,
-                "total": self.total_watts,
-                "max": self.watts_max,
+                // Derived at emission as a backstop: GPU watts
+                // land on their own 1s thread, total/max are
+                // computed in the 3s sampler from a clone, and a
+                // gpu-only payload with null total/max hid the
+                // Companion gauge in the field (2026-12-24).
+                "total": self.total_watts
+                    .or_else(|| combine_watts(self.cpu_watts, self.gpu_watts)),
+                "max": self.watts_max.or_else(|| {
+                    combine_watts(self.cpu_watts, self.gpu_watts).map(|t| {
+                        watts_gauge_max(self.gpu_watts_limit,
+                            self.cpu_watts.unwrap_or(0.0), t)
+                    })
+                }),
                 "source": self.watts_source,
             },
             "sampled_ms": self.sampled_ms,
@@ -1153,6 +1164,16 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_util_source = slot.gpu_util_source.clone();
                 stats.gpu_watts = slot.gpu_watts;
                 stats.gpu_watts_limit = slot.gpu_watts_limit;
+                // Total/max must match the freshened GPU watts,
+                // not the clone power.sample saw.
+                stats.total_watts =
+                    combine_watts(stats.cpu_watts, stats.gpu_watts);
+                if stats.watts_max.is_none() {
+                    stats.watts_max = stats.total_watts.map(|t| {
+                        watts_gauge_max(stats.gpu_watts_limit,
+                            stats.cpu_watts.unwrap_or(0.0), t)
+                    });
+                }
                 stats.disk_read_mbps = slot.disk_read_mbps;
                 stats.disk_write_mbps = slot.disk_write_mbps;
                 stats.disk_active_pct = slot.disk_active_pct;
@@ -1195,6 +1216,7 @@ mod power {
         #[cfg(target_os = "macos")]
         mac: Option<Option<macmon::Sampler>>,
         logged_source: Option<String>,
+        logged_watts: Option<Option<i64>>,
         cpu_peak: f64,
         total_peak: f64,
     }
@@ -1212,6 +1234,7 @@ mod power {
                 #[cfg(target_os = "macos")]
                 mac: None,
                 logged_source: None,
+                logged_watts: None,
                 cpu_peak: 0.0,
                 total_peak: 0.0,
             }
@@ -1382,6 +1405,17 @@ mod power {
                 super::watts_gauge_max(stats.gpu_watts_limit, self.cpu_peak, self.total_peak)
             });
             self.log_once(&source);
+            let rounded = stats.total_watts.map(|t| t.round() as i64);
+            if self.logged_watts != Some(rounded) {
+                self.logged_watts = Some(rounded);
+                crate::hap::tstat_log(&format!(
+                    "wattage emitted: cpu={} gpu={} total={} max={}",
+                    stats.cpu_watts.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
+                    gpu.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
+                    stats.total_watts.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
+                    stats.watts_max.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
+                ));
+            }
             stats.watts_source = Some(source);
         }
     }
@@ -1589,6 +1623,25 @@ mod disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watts_json_gpu_only_derives_total_and_max() {
+        // Field failure 2026-12-24: GPU measured, CPU absent,
+        // Companion showed no gauge. The payload must carry a
+        // total and max whenever any component is measured,
+        // even if the sampler's total was never computed.
+        let mut st = PcStats::default();
+        st.gpu_watts = Some(45.0);
+        st.gpu_watts_limit = Some(350.0);
+        let w = &st.to_json()["watts"];
+        assert_eq!(w["gpu"], 45.0);
+        assert_eq!(w["total"], 45.0);
+        assert_eq!(w["max"], 350.0);
+        assert!(w["cpu"].is_null());
+        // No sensor at all still hides.
+        let w = &PcStats::default().to_json()["watts"];
+        assert!(w["total"].is_null() && w["max"].is_null());
+    }
 
     #[test]
     fn demand_window_gates_sampling() {

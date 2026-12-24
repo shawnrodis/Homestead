@@ -235,6 +235,26 @@ object Power {
         val wattsCpu: Double? = null, val wattsGpu: Double? = null,
     )
 
+    /** Gauge total/max from whatever components measured.
+     *  Field failure 2026-12-24: desktop reported GPU watts but
+     *  the gauge hid — total/max must never be the reason a
+     *  measured component goes unseen, so derive them here too. */
+    fun wattsGauge(total: Double?, cpu: Double?, gpu: Double?,
+                   max: Double?): Pair<Double?, Double?> {
+        val t = total ?: when {
+            cpu != null && gpu != null -> cpu + gpu
+            cpu != null -> cpu
+            gpu != null -> gpu
+            else -> null
+        }
+        val m = max?.takeIf { it > 0 } ?: t?.let {
+            maxOf(50.0, Math.ceil(it * 1.5 / 50.0) * 50.0)
+        }
+        return t to m
+    }
+
+    private val wattsLogged = mutableMapOf<String, String>()
+
     /** Endpoint for [pc], or the most recently active paired computer by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
         if (pc == null || Pcs.token(ctx, pc) == null) return null
@@ -825,6 +845,7 @@ object Power {
             }
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
+        val (watts, wattsCpu, wattsGpu) = parseWatts(ctx, pc, o)
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
@@ -842,15 +863,40 @@ object Power {
             userIdleSecs = if (o.has("user_idle_secs") &&
                 !o.isNull("user_idle_secs")) o.optLong("user_idle_secs") else null,
             wakeAssertions = parseWakeAssertions(o, "wake_assertions"),
-            wattsTotal = o.optJSONObject("watts")?.let {
-                if (it.has("total") && !it.isNull("total")) it.getDouble("total") else null },
-            wattsMax = o.optJSONObject("watts")?.let {
-                if (it.has("max") && !it.isNull("max")) it.getDouble("max") else null },
-            wattsCpu = o.optJSONObject("watts")?.let {
-                if (it.has("cpu") && !it.isNull("cpu")) it.getDouble("cpu") else null },
-            wattsGpu = o.optJSONObject("watts")?.let {
-                if (it.has("gpu") && !it.isNull("gpu")) it.getDouble("gpu") else null },
+            wattsTotal = watts.first, wattsMax = watts.second,
+            wattsCpu = wattsCpu, wattsGpu = wattsGpu,
         )
+    }
+
+    // Parsed wattage with derivation + once-per-change log, so a
+    // hidden gauge always says why (no watts object, all null,
+    // or rendered with values).
+    private fun parseWatts(ctx: Context, pc: PairedPc?,
+                           o: org.json.JSONObject):
+        Triple<Pair<Double?, Double?>, Double?, Double?> {
+        val w = o.optJSONObject("watts")
+        fun wd(k: String) = w?.let {
+            if (it.has(k) && !it.isNull(k)) it.getDouble(k) else null }
+        val cpu = wd("cpu"); val gpu = wd("gpu")
+        val gauge = wattsGauge(wd("total"), cpu, gpu, wd("max"))
+        val name = pc?.name ?: o.optString("hostname", "Desktop")
+        val state = when {
+            w == null -> "hidden: no watts object in stats payload"
+            gauge.first == null ->
+                "hidden: cpu/gpu/total all null (no sensor)"
+            else -> "rendered total=%.0fW cpu=%s gpu=%s max=%.0fW".format(
+                gauge.first,
+                cpu?.let { "%.0fW".format(it) } ?: "--",
+                gpu?.let { "%.0fW".format(it) } ?: "--",
+                gauge.second)
+        }
+        synchronized(wattsLogged) {
+            if (wattsLogged[name] != state) {
+                wattsLogged[name] = state
+                DiagLog.log(ctx, "wattage $name: $state")
+            }
+        }
+        return Triple(gauge, cpu, gpu)
     }
 
     data class TopProcess(

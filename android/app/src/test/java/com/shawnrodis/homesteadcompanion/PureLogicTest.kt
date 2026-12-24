@@ -9,6 +9,19 @@ import org.junit.Test
 /** JVM unit tests for the pure logic (no Android framework calls):
  *  Wake-on-LAN packet building, gauge math, refresh rates. */
 class WolTest {
+    @Test fun wattsGaugeGpuOnlyDerivesTotalAndMax() {
+        // Field failure 2026-12-24: GPU measured, CPU absent,
+        // total/max null in payload — gauge must still render.
+        val (total, max) = Power.wattsGauge(null, null, 45.0, null)
+        assertEquals(45.0, total!!, 0.001)
+        assertEquals(100.0, max!!, 0.001)
+        val (t2, m2) = Power.wattsGauge(145.0, 100.0, 45.0, 350.0)
+        assertEquals(145.0, t2!!, 0.001)
+        assertEquals(350.0, m2!!, 0.001)
+        val (t3, m3) = Power.wattsGauge(null, null, null, null)
+        assertNull(t3); assertNull(m3)
+    }
+
     @Test fun parseMacColon() {
         assertArrayEquals(
             byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(),

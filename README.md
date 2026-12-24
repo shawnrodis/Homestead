@@ -147,7 +147,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   installed; via the MIT-licensed macmon library). Intel iGPU
   board watts still hide — no measured sensor exists — so an
   N100 shows CPU watts only. Still measured numbers only, no
-  estimates. Companion stays **v0.8.0**; update the desktops.
+  estimates. Companion **v0.8.1** alongside; update both ends.
+
+- **Patched 2026-12-24 (desktop v2.5.0 + Companion v0.8.1):**
+  GPU-only wattage could hide in Companion — total/max were
+  computed in the 3-second sampler from a cloned cache while
+  GPU watts arrive on their own 1-second thread, so a payload
+  could carry GPU watts with a null total. Total/max are now
+  derived at emission on the desktop and again on parse in
+  Companion, and both ends log the watts they emit/receive
+  (or why the gauge hides) once per change.
 
 ## What's new in 2.4.0
 
