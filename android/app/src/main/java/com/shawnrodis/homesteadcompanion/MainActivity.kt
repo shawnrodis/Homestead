@@ -1190,6 +1190,9 @@ fun HomeTab(
 fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
     var activeId by remember { mutableStateOf(Pcs.active(ctx)?.id) }
+    // Confirmed-awake computers this session. Home shows no
+    // card for offline/asleep or still-checking computers.
+    var reachable by remember { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(Unit) {
         // Per-computer due times/failure counts. Reachable
         // computers are checked every 5 s for activity; an
@@ -1232,6 +1235,10 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
                     threads.forEach { it.join() }
                 }
                 val after = System.currentTimeMillis()
+                reachable = (reachable + due.filter {
+                    outcomes[it.id] == "ok" }.map { it.id }) -
+                    due.filter { outcomes[it.id] == "unreachable" }
+                        .map { it.id }.toSet()
                 for (pc in due) {
                     when (outcomes[pc.id]) {
                         "ok" -> {
@@ -1260,8 +1267,9 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
             delay(1000)
         }
     }
-    val active = Pcs.list(ctx).firstOrNull { it.id == activeId }
-        ?: Pcs.active(ctx)
+    val pcs = Pcs.list(ctx)
+    val active = Power.homeComputer(pcs.map { it.id }, reachable, activeId)
+        ?.let { id -> pcs.firstOrNull { it.id == id } }
     if (active != null) {
         key(active.id) {
             PcStatsCard(run, pc = active, selected = true,

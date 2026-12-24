@@ -22,6 +22,20 @@ class WolTest {
         assertNull(t3); assertNull(m3)
     }
 
+    @Test fun homeShowsOnlyConfirmedAwake() {
+        val ids = listOf("mac", "desktop", "server")
+        // Nothing confirmed yet: no card, no checking flash.
+        assertNull(Power.homeComputer(ids, emptySet(), "mac"))
+        // Active offline, another awake: show the awake one.
+        assertEquals("desktop",
+            Power.homeComputer(ids, setOf("desktop", "server"), "mac"))
+        // Active awake wins.
+        assertEquals("server",
+            Power.homeComputer(ids, setOf("desktop", "server"), "server"))
+        // All offline: no computer section.
+        assertNull(Power.homeComputer(ids, emptySet(), "desktop"))
+    }
+
     @Test fun parseMacColon() {
         assertArrayEquals(
             byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(),

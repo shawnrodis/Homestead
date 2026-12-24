@@ -147,7 +147,7 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   installed; via the MIT-licensed macmon library). Intel iGPU
   board watts still hide — no measured sensor exists — so an
   N100 shows CPU watts only. Still measured numbers only, no
-  estimates. Companion **v0.8.1** alongside; update both ends.
+  estimates. Companion **v0.8.2** alongside; update both ends.
 
 - **Patched 2026-12-24 (desktop v2.5.0 + Companion v0.8.1):**
   GPU-only wattage could hide in Companion — total/max were
@@ -162,7 +162,9 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   session-peak based so it never jitters, 50 W steps; the
   N100 server's CPU-only gauge scales to tens of watts, not
   the desktop's ~450 W. Desktop and Companion show the same
-  payload value. The gauge lives in Companion's Computers
+  payload value. Companion v0.8.2 also drops offline/asleep
+  computers from the Home tab entirely (no placeholder card;
+  Computers tab still lists all). The gauge lives in Companion's Computers
   card with the other gauges; the desktop apps only measure
   and serve the numbers, they do not display them.
 
