@@ -4,7 +4,7 @@
 ; Add/Remove Programs entry.
 
 !define APP_NAME "Homestead"
-!define APP_VERSION "2.5.0"
+!define APP_VERSION "2.6.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Homestead"
 
@@ -32,14 +32,24 @@ ShowInstDetails show
 Section "Homestead" SecApp
   SectionIn RO  ; required — cannot be unchecked
   ; Companion service: same exe is the SYSTEM service and locks the
-  ; file. Stop it (one admin prompt) before replacing, restart
-  ; after — in-app updates do the same in their helper.
+  ; file. Stop it before replacing, restart after. Since v2.6.0
+  ; signed-in users may start/stop it, so no admin prompt; a
+  ; silent (auto-update) install NEVER prompts - the update
+  ; helper owns the elevation fallback for older services.
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1
-  StrCmp $0 "0" 0 +3
+  StrCmp $0 "0" 0 svc_stop_done
+    nsExec::ExecToStack 'sc.exe stop HomesteadService'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" svc_stop_wait
+    StrCmp $0 "1062" svc_stop_done
+    IfSilent svc_stop_done
     ExecShellWait "runas" "sc.exe" "stop HomesteadService" SW_HIDE
+  svc_stop_wait:
     Sleep 2000
+  svc_stop_done:
   SetOutPath "$INSTDIR"
   File "Homestead.exe"
   ; Icon file beside the exe: shortcuts and DisplayIcon point at
@@ -91,6 +101,10 @@ Section "Homestead" SecApp
   ; removes a driver we put there, never another tool's.
   ReadRegStr $2 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" "DisplayVersion"
   StrCmp $2 "" 0 pawnio_present
+    ; Silent auto-update installs never prompt for the driver:
+    ; first-install (interactive) step only, updates must not
+    ; block on UAC. CPU watts hide until a manual install.
+    IfSilent pawnio_silent_skip
     DetailPrint "Installing PawnIO driver for CPU wattage (admin prompt)..."
     ExecShellWait "runas" "$INSTDIR\PawnIO_setup.exe" "-install -silent" SW_HIDE
     ReadRegStr $2 HKLM "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO" "DisplayVersion"
@@ -105,12 +119,22 @@ Section "Homestead" SecApp
       Goto pawnio_done
   pawnio_present:
     DetailPrint "PawnIO $2 already installed - leaving it as is."
+    Goto pawnio_done
+  pawnio_silent_skip:
+    DetailPrint "Silent install: PawnIO not installed (no admin prompt during auto-update)."
   pawnio_done:
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1
-  StrCmp $0 "0" 0 +2
+  StrCmp $0 "0" 0 svc_start_done
+    nsExec::ExecToStack 'sc.exe start HomesteadService'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" svc_start_done
+    StrCmp $0 "1056" svc_start_done
+    IfSilent svc_start_done
     ExecShellWait "runas" "sc.exe" "start HomesteadService" SW_HIDE
+  svc_start_done:
 SectionEnd
 
 Section "Desktop Icon" SecDesktop

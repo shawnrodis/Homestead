@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
         Repo.schedule(this)
+        Updater.schedule(this)
         // Restart + re-register Find My Phone on every open: app
         // updates/reboots kill the listener service, and phone IP
         // changes strand the registration.
@@ -191,12 +192,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         Thread {
             try {
                 val found = Updater.check(ctx, force = true)
+                if (found != null) Updater.autoInstall(ctx, found, manual = true)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     busy = false; update = found
                     updateMsg = when {
                         found == null -> "You're up to date (v${Updater.VERSION})."
-                        found.patched -> "Patched build available (v${found.version}) — see banner above."
-                        else -> "Update available: v${found.version} — see banner above."
+                        found.patched -> "Patched build v${found.version} — installing automatically."
+                        else -> "Update v${found.version} — installing automatically."
                     }
                 }
             } catch (e: Exception) {
@@ -506,15 +508,16 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     updateBannerSnoozed = null; updatePopupSnoozed = null
                     attempt {
                         val found = Updater.check(ctx, force = true)
+                        if (found != null) Updater.autoInstall(ctx, found)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             update = found
                             updateMsg = when {
                                 found == null ->
                                     "You're up to date (v${Updater.VERSION})."
                                 found.patched ->
-                                    "Patched build available (v${found.version}) — see banner above."
+                                    "Patched build v${found.version} — installing automatically."
                                 else ->
-                                    "Update available: v${found.version} — see banner above."
+                                    "Update v${found.version} — installing automatically."
                             }
                         }
                     }
@@ -563,10 +566,21 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         // If GitHub cannot be reached, fall back to the last
         // known update so a known banner does not disappear.
         Thread {
+            val changelog = Updater.consumeChangelog(ctx)
             val found = try {
                 Updater.check(ctx, force = true, clearPending = false)
             } catch (e: Exception) { Updater.cached(ctx) }
-            android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
+            if (found != null) {
+                try { Updater.autoInstall(ctx, found) } catch (e: Exception) {
+                    DiagLog.log(ctx, "update: auto-install on open failed (${e.message})")
+                }
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                update = found
+                if (changelog != null) {
+                    status = changelog; statusTabs = setOf(0, 1, 2, 3)
+                }
+            }
         }.start()
     }
     // Home-tab rechecks are throttled/cached inside Updater so
@@ -656,12 +670,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             modifier = Modifier.size(28.dp))
                         Column {
                             Text(
-                                if (u.patched) "Patched build available (v${u.version})"
-                                else "Update available: v${u.version}",
+                                if (u.patched) "Patched build v${u.version} — updating automatically"
+                                else "Update v${u.version} — updating automatically",
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Bold, color = Txt,
                             )
-                            Text("You're on v${Updater.VERSION}.",
+                            Text("You're on v${Updater.VERSION}. Nothing to press — " +
+                                "Android may still ask once to confirm.",
                                 fontSize = 12.sp, color = Dim)
                         }
                     }
@@ -670,12 +685,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             onClick = { run("Downloading update…") { Updater.downloadAndInstall(ctx, u) } },
                             colors = ButtonDefaults.buttonColors(containerColor = Accent),
                         ) { Text("Update now") }
-                        OutlinedButton(onClick = {
-                            updateBannerSnoozed = u.fingerprint
-                            updatePopupSnoozed = u.fingerprint
-                        }) {
-                            Text("Later", color = Txt)
-                        }
                     }
                 }
             }
@@ -709,44 +718,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
         }
         }
-    }
-
-    // Update popup on Home: once per build per session. Later
-    // waves off the popup; banner Later waves off both until
-    // the next app opening.
-    update?.takeIf { !capturing && tab == 0 && updatePopupSnoozed != it.fingerprint &&
-        updateBannerSnoozed != it.fingerprint }?.let { u ->
-        AlertDialog(
-            onDismissRequest = { updatePopupSnoozed = u.fingerprint },
-            icon = { Icon(Icons.Filled.SystemUpdate, null, tint = Accent) },
-            title = { Text("Update available", color = Txt) },
-            text = {
-                Text(
-                    if (u.patched)
-                        "A patched build of v${u.version} is ready " +
-                            "(you're on v${Updater.VERSION})."
-                    else
-                        "Homestead Companion v${u.version} is ready " +
-                            "(you're on v${Updater.VERSION}).",
-                    color = Txt,
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        updatePopupSnoozed = u.fingerprint
-                        run("Downloading update…") { Updater.downloadAndInstall(ctx, u) }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Accent),
-                ) { Text("Update now") }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { updatePopupSnoozed = u.fingerprint }) {
-                    Text("Later", color = Txt)
-                }
-            },
-            containerColor = Card,
-        )
     }
 
     powerPuzzleFor?.let { (target, action) ->

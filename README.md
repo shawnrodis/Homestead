@@ -124,9 +124,26 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
 - Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. Computer stats/power/Find My Phone run over your LAN (or a fallback address you set) with a per-computer token. The fallback endpoint is plain HTTP, so a forwarded port is exposed and unencrypted — a VPN is the safer path. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
-- Homestead checks GitHub for a newer release each time it opens. Settings → App updates can check manually, and **Reinstall latest** fetches the newest published build even when the version number is unchanged, which is how same-version patches arrive. On Windows and Mac the download is verified by name, size, and SHA-256 before install, with rollback to the previous build if the swap fails. The web edition offers the new file, and the hosted copy is always current.
+- Homestead updates itself. It checks GitHub on every fresh opening, about hourly while running (tray and Server mode included), and on wake from sleep; Companion checks hourly in the background too. A newer version or a same-version patch then downloads, verifies (name, size, SHA-256; Companion also checks the APK signer), installs and relaunches with nothing to press. The restart waits out active use and my Tue–Sat 12:30–21:00 shift window, and rollout is staged — server first, then Mac/Companion, then the main PC about an hour after publish — so a bad build never lands everywhere at once. If a new desktop build crashes on first launch, the previous version is restored automatically and that build is quarantined. Settings → App updates still has **Check for updates** and **Reinstall latest** as a manual override that bypasses staging. On Windows the service grants signed-in users start/stop so updates need no admin prompt (one prompt may appear on the first update from an older version); silent installs never prompt for the PawnIO driver. Companion uses Android's silent self-update where Android allows it and otherwise surfaces Android's own install confirmation directly. The hosted web copy reloads itself; a local HTML file downloads the new file instead.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
+
+## What's new in 2.6.0
+
+- **Fully automatic updates.** Homestead and Companion check
+  on fresh opening and about hourly while running (tray,
+  Server mode, and Companion background included), plus on
+  wake/network return — then download, verify, install and
+  relaunch with no button press. Same-version patches
+  included. Restarts defer out of active use and the
+  Tue–Sat 12:30–21:00 shift window; rollout is staged
+  (server first, main PC ~1 h later); a build that crashes
+  on first launch rolls back automatically and is
+  quarantined; a small changelog note shows after an
+  update. Manual Check/Reinstall buttons remain as an
+  override. Companion **v0.9.0** alongside. One admin prompt
+  may appear on this first Windows update if the service
+  predates the start/stop grant; after that, none.
 
 ## What's new in 2.5.0
 

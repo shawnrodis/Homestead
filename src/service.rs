@@ -256,6 +256,16 @@ pub fn sync_service_config_outside(
 mod tests {
     use super::*;
     #[test]
+    fn sd_grant_adds_user_start_stop_once() {
+        let d = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)";
+        let out = sd_with_user_start_stop(d).unwrap();
+        assert!(out.contains("(A;;CCLCSWRPWPLORC;;;AU)S:"));
+        assert!(sd_with_user_start_stop(&out).is_none());
+        assert!(sd_with_user_start_stop("garbage").is_none());
+        // No change-config/delete/DACL rights in the grant.
+        assert!(!out.contains("DC") || out.matches("DC").count() == d.matches("DC").count());
+    }
+    #[test]
     fn parses_sc_query() {
         assert_eq!(parse_sc_state("STATE : 4  RUNNING"), ServiceState::Running);
         assert_eq!(parse_sc_state("STATE : 1  STOPPED"), ServiceState::Stopped);
@@ -509,6 +519,23 @@ fn wait_state(want: ServiceState, secs: u64) -> bool {
     service_state() == want
 }
 
+/// Add signed-in-user start/stop/query to the service DACL
+/// (v2.6.0), so the automatic updater can stop/restart the
+/// service around an install with no UAC prompt — Server
+/// mode on a headless box included. Query/start/stop/
+/// interrogate only: no change-config, no delete, no DACL
+/// edit. Pure transform of `sc sdshow` output; None when the
+/// grant is already there or the input is not a DACL.
+pub fn sd_with_user_start_stop(sd: &str) -> Option<String> {
+    let sd = sd.trim();
+    if !sd.starts_with("D:") || sd.contains(";;;AU)") { return None; }
+    let ace = "(A;;CCLCSWRPWPLORC;;;AU)";
+    Some(match sd.find("S:") {
+        Some(i) => format!("{}{}{}", &sd[..i], ace, &sd[i..]),
+        None => format!("{sd}{ace}"),
+    })
+}
+
 /// Elevated half of install: this same exe, run as admin.
 /// Registers binPath = "<this exe> --service" — no copy, so the
 /// normal Homestead update replaces the service binary too
@@ -558,6 +585,16 @@ fn install_elevated(cfg_file: &str) -> Result<String, String> {
         "Homestead Companion service: answers Companion (status, PC stats, sleep/hibernate/reboot) before sign-in. Token-authorized LAN endpoint on port 18781."]);
     let _ = run_cmd("sc.exe", &["failure", SERVICE_NAME, "reset=", "86400",
         "actions=", "restart/5000/restart/5000/restart/30000"]);
+    // Signed-in users may start/stop the service (see
+    // sd_with_user_start_stop): automatic updates then need
+    // no admin prompt. Best-effort — the updater's one-time
+    // elevated fallback covers a failure here.
+    let (_, sd_out) = run_cmd("sc.exe", &["sdshow", SERVICE_NAME]);
+    if let Some(sd) = sd_out.lines().find(|l| l.trim_start().starts_with("D:"))
+        .and_then(sd_with_user_start_stop) {
+        let (ok, _) = run_cmd("sc.exe", &["sdset", SERVICE_NAME, &sd]);
+        log(&format!("service: user start/stop grant applied={ok}"));
+    }
     let (ok, out) = run_cmd("sc.exe", &["start", SERVICE_NAME]);
     if !ok && service_state() != ServiceState::Running {
         return Err(format!("sc start failed: {out}"));

@@ -1068,6 +1068,47 @@ struct UpdateCfg {
     installed_fingerprint: String,
     #[serde(default)]
     dismissed_patch: String,
+    /// GitHub ETag for the releases list: periodic checks send
+    /// If-None-Match, so an unchanged list costs no rate limit.
+    #[serde(default)]
+    etag: String,
+    /// A newer/patched build found but not yet installed
+    /// (download/install failed, or the restart is deferred).
+    /// Persisted so a 304 (ETag) reply or a relaunch still
+    /// retries it instead of forgetting the update.
+    #[serde(default)]
+    pending_version: String,
+    #[serde(default)]
+    pending_asset_name: String,
+    #[serde(default)]
+    pending_asset_url: String,
+    #[serde(default)]
+    pending_asset_size: u64,
+    #[serde(default)]
+    pending_asset_updated_at: String,
+    #[serde(default)]
+    pending_asset_digest: String,
+    /// Fingerprint staged for install + when. Promoted to
+    /// installed_fingerprint only once the relaunched binary
+    /// is provably newer than the staging moment (exe mtime),
+    /// so a failed/rolled-back install is re-offered.
+    #[serde(default)]
+    staged_fingerprint: String,
+    #[serde(default)]
+    staged_at_ms: i64,
+    #[serde(default)]
+    pending_notes: String,
+    /// A build that crashed on first launch and was rolled
+    /// back: never auto-install this exact fingerprint again
+    /// (a newer/different build still installs; manual
+    /// Check/Reinstall bypasses the quarantine).
+    #[serde(default)]
+    quarantined_fingerprint: String,
+    /// Fleet status: last check outcome, for diagnostics.
+    #[serde(default)]
+    last_result: String,
+    #[serde(default)]
+    changelog_toast_fingerprint: String,
 }
 
 fn config_path() -> PathBuf {
@@ -6286,7 +6327,7 @@ enum NetResult {
     DiscFrequent { session: Session },
     DiscErr(String),
     ControlDone { id: String, ok: bool, backup: String, announce: bool },
-    UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, result: Result<ReleaseInfo, String> },
+    UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, result: Result<Option<(ReleaseInfo, String)>, String> },
     UpdateProgress { got: u64, total: u64 },
     UpdateDownloaded { result: Result<std::path::PathBuf, String> },
     UpdatePrepared { result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
@@ -6481,9 +6522,13 @@ struct BridgePending {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-update (workstream C) — the desktop app checks the project's
-// GitHub "latest release" on open and every 10 minutes while running
-// (tray-resident included) and compares versions numerically.
+// Auto-update — the desktop app checks the project's GitHub
+// releases on every fresh opening, about hourly while running
+// (tray-resident and Server-mode shell included), and on
+// resume from sleep/hibernate. A newer version or a
+// same-version patch is then downloaded, verified, installed
+// and relaunched with no button press (v2.6.0); only the
+// restart briefly defers while the window is in active use.
 // The native editions go further than the web page, each with
 // its own asset (v1.4.0 made the choice a platform
 // function): Windows downloads the Setup .exe, verifies its name,
@@ -6500,7 +6545,97 @@ const RELEASES_API: &str =
     "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20";
 const RELEASES_PAGE: &str =
     "https://github.com/shawnrodis/Homestead/releases/latest";
-const UPDATE_PERIOD_MS: i64 = 10 * 60 * 1000;
+const UPDATE_PERIOD_MS: i64 = 60 * 60 * 1000;
+/// Periodic interval with jitter: 55–65 min, derived from the
+/// last check time so the due calculation is stable between
+/// passes and a fleet of machines does not check in lockstep.
+fn update_period_ms(last_check_ms: i64) -> i64 {
+    let jitter = (last_check_ms.unsigned_abs() % 600) as i64 * 1000;
+    UPDATE_PERIOD_MS - 5 * 60 * 1000 + jitter
+}
+/// Backoff after a failed check/download/install attempt:
+/// 45 s, 2 m, 5 m, 15 m, then 30 m. The hourly periodic
+/// check keeps running underneath regardless.
+fn update_backoff_secs(attempt: u8) -> u64 {
+    match attempt { 0 | 1 => 45, 2 => 120, 3 => 300, 4 => 900, _ => 1800 }
+}
+/// Whether a staged update's restart should wait: the window
+/// is focused/fullscreen and input arrived very recently.
+/// A hidden/tray/Server-mode shell never defers, and no
+/// deferral lasts past 30 minutes — the staged build then
+/// installs anyway (brief relaunch) instead of waiting for a
+/// launch that may never come on a 24/7 dashboard.
+fn update_restart_deferred(fullscreen: bool, focused: bool, secs_since_input: u64, secs_deferred: u64) -> bool {
+    if secs_deferred >= 1800 { return false; }
+    (focused && secs_since_input < 45) || (fullscreen && secs_since_input < 300)
+}
+/// A staged install is confirmed when the running binary was
+/// written after staging; it is given up on (and re-offered)
+/// when 15 minutes pass with the old binary still in place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StagedVerdict { Confirmed, Waiting, Failed }
+fn staged_verdict(staged_at_ms: i64, exe_mtime_ms: i64, now_ms: i64) -> StagedVerdict {
+    if staged_at_ms > 0 && exe_mtime_ms > staged_at_ms { StagedVerdict::Confirmed }
+    else if staged_at_ms > 0 && now_ms - staged_at_ms > 15 * 60 * 1000 { StagedVerdict::Failed }
+    else { StagedVerdict::Waiting }
+}
+/// TriMedx shift quiet window (Shawn, 2026-12-24): Tue–Sat
+/// 12:30–21:00 local (his machines are on Eastern). A staged
+/// restart waits for the shift to end; downloads still happen.
+/// weekday: Mon=0 … Sun=6; mins: minutes since midnight.
+fn in_shift_quiet_window(weekday: u32, mins: u32) -> bool {
+    (1..=5).contains(&weekday) && (12 * 60 + 30..21 * 60).contains(&mins)
+}
+fn shift_quiet_now() -> bool {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    in_shift_quiet_window(now.weekday().num_days_from_monday(),
+        now.hour() * 60 + now.minute())
+}
+/// Staged rollout delay by machine role: the Server-mode box
+/// (N100) goes first, the Mac after 30 min, the main Windows
+/// PC after ~1 h — a bad build never lands everywhere at
+/// once. Counted from when the asset was published, so a
+/// machine that was off catches up immediately. Manual
+/// Check/Reinstall bypasses staging entirely.
+fn staged_rollout_delay_ms(server_mode: bool, os: &str) -> i64 {
+    if server_mode { 0 }
+    else if os == "macos" { 30 * 60 * 1000 }
+    else { 60 * 60 * 1000 }
+}
+fn staged_not_before_ms(asset_updated_at: &str, delay_ms: i64) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(asset_updated_at)
+        .map(|t| t.timestamp_millis() + delay_ms).unwrap_or(0)
+}
+/// First meaningful line of the release notes, markdown
+/// stripped, for the post-update toast.
+fn changelog_snippet(body: &str) -> String {
+    for line in body.lines() {
+        if line.trim_start().starts_with('#') { continue; }
+        let t = line.trim().trim_start_matches(['-', '*', ' '])
+            .replace("**", "").replace('`', "");
+        let t = t.trim();
+        if t.len() >= 8 {
+            return t.chars().take(160).collect();
+        }
+    }
+    String::new()
+}
+/// Marker files beside config.json: the relaunched build
+/// writes update-ok after ~20 s of healthy UI; the update
+/// helper waits for it and rolls back if the new build dies
+/// first, leaving update-rollback with the bad fingerprint.
+fn update_marker_path(name: &str) -> std::path::PathBuf {
+    config_path().parent().map(|d| d.join(name))
+        .unwrap_or_else(|| std::path::PathBuf::from(name))
+}
+fn exe_mtime_ms() -> i64 {
+    std::env::current_exe().ok()
+        .and_then(|e| std::fs::metadata(e).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64).unwrap_or(0)
+}
 
 /// The release asset THIS platform installs from: the Windows
 /// Setup .exe, or the macOS disk image (v1.4.0). `os` is
@@ -6584,6 +6719,9 @@ struct ReleaseInfo {
     asset_size: u64,
     asset_updated_at: String,
     asset_digest: String,
+    /// First line/bullet of the release notes, for the
+    /// post-update changelog toast.
+    notes: String,
 }
 impl ReleaseInfo {
     fn fingerprint(&self) -> String {
@@ -6602,12 +6740,13 @@ fn baseline_stale(installed: &str) -> bool {
         != expected_update_asset_name(APP_VERSION)
 }
 
-fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -> bool {
+fn patch_available(info: &ReleaseInfo, installed: &str, _dismissed_patch: &str) -> bool {
+    // Dismissals from older versions no longer block anything:
+    // updates install automatically (v2.6.0).
     !version_newer(&info.version, APP_VERSION)
         && !version_newer(APP_VERSION, &info.version)
         && !baseline_stale(installed)
         && info.fingerprint() != installed
-        && info.fingerprint() != dismissed_patch
 }
 
 /// Periodic recheck is due once UPDATE_PERIOD_MS has passed
@@ -6615,7 +6754,7 @@ fn patch_available(info: &ReleaseInfo, installed: &str, dismissed_patch: &str) -
 /// stamped when a check starts, so failures wait too — the
 /// 45 s auto-retry covers transient ones).
 fn update_check_due(now_ms: i64, last_check_ms: i64) -> bool {
-    now_ms - last_check_ms >= UPDATE_PERIOD_MS
+    now_ms - last_check_ms >= update_period_ms(last_check_ms)
 }
 
 /// Resume-from-sleep/hibernate detection. Every refresh timer in
@@ -6641,16 +6780,15 @@ fn resume_gap_ms(wall_delta_ms: i64, mono_delta_ms: i64) -> Option<i64> {
 /// fingerprint (a patch that shipped before that first check
 /// cannot be told apart from the installed build).
 fn update_outcome(info: &ReleaseInfo, installed: &str, dismissed_patch: &str, dismissed: &str) -> &'static str {
+    let _ = (dismissed_patch, dismissed); // pre-v2.6.0 dismissals: ignored
     if version_newer(&info.version, APP_VERSION) {
-        if dismissed == info.version { "newer-dismissed" } else { "newer" }
+        "newer"
     } else if version_newer(APP_VERSION, &info.version) {
         "older"
     } else if baseline_stale(installed) {
         "baseline"
     } else if patch_available(info, installed, dismissed_patch) {
         "patched"
-    } else if info.fingerprint() == dismissed_patch {
-        "patched-dismissed"
     } else {
         "up-to-date"
     }
@@ -6665,6 +6803,9 @@ struct MacUpdatePlan {
     helper_script: std::path::PathBuf,
     log_file: std::path::PathBuf,
     dmg_path: std::path::PathBuf,
+    ok_marker: std::path::PathBuf,
+    rollback_marker: std::path::PathBuf,
+    fingerprint: String,
 }
 
 
@@ -6676,6 +6817,9 @@ struct WindowsUpdatePlan {
     install_dir: std::path::PathBuf,
     helper_script: std::path::PathBuf,
     log_file: std::path::PathBuf,
+    ok_marker: std::path::PathBuf,
+    rollback_marker: std::path::PathBuf,
+    fingerprint: String,
 }
 
 #[derive(Clone, Debug)]
@@ -6688,22 +6832,43 @@ enum UpdatePlan {
 /// NSIS silently, verify + relaunch; on failure restore the
 /// backup exe and relaunch it. Paths via argv.
 const WINDOWS_UPDATE_HELPER: &str = r#"
-param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile)
+param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile,[string]$OkMarker,[string]$RollbackMarker,[string]$Fingerprint)
 $ErrorActionPreference = 'Continue'
 function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
 # Companion service: same exe is the SYSTEM service, so it locks the
-# file being replaced. If the service exists, this helper must
-# run elevated: stop it, install, start it again — one update
-# path, service included.
+# file being replaced — stop it, install, start it again, one
+# update path. Since v2.6.0 the service grants signed-in users
+# start/stop (set below / at service install), so this helper
+# normally needs NO elevation and no UAC prompt, Server mode
+# included. Elevation is only the one-time fallback for a
+# service installed before that grant existed.
 $svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($svc -and -not $isAdmin) {
-  Log 'helper: service present, relaunching elevated'
-  $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile)
-  try { Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $a } catch { Log "helper: elevation declined $_" }
-  exit 0
+function GrantServiceControl {
+  if (-not $isAdmin) { return }
+  $sd = (sc.exe sdshow HomesteadService | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
+  if ($sd -and $sd -notmatch '\(A;;[^)]*;;;AU\)') {
+    $ace = '(A;;CCLCSWRPWPLORC;;;AU)'
+    if ($sd -match 'S:') { $new = $sd -replace 'S:', "$ace`S:" } else { $new = "$sd$ace" }
+    sc.exe sdset HomesteadService $new | Out-Null
+    Log 'helper: granted signed-in users service start/stop (future updates need no admin prompt)'
+  }
 }
-if ($svc) { Log 'helper: stopping HomesteadService'; Stop-Service -Name 'HomesteadService' -Force -ErrorAction SilentlyContinue; $svc.WaitForStatus('Stopped','00:00:30') }
+if ($svc -and $svc.Status -ne 'Stopped') {
+  Log 'helper: stopping HomesteadService'
+  try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop }
+  catch {
+    if (-not $isAdmin) {
+      Log 'helper: cannot stop service unelevated (pre-v2.6.0 service), relaunching elevated once'
+      $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile,$OkMarker,$RollbackMarker,$Fingerprint)
+      try { Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $a } catch { Log "helper: elevation declined $_" }
+      exit 0
+    }
+    Log "helper: stop failed $_"
+  }
+  try { $svc.WaitForStatus('Stopped','00:00:30') } catch { Log 'helper: service did not stop in 30s' }
+}
+GrantServiceControl
 Log "helper: waiting for pid $PidToWait"
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -6712,13 +6877,16 @@ $backup = "$ExePath.update-backup"
 $hadBackup = $false
 if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
 function RestartService {
-  if (Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue) {
+  $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+  if ($s -and $s.Status -ne 'Running') {
     Log 'helper: starting HomesteadService'
-    Start-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+    try { Start-Service -Name 'HomesteadService' -ErrorAction Stop; Log 'helper: service running' }
+    catch { Log "helper: service start failed $_" }
   }
 }
 function Rollback {
-  Log 'helper: rolling back'
+  Log 'helper: rolling back to previous version'
+  if ($RollbackMarker) { Set-Content -Path $RollbackMarker -Value $Fingerprint }
   if ($hadBackup) { Copy-Item $backup $ExePath -Force }
   RestartService
   if (Test-Path $ExePath) { Start-Process $ExePath }
@@ -6738,8 +6906,28 @@ $target = $ExePath
 if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
 if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; exit 1 }
 RestartService
-Start-Process $target
-Log 'helper: update installed and relaunched'
+# Crash-on-first-launch guard: the new build writes the
+# update-ok marker after ~20s of healthy UI. If it dies
+# before that (or never proves healthy in 180s), roll back
+# to the previous exe and quarantine this build.
+if ($OkMarker) { Remove-Item $OkMarker -Force -ErrorAction SilentlyContinue }
+$proc = Start-Process $target -PassThru
+Log 'helper: relaunched, waiting for healthy-first-launch marker'
+$deadline = (Get-Date).AddSeconds(180)
+$healthy = $false
+while ((Get-Date) -lt $deadline) {
+  if ($OkMarker -and (Test-Path $OkMarker)) { $healthy = $true; break }
+  if ($proc.HasExited) { Log "helper: new build exited (code $($proc.ExitCode)) before healthy marker"; break }
+  Start-Sleep -Milliseconds 500
+}
+if (-not $healthy) {
+  Log 'helper: new build not healthy - rolling back'
+  if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
+  if ($svc) { try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop } catch { Log "helper: stop for rollback failed $_" } }
+  Rollback
+  exit 1
+}
+Log 'helper: update installed, relaunched and healthy'
 if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
 Remove-Item $Installer -Force -ErrorAction SilentlyContinue
 exit 0
@@ -6785,6 +6973,9 @@ fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Re
         install_dir,
         helper_script,
         log_file: staging.join("update.log"),
+        ok_marker: update_marker_path("update-ok.txt"),
+        rollback_marker: update_marker_path("update-rollback.txt"),
+        fingerprint: info.fingerprint(),
     })
 }
 
@@ -6808,8 +6999,8 @@ fn mac_bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 /// Paths arrive as argv — never interpolated into the script.
 const MAC_UPDATE_HELPER: &str = r#"#!/bin/sh
 # Homestead macOS self-update helper.
-# argv: pid target_app staged_app backup_app log_file dmg_path
-PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"
+# argv: pid target_app staged_app backup_app log_file dmg_path ok_marker rollback_marker fingerprint
+PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"; OKMARKER="$7"; RBMARKER="$8"; FINGERPRINT="$9"
 exec >>"$LOG" 2>&1
 echo "helper: waiting for pid $PID"
 i=0
@@ -6819,7 +7010,8 @@ while kill -0 "$PID" 2>/dev/null; do
   sleep 0.1
 done
 rollback() {
-  echo "helper: rolling back"
+  echo "helper: rolling back to previous version"
+  if [ -n "$RBMARKER" ]; then printf '%s' "$FINGERPRINT" > "$RBMARKER"; fi
   rm -rf "$TARGET"
   if [ -e "$BACKUP" ]; then mv "$BACKUP" "$TARGET"; fi
   xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null
@@ -6842,12 +7034,31 @@ if [ ! -x "$TARGET/Contents/MacOS/Homestead" ]; then
   rollback
   exit 1
 fi
+rm -f "$OKMARKER"
 if ! open "$TARGET"; then
   echo "helper: relaunch failed"
   rollback
   exit 1
 fi
-echo "helper: update installed and relaunched"
+# Crash-on-first-launch guard: wait for the update-ok
+# marker (~20s of healthy UI); a build that dies first, or
+# never proves healthy in 180s, is rolled back+quarantined.
+echo "helper: relaunched, waiting for healthy-first-launch marker"
+i=0; healthy=0; gone=0
+while [ "$i" -lt 360 ]; do
+  if [ -n "$OKMARKER" ] && [ -e "$OKMARKER" ]; then healthy=1; break; fi
+  if pgrep -f "$TARGET/Contents/MacOS/Homestead" >/dev/null 2>&1; then gone=0; else gone=$((gone+1)); fi
+  if [ "$gone" -gt 20 ]; then echo "helper: new build exited before healthy marker"; break; fi
+  i=$((i+1)); sleep 0.5
+done
+if [ "$healthy" != "1" ]; then
+  echo "helper: new build not healthy - rolling back"
+  pkill -f "$TARGET/Contents/MacOS/Homestead" 2>/dev/null
+  sleep 2
+  rollback
+  exit 1
+fi
+echo "helper: update installed, relaunched and healthy"
 rm -rf "$BACKUP"
 rm -f "$DMG"
 exit 0
@@ -6931,6 +7142,9 @@ fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUp
         helper_script,
         log_file: staging.join("update.log"),
         dmg_path: dmg.to_path_buf(),
+        ok_marker: update_marker_path("update-ok.txt"),
+        rollback_marker: update_marker_path("update-rollback.txt"),
+        fingerprint: info.fingerprint(),
     })
 }
 
@@ -6967,6 +7181,7 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
         asset_size: asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
         asset_updated_at: asset.get("updated_at").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
         asset_digest: asset.get("digest").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
+        notes: changelog_snippet(v.get("body").and_then(|b| b.as_str()).unwrap_or("")),
     })
 }
 
@@ -7758,6 +7973,16 @@ struct App {
     /// of times instead of failing silently until next launch.
     update_retry_at: Option<Instant>,
     update_auto_retries: u8,
+    /// Last keyboard/pointer input, for deferring a staged
+    /// update's restart out of active use (see
+    /// update_restart_deferred). None = no input yet (tray /
+    /// Server-mode shell: install immediately).
+    last_input_at: Option<Instant>,
+    update_deferred_since: Option<Instant>,
+    /// This install came from the manual button: bypasses
+    /// staged rollout and the quiet-shift deferral.
+    update_manual_install: bool,
+    update_ok_written: bool,
     // dashboard grid (workstream B): measured row heights per signature
     row_heights: HashMap<String, f32>,
     // drag & drop (workstream D): cell geometry + sections from the last
@@ -8254,6 +8479,10 @@ impl App {
             update_launch_plan: None,
             update_retry_at: None,
             update_auto_retries: 0,
+            last_input_at: None,
+            update_deferred_since: None,
+            update_manual_install: false,
+            update_ok_written: false,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),
@@ -8563,6 +8792,25 @@ impl App {
         // Silent auto-update check on every opening
         // (v2.0.11 patch, Shawn's direction): background,
         // non-blocking; toast only when newer exists.
+        // A rollback marker means the last auto-update crashed
+        // on first launch and the helper restored this build:
+        // quarantine that exact fingerprint, log it, say so.
+        if let Ok(fp) = std::fs::read_to_string(update_marker_path("update-rollback.txt")) {
+            let fp = fp.trim().to_string();
+            if !fp.is_empty() {
+                app.cfg.update.quarantined_fingerprint = fp;
+                app.cfg.update.staged_fingerprint.clear();
+                app.cfg.update.staged_at_ms = 0;
+                app.clear_pending_update();
+                crate::hap::tstat_log(
+                    "update: previous auto-update crashed on first launch and was rolled back; that build is quarantined");
+                app.toast(
+                    "An update failed to start and was rolled back — you're on the previous version",
+                    true);
+            }
+            let _ = std::fs::remove_file(update_marker_path("update-rollback.txt"));
+        }
+        crate::hap::tstat_log(&app.fleet_status_line());
         app.spawn_update_check(false);
         crate::hap::tstat_log("Update check on open started");
         // Restore: fresh saved session → dashboard; else saved creds → silent login
@@ -8963,9 +9211,10 @@ impl App {
         self.spawn_update_check_inner(manual, false, if manual { "manual" } else { "on open" });
     }
 
-    /// Periodic recheck while running — tray-resident included,
-    /// so a patch published after launch still surfaces in the
-    /// banner without a restart. The repaint timer wakes the UI
+    /// Periodic recheck while running (~hourly, jittered) —
+    /// tray-resident and Server-mode shell included, so a
+    /// patch published after launch installs itself without a
+    /// restart or a press. The repaint timer wakes the UI
     /// even while the window is hidden in the tray.
     fn maybe_periodic_update_check(&mut self, ctx: &egui::Context) {
         let elapsed = now_ms() - self.cfg.update.last_check_ms;
@@ -8976,14 +9225,16 @@ impl App {
                 && self.update_launch_plan.is_none()
             {
                 self.spawn_update_check_inner(false, false, "periodic");
-                ctx.request_repaint_after(Duration::from_millis(UPDATE_PERIOD_MS as u64));
+                ctx.request_repaint_after(Duration::from_millis(
+                    update_period_ms(self.cfg.update.last_check_ms) as u64));
             } else {
                 // Busy (checking/downloading/installing): look
                 // again shortly instead of dropping the recheck.
                 ctx.request_repaint_after(Duration::from_secs(30));
             }
         } else {
-            let remaining = (UPDATE_PERIOD_MS - elapsed.max(0)).max(1_000);
+            let remaining = (update_period_ms(self.cfg.update.last_check_ms)
+                - elapsed.max(0)).max(1_000);
             ctx.request_repaint_after(Duration::from_millis(remaining as u64));
         }
     }
@@ -8991,6 +9242,9 @@ impl App {
     fn spawn_update_check_inner(&mut self, manual: bool, reinstall: bool, trigger: &'static str) {
         if self.update_checking {
             return;
+        }
+        if manual || reinstall {
+            self.update_manual_install = true;
         }
         self.update_checking = true;
         crate::hap::tstat_log(&format!("Update check started ({trigger})"));
@@ -9001,29 +9255,152 @@ impl App {
         self.cfg.update.last_check_ms = now_ms();
         self.save();
         let tx = self.tx.clone();
+        let etag = self.cfg.update.etag.clone();
         std::thread::spawn(move || {
-            let result: Result<ReleaseInfo, String> = (|| {
-                let resp = http_client()
+            // Ok(None) = 304 Not Modified (ETag): the release
+            // list is unchanged and the check cost no rate limit.
+            let result: Result<Option<(ReleaseInfo, String)>, String> = (|| {
+                let mut req = http_client()
                     .get(RELEASES_API)
                     .header(
                         "User-Agent",
                         concat!("Homestead/", env!("CARGO_PKG_VERSION")),
                     )
-                    .header("Accept", "application/vnd.github+json")
-                    .send()
-                    .map_err(|e| e.to_string())?;
+                    .header("Accept", "application/vnd.github+json");
+                if !etag.is_empty() && !reinstall {
+                    req = req.header("If-None-Match", &etag);
+                }
+                let resp = req.send().map_err(|e| e.to_string())?;
+                let status = resp.status();
+                if status.as_u16() == 304 {
+                    return Ok(None);
+                }
+                if status.as_u16() == 403 || status.as_u16() == 429 {
+                    let retry = resp.headers().get("retry-after")
+                        .and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+                    return Err(format!(
+                        "GitHub rate limit (HTTP {}){}",
+                        status.as_u16(),
+                        if retry.is_empty() { String::new() }
+                        else { format!(", retry after {retry}s") }));
+                }
+                if !status.is_success() {
+                    return Err(format!("GitHub update check failed (HTTP {})", status.as_u16()));
+                }
+                let new_etag = resp.headers().get("etag")
+                    .and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
                 let v: Value = resp.json().map_err(|e| e.to_string())?;
-                parse_release(&v).ok_or_else(|| "Couldn't read the update info from GitHub — try again in a bit.".to_string())
+                parse_release(&v)
+                    .map(|info| Some((info, new_etag)))
+                    .ok_or_else(|| "Couldn't read the update info from GitHub — try again in a bit.".to_string())
             })();
             let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, trigger, result });
         });
     }
 
+    fn remember_pending_update(&mut self, info: &ReleaseInfo) {
+        let u = &mut self.cfg.update;
+        u.pending_version = info.version.clone();
+        u.pending_asset_name = info.asset_name.clone();
+        u.pending_asset_url = info.asset_url.clone();
+        u.pending_asset_size = info.asset_size;
+        u.pending_asset_updated_at = info.asset_updated_at.clone();
+        u.pending_asset_digest = info.asset_digest.clone();
+        u.pending_notes = info.notes.clone();
+        u.dismissed.clear();
+        u.dismissed_patch.clear();
+        self.save();
+    }
+    fn clear_pending_update(&mut self) {
+        let u = &mut self.cfg.update;
+        u.pending_version.clear();
+        u.pending_asset_name.clear();
+        u.pending_asset_url.clear();
+        u.pending_asset_size = 0;
+        u.pending_asset_updated_at.clear();
+        u.pending_asset_digest.clear();
+        self.save();
+    }
+    fn pending_update(&self) -> Option<ReleaseInfo> {
+        let u = &self.cfg.update;
+        if u.pending_version.is_empty() || u.pending_asset_url.is_empty() {
+            return None;
+        }
+        Some(ReleaseInfo {
+            version: u.pending_version.clone(),
+            page_url: RELEASES_PAGE.to_string(),
+            asset_name: u.pending_asset_name.clone(),
+            asset_url: u.pending_asset_url.clone(),
+            asset_size: u.pending_asset_size,
+            asset_updated_at: u.pending_asset_updated_at.clone(),
+            asset_digest: u.pending_asset_digest.clone(),
+            notes: u.pending_notes.clone(),
+        })
+    }
+    /// Schedule the next automatic retry with backoff (check
+    /// failures, download failures, install failures alike —
+    /// the retry re-checks, then re-downloads the pending
+    /// build). Logged once per failure with its reason.
+    fn schedule_update_retry(&mut self, why: &str) {
+        self.update_auto_retries = self.update_auto_retries.saturating_add(1);
+        let secs = update_backoff_secs(self.update_auto_retries);
+        self.update_retry_at = Some(Instant::now() + Duration::from_secs(secs));
+        crate::hap::tstat_log(&format!(
+            "update: {why} — automatic retry {} in {secs}s",
+            self.update_auto_retries));
+    }
+
+    /// Gate for AUTOMATIC install: quarantine (rolled-back
+    /// build) and staged-rollout delay. Manual Check /
+    /// Reinstall bypass both — the button is the override.
+    fn auto_install_gate(&mut self, info: &ReleaseInfo, manual: bool) -> bool {
+        if manual { return true; }
+        if !self.cfg.update.quarantined_fingerprint.is_empty()
+            && self.cfg.update.quarantined_fingerprint == info.fingerprint() {
+            crate::hap::tstat_log(&format!(
+                "update: {} is quarantined (rolled back after a bad first launch) — not auto-installing; Check for updates overrides",
+                info.version));
+            return false;
+        }
+        let delay = staged_rollout_delay_ms(self.cfg.server_mode, std::env::consts::OS);
+        let not_before = staged_not_before_ms(&info.asset_updated_at, delay);
+        if delay > 0 && now_ms() < not_before {
+            let wait_s = ((not_before - now_ms()) / 1000).max(1);
+            crate::hap::tstat_log(&format!(
+                "update: {} found — staged rollout for this machine in {} min (server first)",
+                info.version, (wait_s + 59) / 60));
+            self.update_stage = Some(format!(
+                "Version {} found — staged rollout, installing automatically in {} min",
+                info.version, (wait_s + 59) / 60));
+            self.update_retry_at = Some(Instant::now()
+                + Duration::from_secs(wait_s as u64 + 5));
+            return false;
+        }
+        true
+    }
+    fn fleet_status_line(&self) -> String {
+        let role = if self.cfg.server_mode { "server" }
+            else if cfg!(target_os = "macos") { "mac" } else { "main" };
+        format!("fleet: Homestead {} role={} last-update-check={} result={}",
+            APP_VERSION, role,
+            if self.cfg.update.last_check_ms > 0 {
+                chrono::DateTime::from_timestamp_millis(self.cfg.update.last_check_ms)
+                    .map(|t| t.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            } else { "never".into() },
+            if self.cfg.update.last_result.is_empty() { "none yet" }
+            else { &self.cfg.update.last_result })
+    }
+
     fn spawn_update_download(&mut self) {
         let Some(info) = self.update_info.clone() else { return };
-        if self.update_dl.is_some() {
+        if self.update_dl.is_some() || self.update_launch_plan.is_some() {
             return;
         }
+        crate::hap::tstat_log(&format!(
+            "update: downloading {} ({}) automatically",
+            info.version, info.asset_name));
         // Verify BEFORE downloading that the asset is exactly the
         // update file this release is supposed to ship for THIS
         // platform (the Setup .exe on Windows, the .dmg on macOS).
@@ -9050,6 +9427,9 @@ impl App {
                     )
                     .send()
                     .map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("download failed (HTTP {})", resp.status().as_u16()));
+                }
                 let total = resp.content_length().unwrap_or(0);
                 let path = std::env::temp_dir().join(&name);
                 let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
@@ -13045,13 +13425,92 @@ impl App {
                 NetResult::UpdateChecked { manual, reinstall, trigger, result } => {
                     self.update_checking = false;
                     match result {
-                        Ok(info) => {
+                        // 304: release list unchanged (ETag). A
+                        // pending build from an earlier check is
+                        // still owed an install — retry it.
+                        Ok(None) => {
+                            crate::hap::tstat_log(&format!(
+                                "Update check result ({trigger}): not modified (ETag), installed {APP_VERSION}"));
+                            self.update_auto_retries = 0;
+                            self.update_retry_at = None;
+                            if let Some(info) = self.pending_update() {
+                                let newer = version_newer(&info.version, APP_VERSION);
+                                let patched = patch_available(&info,
+                                    &self.cfg.update.installed_fingerprint, "");
+                                if newer || patched {
+                                    self.update_info = Some(info.clone());
+                                    if self.auto_install_gate(&info, manual) {
+                                        self.spawn_update_download();
+                                    }
+                                } else {
+                                    self.clear_pending_update();
+                                }
+                            } else if manual {
+                                self.toast("You're on the latest version", false);
+                            }
+                        }
+                        Ok(Some((info, etag))) => {
+                            if !etag.is_empty() {
+                                self.cfg.update.etag = etag;
+                            }
                             let newer = version_newer(&info.version, APP_VERSION);
                             let older = version_newer(APP_VERSION, &info.version);
+                            // A staged install from before a
+                            // relaunch: confirm it (new binary in
+                            // place) or give up and re-offer.
+                            if !self.cfg.update.staged_fingerprint.is_empty()
+                                && self.cfg.update.staged_fingerprint == info.fingerprint()
+                            {
+                                // The update-ok marker is the
+                                // reliable proof (a Mac bundle's
+                                // exe mtime predates staging);
+                                // exe mtime is the fallback.
+                                let marker_ok = std::fs::read_to_string(
+                                    update_marker_path("update-ok.txt"))
+                                    .map(|c| c.trim() == info.fingerprint())
+                                    .unwrap_or(false);
+                                match if marker_ok { StagedVerdict::Confirmed }
+                                    else { staged_verdict(
+                                    self.cfg.update.staged_at_ms,
+                                    exe_mtime_ms(), now_ms()) } {
+                                    StagedVerdict::Confirmed => {
+                                        crate::hap::tstat_log(&format!(
+                                            "update: install of {} confirmed after relaunch",
+                                            info.version));
+                                        self.cfg.update.installed_fingerprint =
+                                            info.fingerprint();
+                                        self.cfg.update.staged_fingerprint.clear();
+                                        self.cfg.update.staged_at_ms = 0;
+                                        if self.cfg.update.changelog_toast_fingerprint
+                                            != info.fingerprint() {
+                                            self.cfg.update.changelog_toast_fingerprint =
+                                                info.fingerprint();
+                                            let note = if info.notes.is_empty() {
+                                                format!("Updated to {} automatically", info.version)
+                                            } else {
+                                                format!("Updated to {}: {}", info.version, info.notes)
+                                            };
+                                            self.toast(note, false);
+                                        }
+                                        self.clear_pending_update();
+                                    }
+                                    StagedVerdict::Failed => {
+                                        crate::hap::tstat_log(&format!(
+                                            "update: staged install of {} did not land — will retry automatically",
+                                            info.version));
+                                        self.cfg.update.staged_fingerprint.clear();
+                                        self.cfg.update.staged_at_ms = 0;
+                                        self.save();
+                                    }
+                                    StagedVerdict::Waiting => {}
+                                }
+                            }
                             // Classify BEFORE the baseline write below,
                             // or a first check logs as up-to-date.
                             let outcome = update_outcome(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch, &self.cfg.update.dismissed);
-                            if !newer && !older && baseline_stale(&self.cfg.update.installed_fingerprint) {
+                            if !newer && !older && baseline_stale(&self.cfg.update.installed_fingerprint)
+                                && self.cfg.update.staged_fingerprint != info.fingerprint()
+                            {
                                 // First check with patch detection,
                                 // or the stored fingerprint still
                                 // names a previous version's asset
@@ -13067,18 +13526,15 @@ impl App {
                             ));
                             self.update_auto_retries = 0;
                             self.update_retry_at = None;
-                            // Periodic rechecks must not re-toast
-                            // the same build every 10 minutes; the
-                            // banner already carries it.
+                            self.cfg.update.last_result = format!(
+                                "{outcome} (latest {}, installed {})",
+                                info.version, APP_VERSION);
+                            self.save();
+                            crate::hap::tstat_log(&self.fleet_status_line());
                             let already_known = self.update_info.as_ref()
                                 .map(|prev| prev.fingerprint() == info.fingerprint())
                                 .unwrap_or(false);
                             self.update_info = Some(info.clone());
-                            if !manual && !reinstall && !already_known && outcome == "patched" {
-                                self.toast("Patched build available — same version, newer build (see the banner above)", false);
-                            } else if !manual && !reinstall && !already_known && outcome == "newer" {
-                                self.toast(format!("Version {} is available — you're on {}", info.version, APP_VERSION), false);
-                            }
                             if reinstall {
                                 if older {
                                     // Never silently downgrade.
@@ -13102,26 +13558,40 @@ impl App {
                                         format!("Reinstalling version {}…", info.version),
                                         false,
                                     );
+                                    self.remember_pending_update(&info);
                                     self.spawn_update_download();
                                 }
-                            } else if manual && patched {
-                                self.toast("Patched build available — same version, newer build", false);
-                            } else if manual && !newer {
-                                self.toast("You're on the latest version", false);
+                            } else if newer || patched {
+                                // Fully automatic (v2.6.0): no
+                                // banner press, no dismissal. The
+                                // download runs in the background;
+                                // only the restart may briefly
+                                // defer out of active use.
+                                if !already_known {
+                                    self.toast(if patched {
+                                        "Patched build found — updating automatically".to_string()
+                                    } else {
+                                        format!("Version {} found — updating automatically", info.version)
+                                    }, false);
+                                }
+                                if self.auto_install_gate(&info, manual) {
+                                    self.remember_pending_update(&info);
+                                    self.spawn_update_download();
+                                }
+                            } else {
+                                self.update_manual_install = false;
+                                if !older {
+                                    self.clear_pending_update();
+                                }
+                                if manual {
+                                    self.toast("You're on the latest version", false);
+                                }
                             }
                         }
                         Err(e) => {
                             crate::hap::tstat_log(&format!(
                                 "Update check failed ({trigger}): {e}"
                             ));
-                            if !manual && !reinstall && self.update_auto_retries < 2 {
-                                self.update_auto_retries += 1;
-                                self.update_retry_at = Some(Instant::now() + std::time::Duration::from_secs(45));
-                                crate::hap::tstat_log(&format!(
-                                    "Update check retry {} scheduled in 45s",
-                                    self.update_auto_retries
-                                ));
-                            }
                             if manual {
                                 self.update_error = Some(format!("Update check failed: {}", e));
                             }
@@ -13130,6 +13600,10 @@ impl App {
                                     "Reinstall failed: {e}"
                                 ));
                             }
+                            // Automatic retry with backoff —
+                            // network return is caught here and
+                            // by the hourly periodic check.
+                            self.schedule_update_retry(&format!("check failed: {e}"));
                         }
                     }
                 }
@@ -13218,22 +13692,31 @@ impl App {
                                     "The downloaded file's name doesn't match the expected update file, so it was not used. Use the releases page instead."
                                         .to_string(),
                                 );
+                                self.schedule_update_retry("downloaded file name mismatch");
                             }
                         }
                         Err(e) => {
-                            self.update_error = Some(format!("Download failed: {}", e));
+                            self.update_error = Some(format!(
+                                "Download failed: {e} — retrying automatically"));
+                            self.schedule_update_retry(&format!("download failed: {e}"));
                         }
                     }
                 }
                 NetResult::UpdatePrepared { result, dmg } => {
                     match result {
                         Ok(plan) => {
-                            // Verified + staged: now promote the
-                            // fingerprint, so the relaunched build
-                            // baselines against this asset and the
-                            // patch banner clears.
+                            // Verified (name/size/SHA-256) +
+                            // staged. Record the staged
+                            // fingerprint; it is promoted only
+                            // once the relaunched binary proves
+                            // the install landed, so a rollback
+                            // is re-offered instead of swallowed.
                             if let Some(info) = &self.update_info {
-                                self.cfg.update.installed_fingerprint = info.fingerprint();
+                                crate::hap::tstat_log(&format!(
+                                    "update: {} verified (size + SHA-256) and staged — installing automatically",
+                                    info.version));
+                                self.cfg.update.staged_fingerprint = info.fingerprint();
+                                self.cfg.update.staged_at_ms = now_ms();
                                 self.cfg.update.dismissed_patch.clear();
                                 self.save();
                             }
@@ -13258,9 +13741,10 @@ impl App {
                             } else {
                                 self.update_manual_dmg = Some(dmg);
                                 self.update_error = Some(format!(
-                                    "Automatic update failed ({e}). Use the manual install button below."
+                                    "Automatic update failed ({e}). Retrying automatically; the manual install button below also works."
                                 ));
                             }
+                            self.schedule_update_retry(&format!("install preparation failed: {e}"));
                         }
                     }
                 }
@@ -16347,8 +16831,7 @@ impl App {
     fn update_banner(&mut self, ui: &mut egui::Ui) {
         let Some(info) = self.update_info.clone() else { return };
         let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
-        if !((version_newer(&info.version, APP_VERSION)
-            && self.cfg.update.dismissed != info.version)
+        if !(version_newer(&info.version, APP_VERSION)
             || patched
             || self.update_dl.is_some()
             || self.update_stage.is_some())
@@ -16385,33 +16868,14 @@ impl App {
                             } else {
                                 ui.label(
                                     RichText::new(if patched {
-                                        format!("Patched build available — version {} was rebuilt since you installed it.", info.version)
+                                        format!("Patched build of {} found — updating automatically, nothing to press.", info.version)
                                     } else {
-                                        format!("Version {} is available — you're on {}.", info.version, APP_VERSION)
+                                        format!("Version {} found — updating automatically, nothing to press.", info.version)
                                     })
                                     .size(13.5)
                                     .strong(),
                                 );
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(Button::new("Dismiss")).clicked() {
-                                    act = Some("dismiss");
-                                }
-                                if self.update_dl.is_none()
-                                    && self.update_stage.is_none()
-                                    && ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new("Update now")
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(self.accent()),
-                                        )
-                                        .clicked()
-                                {
-                                    act = Some("download");
-                                }
-                            });
                     });
                     if let Some(err) = &self.update_error {
                         ui.add_space(4.0);
@@ -16430,15 +16894,6 @@ impl App {
                 });
             });
         match act {
-            Some("dismiss") => {
-                if patched {
-                    self.cfg.update.dismissed_patch = info.fingerprint();
-                } else {
-                    self.cfg.update.dismissed = info.version.clone();
-                }
-                self.save();
-            }
-            Some("download") => self.spawn_update_download(),
             Some("manual") => {
                 if let Some(dmg) = self.update_manual_dmg.clone() {
                     let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
@@ -19462,7 +19917,7 @@ impl App {
                         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Version {}. Updates are checked on open and every 10 minutes while running.",
+                                    "Version {}. Updates check on open, about hourly while running, and on wake — then download, install and relaunch automatically. The buttons below are only a manual override.",
                                     APP_VERSION
                                 ))
                                 .size(12.5)
@@ -19507,9 +19962,9 @@ impl App {
                                     });
                                     ui.add_space(6.0);
                                     self.settings_details(ui, &pal, "upd_how", if cfg!(target_os = "macos") {
-                                            "Update now downloads the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
+                                            "Updates download the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
                                         } else {
-                                            "Update now downloads the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
+                                            "Updates download the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
                                         });
                                 } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
                                     ui.label(
@@ -19565,10 +20020,15 @@ impl App {
                                 if ui.add(Button::new("Check for updates")).clicked() {
                                     upd_act = Some("check");
                                 }
+                                if ui.add(Button::new("Reinstall latest")).clicked() {
+                                    upd_act = Some("reinstall");
+                                }
                             });
                         });
                         match upd_act {
                             Some("check") => self.spawn_update_check(true),
+                            Some("reinstall") =>
+                                self.spawn_update_check_inner(true, true, "manual reinstall"),
                             Some("download") => self.spawn_update_download(),
                             Some("manual") => {
                                 if let Some(dmg) = self.update_manual_dmg.clone() {
@@ -20077,10 +20537,11 @@ impl App {
                             );
                             let mut log_text = crate::hap::tstat_log_text();
                             let service_log = crate::hap::service_log_tail();
+                            let fleet = self.fleet_status_line();
                             let full_log = if service_log.is_empty() {
-                                format!("Homestead diagnostics\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+                                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
                             } else {
-                                format!("Homestead diagnostics\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+                                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
                             };
                             ui.horizontal(|ui| {
                                 if ui.add(Button::new("Copy diagnostics").small()).clicked() {
@@ -21473,9 +21934,31 @@ impl eframe::App for App {
         self.apply_style(ui.ctx());
         if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
             self.update_retry_at = None;
-            self.spawn_update_check(false);
+            self.spawn_update_check_inner(false, false, "retry");
         }
         self.maybe_periodic_update_check(ui.ctx());
+        // Track real input so a staged update's restart can
+        // defer out of active use (never in tray/Server mode:
+        // no input, no deferral).
+        let had_input = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e,
+            egui::Event::Key { .. } | egui::Event::Text(_)
+            | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_)
+            | egui::Event::MouseWheel { .. } | egui::Event::Touch { .. })));
+        if had_input {
+            self.last_input_at = Some(Instant::now());
+        }
+        // Healthy-first-launch marker for the update helper:
+        // after ~20 s of UI passes with a staged fingerprint,
+        // this build has proven it starts — the helper then
+        // keeps it instead of rolling back.
+        if !self.update_ok_written
+            && !self.cfg.update.staged_fingerprint.is_empty()
+            && self.launch_started_at.elapsed() >= Duration::from_secs(20) {
+            self.update_ok_written = true;
+            let _ = std::fs::write(update_marker_path("update-ok.txt"),
+                &self.cfg.update.staged_fingerprint);
+            crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
+        }
         // Companion service install/uninstall result (may come
         // from the first-launch prompt, before Settings opens).
         if let Some((want_on, result)) = self.service_result.lock().ok()
@@ -21544,6 +22027,46 @@ impl eframe::App for App {
         // A staged self-update: spawn the helper (waits for
         // this pid, installs, relaunches; rollback on failure),
         // then quit for real — close-to-tray must not hide.
+        // The restart defers briefly while the window is in
+        // active use (focused/fullscreen + recent input), at
+        // most 30 minutes; a hidden tray/Server-mode shell
+        // installs immediately. Settings/layout/sessions are
+        // untouched by the swap either way.
+        let update_deferred = if self.update_launch_plan.is_some() {
+            let (fullscreen, focused) = ui.ctx().input(|i| (
+                i.viewport().fullscreen.unwrap_or(false),
+                i.viewport().focused.unwrap_or(false)));
+            let secs_input = self.last_input_at
+                .map(|t| t.elapsed().as_secs()).unwrap_or(u64::MAX);
+            let secs_deferred = self.update_deferred_since
+                .map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            let shift_quiet = !self.update_manual_install && shift_quiet_now();
+            let defer = shift_quiet
+                || (!self.window_hidden
+                    && update_restart_deferred(fullscreen, focused, secs_input, secs_deferred));
+            if defer {
+                if self.update_deferred_since.is_none() {
+                    self.update_deferred_since = Some(Instant::now());
+                    crate::hap::tstat_log(if shift_quiet {
+                        "update: staged; restart deferred until the TriMedx shift window ends (21:00)"
+                    } else {
+                        "update: staged; restart deferred while Homestead is in active use"
+                    });
+                    self.update_stage = Some(if shift_quiet {
+                        "Update ready — it will install itself after 21:00".to_string()
+                    } else {
+                        "Update ready — it will install itself when you pause".to_string()
+                    });
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs(
+                    if shift_quiet { 300 } else { 15 }));
+            } else if self.update_deferred_since.is_some() {
+                crate::hap::tstat_log("update: deferral over — installing now");
+                self.update_deferred_since = None;
+            }
+            defer
+        } else { false };
+        if !update_deferred {
         if let Some(plan) = self.update_launch_plan.take() {
             let pid = std::process::id().to_string();
             let spawned = match &plan {
@@ -21551,7 +22074,8 @@ impl eframe::App for App {
                     .arg(&plan.helper_script).arg(&pid)
                     .arg(&plan.target_app).arg(&plan.staged_app)
                     .arg(&plan.backup_app).arg(&plan.log_file)
-                    .arg(&plan.dmg_path)
+                    .arg(&plan.dmg_path).arg(&plan.ok_marker)
+                    .arg(&plan.rollback_marker).arg(&plan.fingerprint)
                     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                     .spawn(),
                 UpdatePlan::Windows(plan) => {
@@ -21561,7 +22085,8 @@ impl eframe::App for App {
                         .arg(&plan.helper_script)
                         .arg(&pid).arg(&plan.installer)
                         .arg(&plan.exe_path).arg(&plan.install_dir)
-                        .arg(&plan.log_file)
+                        .arg(&plan.log_file).arg(&plan.ok_marker)
+                        .arg(&plan.rollback_marker).arg(&plan.fingerprint)
                         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                     #[cfg(windows)]
                     {
@@ -21573,6 +22098,7 @@ impl eframe::App for App {
             };
             match spawned {
                 Ok(_) => {
+                    self.update_manual_install = false;
                     crate::hap::tstat_log("self-update helper spawned; quitting to install");
                     self.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -21580,10 +22106,12 @@ impl eframe::App for App {
                 Err(e) => {
                     self.update_stage = None;
                     self.update_error = Some(format!(
-                        "Could not start the update helper ({e}). Use the manual install button to install the downloaded file."
+                        "Could not start the update helper ({e}). Retrying automatically; the manual install button also works."
                     ));
+                    self.schedule_update_retry(&format!("helper spawn failed: {e}"));
                 }
             }
+        }
         }
         // A verified update download (v1.4.0: the install step is
         // platform-shaped — see UpdateInstall).
@@ -22326,7 +22854,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.5.0");
+        assert_eq!(APP_VERSION, "2.6.0");
     }
 
     #[test]
@@ -24982,17 +25510,18 @@ mod tests {
     fn patch_detection_fingerprint() {
         let info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
             asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(), asset_size: 100,
-            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into() };
+            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into(), notes: String::new() };
         // Same asset name, older build of it: a real patch.
         let old = format!("{}|1|t|d", expected_update_asset_name(APP_VERSION));
         assert!(!patch_available(&info, "", ""));
         assert!(!patch_available(&info, &info.fingerprint(), ""));
         assert!(patch_available(&info, &old, ""));
-        assert!(!patch_available(&info, &old, &info.fingerprint()));
+        // Pre-v2.6.0 dismissals no longer block auto-install.
+        assert!(patch_available(&info, &old, &info.fingerprint()));
         assert_eq!(update_outcome(&info, "", "", ""), "baseline");
         assert_eq!(update_outcome(&info, &info.fingerprint(), "", ""), "up-to-date");
         assert_eq!(update_outcome(&info, &old, "", ""), "patched");
-        assert_eq!(update_outcome(&info, &old, &info.fingerprint(), ""), "patched-dismissed");
+        assert_eq!(update_outcome(&info, &old, &info.fingerprint(), ""), "patched");
         // Stale baseline: fingerprint still names a previous
         // version's asset (just updated) — re-baseline, never a
         // phantom patch.
@@ -25004,16 +25533,67 @@ mod tests {
         assert_eq!(update_outcome(&info, stale, "", ""), "baseline");
         let newer = ReleaseInfo { version: "99.0.0".into(), ..info.clone() };
         assert_eq!(update_outcome(&newer, "", "", ""), "newer");
-        assert_eq!(update_outcome(&newer, "", "", "99.0.0"), "newer-dismissed");
+        assert_eq!(update_outcome(&newer, "", "", "99.0.0"), "newer");
     }
 
     #[test]
     fn update_recheck_due_after_period() {
-        assert_eq!(UPDATE_PERIOD_MS, 10 * 60 * 1000);
-        assert!(update_check_due(UPDATE_PERIOD_MS, 0));
-        assert!(!update_check_due(UPDATE_PERIOD_MS - 1, 0));
+        assert_eq!(UPDATE_PERIOD_MS, 60 * 60 * 1000);
+        // Jittered hourly: 55–65 min depending on last check.
+        for last in [0, 1, 123_456_789, 1_767_000_000_000] {
+            let period = update_period_ms(last);
+            assert!((55 * 60 * 1000..=65 * 60 * 1000).contains(&period), "{period}");
+            assert!(update_check_due(last + period, last));
+            assert!(!update_check_due(last + period - 1, last));
+        }
         assert!(!update_check_due(1_000, 2_000)); // clock skew: not due
-        assert!(update_check_due(5_000 + UPDATE_PERIOD_MS, 5_000));
+    }
+
+    #[test]
+    fn update_backoff_and_defer_and_staging() {
+        assert_eq!(update_backoff_secs(1), 45);
+        assert_eq!(update_backoff_secs(2), 120);
+        assert_eq!(update_backoff_secs(3), 300);
+        assert_eq!(update_backoff_secs(9), 1800);
+        // Active use defers; idle/hidden installs; cap 30 min.
+        assert!(update_restart_deferred(false, true, 10, 0));
+        assert!(update_restart_deferred(true, false, 200, 0));
+        assert!(!update_restart_deferred(false, true, 120, 0));
+        assert!(!update_restart_deferred(false, false, 0, 0));
+        assert!(!update_restart_deferred(true, true, 0, 1800));
+        // TriMedx shift Tue-Sat 12:30-21:00 (Mon=0).
+        assert!(in_shift_quiet_window(1, 12 * 60 + 30));
+        assert!(in_shift_quiet_window(5, 20 * 60 + 59));
+        assert!(!in_shift_quiet_window(5, 21 * 60));
+        assert!(!in_shift_quiet_window(0, 15 * 60));
+        assert!(!in_shift_quiet_window(6, 15 * 60));
+        assert!(!in_shift_quiet_window(2, 12 * 60 + 29));
+        // Staged rollout: server first, Mac 30m, main PC 1h.
+        assert_eq!(staged_rollout_delay_ms(true, "windows"), 0);
+        assert_eq!(staged_rollout_delay_ms(false, "macos"), 30 * 60 * 1000);
+        assert_eq!(staged_rollout_delay_ms(false, "windows"), 60 * 60 * 1000);
+        let t = staged_not_before_ms("2026-12-24T00:00:00Z", 3600_000);
+        assert_eq!(t, 1_798_070_400_000 + 3600_000);
+        assert_eq!(staged_not_before_ms("garbage", 5), 0);
+    }
+
+    #[test]
+    fn staged_install_verdict_and_changelog() {
+        assert_eq!(staged_verdict(1000, 2000, 3000), StagedVerdict::Confirmed);
+        assert_eq!(staged_verdict(1000, 500, 2000), StagedVerdict::Waiting);
+        assert_eq!(staged_verdict(1000, 500, 1000 + 16 * 60 * 1000),
+                   StagedVerdict::Failed);
+        assert_eq!(changelog_snippet("## What's new\n\n- **Automatic updates** everywhere\n"),
+                   "Automatic updates everywhere");
+        assert_eq!(changelog_snippet(""), "");
+        // Rollback helpers wait for the healthy marker and
+        // quarantine the bad build.
+        for needle in ["OkMarker", "RollbackMarker", "healthy", "quarantine"] {
+            assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win {needle}");
+        }
+        for needle in ["OKMARKER", "RBMARKER", "healthy", "quarantined"] {
+            assert!(MAC_UPDATE_HELPER.contains(needle), "mac {needle}");
+        }
     }
 
     #[test]
@@ -25040,7 +25620,7 @@ mod tests {
         let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let mut info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
             asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(),
-            asset_size: 3, asset_updated_at: String::new(), asset_digest: digest.into() };
+            asset_size: 3, asset_updated_at: String::new(), asset_digest: digest.into(), notes: String::new() };
         assert!(verify_downloaded_asset(&path, &info).is_ok());
         // No size from the release: refuse, don't wave through.
         info.asset_size = 0;
@@ -27224,6 +27804,10 @@ mod tests {
             update_launch_plan: None,
             update_retry_at: None,
             update_auto_retries: 0,
+            last_input_at: None,
+            update_deferred_since: None,
+            update_manual_install: false,
+            update_ok_written: false,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
             section_rects: Vec::new(),

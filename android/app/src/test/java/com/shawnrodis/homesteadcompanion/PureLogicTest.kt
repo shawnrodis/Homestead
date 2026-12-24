@@ -192,3 +192,26 @@ class RefreshAndThermoTest {
         assertNull(ThermoState(mode = 2).activeSetpoint)
     }
 }
+
+class UpdaterLogicTest {
+    @Test fun shiftQuietWindow() {
+        // Tue-Sat 12:30-21:00 (Calendar: Mon=2 .. Sun=1)
+        assertTrue(Updater.inShiftQuietWindow(java.util.Calendar.TUESDAY, 750))
+        assertTrue(Updater.inShiftQuietWindow(java.util.Calendar.SATURDAY, 1259))
+        assertTrue(!Updater.inShiftQuietWindow(java.util.Calendar.SATURDAY, 1260))
+        assertTrue(!Updater.inShiftQuietWindow(java.util.Calendar.MONDAY, 900))
+        assertTrue(!Updater.inShiftQuietWindow(java.util.Calendar.SUNDAY, 900))
+        assertTrue(!Updater.inShiftQuietWindow(java.util.Calendar.WEDNESDAY, 749))
+    }
+    @Test fun stagedRolloutDelay() {
+        val t = 1_000_000L
+        assertTrue(!Updater.stagedReady(t, t + 44 * 60_000L))
+        assertTrue(Updater.stagedReady(t, t + 45 * 60_000L))
+        assertTrue(Updater.stagedReady(0L, t))
+    }
+    @Test fun changelogSnippet() {
+        assertEquals("Automatic updates everywhere",
+            Updater.changelogSnippet("## What's new\n\n- **Automatic updates** everywhere"))
+        assertEquals("", Updater.changelogSnippet(""))
+    }
+}

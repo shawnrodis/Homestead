@@ -1,43 +1,50 @@
 package com.shawnrodis.homesteadcompanion
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
-import androidx.core.content.FileProvider
+import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
+import java.util.Calendar
+import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import java.io.File
 import java.security.MessageDigest
 
-/** Same update system as desktop: GitHub check on open, banner,
- *  in-app APK download, system installer. Companion releases are
- *  prereleases tagged companion-vX.Y.Z so the desktop updater
- *  (which reads /releases/latest) never sees them. Patch
- *  detection: same version, different asset fingerprint
+/** Fully automatic updates (v0.9.0): GitHub check on every
+ *  opening and hourly in the background (WorkManager), then
+ *  download, verify (size + SHA-256 + signer + package), and
+ *  install via a PackageInstaller session with no in-app
+ *  press. Android 12+ allows a silent self-update under the
+ *  conditions in installViaSession; otherwise Android's own
+ *  confirmation is surfaced directly. Staged rollout (45 min
+ *  after publish), shift-quiet deferral for prompts, and a
+ *  manual Check/Update-now override mirror the desktop.
+ *  Companion releases are prereleases tagged companion-vX.Y.Z.
+ *  Patch detection: same version, different asset fingerprint
  *  (name|size|updated_at|digest) = patched build available.
- *  A copy with no recorded fingerprint (installed by hand) is
- *  offered the current build once, so patches shipped before its
- *  first check are not missed. Later only snoozes the banner
- *  for this app session; the next opening checks again and
- *  shows it again. Android always shows the system installer
- *  prompt for sideloaded apps — the download is verified
- *  (size + SHA-256 digest + APK magic) before it is handed over.
- *
- *  Audit fixes (2026-12-19): VERSION comes from BuildConfig
- *  (single source in build.gradle.kts, no stale constant);
- *  the release list is scanned whole (per_page=100, highest
- *  companion version wins — desktop releases can push the
- *  companion prerelease down the list, and list order is not
- *  version order); every app opening checks GitHub (no
- *  throttle), while Home-tab rechecks use the last result for
- *  30 minutes so tab switches do not burn GitHub's
- *  unauthenticated rate limit; the SHA-256
- *  digest in the fingerprint is actually verified; install
- *  permission is checked before downloading; and the
- *  fingerprint is only recorded as installed once the package
- *  manager's lastUpdateTime proves the install happened — a
- *  cancelled installer re-offers instead of silently
- *  swallowing the patch forever. */
+ *  The fingerprint is only recorded as installed once the
+ *  package manager's lastUpdateTime proves the install
+ *  happened — a cancelled installer re-offers instead of
+ *  silently swallowing the patch forever. Android cannot
+ *  roll back a sideloaded app that crashes after install
+ *  (downgrades are blocked); verification failure simply
+ *  never installs, leaving the current version untouched. */
 object Updater {
     val VERSION: String = BuildConfig.VERSION_NAME
     private const val RELEASES =
@@ -49,7 +56,58 @@ object Updater {
     private const val PENDING_GRACE_MS = 10L * 60 * 1000
     private val checkLock = Any()
 
-    data class Update(val version: String, val url: String, val fingerprint: String, val patched: Boolean)
+    data class Update(
+        val version: String, val url: String, val fingerprint: String,
+        val patched: Boolean, val notes: String = "",
+        val updatedAtMs: Long = 0L,
+    )
+
+    /** TriMedx shift quiet window Tue-Sat 12:30-21:00 local.
+     *  dayOfWeek: Calendar.MONDAY..SUNDAY. Pure, unit-tested. */
+    fun inShiftQuietWindow(dayOfWeek: Int, mins: Int): Boolean =
+        dayOfWeek in Calendar.TUESDAY..Calendar.SATURDAY && mins in 750 until 1260
+    fun inShiftQuietWindow(now: Calendar = Calendar.getInstance()): Boolean =
+        inShiftQuietWindow(now.get(Calendar.DAY_OF_WEEK),
+            now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE))
+
+    /** Staged rollout: Companion follows the server by 45 min
+     *  from when the asset was published. Manual bypasses. */
+    const val STAGED_DELAY_MS = 45L * 60 * 1000
+    fun stagedReady(updatedAtMs: Long, nowMs: Long): Boolean =
+        updatedAtMs <= 0 || nowMs >= updatedAtMs + STAGED_DELAY_MS
+
+    fun changelogSnippet(body: String): String {
+        for (line in body.lines()) {
+            if (line.trimStart().startsWith("#")) continue
+            val t = line.trim().trimStart('-', '*', ' ')
+                .replace("**", "").replace("`", "").trim()
+            if (t.length >= 8) return t.take(160)
+        }
+        return ""
+    }
+
+    /** Hourly background check (WorkManager, network-required,
+     *  exponential backoff, jittered start). Survives reboot
+     *  and app update; re-armed on open and boot. */
+    fun schedule(ctx: Context) {
+        val req = PeriodicWorkRequestBuilder<UpdateWorker>(
+            1, TimeUnit.HOURS, 15, TimeUnit.MINUTES,
+        ).setConstraints(
+            Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+        ).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+            .setInitialDelay((0..10).random().toLong(), TimeUnit.MINUTES)
+            .build()
+        WorkManager.getInstance(ctx).enqueueUniquePeriodicWork(
+            "companion-update-check", ExistingPeriodicWorkPolicy.KEEP, req)
+    }
+
+    fun fleetLine(ctx: Context): String {
+        val store = Store(ctx)
+        val last = store.get("update_last_check")?.toLongOrNull() ?: 0L
+        return "fleet: Homestead Companion v$VERSION role=companion " +
+            "last-update-check=${if (last > 0) java.util.Date(last).toString() else "never"} " +
+            "result=${store.get("update_last_result") ?: "none yet"}"
+    }
 
     /** Blocking; call off-main. Returns update or null.
      *  force bypasses the Home-tab throttle. clearPending is
@@ -69,7 +127,13 @@ object Updater {
             return@synchronized cachedUpdate(store)
         }
         val newest = try {
-            fetchNewest()
+            fetchNewest(store)
+        } catch (e: NotModified) {
+            store.put("update_last_check", now.toString())
+            store.put("update_last_result", "not-modified (installed v$VERSION)")
+            DiagLog.log(ctx, "update: check not modified (ETag)")
+            DiagLog.log(ctx, fleetLine(ctx))
+            return@synchronized cachedUpdate(store)
         } catch (e: Exception) {
             // Do not record this as a successful check: the next
             // opening retries, as requested. The caller can still
@@ -94,12 +158,17 @@ object Updater {
             store.put("update_cached", listOf(
                 found.version, found.url, found.fingerprint,
                 if (found.patched) "1" else "0",
+                found.notes.replace("\n", " "), found.updatedAtMs.toString(),
             ).joinToString("\n"))
+            store.put("update_last_result",
+                "${if (found.patched) "patched" else "newer"} v${found.version} (installed v$VERSION)")
             DiagLog.log(ctx, "update: ${if (found.patched) "patched build" else "v${found.version}"} available")
         } else {
             store.put("update_cached", null)
+            store.put("update_last_result", "up-to-date (installed v$VERSION)")
             DiagLog.log(ctx, "update: up to date (v$VERSION)")
         }
+        DiagLog.log(ctx, fleetLine(ctx))
         found
     }
 
@@ -111,8 +180,9 @@ object Updater {
      *  for throttled Home-tab rechecks and failed open checks. */
     private fun cachedUpdate(store: Store): Update? {
         val parts = store.get("update_cached")?.split("\n") ?: return null
-        if (parts.size != 4) return null
-        val update = Update(parts[0], parts[1], parts[2], parts[3] == "1")
+        if (parts.size < 4) return null
+        val update = Update(parts[0], parts[1], parts[2], parts[3] == "1",
+            parts.getOrNull(4) ?: "", parts.getOrNull(5)?.toLongOrNull() ?: 0L)
         if (update.fingerprint == store.get("update_pending_fingerprint")) return null
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
@@ -123,7 +193,7 @@ object Updater {
     /** Newest companion build regardless of patch state, for
      *  Reinstall / patch. Null if it would be a downgrade. */
     fun latest(ctx: Context): Update? {
-        val newest = fetchNewest() ?: return null
+        val newest = fetchNewest(Store(ctx)) ?: return null
         if (compareVersions(newest.version, VERSION) < 0) return null
         return newest.copy(patched = compareVersions(newest.version, VERSION) == 0)
     }
@@ -132,12 +202,22 @@ object Updater {
      *  the whole list. Drafts are skipped; desktop tags never
      *  match the prefix, so prerelease/full-release flag on the
      *  companion release itself does not matter here. */
-    private fun fetchNewest(): Update? {
-        val r = Http.request("GET", RELEASES, headers = mapOf(
+    class NotModified : Exception()
+
+    private fun fetchNewest(store: Store): Update? {
+        val headers = mutableMapOf(
             "Accept" to "application/vnd.github+json",
             "User-Agent" to "HomesteadCompanion/$VERSION",
-        ))
+        )
+        store.get("update_etag")?.takeIf { it.isNotEmpty() }
+            ?.let { headers["If-None-Match"] = it }
+        val r = Http.request("GET", RELEASES, headers = headers)
+        if (r.status == 304) throw NotModified()
+        if (r.status == 403 || r.status == 429) {
+            throw ApiException("GitHub rate limit (HTTP ${r.status}).")
+        }
         if (r.status != 200) throw ApiException("Update check failed (HTTP ${r.status}).")
+        r.header("ETag")?.let { store.put("update_etag", it) }
         val releases = JSONArray(r.body)
         var best: Update? = null
         var bestUpdated = ""
@@ -166,7 +246,9 @@ object Updater {
                 a.optString("name"), a.optLong("size").toString(),
                 updated, a.optString("digest"),
             ).joinToString("|")
-            best = Update(version, a.optString("browser_download_url"), fp, false)
+            best = Update(version, a.optString("browser_download_url"), fp, false,
+                changelogSnippet(rel.optString("body")),
+                parseIsoMs(updated))
             bestUpdated = updated
         }
         return best
@@ -186,6 +268,10 @@ object Updater {
         when {
             compareVersions(VERSION, pendingVersion) > 0 || lastUpdate > pendingAt -> {
                 store.put("update_installed_fingerprint", pending)
+                // Changelog toast, once, on the next open.
+                store.put("update_changelog_version", pendingVersion)
+                store.put("update_changelog_notes",
+                    store.get("update_pending_notes") ?: "")
                 clearPending(store)
                 DiagLog.log(ctx, "update: install of v$pendingVersion confirmed")
             }
@@ -200,6 +286,61 @@ object Updater {
         store.put("update_pending_fingerprint", null)
         store.put("update_pending_version", null)
         store.put("update_pending_at", null)
+        store.put("update_pending_notes", null)
+    }
+
+    /** Post-update changelog, consumed once by the UI. */
+    fun consumeChangelog(ctx: Context): String? {
+        val store = Store(ctx)
+        // Reconcile first so a just-installed build counts.
+        reconcilePending(ctx, store, false)
+        val v = store.get("update_changelog_version") ?: return null
+        if (v != VERSION) return null
+        if (store.get("update_changelog_shown") == v) return null
+        store.put("update_changelog_shown", v)
+        val notes = store.get("update_changelog_notes") ?: ""
+        return if (notes.isEmpty()) "Updated to v$v automatically"
+            else "Updated to v$v: $notes"
+    }
+
+    /** Automatic install gate + entry: staged rollout, shift
+     *  quiet window (only when a system prompt would appear;
+     *  a silent self-update proceeds), quarantine. Manual
+     *  bypasses every gate. Returns true if installing. */
+    fun autoInstall(ctx: Context, update: Update, manual: Boolean = false): Boolean {
+        val store = Store(ctx)
+        if (!manual) {
+            if (store.get("update_quarantined") == update.fingerprint) {
+                DiagLog.log(ctx, "update: v${update.version} quarantined — not auto-installing")
+                return false
+            }
+            if (!stagedReady(update.updatedAtMs, System.currentTimeMillis())) {
+                DiagLog.log(ctx, "update: v${update.version} found — staged rollout (45 min after publish)")
+                return false
+            }
+            val silentLikely = Build.VERSION.SDK_INT >= 31 &&
+                ctx.packageManager.canRequestPackageInstalls()
+            if (!silentLikely && inShiftQuietWindow()) {
+                DiagLog.log(ctx, "update: install prompt deferred until shift window ends (21:00)")
+                return false
+            }
+            // Don't re-prompt the same build more than every 6h
+            // if the system prompt was waved off.
+            val lastAttempt = store.get("update_auto_attempt_at")?.toLongOrNull() ?: 0L
+            if (store.get("update_auto_attempt_fp") == update.fingerprint &&
+                System.currentTimeMillis() - lastAttempt < 6 * 3600_000L) {
+                return false
+            }
+            store.put("update_auto_attempt_fp", update.fingerprint)
+            store.put("update_auto_attempt_at", System.currentTimeMillis().toString())
+        }
+        if (!manual && !ctx.packageManager.canRequestPackageInstalls()) {
+            DiagLog.log(ctx, "update: install permission not granted — " +
+                "open Companion once and allow installing apps; will retry automatically after")
+            return false
+        }
+        downloadAndInstall(ctx, update)
+        return true
     }
 
     /** Download APK and hand to the system installer. Blocking. */
@@ -222,31 +363,88 @@ object Updater {
                 ?.removePrefix("sha256:")?.takeIf { it.length == 64 }
             val magic = ByteArray(2)
             val magicLen = file.inputStream().use { it.read(magic) }
-            val digestOk = expectedDigest == null ||
+            val digestOk = expectedDigest != null &&
                 sha256(file).equals(expectedDigest, ignoreCase = true)
             if (file.length() == 0L ||
                 (expectedSize != null && expectedSize > 0 && file.length() != expectedSize) ||
                 magicLen < 2 || magic[0] != 'P'.code.toByte() || magic[1] != 'K'.code.toByte() ||
                 !digestOk
             ) {
-                DiagLog.log(ctx, "update: download of v${update.version} failed verification")
+                DiagLog.log(ctx, "update: download of v${update.version} failed verification — not installing, current version untouched")
                 throw ApiException("Download failed verification — try again.")
             }
+            verifySignerAndPackage(ctx, file, update)
         } catch (e: Exception) {
             file.delete()
             throw e
         }
+        DiagLog.log(ctx, "update: v${update.version} verified (size + SHA-256 + signer) — installing automatically")
         val store = Store(ctx)
         store.put("update_pending_fingerprint", update.fingerprint)
         store.put("update_pending_version", update.version)
         store.put("update_pending_at", System.currentTimeMillis().toString())
+        store.put("update_pending_notes", update.notes)
         store.put("update_cached", null)
-        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", file)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        installViaSession(ctx, file, update)
+    }
+
+    /** The APK must be this package, not a downgrade, and
+     *  signed with the same certificate as the installed app. */
+    private fun verifySignerAndPackage(ctx: Context, file: File, update: Update) {
+        val pm = ctx.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES
+        val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
+            ?: throw ApiException("Downloaded file is not a readable APK — not installing.")
+        if (archive.packageName != ctx.packageName) {
+            throw ApiException("Downloaded APK is a different app — not installing.")
         }
-        ctx.startActivity(intent)
+        val installed = pm.getPackageInfo(ctx.packageName, flags)
+        if (archive.longVersionCode < installed.longVersionCode) {
+            throw ApiException("Downloaded APK is older than the installed app — not installing.")
+        }
+        fun certs(info: android.content.pm.PackageInfo): Set<String> =
+            (info.signingInfo?.apkContentsSigners ?: emptyArray())
+                .map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray())
+                    .joinToString("") { b -> "%02x".format(b) } }.toSet()
+        val a = certs(archive); val b = certs(installed)
+        if (a.isEmpty() || b.isEmpty() || a.intersect(b).isEmpty()) {
+            DiagLog.log(ctx, "update: signer mismatch for v${update.version} — not installing")
+            throw ApiException("Downloaded APK signer does not match — not installing.")
+        }
+    }
+
+    /** PackageInstaller session. On Android 12+ an app
+     *  updating ITSELF, holding REQUEST_INSTALL_PACKAGES and
+     *  declaring UPDATE_PACKAGES_WITHOUT_USER_ACTION, may ask
+     *  for no user action — a legitimate silent self-update.
+     *  Android may still demand confirmation (older OS,
+     *  permission not granted); the receiver then surfaces
+     *  the system prompt directly, no in-app press first. */
+    private fun installViaSession(ctx: Context, file: File, update: Update) {
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(ctx.packageName)
+        if (Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(
+                PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            file.inputStream().use { input ->
+                session.openWrite("update.apk", 0, file.length()).use { out ->
+                    input.copyTo(out)
+                    session.fsync(out)
+                }
+            }
+            val intent = Intent(ctx, UpdateInstallReceiver::class.java)
+                .setAction("com.shawnrodis.homesteadcompanion.UPDATE_INSTALL")
+            val pending = PendingIntent.getBroadcast(
+                ctx, sessionId, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+            session.commit(pending.intentSender)
+        }
+        DiagLog.log(ctx, "update: install session committed for v${update.version}")
     }
 
     private fun sha256(file: File): String {
@@ -262,6 +460,10 @@ object Updater {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun parseIsoMs(iso: String): Long = try {
+        java.time.Instant.parse(iso).toEpochMilli()
+    } catch (e: Exception) { 0L }
+
     private fun compareVersions(a: String, b: String): Int {
         fun parts(v: String) = v.split(".").map {
             it.takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 0
@@ -273,5 +475,68 @@ object Updater {
             if (d != 0) return d
         }
         return 0
+    }
+}
+
+/** Hourly background update check + automatic install. */
+class UpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        return try {
+            val found = Updater.check(applicationContext, force = true, clearPending = false)
+            if (found != null) {
+                DiagLog.log(applicationContext,
+                    "update: background check found v${found.version} — auto-installing")
+                Updater.autoInstall(applicationContext, found)
+            }
+            Result.success()
+        } catch (e: Exception) {
+            DiagLog.log(applicationContext,
+                "update: background check/install failed (${e.javaClass.simpleName}: ${e.message}) — WorkManager backoff")
+            Result.retry()
+        }
+    }
+}
+
+/** PackageInstaller result: surface the system confirmation
+ *  directly when Android demands one; log success/failure. */
+class UpdateInstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                DiagLog.log(context, "update: Android requires install confirmation — showing system prompt")
+                val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        context.startActivity(confirm)
+                    } catch (e: Exception) {
+                        notifyInstallReady(context, confirm)
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS ->
+                DiagLog.log(context, "update: install succeeded")
+            else -> DiagLog.log(context,
+                "update: install failed (status $status: " +
+                    intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) + ")")
+        }
+    }
+
+    private fun notifyInstallReady(context: Context, confirm: Intent) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(NotificationChannel(
+            "updates", "App updates", NotificationManager.IMPORTANCE_HIGH))
+        val pending = PendingIntent.getActivity(
+            context, 7, confirm,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notif = NotificationCompat.Builder(context, "updates")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Homestead Companion update ready")
+            .setContentText("Tap to confirm the install Android asked for.")
+            .setContentIntent(pending)
+            .setAutoCancel(true)
+            .build()
+        try { nm.notify(18783, notif) } catch (e: Exception) { /* no notif permission */ }
     }
 }

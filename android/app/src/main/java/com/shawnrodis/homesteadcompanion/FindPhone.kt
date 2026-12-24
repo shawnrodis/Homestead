@@ -743,5 +743,6 @@ class FindPhoneBootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         DiagLog.log(context, "find-phone: ${intent.action} received")
         FindPhone.ensureListening(context)
+        Updater.schedule(context)
     }
 }
