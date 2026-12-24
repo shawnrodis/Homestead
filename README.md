@@ -130,6 +130,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.6.0
 
+- **Patched 2026-12-24 (desktop v2.6.0 Windows):** the
+  update restart also defers while another app (game/video)
+  is fullscreen in the foreground on Windows.
+
 - **Fully automatic updates.** Homestead and Companion check
   on fresh opening and about hourly while running (tray,
   Server mode, and Companion background included), plus on

@@ -6629,6 +6629,45 @@ fn update_marker_path(name: &str) -> std::path::PathBuf {
     config_path().parent().map(|d| d.join(name))
         .unwrap_or_else(|| std::path::PathBuf::from(name))
 }
+/// A window rect covering its whole monitor = fullscreen
+/// (game/video), as opposed to maximized (taskbar strip
+/// remains). Pure, unit-tested.
+fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
+    win.0 <= mon.0 && win.1 <= mon.1 && win.2 >= mon.2 && win.3 >= mon.3
+        && (win.2 - win.0) >= (mon.2 - mon.0) && (win.3 - win.1) >= (mon.3 - mon.1)
+}
+/// Another app is fullscreen in the foreground (Windows):
+/// defer the update restart out of the game/video. Our own
+/// window is handled by the focus/input deferral instead.
+#[cfg(target_os = "windows")]
+fn external_fullscreen_active() -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 { return false; }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() { return false; }
+        let mut win = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut win) == 0 { return false; }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) == 0 { return false; }
+        let m = info.rcMonitor;
+        rect_covers_monitor(
+            (win.left, win.top, win.right, win.bottom),
+            (m.left, m.top, m.right, m.bottom))
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn external_fullscreen_active() -> bool { false }
 fn exe_mtime_ms() -> i64 {
     std::env::current_exe().ok()
         .and_then(|e| std::fs::metadata(e).ok())
@@ -22041,7 +22080,9 @@ impl eframe::App for App {
             let secs_deferred = self.update_deferred_since
                 .map(|t| t.elapsed().as_secs()).unwrap_or(0);
             let shift_quiet = !self.update_manual_install && shift_quiet_now();
-            let defer = shift_quiet
+            let external_fullscreen = !self.update_manual_install
+                && secs_deferred < 1800 && external_fullscreen_active();
+            let defer = shift_quiet || external_fullscreen
                 || (!self.window_hidden
                     && update_restart_deferred(fullscreen, focused, secs_input, secs_deferred));
             if defer {
@@ -22049,6 +22090,8 @@ impl eframe::App for App {
                     self.update_deferred_since = Some(Instant::now());
                     crate::hap::tstat_log(if shift_quiet {
                         "update: staged; restart deferred until the TriMedx shift window ends (21:00)"
+                    } else if external_fullscreen {
+                        "update: staged; restart deferred while another app is fullscreen"
                     } else {
                         "update: staged; restart deferred while Homestead is in active use"
                     });
@@ -25575,6 +25618,8 @@ mod tests {
         let t = staged_not_before_ms("2026-12-24T00:00:00Z", 3600_000);
         assert_eq!(t, 1_798_070_400_000 + 3600_000);
         assert_eq!(staged_not_before_ms("garbage", 5), 0);
+        assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
     }
 
     #[test]
