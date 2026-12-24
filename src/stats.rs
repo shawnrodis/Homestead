@@ -131,6 +131,51 @@ impl PcStats {
     }
 }
 
+/// Changed-fields-only diff of two stats payloads (nested
+/// objects recurse; a removed field emits null). Mirror of
+/// Companion's DeltaStats.diff — merge(diff) == full, proven
+/// by tests on both sides.
+pub fn delta_diff(prev: &Value, next: &Value) -> Value {
+    let (Some(a), Some(b)) = (prev.as_object(), next.as_object())
+    else { return next.clone() };
+    let mut out = serde_json::Map::new();
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        let av = a.get(k).unwrap_or(&Value::Null);
+        let bv = b.get(k).unwrap_or(&Value::Null);
+        if av == bv { continue; }
+        if av.is_object() && bv.is_object() {
+            let sub = delta_diff(av, bv);
+            if sub.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                out.insert(k.clone(), sub);
+            }
+        } else {
+            out.insert(k.clone(), bv.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Merge a delta onto a base payload (field replacement,
+/// nested objects merge field-wise).
+pub fn delta_merge(base: &Value, delta: &Value) -> Value {
+    let (Some(a), Some(b)) = (base.as_object(), delta.as_object())
+    else { return delta.clone() };
+    let mut out = a.clone();
+    for (k, v) in b {
+        match (out.get(k), v) {
+            (Some(cur), _) if cur.is_object() && v.is_object() => {
+                let merged = delta_merge(cur, v);
+                out.insert(k.clone(), merged);
+            }
+            _ => { out.insert(k.clone(), v.clone()); }
+        }
+    }
+    Value::Object(out)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -371,6 +416,9 @@ pub fn adapter_memory_used_gb(
 pub struct GpuSampler {
     #[cfg(target_os = "windows")]
     win: gpu_win::WinGpu,
+    /// NVML handle, probed once: Some = library path (no
+    /// process spawns), None = unavailable, use nvidia-smi.
+    nvml: Option<Option<nvml::Nvml>>,
 }
 
 impl GpuSampler {
@@ -378,11 +426,179 @@ impl GpuSampler {
         GpuSampler {
             #[cfg(target_os = "windows")]
             win: gpu_win::WinGpu::new(),
+            nvml: None,
+        }
+    }
+}
+
+/// NVML via dynamic loading only — no link-time dependency, so
+/// non-NVIDIA machines, the N100 server, and Mac/Linux builds
+/// are unaffected; any failure falls back to nvidia-smi
+/// exactly as before. Library names: nvml.dll (Windows driver
+/// dir / System32), libnvidia-ml.so.1 (Linux). macOS has no
+/// NVML; the probe simply fails there.
+mod nvml {
+    use std::ffi::{c_char, c_uint, c_ulonglong, c_void};
+
+    type NvmlReturn = c_uint;
+    type Device = *mut c_void;
+    #[repr(C)]
+    struct Utilization { gpu: c_uint, memory: c_uint }
+    #[repr(C)]
+    struct Memory { total: c_ulonglong, free: c_ulonglong, used: c_ulonglong }
+
+    pub struct Nvml {
+        device: Device,
+        get_util: unsafe extern "C" fn(Device, *mut Utilization) -> NvmlReturn,
+        get_mem: unsafe extern "C" fn(Device, *mut Memory) -> NvmlReturn,
+        get_power: unsafe extern "C" fn(Device, *mut c_uint) -> NvmlReturn,
+        get_limit: unsafe extern "C" fn(Device, *mut c_uint) -> NvmlReturn,
+        get_name: unsafe extern "C" fn(Device, *mut c_char, c_uint) -> NvmlReturn,
+        name: String,
+    }
+    // The library stays loaded for the process life (never
+    // dlclosed); the device handle is only used from the GPU
+    // sampler thread.
+    unsafe impl Send for Nvml {}
+
+    #[cfg(target_os = "windows")]
+    fn load_lib() -> Option<*mut c_void> {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
+        for name in ["nvml.dll\0",
+                     "C:\\Windows\\System32\\nvml.dll\0"] {
+            let h = unsafe { LoadLibraryA(name.as_ptr()) };
+            if !h.is_null() { return Some(h as *mut c_void); }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    fn load_lib() -> Option<*mut c_void> {
+        extern "C" {
+            fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        }
+        for name in ["libnvidia-ml.so.1\0", "libnvidia-ml.so\0"] {
+            let h = unsafe { dlopen(name.as_ptr() as *const c_char, 1) };
+            if !h.is_null() { return Some(h); }
+        }
+        None
+    }
+
+    fn sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
+        let cname = std::ffi::CString::new(name).ok()?;
+        #[cfg(target_os = "windows")]
+        let addr = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                lib as _, cname.as_ptr() as *const u8)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let addr = unsafe {
+            extern "C" {
+                fn dlsym(handle: *mut c_void, symbol: *const c_char)
+                    -> *mut c_void;
+            }
+            let p = dlsym(lib, cname.as_ptr());
+            if p.is_null() { None } else {
+                Some(std::mem::transmute::<*mut c_void,
+                    unsafe extern "C" fn() -> isize>(p))
+            }
+        };
+        addr.map(|f| unsafe { std::mem::transmute_copy(&f) })
+    }
+
+    impl Nvml {
+        pub fn probe() -> Option<Nvml> {
+            let lib = load_lib()?;
+            unsafe {
+                let init: unsafe extern "C" fn() -> NvmlReturn =
+                    sym(lib, "nvmlInit_v2")?;
+                if init() != 0 { return None; }
+                let get_handle: unsafe extern "C" fn(
+                    c_uint, *mut Device) -> NvmlReturn =
+                    sym(lib, "nvmlDeviceGetHandleByIndex_v2")?;
+                let mut device: Device = std::ptr::null_mut();
+                if get_handle(0, &mut device) != 0 || device.is_null() {
+                    return None;
+                }
+                let get_name: unsafe extern "C" fn(
+                    Device, *mut c_char, c_uint) -> NvmlReturn =
+                    sym(lib, "nvmlDeviceGetName")?;
+                let mut buf = [0 as c_char; 96];
+                let name = if get_name(device, buf.as_mut_ptr(), 96) == 0 {
+                    std::ffi::CStr::from_ptr(buf.as_ptr())
+                        .to_string_lossy().into_owned()
+                } else { "NVIDIA GPU".to_string() };
+                Some(Nvml {
+                    device,
+                    get_util: sym(lib, "nvmlDeviceGetUtilizationRates")?,
+                    get_mem: sym(lib, "nvmlDeviceGetMemoryInfo")?,
+                    get_power: sym(lib, "nvmlDeviceGetPowerUsage")?,
+                    get_limit: sym(lib,
+                        "nvmlDeviceGetPowerManagementLimit")?,
+                    get_name,
+                    name,
+                })
+            }
+        }
+
+        /// (name, util%, used GB, total GB, watts, limit W) —
+        /// the same shape parse_nvidia_smi returns. Power is
+        /// milliwatts in NVML.
+        pub fn sample(&self)
+            -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>)>
+        {
+            unsafe {
+                let mut util = Utilization { gpu: 0, memory: 0 };
+                if (self.get_util)(self.device, &mut util) != 0 {
+                    return None;
+                }
+                let mut mem = Memory { total: 0, free: 0, used: 0 };
+                if (self.get_mem)(self.device, &mut mem) != 0 {
+                    return None;
+                }
+                let mut mw: c_uint = 0;
+                let watts = if (self.get_power)(self.device, &mut mw) == 0
+                    && mw > 0 { Some(mw as f64 / 1000.0) } else { None };
+                let mut lim: c_uint = 0;
+                let limit = if (self.get_limit)(self.device, &mut lim) == 0
+                    && lim > 0 { Some(lim as f64 / 1000.0) } else { None };
+                let _ = self.get_name;
+                Some((self.name.clone(), util.gpu as f64,
+                    mem.used as f64 / 1_073_741_824.0,
+                    mem.total as f64 / 1_073_741_824.0,
+                    watts, limit))
+            }
         }
     }
 }
 
 fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
+    // NVML first: a library call instead of a process spawn
+    // every second. Probed once; unavailable (no NVIDIA, no
+    // driver lib) falls through to nvidia-smi permanently.
+    if sampler.nvml.is_none() {
+        sampler.nvml = Some(nvml::Nvml::probe());
+        crate::hap::tstat_log(if sampler.nvml.as_ref().unwrap().is_some() {
+            "gpu: NVML library loaded — no nvidia-smi spawns"
+        } else {
+            "gpu: NVML unavailable — nvidia-smi fallback"
+        });
+    }
+    if let Some(Some(nv)) = sampler.nvml.as_ref() {
+        if let Some((name, util, used, total, watts, limit)) = nv.sample() {
+            NVML_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+            stats.gpu_name = Some(name);
+            stats.gpu_pct = Some(util);
+            stats.gpu_mem_used_gb = Some(used);
+            stats.gpu_mem_total_gb = Some(total);
+            stats.gpu_watts = watts;
+            stats.gpu_watts_limit = limit;
+            stats.gpu_util_source = Some("nvml utilization.gpu".into());
+            return;
+        }
+        // NVML read failed mid-run (driver reset?): fall back
+        // to nvidia-smi for this sample, keep NVML for next.
+    }
+    GPU_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit",
@@ -1042,18 +1258,26 @@ mod os {
     }
 }
 
-/// Demand gate (idle audit): sampling runs only while someone is
-/// actually reading stats. The endpoint stamps `note_demand` on
-/// every /power/stats and /power/processes hit; Companion polls
-/// ~1 s in-app (5 s for non-selected PCs), so a 20 s window keeps
-/// cadence identical while watched and drops to zero sampling —
-/// no nvidia-smi spawns, no PDH queries — when nobody is looking.
-/// That matters on the 24/7 N100 server, where the GUI may sit in
-/// the tray for days between Companion opens.
+/// Demand gate (idle audit, tightened v2.6.0): sampling runs
+/// ONLY while someone is actually reading stats — in every
+/// mode, not just Server mode. Wattage is Companion-only and
+/// Computer stats have no desktop surface, so a desktop nobody
+/// is polling has no reason to read PawnIO MSRs, spawn
+/// nvidia-smi, query PDH, or touch IOReport. The endpoint
+/// stamps `note_demand` on every /power/stats and
+/// /power/processes hit; Companion polls ~1 s in-app (5 s for
+/// non-selected PCs), so a 20 s window keeps cadence identical
+/// while watched and drops to zero sampling when nobody is
+/// looking. Demand start/stop transitions log once each, with
+/// the sample/spawn counters, so the saving is measurable.
 static LAST_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
-/// Low-power/server mode (Settings toggle, default OFF). Off =
-/// sampling exactly as before, demand ignored.
 static LOW_POWER: AtomicBool = AtomicBool::new(false);
+/// Measurement counters: main samples, nvidia-smi spawns, NVML
+/// reads. Before NVML, GPU sampling spawned nvidia-smi ~1/s
+/// whenever demanded (and 24/7 outside Server mode).
+pub static SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static GPU_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static NVML_READ_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_low_power(on: bool) {
     LOW_POWER.store(on, Ordering::Relaxed);
@@ -1073,8 +1297,20 @@ fn demanded_at(last: u64, now: u64) -> bool {
 }
 
 fn demanded() -> bool {
-    !LOW_POWER.load(Ordering::Relaxed)
-        || demanded_at(LAST_DEMAND_MS.load(Ordering::Relaxed), now_ms())
+    // Strictly on demand in every mode (v2.6.0). Server mode
+    // keeps its other low-power behaviours; stats demand no
+    // longer depends on it.
+    let _ = LOW_POWER.load(Ordering::Relaxed);
+    demanded_at(LAST_DEMAND_MS.load(Ordering::Relaxed), now_ms())
+}
+
+/// Pure demand-transition decision for the once-only log.
+pub fn demand_transition(was: bool, now: bool) -> Option<&'static str> {
+    match (was, now) {
+        (false, true) => Some("started"),
+        (true, false) => Some("stopped"),
+        _ => None,
+    }
 }
 
 /// Start the sampler; returns the shared cache the endpoint reads.
@@ -1140,6 +1376,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     std::thread::spawn(move || {
         let mut sampler = os::Sampler::new();
         let mut power = power::PowerSampler::new();
+        let mut was_demanded = false;
         loop {
             if !enabled.load(Ordering::Relaxed) {
                 if let Ok(mut slot) = shared.write() {
@@ -1148,16 +1385,27 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
-            if !demanded() {
+            let is_demanded = demanded();
+            if let Some(t) = demand_transition(was_demanded, is_demanded) {
+                crate::hap::tstat_log(&format!(
+                    "stats demand {t}: samples={} nvidia-smi-spawns={} nvml-reads={}",
+                    SAMPLE_COUNT.load(Ordering::Relaxed),
+                    GPU_SPAWN_COUNT.load(Ordering::Relaxed),
+                    NVML_READ_COUNT.load(Ordering::Relaxed)));
+            }
+            was_demanded = is_demanded;
+            if !is_demanded {
                 // Enabled but nobody polling: keep the flag (the
                 // processes endpoint gates on it) and last values,
-                // sample nothing.
+                // sample nothing — no PawnIO, no nvidia-smi/NVML,
+                // no PDH, no IOReport.
                 if let Ok(mut slot) = shared.write() {
                     slot.enabled = true;
                 }
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
+            SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
             sampler.sample(&mut stats);
             power.sample(&mut stats);
@@ -1225,7 +1473,13 @@ mod power {
         #[cfg(target_os = "macos")]
         mac: Option<Option<macmon::Sampler>>,
         logged_source: Option<String>,
-        logged_watts: Option<Option<i64>>,
+        /// Rendered/hidden state only — embedding rounded watts
+        /// here logged nearly every 3 s sample. Values get a
+        /// 5-minute summary instead.
+        logged_rendered: Option<bool>,
+        summary_at: Option<Instant>,
+        summary_samples: u64,
+        summary_last_total: Option<f64>,
         cpu_peak: f64,
         total_peak: f64,
     }
@@ -1243,7 +1497,10 @@ mod power {
                 #[cfg(target_os = "macos")]
                 mac: None,
                 logged_source: None,
-                logged_watts: None,
+                logged_rendered: None,
+                summary_at: None,
+                summary_samples: 0,
+                summary_last_total: None,
                 cpu_peak: 0.0,
                 total_peak: 0.0,
             }
@@ -1414,16 +1671,34 @@ mod power {
                 super::watts_gauge_max(stats.gpu_watts_limit, self.cpu_peak, self.total_peak)
             });
             self.log_once(&source);
-            let rounded = stats.total_watts.map(|t| t.round() as i64);
-            if self.logged_watts != Some(rounded) {
-                self.logged_watts = Some(rounded);
+            let rendered = stats.total_watts.is_some();
+            if self.logged_rendered != Some(rendered) {
+                self.logged_rendered = Some(rendered);
                 crate::hap::tstat_log(&format!(
-                    "wattage emitted: cpu={} gpu={} total={} max={}",
+                    "wattage {}: cpu={} gpu={} total={} max={}",
+                    if rendered { "rendered" } else { "hidden" },
                     stats.cpu_watts.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
                     gpu.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
                     stats.total_watts.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
                     stats.watts_max.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
                 ));
+            }
+            self.summary_samples += 1;
+            self.summary_last_total = stats.total_watts;
+            let due = self.summary_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(300))
+                .unwrap_or(false);
+            if due && self.summary_samples > 1 {
+                crate::hap::tstat_log(&format!(
+                    "wattage summary: {} samples in 5 min, last total={}",
+                    self.summary_samples,
+                    self.summary_last_total
+                        .map(|w| format!("{w:.0}W"))
+                        .unwrap_or_else(|| "--".into())));
+                self.summary_samples = 0;
+                self.summary_at = Some(Instant::now());
+            } else if self.summary_at.is_none() {
+                self.summary_at = Some(Instant::now());
             }
             stats.watts_source = Some(source);
         }
@@ -1672,6 +1947,41 @@ mod tests {
         // No jitter: small peak wiggles stay in the same step.
         assert_eq!(watts_gauge_max(Some(350.0), 60.0, 150.0),
                    watts_gauge_max(Some(350.0), 63.0, 161.0));
+    }
+
+    #[test]
+    fn delta_merge_equals_full() {
+        let mut prev = json!({"hostname":"D","cpu_pct":10.0,
+            "watts":{"cpu":50.0,"gpu":100.0,"total":150.0},
+            "disk_drives":[{"name":"C:","read_mbps":1.0}]});
+        // Deterministic pseudo-random walk (LCG).
+        let mut seed = 42u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..200 {
+            let gpu = if rnd() % 2 == 0 {
+                json!(rnd() % 300) } else { Value::Null };
+            let next = json!({"hostname": if rnd() % 20 == 0 {"S"} else {"D"},
+                "cpu_pct": rnd() % 100,
+                "watts":{"cpu":50.0,"gpu":gpu,"total":150.0},
+                "disk_drives":[{"name":"C:","read_mbps":1.0}]});
+            let delta = delta_diff(&prev, &next);
+            assert_eq!(delta_merge(&prev, &delta), next);
+            prev = next;
+        }
+        // Unchanged payload diffs to nothing.
+        assert_eq!(delta_diff(&prev, &prev), json!({}));
+    }
+
+    #[test]
+    fn demand_transitions_log_once() {
+        assert_eq!(demand_transition(false, true), Some("started"));
+        assert_eq!(demand_transition(true, false), Some("stopped"));
+        assert_eq!(demand_transition(true, true), None);
+        assert_eq!(demand_transition(false, false), None);
     }
 
     #[test]

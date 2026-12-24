@@ -136,9 +136,12 @@ const RELAY_RATE_PER_MIN: usize = 40;
 const RELAY_DEDUPE_MAX: usize = 128;
 const RELAY_STATS_CACHE: Duration = Duration::from_secs(4);
 /// Presence heartbeat: republish unchanged candidates this
-/// often (the documented 2 hours — the mailbox caches presence
-/// for the phone to fetch when it climbs the ladder).
-const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(7200);
+/// often. Change-driven publishes are the norm; the heartbeat
+/// is only a backstop, so 6 hours (was 2) eases ntfy load 3x
+/// with no staleness regression — Companion trusts cached
+/// presence for 8 h and polls the mailbox 12 h back, and any
+/// direct contact refreshes candidates immediately.
+const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(6 * 3600);
 /// Floor between change-driven presence publishes, so flapping
 /// candidates (STUN port, mapping error text) cannot turn into
 /// a publish every manager tick and trip ntfy rate limits.
@@ -936,10 +939,105 @@ pub fn open_mailbox(keys: &Keys, sealed: &str) -> Option<Value> {
 /// fit the fixed frame — callers answer with a small error
 /// frame instead of ever publishing oversized.
 pub fn seal_relay(keys: &Keys, v: &Value) -> Option<String> {
+    seal_relay_z(keys, v, false)
+}
+
+/// Relay compression (v2.6.0): deflate INSIDE the sealed
+/// envelope, only when the peer advertised relay_z (caps in
+/// presence/status, or in its sealed relay-req). Compressed
+/// frames pad to the next 512-byte bucket instead of the full
+/// 2048 — smaller on ntfy, still padded. Old peers only ever
+/// receive the plain fixed-size form; receivers accept both.
+/// Decompression is capped (bomb guard) in relay_decode.
+pub const RELAY_Z_CAP: &str = "relay_z";
+const RELAY_MAX_INFLATED: usize = 64 * 1024;
+
+pub fn relay_encode(v: &Value, peer_supports_z: bool) -> Value {
+    if !peer_supports_z {
+        return v.clone();
+    }
+    let raw = v.to_string().into_bytes();
+    use std::io::Write;
+    let mut enc = flate2::write::DeflateEncoder::new(
+        Vec::new(), flate2::Compression::best());
+    if enc.write_all(&raw).is_err() {
+        return v.clone();
+    }
+    let Ok(packed) = enc.finish() else { return v.clone() };
+    if packed.len() + 24 >= raw.len() {
+        return v.clone();
+    }
+    use base64::Engine;
+    json!({
+        "z": 1, "n": raw.len(),
+        "d": base64::engine::general_purpose::STANDARD.encode(packed),
+    })
+}
+
+pub fn relay_decode(frame: &Value) -> Option<Value> {
+    if frame["z"].as_u64() != Some(1) {
+        return Some(frame.clone());
+    }
+    let declared = frame["n"].as_u64()? as usize;
+    if declared == 0 || declared > RELAY_MAX_INFLATED {
+        return None;
+    }
+    use base64::Engine;
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(frame["d"].as_str()?)
+        .ok()?;
+    if packed.len() > RELAY_MAX_INFLATED {
+        return None;
+    }
+    use std::io::Read;
+    let mut dec = flate2::read::DeflateDecoder::new(&packed[..]);
+    // Read at most declared+1 bytes: a bomb is rejected the
+    // moment it exceeds its declared size, never allocated.
+    let mut raw = Vec::with_capacity(declared);
+    let mut limited = dec.by_ref().take(declared as u64 + 1);
+    limited.read_to_end(&mut raw).ok()?;
+    if raw.len() != declared {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Whether the paired phone advertised relay_z (in its
+/// register-phone body or find-ready offer). Desktop->phone
+/// relay frames compress only when this is known true; an
+/// older Companion therefore only ever receives plain frames.
+fn phone_supports_z() -> &'static std::sync::atomic::AtomicBool {
+    static FLAG: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    &FLAG
+}
+pub fn note_phone_caps(frame: &Value) {
+    if frame_supports_z(frame) {
+        phone_supports_z().store(true,
+            std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn frame_supports_z(frame: &Value) -> bool {
+    frame["caps"].as_array()
+        .map(|caps| caps.iter().any(|c| c.as_str() == Some(RELAY_Z_CAP)))
+        .unwrap_or(false)
+}
+
+pub fn seal_relay_z(keys: &Keys, v: &Value, peer_supports_z: bool)
+    -> Option<String>
+{
     if !v.is_object() {
         return None;
     }
-    let plain = padded_json(v.clone(), RELAY_PAD);
+    let encoded = relay_encode(v, peer_supports_z);
+    let pad = if encoded["z"].as_u64() == Some(1) {
+        let approx = encoded.to_string().len();
+        approx.div_ceil(512) * 512
+    } else {
+        RELAY_PAD
+    };
+    let plain = padded_json(encoded, pad);
     if plain.len() > RELAY_PAD {
         return None;
     }
@@ -964,7 +1062,8 @@ pub fn open_relay(keys: &Keys, sealed: &str) -> Option<Value> {
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&raw[..12]);
     let plain = aead_open(&keys.k_relay, &nonce, b"hs1 relay", &raw[12..])?;
-    serde_json::from_slice(&plain).ok()
+    let frame: Value = serde_json::from_slice(&plain).ok()?;
+    relay_decode(&frame)
 }
 
 /// The only routes the desktop answers over relay. Everything
@@ -1090,11 +1189,26 @@ fn seal_relay_resp(
     status: u16,
     body: Value,
 ) -> (String, u16, Value) {
-    if let Some(sealed) = seal_relay(keys, &relay_resp_frame(id, machine_id, status, body.clone())) {
+    seal_relay_resp_z(keys, id, machine_id, status, body, false)
+}
+
+fn seal_relay_resp_z(
+    keys: &Keys,
+    id: &str,
+    machine_id: &str,
+    status: u16,
+    body: Value,
+    peer_supports_z: bool,
+) -> (String, u16, Value) {
+    if let Some(sealed) = seal_relay_z(keys,
+        &relay_resp_frame(id, machine_id, status, body.clone()),
+        peer_supports_z) {
         return (sealed, status, body);
     }
     let error = json!({"error": "response too large for the relay rung — try a direct route"});
-    let sealed = seal_relay(keys, &relay_resp_frame(id, machine_id, 502, error.clone()))
+    let sealed = seal_relay_z(keys,
+        &relay_resp_frame(id, machine_id, 502, error.clone()),
+        peer_supports_z)
         .expect("small error frame always fits");
     (sealed, 502, error)
 }
@@ -1168,9 +1282,32 @@ pub fn stun_parse_mapped(packet: &[u8], txid: &[u8; 12]) -> Option<SocketAddr> {
     fallback
 }
 
-fn stun_query(socket: &UdpSocket, server: &str) -> Option<SocketAddr> {
+/// DNS cache for STUN server names (5-min TTL). Resolution
+/// failure is never cached; a stale entry only ever sends a
+/// STUN query to a previous server address, which either
+/// answers or times out and refreshes next cycle.
+fn resolve_cached(server: &str) -> Option<SocketAddr> {
     use std::net::ToSocketAddrs;
+    static CACHE: OnceLock<Mutex<
+        std::collections::HashMap<String, (SocketAddr, Instant)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Default::default()));
+    if let Ok(map) = cache.lock() {
+        if let Some((addr, at)) = map.get(server) {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Some(*addr);
+            }
+        }
+    }
     let addr = server.to_socket_addrs().ok()?.next()?;
+    if let Ok(mut map) = cache.lock() {
+        map.insert(server.to_string(), (addr, Instant::now()));
+    }
+    Some(addr)
+}
+
+fn stun_query(socket: &UdpSocket, server: &str) -> Option<SocketAddr> {
+    let addr = resolve_cached(server)?;
     let txid = random::<12>();
     let req = stun_request(&txid);
     let _ = socket.set_read_timeout(Some(Duration::from_millis(900)));
@@ -2058,7 +2195,10 @@ fn manager_loop(manager: Arc<Manager>) {
                     }
                 }
             }
-            stun_due = Instant::now() + Duration::from_secs(60);
+            // srflx rarely changes; 5 min (was 60 s) cuts STUN
+            // traffic 5x. A changed srflx still republishes
+            // presence on change; mapping renewal is separate.
+            stun_due = Instant::now() + Duration::from_secs(300);
         }
         cand.mapping_error = manager.mapping_error.lock().unwrap().clone();
         *manager.candidates.lock().unwrap() = cand.clone();
@@ -2091,6 +2231,7 @@ fn manager_loop(manager: Arc<Manager>) {
             "kind": "presence", "v": 1, "ts": now_secs(),
             "machine_id": manager.machine_id, "hostname": manager.hostname,
             "version": env!("CARGO_PKG_VERSION"),
+            "caps": ["relay_z"],
             "candidates": cand.to_json(),
         });
         let presence_key = {
@@ -2157,7 +2298,19 @@ fn manager_loop(manager: Arc<Manager>) {
 // ---- rendezvous mailbox (ntfy.sh) ----
 
 fn mailbox_client(timeout: Duration) -> Option<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder().timeout(timeout).build().ok()
+    // One pooled client for every mailbox publish/poll:
+    // keep-alive connections to ntfy are reused instead of a
+    // fresh TLS handshake per frame. Per-request timeouts are
+    // applied at the call sites that need a different bound.
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> =
+        OnceLock::new();
+    let _ = timeout;
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build().ok()
+    }).clone()
 }
 
 /// ntfy rate-limit backoff shared by every publish (presence,
@@ -2382,6 +2535,7 @@ fn handle_offer(manager: &Arc<Manager>, offer: &Value) {
             seen.pop_front();
         }
     }
+    note_phone_caps(offer);
     let purpose = offer["purpose"].as_str().unwrap_or("");
     let offer_machine = offer["machine_id"].as_str().unwrap_or("");
     if !offer_machine.is_empty() && offer_machine != manager.machine_id {
@@ -2436,6 +2590,9 @@ fn handle_relay_req(manager: &Arc<Manager>, keys: Keys, frame: &Value) {
         return;
     }
     let body = frame.get("body").cloned().unwrap_or(Value::Null);
+    // The phone advertised relay_z inside its sealed request:
+    // our reply may be compressed. Absent = plain, always.
+    let peer_z = frame_supports_z(frame);
     // Only allowlisted paths are ever logged verbatim; anything
     // else is described, not echoed into the log.
     let log_path = if relay_allowed(&method, &path) {
@@ -2490,13 +2647,15 @@ fn handle_relay_req(manager: &Arc<Manager>, keys: Keys, frame: &Value) {
     match decision {
         Decision::Drop => {}
         Decision::Republish(cached) => {
-            let (sealed, status, _) = seal_relay_resp(
-                &keys, &id, &manager.machine_id, cached.status, cached.body);
+            let (sealed, status, _) = seal_relay_resp_z(
+                &keys, &id, &manager.machine_id, cached.status,
+                cached.body, peer_z);
             spawn_publish_relay_resp(keys, sealed, cached.path, status);
         }
         Decision::Respond(status, resp_body) => {
             let (sealed, status, effective_body) =
-                seal_relay_resp(&keys, &id, &manager.machine_id, status, resp_body);
+                seal_relay_resp_z(&keys, &id, &manager.machine_id,
+                    status, resp_body, peer_z);
             manager.relay.lock().unwrap().store(
                 id.clone(),
                 CachedRelayResp { path: log_path.clone(), status, body: effective_body },
@@ -2510,7 +2669,8 @@ fn handle_relay_req(manager: &Arc<Manager>, keys: Keys, frame: &Value) {
                 let (status, resp_body, action) =
                     dispatch(&method, &path, &body, PeerClass::Public, true, Some(&id));
                 let (sealed, status, effective_body) =
-                    seal_relay_resp(&keys, &id, &manager.machine_id, status, resp_body);
+                    seal_relay_resp_z(&keys, &id, &manager.machine_id,
+                        status, resp_body, peer_z);
                 {
                     let mut state = manager.relay.lock().unwrap();
                     state.clear_pending(&id);
@@ -2598,7 +2758,8 @@ fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Dur
         "id": id, "machine_id": manager.machine_id,
         "method": method, "path": path, "body": Value::Null,
     });
-    let sealed = seal_relay(&keys, &frame)
+    let sealed = seal_relay_z(&keys, &frame,
+        phone_supports_z().load(std::sync::atomic::Ordering::Relaxed))
         .ok_or("find request too large for the relay rung")?;
     let (tx, rx) = std::sync::mpsc::channel();
     manager.relay_waiters.lock().unwrap().insert(id.clone(), tx);
@@ -2705,7 +2866,8 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
         "id": id, "machine_id": manager.machine_id,
         "method": method, "path": path, "body": Value::Null,
     });
-    let sealed = seal_relay(&keys, &frame)
+    let sealed = seal_relay_z(&keys, &frame,
+        phone_supports_z().load(std::sync::atomic::Ordering::Relaxed))
         .ok_or("find request too large for the relay rung")?;
     let (tx, rx) = std::sync::mpsc::channel();
     manager.relay_waiters.lock().unwrap().insert(id.clone(), tx);
@@ -3856,6 +4018,38 @@ mod tests {
     }
 
     #[test]
+    fn relay_compression_round_trip_and_fallback() {
+        let k = test_keys();
+        let body = json!({"hostname": "DESKTOP-SHAWNR",
+            "cpu_pct": 42.0, "watts": {"cpu": 55.0, "gpu": 120.0,
+            "total": 175.0}, "disk_drives": [{"name": "C:",
+            "read_mbps": 3.0}], "outside": {"candidates": {}}});
+        let req = json!({"kind": "relay-resp", "v": 1,
+            "ts": now_secs(), "id": "abc123",
+            "machine_id": "machine-abc", "status": 200,
+            "body": body});
+        let plain = seal_relay(&k, &req).unwrap();
+        let packed = seal_relay_z(&k, &req, true).unwrap();
+        assert!(packed.len() < plain.len(),
+            "compressed {} !< plain {}", packed.len(), plain.len());
+        assert_eq!(open_relay(&k, &packed).unwrap()["body"],
+            req["body"]);
+        // Old peer: never compressed, fixed-size frame.
+        assert_eq!(seal_relay_z(&k, &req, false).unwrap().len(),
+            plain.len());
+        // Bomb / tamper rejection.
+        assert!(relay_decode(&json!({"z": 1,
+            "n": 10_000_000, "d": "AAAA"})).is_none());
+        assert!(relay_decode(&json!({"z": 1,
+            "n": 5, "d": "not-base64!!"})).is_none());
+        let enc = relay_encode(&req, true);
+        let mut tampered = enc.clone();
+        tampered["n"] = json!(9999);
+        assert!(relay_decode(&tampered).is_none());
+        assert_eq!(relay_decode(&enc).unwrap()["body"], req["body"]);
+    }
+
+    #[test]
     fn mailbox_429_backoff_delay() {
         assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, None), Duration::from_secs(60));
         assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 2, None), Duration::from_secs(120));
@@ -3868,9 +4062,9 @@ mod tests {
         assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, Some(10)), Duration::from_secs(240));
         assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(99_999)), Duration::from_secs(300));
         assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 1, Some(99_999)), Duration::from_secs(180));
-        // Presence cadence: documented 2-hour heartbeat, with a
+        // Presence cadence: 6-hour heartbeat backstop, with a
         // debounce floor for change-driven republishes.
-        assert_eq!(PRESENCE_HEARTBEAT, Duration::from_secs(7200));
+        assert_eq!(PRESENCE_HEARTBEAT, Duration::from_secs(6 * 3600));
         assert!(PRESENCE_MIN_INTERVAL >= Duration::from_secs(60));
         assert!(PRESENCE_MIN_INTERVAL < PRESENCE_HEARTBEAT);
     }
