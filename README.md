@@ -124,11 +124,24 @@ Desktop-only features say so in the web edition instead of showing dead controls
 - DroneMobile and Resideo passwords are never stored; Resideo sign-in happens only on Resideo's own web page, so that password never enters Homestead or Companion at all. Only a sign-in token is kept. The HomeKit setup code is not stored either.
 - The DroneMobile and Resideo Connect integrations use each service's unofficial app API. Either can break when the service changes. That is the trade-off for having those tiles at all.
 - Companion pairing carries account emails and settings only, never passwords or sessions; the phone signs in itself. Computer stats/power/Find My Phone run over your LAN first, then the outside route ladder (OpenVPN, IPv6, router mapping, hole-punching, relay), with a per-computer token; outside traffic is encrypted and authenticated from that token. If you import an OpenVPN profile into Companion, the profile and its username/password are stored encrypted on the phone only, never in backups or logs, and only Companion's own traffic uses that tunnel.
-- Homestead updates itself. It checks GitHub on every fresh opening, about hourly while running (tray and Server mode included), and on wake from sleep; Companion checks hourly in the background too. A newer version or a same-version patch then downloads, verifies (name, size, SHA-256; Companion also checks the APK signer), installs and relaunches with nothing to press. The restart waits out active use, a fullscreen app, and my Tue–Sat 12:30–21:00 shift window; there is no staged-rollout delay — every machine and Companion installs as soon as an update is detected. If a new desktop build crashes on first launch, the previous version is restored automatically and that build is quarantined. Settings → App updates still has **Check for updates** and **Reinstall latest** as a manual override that bypasses the quiet deferrals. On Windows the service grants signed-in users start/stop so updates need no admin prompt (one prompt may appear on the first update from an older version); silent installs never prompt for the PawnIO driver. Companion uses Android's silent self-update where Android allows it and otherwise surfaces Android's own install confirmation directly. The hosted web copy reloads itself; a local HTML file downloads the new file instead.
+- Homestead updates itself. It checks GitHub on every fresh opening, about hourly while running (tray and Server mode included), and on wake from sleep; Companion checks hourly in the background too. A newer version or a same-version patch then downloads, verifies (name, size, SHA-256; Companion also checks the APK signer), installs and relaunches with nothing to press. The restart waits out only a fullscreen app (a game); there is no staged-rollout delay and no schedule or active-use wait — every machine and Companion installs and relaunches as soon as an update is detected. If a new desktop build crashes on first launch, the previous version is restored automatically and that build is quarantined. Settings → App updates still has **Check for updates** and **Reinstall latest** as a manual override that bypasses the fullscreen deferral. On Windows the service grants signed-in users start/stop so updates need no admin prompt (one prompt may appear on the first update from an older version); silent installs never prompt for the PawnIO driver. Companion uses Android's silent self-update where Android allows it and otherwise surfaces Android's own install confirmation directly. The hosted web copy reloads itself; a local HTML file downloads the new file instead.
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
 ## What's new in 2.7.0
+
+- **Patched 2026-12-24 (desktop + web v2.7.0):** removed
+  the work-schedule restart deferral, and the active-use
+  wait with it. A detected update now downloads, verifies,
+  installs and relaunches right away at any hour; the only
+  remaining deferral is a fullscreen app (a game), where
+  the download/staging still happen silently in the
+  background and only the restart waits until fullscreen
+  ends. Companion v0.10.0 never had a schedule deferral, so
+  its APK is unchanged. Note: a build installed before this
+  patch still applies its old schedule wait to this one
+  update — press **Check for updates** / **Update now** to
+  install it immediately, after which no schedule applies.
 
 - **Patched 2026-12-24 (desktop v2.7.0, Companion
   v0.10.0):** size and idle-cost optimizations. The Windows

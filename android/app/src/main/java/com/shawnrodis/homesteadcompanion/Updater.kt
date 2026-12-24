@@ -33,8 +33,8 @@ import java.security.MessageDigest
  *  conditions in installViaSession; otherwise Android's own
  *  confirmation is surfaced directly and as soon as the
  *  download verifies — no staged-rollout delay, no in-app
- *  press, and no shift-window deferral on Android (that
- *  quiet rule is desktop-only); the one tap on Android's
+ *  press, and no schedule deferral anywhere in the fleet;
+ *  the one tap on Android's
  *  own prompt is Android's. If Android blocks the prompt
  *  from the background, a high-priority notification is
  *  posted instead and the next opening re-presents it.

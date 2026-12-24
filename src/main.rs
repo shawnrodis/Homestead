@@ -6603,7 +6603,7 @@ struct BridgePending {
 // resume from sleep/hibernate. A newer version or a
 // same-version patch is then downloaded, verified, installed
 // and relaunched with no button press (v2.6.0); only the
-// restart briefly defers while the window is in active use.
+// restart waits out another app being fullscreen (a game).
 // The native editions go further than the web page, each with
 // its own asset (v1.4.0 made the choice a platform
 // function): Windows downloads the Setup .exe, verifies its name,
@@ -6634,16 +6634,6 @@ fn update_period_ms(last_check_ms: i64) -> i64 {
 fn update_backoff_secs(attempt: u8) -> u64 {
     match attempt { 0 | 1 => 45, 2 => 120, 3 => 300, 4 => 900, _ => 1800 }
 }
-/// Whether a staged update's restart should wait: the window
-/// is focused/fullscreen and input arrived very recently.
-/// A hidden/tray/Server-mode shell never defers, and no
-/// deferral lasts past 30 minutes — the staged build then
-/// installs anyway (brief relaunch) instead of waiting for a
-/// launch that may never come on a 24/7 dashboard.
-fn update_restart_deferred(fullscreen: bool, focused: bool, secs_since_input: u64, secs_deferred: u64) -> bool {
-    if secs_deferred >= 1800 { return false; }
-    (focused && secs_since_input < 45) || (fullscreen && secs_since_input < 300)
-}
 /// A staged install is confirmed when the running binary was
 /// written after staging; it is given up on (and re-offered)
 /// when 15 minutes pass with the old binary still in place.
@@ -6668,19 +6658,6 @@ fn staged_blocks_redownload(staged_fingerprint: &str,
     !staged_fingerprint.is_empty()
         && staged_fingerprint == info_fingerprint
         && verdict != StagedVerdict::Failed
-}
-/// TriMedx shift quiet window (Shawn, 2026-12-24): Tue–Sat
-/// 12:30–21:00 local (his machines are on Eastern). A staged
-/// restart waits for the shift to end; downloads still happen.
-/// weekday: Mon=0 … Sun=6; mins: minutes since midnight.
-fn in_shift_quiet_window(weekday: u32, mins: u32) -> bool {
-    (1..=5).contains(&weekday) && (12 * 60 + 30..21 * 60).contains(&mins)
-}
-fn shift_quiet_now() -> bool {
-    use chrono::{Datelike, Timelike};
-    let now = chrono::Local::now();
-    in_shift_quiet_window(now.weekday().num_days_from_monday(),
-        now.hour() * 60 + now.minute())
 }
 /// First meaningful line of the release notes, markdown
 /// stripped, for the post-update toast.
@@ -6712,8 +6689,10 @@ fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> 
         && (win.2 - win.0) >= (mon.2 - mon.0) && (win.3 - win.1) >= (mon.3 - mon.1)
 }
 /// Another app is fullscreen in the foreground (Windows):
-/// defer the update restart out of the game/video. Our own
-/// window is handled by the focus/input deferral instead.
+/// defer the update restart out of the game/video. This is
+/// the only restart deferral — no schedule or active-use
+/// wait. (macOS has no equivalent probe yet, so a staged
+/// restart there installs right away.)
 #[cfg(target_os = "windows")]
 fn external_fullscreen_active() -> bool {
     use windows_sys::Win32::Foundation::RECT;
@@ -8109,14 +8088,11 @@ struct App {
     /// of times instead of failing silently until next launch.
     update_retry_at: Option<Instant>,
     update_auto_retries: u8,
-    /// Last keyboard/pointer input, for deferring a staged
-    /// update's restart out of active use (see
-    /// update_restart_deferred). None = no input yet (tray /
-    /// Server-mode shell: install immediately).
-    last_input_at: Option<Instant>,
+    /// Set while a staged restart waits out a fullscreen app,
+    /// so the deferral is logged once.
     update_deferred_since: Option<Instant>,
     /// This install came from the manual button: bypasses
-    /// the quiet-shift/fullscreen restart deferrals.
+    /// the fullscreen restart deferral.
     update_manual_install: bool,
     update_ok_written: bool,
     // dashboard grid (workstream B): measured row heights per signature
@@ -8620,7 +8596,6 @@ impl App {
             update_launch_plan: None,
             update_retry_at: None,
             update_auto_retries: 0,
-            last_input_at: None,
             update_deferred_since: None,
             update_manual_install: false,
             update_ok_written: false,
@@ -9393,7 +9368,7 @@ impl App {
         if manual || reinstall {
             self.update_manual_install = true;
         } else if trigger != "retry" {
-            // A hand press bypasses the quiet deferrals for
+            // A hand press bypasses the fullscreen deferral for
             // that install (and its automatic retries) only;
             // a later periodic/resume find defers normally.
             self.update_manual_install = false;
@@ -9560,8 +9535,8 @@ impl App {
     /// Gate for AUTOMATIC install: quarantine only (a build
     /// that rolled back after crashing on first launch).
     /// No staged-rollout delay — a detected update downloads
-    /// and installs as soon as it is found, subject only to
-    /// the quiet-restart deferrals. Manual Check / Reinstall
+    /// and installs as soon as it is found; only the restart
+    /// waits out a fullscreen app. Manual Check / Reinstall
     /// bypasses quarantine too — the button is the override.
     fn auto_install_gate(&mut self, info: &ReleaseInfo, manual: bool) -> bool {
         if manual { return true; }
@@ -13747,8 +13722,8 @@ impl App {
                                 // Fully automatic (v2.6.0): no
                                 // banner press, no dismissal. The
                                 // download runs in the background;
-                                // only the restart may briefly
-                                // defer out of active use.
+                                // only the restart waits out a
+                                // fullscreen app.
                                 if !already_known {
                                     self.toast(if patched {
                                         "Patched build found — updating automatically".to_string()
@@ -22145,16 +22120,6 @@ impl eframe::App for App {
                 t.saturating_duration_since(Instant::now()));
         }
         self.maybe_periodic_update_check(ui.ctx());
-        // Track real input so a staged update's restart can
-        // defer out of active use (never in tray/Server mode:
-        // no input, no deferral).
-        let had_input = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e,
-            egui::Event::Key { .. } | egui::Event::Text(_)
-            | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_)
-            | egui::Event::MouseWheel { .. } | egui::Event::Touch { .. })));
-        if had_input {
-            self.last_input_at = Some(Instant::now());
-        }
         // Healthy-first-launch marker for the update helper:
         // after ~20 s of UI passes with a staged fingerprint,
         // this build has proven it starts — the helper then
@@ -22238,48 +22203,25 @@ impl eframe::App for App {
         // then quit for real — close-to-tray must not hide.
         // Download/verify/stage already ran in the background
         // (low-priority thread, no window/focus steal, even
-        // mid-game); only this restart/swap defers: while
-        // another app is fullscreen until it ends, during the
-        // shift window, or briefly while this window is in
-        // active use (at most 30 minutes); a hidden
-        // tray/Server-mode shell installs immediately.
-        // Settings/layout/sessions are untouched either way.
+        // mid-game); only this restart/swap defers, and only
+        // while another app is fullscreen, until it ends. No
+        // schedule, calendar, or active-use wait — otherwise
+        // the staged build installs and relaunches right away,
+        // tray/Server mode included. Settings/layout/sessions
+        // are untouched either way.
         let update_deferred = if self.update_launch_plan.is_some() {
-            let (fullscreen, focused) = ui.ctx().input(|i| (
-                i.viewport().fullscreen.unwrap_or(false),
-                i.viewport().focused.unwrap_or(false)));
-            let secs_input = self.last_input_at
-                .map(|t| t.elapsed().as_secs()).unwrap_or(u64::MAX);
-            let secs_deferred = self.update_deferred_since
-                .map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            let shift_quiet = !self.update_manual_install && shift_quiet_now();
-            // Another app fullscreen (a game): no cap — the
-            // download/verify/stage already happened in the
-            // background, only this restart waits until the
-            // game ends, however long that takes.
-            let external_fullscreen = !self.update_manual_install
+            let defer = !self.update_manual_install
                 && external_fullscreen_active();
-            let defer = shift_quiet || external_fullscreen
-                || (!self.window_hidden
-                    && update_restart_deferred(fullscreen, focused, secs_input, secs_deferred));
             if defer {
                 if self.update_deferred_since.is_none() {
                     self.update_deferred_since = Some(Instant::now());
-                    crate::hap::tstat_log(if shift_quiet {
-                        "update: staged; restart deferred until the TriMedx shift window ends (21:00)"
-                    } else if external_fullscreen {
-                        "update: staged; restart deferred while another app is fullscreen"
-                    } else {
-                        "update: staged; restart deferred while Homestead is in active use"
-                    });
-                    self.update_stage = Some(if shift_quiet {
-                        "Update ready — it will install itself after 21:00".to_string()
-                    } else {
-                        "Update ready — it will install itself when you pause".to_string()
-                    });
+                    crate::hap::tstat_log(
+                        "update: staged; restart deferred while another app is fullscreen");
+                    self.update_stage = Some(
+                        "Update ready — it will install itself when the fullscreen app closes"
+                            .to_string());
                 }
-                ui.ctx().request_repaint_after(Duration::from_secs(
-                    if shift_quiet { 300 } else { 15 }));
+                ui.ctx().request_repaint_after(Duration::from_secs(15));
             } else if self.update_deferred_since.is_some() {
                 crate::hap::tstat_log("update: deferral over — installing now");
                 self.update_deferred_since = None;
@@ -25818,19 +25760,6 @@ mod tests {
         assert_eq!(update_backoff_secs(2), 120);
         assert_eq!(update_backoff_secs(3), 300);
         assert_eq!(update_backoff_secs(9), 1800);
-        // Active use defers; idle/hidden installs; cap 30 min.
-        assert!(update_restart_deferred(false, true, 10, 0));
-        assert!(update_restart_deferred(true, false, 200, 0));
-        assert!(!update_restart_deferred(false, true, 120, 0));
-        assert!(!update_restart_deferred(false, false, 0, 0));
-        assert!(!update_restart_deferred(true, true, 0, 1800));
-        // TriMedx shift Tue-Sat 12:30-21:00 (Mon=0).
-        assert!(in_shift_quiet_window(1, 12 * 60 + 30));
-        assert!(in_shift_quiet_window(5, 20 * 60 + 59));
-        assert!(!in_shift_quiet_window(5, 21 * 60));
-        assert!(!in_shift_quiet_window(0, 15 * 60));
-        assert!(!in_shift_quiet_window(6, 15 * 60));
-        assert!(!in_shift_quiet_window(2, 12 * 60 + 29));
         assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
         assert!(!rect_covers_monitor((0, 0, 1920, 1040), (0, 0, 1920, 1080)));
     }
@@ -28070,7 +27999,6 @@ mod tests {
             update_launch_plan: None,
             update_retry_at: None,
             update_auto_retries: 0,
-            last_input_at: None,
             update_deferred_since: None,
             update_manual_install: false,
             update_ok_written: false,
