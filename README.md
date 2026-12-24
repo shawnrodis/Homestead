@@ -149,6 +149,20 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   N100 shows CPU watts only. Still measured numbers only, no
   estimates. Companion **v0.8.2** alongside; update both ends.
 
+- **Patched 2026-12-24 (desktop v2.5.0 Windows + Companion v0.8.2):**
+  the wattage row never actually appeared on Windows cards —
+  it was nested inside the macOS-only wake-assertions block,
+  so the log said "rendered" while nothing composed. The row
+  now sits under Disk in every awake computer card (Computers
+  tab and Home), the log distinguishes parsed from composed,
+  and a layout test guards the row's place. Home no longer
+  waits for the slowest asleep computer before showing a
+  card: it seeds from recently proven reachability and updates
+  as each computer answers, so the most recently used awake
+  computer shows even while another sleeps. Wattage total is
+  always CPU+GPU from the same payload at both ends — no
+  stale sampler totals.
+
 - **Patched 2026-12-24 (desktop v2.5.0 + Companion v0.8.1):**
   GPU-only wattage could hide in Companion — total/max were
   computed in the 3-second sampler from a cloned cache while

@@ -241,11 +241,16 @@ object Power {
      *  measured component goes unseen, so derive them here too. */
     fun wattsGauge(total: Double?, cpu: Double?, gpu: Double?,
                    max: Double?): Pair<Double?, Double?> {
-        val t = total ?: when {
+        // Total is ALWAYS the sum of the exact components in
+        // this payload. Field 2026-12-24: a sampler-thread total
+        // went stale against fresher GPU watts (total=375W with
+        // cpu=59W gpu=128W). The payload total is ignored when
+        // any component measured.
+        val t = when {
             cpu != null && gpu != null -> cpu + gpu
             cpu != null -> cpu
             gpu != null -> gpu
-            else -> null
+            else -> total
         }
         val m = max?.takeIf { it > 0 } ?: t?.let {
             maxOf(50.0, Math.ceil(it * 1.5 / 50.0) * 50.0)
@@ -264,6 +269,21 @@ object Power {
                      lastActiveMs: Map<String, Long>): String? =
         ids.filter { it in reachable }
             .maxByOrNull { lastActiveMs[it] ?: 0L }
+
+    /** Seed for Home's awake set: computers proven reachable
+     *  within [maxAgeMs]. Field 2026-12-24: Home started from
+     *  empty and waited for the slowest (asleep) computer's
+     *  route ladder before showing any card, though the awake
+     *  ones had answered seconds earlier on Computers tab. */
+    fun freshReachable(ctx: Context, pcs: List<PairedPc>,
+                       maxAgeMs: Long = 5 * 60_000L): Set<String> {
+        val now = System.currentTimeMillis()
+        return pcs.filter { pc ->
+            lastReachable(ctx, pc) == true &&
+                (lastReachableMs(ctx, pc)?.let { now - it in 0..maxAgeMs }
+                    ?: false)
+        }.map { it.id }.toSet()
+    }
 
     /** Endpoint for [pc], or the most recently active paired computer by default. */
     fun endpoint(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Endpoint? {
@@ -894,7 +914,7 @@ object Power {
             w == null -> "hidden: no watts object in stats payload"
             gauge.first == null ->
                 "hidden: cpu/gpu/total all null (no sensor)"
-            else -> "rendered total=%.0fW cpu=%s gpu=%s max=%.0fW".format(
+            else -> "parsed total=%.0fW cpu=%s gpu=%s max=%.0fW".format(
                 gauge.first,
                 cpu?.let { "%.0fW".format(it) } ?: "--",
                 gpu?.let { "%.0fW".format(it) } ?: "--",

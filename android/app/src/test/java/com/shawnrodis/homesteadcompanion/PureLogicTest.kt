@@ -18,6 +18,12 @@ class WolTest {
         val (t2, m2) = Power.wattsGauge(145.0, 100.0, 45.0, 350.0)
         assertEquals(145.0, t2!!, 0.001)
         assertEquals(350.0, m2!!, 0.001)
+        // Stale payload total never overrides the components
+        // (field: total=375 cpu=59 gpu=128).
+        val (t4, _) = Power.wattsGauge(375.0, 59.0, 128.0, 450.0)
+        assertEquals(187.0, t4!!, 0.001)
+        val (t5, _) = Power.wattsGauge(130.0, 56.0, null, 450.0)
+        assertEquals(56.0, t5!!, 0.001)
         val (t3, m3) = Power.wattsGauge(null, null, null, null)
         assertNull(t3); assertNull(m3)
     }
@@ -39,6 +45,23 @@ class WolTest {
             ids, setOf("server"), activity))
         // All offline: no computer section.
         assertNull(Power.homeComputer(ids, emptySet(), activity))
+    }
+
+    @Test fun wattageRowLivesInCardBodyUnderDisk() {
+        // Field 2026-12-24: parse log said "rendered" but no
+        // row showed — it was nested inside the macOS-only
+        // wake-assertions block. Guard the composition order:
+        // Disk row, then wattage row, then wake assertions.
+        val src = listOf(
+            "src/main/java/com/shawnrodis/homesteadcompanion/MainActivity.kt",
+            "app/src/main/java/com/shawnrodis/homesteadcompanion/MainActivity.kt",
+        ).map { java.io.File(it) }.first { it.exists() }.readText()
+        val disk = src.indexOf("\"Disk\" +")
+        val watts = src.indexOf("testTag(\"wattage-row\")")
+        val wake = src.indexOf("st.wakeAssertions?.let")
+        assertTrue("disk row found", disk >= 0)
+        assertTrue("wattage row found", watts > disk)
+        assertTrue("wattage row before wake block", wake > watts)
     }
 
     @Test fun parseMacColon() {

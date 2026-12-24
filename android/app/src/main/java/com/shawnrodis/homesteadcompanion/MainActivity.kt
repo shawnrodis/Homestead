@@ -31,6 +31,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -1192,7 +1193,10 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
     var activeId by remember { mutableStateOf(Pcs.active(ctx)?.id) }
     // Confirmed-awake computers this session. Home shows no
     // card for offline/asleep or still-checking computers.
-    var reachable by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var reachable by remember {
+        mutableStateOf(Power.freshReachable(ctx, Pcs.list(ctx)))
+    }
+    val reachableLock = remember { Any() }
     LaunchedEffect(Unit) {
         // Per-computer due times/failure counts. Reachable
         // computers are checked every 5 s for activity; an
@@ -1223,12 +1227,18 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
                                 Pcs.noteHostname(ctx, pc.id, st.hostname)
                                 st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
                                 outcomes[pc.id] = "ok"
+                                synchronized(reachableLock) {
+                                    reachable = reachable + pc.id
+                                }
                             } catch (e: Exception) {
                                 val unreachable = Power.isUnreachable(e.message)
                                 Power.recordReachable(ctx, pc, !unreachable)
                                 if (!unreachable) Power.clearCachedStats(ctx, pc)
                                 outcomes[pc.id] =
                                     if (unreachable) "unreachable" else "error"
+                                if (unreachable) synchronized(reachableLock) {
+                                    reachable = reachable - pc.id
+                                }
                             }
                         }.apply { start() }
                     }
@@ -1272,13 +1282,28 @@ fun HomePcStatsCard(run: (String, () -> Unit) -> Unit) {
         pcs.map { it.id }, reachable,
         pcs.associate { it.id to (Pcs.lastActiveMs(ctx, it) ?: 0L) })
         ?.let { id -> pcs.firstOrNull { it.id == id } }
-    LaunchedEffect(active?.id) {
+    LaunchedEffect(active?.id, reachable) {
+        val now = System.currentTimeMillis()
+        val inputs = pcs.joinToString(", ") { pc ->
+            val age = Pcs.lastActiveMs(ctx, pc)
+                ?.let { "${(now - it) / 1000}s" } ?: "?"
+            "${pc.name} awake=${pc.id in reachable} activityAge=$age"
+        }
         DiagLog.log(ctx, "home: computer card = " +
-            (active?.name ?: "none (no awake computer)"))
+            (active?.name ?: "none (no awake computer)") +
+            " [$inputs]")
     }
     if (active != null) {
         key(active.id) {
             PcStatsCard(run, pc = active, selected = true,
+                onAwakeChange = { awake ->
+                    if (awake == false) synchronized(reachableLock) {
+                        reachable = reachable - active.id
+                    } else if (awake == true)
+                        synchronized(reachableLock) {
+                            reachable = reachable + active.id
+                        }
+                },
                 onActivityChange = { activeId = Pcs.active(ctx)?.id })
         }
     }
@@ -2031,6 +2056,43 @@ fun PcStatsCard(
                         )
                     }
                 }
+                // Wattage gauge (v0.8.0): measured CPU+GPU
+                // watts only, scaled to this machine's gauge
+                // max; hidden entirely with no sensor.
+                if (st.wattsTotal != null && st.wattsMax != null && st.wattsMax > 0) {
+                    // Log only when the row actually composes —
+                    // the parse log alone once claimed "rendered"
+                    // while this row sat inside the macOS-only
+                    // wake-assertions block (field 2026-12-24).
+                    LaunchedEffect(st.hostname) {
+                        DiagLog.log(ctx, "wattage ${st.hostname}: row composed " +
+                            "total=%.0fW max=%.0fW".format(
+                                st.wattsTotal, st.wattsMax))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)
+                            .testTag("wattage-row")) {
+                        Text(when { st.wattsCpu != null && st.wattsGpu != null -> "CPU+GPU"; st.wattsCpu != null -> "CPU W"; else -> "GPU W" }, color = Dim,
+                            fontSize = if (detailed) 14.sp else 13.sp,
+                            modifier = Modifier.width(72.dp))
+                        Box(Modifier.weight(1f)) {
+                            GaugeImage(Draw.pctGauge(
+                                st.wattsTotal / st.wattsMax * 100),
+                                Modifier.height(if (detailed) 24.dp else 18.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text("%.0f W".format(st.wattsTotal),
+                            color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            maxLines = 1, softWrap = false,
+                            modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
+                    }
+                    fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
+                    Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
+                        " \u00b7 gauge to %.0f W \u00b7 not total PC draw".format(st.wattsMax),
+                        color = Dim, fontSize = 11.sp)
+                }
                 st.userIdleSecs?.let { idle ->
                     Text(
                         "Last used " + when {
@@ -2086,33 +2148,6 @@ fun PcStatsCard(
                                 color = Dim, fontSize = 10.sp)
                         }
                     }
-                // Wattage gauge (v0.8.0): measured CPU+GPU
-                // watts only, scaled to this machine's gauge
-                // max; hidden entirely with no sensor.
-                if (st.wattsTotal != null && st.wattsMax != null && st.wattsMax > 0) {
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-                        Text(when { st.wattsCpu != null && st.wattsGpu != null -> "CPU+GPU"; st.wattsCpu != null -> "CPU W"; else -> "GPU W" }, color = Dim,
-                            fontSize = if (detailed) 14.sp else 13.sp,
-                            modifier = Modifier.width(72.dp))
-                        Box(Modifier.weight(1f)) {
-                            GaugeImage(Draw.pctGauge(
-                                st.wattsTotal / st.wattsMax * 100),
-                                Modifier.height(if (detailed) 24.dp else 18.dp))
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Text("%.0f W".format(st.wattsTotal),
-                            color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                            maxLines = 1, softWrap = false,
-                            modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
-                    }
-                    fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
-                    Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
-                        " \u00b7 gauge to %.0f W \u00b7 not total PC draw".format(st.wattsMax),
-                        color = Dim, fontSize = 11.sp)
-                }
                 }
             }
         }

@@ -103,8 +103,12 @@ impl PcStats {
                 // computed in the 3s sampler from a clone, and a
                 // gpu-only payload with null total/max hid the
                 // Companion gauge in the field (2026-12-24).
-                "total": self.total_watts
-                    .or_else(|| combine_watts(self.cpu_watts, self.gpu_watts)),
+                // Always the sum of the exact components in
+                // this payload; a sampler total can go stale
+                // against fresher GPU-thread watts (field
+                // 2026-12-24: total=375, cpu=59, gpu=128).
+                "total": combine_watts(self.cpu_watts, self.gpu_watts)
+                    .or(self.total_watts),
                 "max": self.watts_max.or_else(|| {
                     combine_watts(self.cpu_watts, self.gpu_watts).map(|t| {
                         watts_gauge_max(self.gpu_watts_limit,
@@ -1643,6 +1647,12 @@ mod tests {
         assert_eq!(w["total"], 45.0);
         assert_eq!(w["max"], 350.0);
         assert!(w["cpu"].is_null());
+        // Stale sampler total never overrides the components.
+        let mut st = PcStats::default();
+        st.cpu_watts = Some(59.0);
+        st.gpu_watts = Some(128.0);
+        st.total_watts = Some(375.0);
+        assert_eq!(st.to_json()["watts"]["total"], 187.0);
         // No sensor at all still hides.
         let w = &PcStats::default().to_json()["watts"];
         assert!(w["total"].is_null() && w["max"].is_null());
