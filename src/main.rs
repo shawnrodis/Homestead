@@ -23687,8 +23687,14 @@ mod tests {
     #[test]
     #[test]
     fn atomic_write_replaces_and_leaves_no_temp() {
-        let dir = std::env::temp_dir()
-            .join(format!("homestead-atomic-test-{}", std::process::id()));
+        // Unique per invocation: parallel test binaries share
+        // the temp dir and pid alone collided on the Mac runner.
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "homestead-atomic-test-{}-{uniq}-{:?}",
+            std::process::id(), std::thread::current().id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("config.json");
         write_file_atomic(&path, "{\"a\":1}").unwrap();
