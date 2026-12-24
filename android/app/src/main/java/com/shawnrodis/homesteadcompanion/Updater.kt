@@ -33,7 +33,7 @@ import java.security.MessageDigest
  *  conditions in installViaSession; otherwise Android's own
  *  confirmation is surfaced directly and as soon as the
  *  download verifies — no staged-rollout delay, no in-app
- *  press, and no schedule deferral anywhere in the fleet;
+ *  press, and no extra deferral anywhere in the fleet;
  *  the one tap on Android's
  *  own prompt is Android's. If Android blocks the prompt
  *  from the background, a high-priority notification is

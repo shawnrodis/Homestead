@@ -6690,7 +6690,7 @@ fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> 
 }
 /// Another app is fullscreen in the foreground (Windows):
 /// defer the update restart out of the game/video. This is
-/// the only restart deferral — no schedule or active-use
+/// the only restart deferral — no active-use
 /// wait. (macOS has no equivalent probe yet, so a staged
 /// restart there installs right away.)
 #[cfg(target_os = "windows")]
@@ -22205,7 +22205,7 @@ impl eframe::App for App {
         // (low-priority thread, no window/focus steal, even
         // mid-game); only this restart/swap defers, and only
         // while another app is fullscreen, until it ends. No
-        // schedule, calendar, or active-use wait — otherwise
+        // active-use wait — otherwise
         // the staged build installs and relaunches right away,
         // tray/Server mode included. Settings/layout/sessions
         // are untouched either way.
