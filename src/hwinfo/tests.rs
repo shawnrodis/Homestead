@@ -173,3 +173,33 @@ fn classify_machine_battery_and_chassis() {
     assert_eq!(classify_machine(true, "apple m2 ultra", "mac studio",
         "Mac14,14", false, &[], None), "desktop");
 }
+
+#[test]
+fn inventory_disk_cache_roundtrip_and_ttl() {
+    let inv = Inventory {
+        class: "mini",
+        cpu_model: Some("Intel N100".into()),
+        ram_modules: vec![(16.0, Some(3200.0))],
+        ram_total_gb: Some(16.0),
+        drives: vec!["SSD NVMe Samsung".into()],
+        fan_count: Some(1),
+        display_w: None,
+    };
+    let v = inventory_to_json(&inv, 1_000_000);
+    let (back, age) = inventory_from_json(&v, 1_000_600).unwrap();
+    assert_eq!(age, 600);
+    assert_eq!(back.class, "mini");
+    assert_eq!(back.cpu_model.as_deref(), Some("Intel N100"));
+    assert_eq!(back.ram_modules, vec![(16.0, Some(3200.0))]);
+    assert_eq!(back.drives.len(), 1);
+    assert_eq!(back.fan_count, Some(1));
+    // Stale at exactly TTL, future-dated, corrupt, wrong
+    // version/class all re-read instead of loading.
+    assert!(inventory_from_json(&v, 1_000_000 + INVENTORY_TTL_SECS).is_none());
+    assert!(inventory_from_json(&v, 999_999).is_none());
+    assert!(inventory_from_json(&json!({"v": 2}), 1_000_000).is_none());
+    assert!(inventory_from_json(&json!({}), 1_000_000).is_none());
+    let mut bad = v.clone();
+    bad["class"] = json!("mainframe");
+    assert!(inventory_from_json(&bad, 1_000_100).is_none());
+}

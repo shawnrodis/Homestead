@@ -360,7 +360,7 @@ pub fn start_detail_sampler(
                         .map(|(_, at)| at.elapsed()
                             >= Duration::from_secs(3600)))
                     .unwrap_or(true);
-                if stale {
+                if stale && !load_inventory_disk_cache() {
                     refresh_inventory(&mut sampler);
                 }
             }
@@ -469,6 +469,122 @@ fn current_inventory() -> Inventory {
         .ok()
         .and_then(|c| c.as_ref().map(|(i, _)| i.clone()))
         .unwrap_or_default()
+}
+
+// ---- Inventory disk cache (patched 2026-12-25) ------------
+// Service restarts (three during one update day) each paid a
+// PowerShell/system_profiler inventory burst. The inventory
+// now persists beside the config/log with the same hourly
+// TTL; it is loaded only on Companion demand (pull-only
+// preserved) and contains no secrets — class, CPU model,
+// RAM/drive/fan counts for the estimate model.
+
+pub const INVENTORY_TTL_SECS: i64 = 3600;
+
+/// Cache file: beside HOMESTEAD_LOG_FILE when set (Windows
+/// SYSTEM service -> ProgramData, writable by the service),
+/// else beside config.json (desktop user profile / Mac
+/// Application Support).
+fn inventory_cache_path() -> std::path::PathBuf {
+    if let Ok(log) = std::env::var("HOMESTEAD_LOG_FILE") {
+        if let Some(dir) = std::path::Path::new(&log).parent() {
+            return dir.join("hwinfo-inventory.json");
+        }
+    }
+    crate::config_dir().join("hwinfo-inventory.json")
+}
+
+pub fn inventory_to_json(inv: &Inventory, saved_at_secs: i64) -> Value {
+    json!({
+        "v": 1,
+        "saved_at_secs": saved_at_secs,
+        "class": inv.class,
+        "cpu_model": inv.cpu_model,
+        "ram_modules": inv.ram_modules.iter()
+            .map(|(gb, mhz)| json!([gb, mhz]))
+            .collect::<Vec<_>>(),
+        "ram_total_gb": inv.ram_total_gb,
+        "drives": inv.drives,
+        "fan_count": inv.fan_count,
+        "display_w": inv.display_w,
+    })
+}
+
+/// Parse a cache file body; None on corrupt/unknown shape or
+/// stale/future timestamp. Pure.
+pub fn inventory_from_json(
+    v: &Value, now_secs: i64,
+) -> Option<(Inventory, i64)> {
+    if v["v"].as_u64() != Some(1) {
+        return None;
+    }
+    let saved = v["saved_at_secs"].as_i64()?;
+    let age = now_secs - saved;
+    if !(0..INVENTORY_TTL_SECS).contains(&age) {
+        return None;
+    }
+    let class = match v["class"].as_str()? {
+        "desktop" => "desktop",
+        "mini" => "mini",
+        "laptop" => "laptop",
+        _ => return None,
+    };
+    let ram_modules = v["ram_modules"].as_array()?
+        .iter().filter_map(|m| {
+            let a = m.as_array()?;
+            Some((a.first()?.as_f64()?,
+                  a.get(1).and_then(|x| x.as_f64())))
+        }).collect();
+    let drives = v["drives"].as_array()?
+        .iter().filter_map(|d| d.as_str().map(String::from))
+        .collect();
+    Some((Inventory {
+        class,
+        cpu_model: v["cpu_model"].as_str().map(String::from),
+        ram_modules,
+        ram_total_gb: v["ram_total_gb"].as_f64(),
+        drives,
+        fan_count: v["fan_count"].as_u64().map(|n| n as usize),
+        display_w: v["display_w"].as_f64(),
+    }, age))
+}
+
+/// Load the disk cache into memory if fresh. Called only
+/// from the demand path; returns true when a fresh cache
+/// made the inventory read unnecessary.
+fn load_inventory_disk_cache() -> bool {
+    let Ok(text) = std::fs::read_to_string(inventory_cache_path())
+    else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text)
+    else { return false };
+    let Some((inv, age)) =
+        inventory_from_json(&v, crate::outside::now_secs() as i64)
+    else { return false };
+    crate::hap::tstat_log(&format!(
+        "hwinfo inventory from disk cache (age {}s, class={})",
+        age, inv.class));
+    if let Ok(mut cache) = inventory_cache().write() {
+        // Backdate the in-memory stamp by the cache age so
+        // the hourly refresh still fires on schedule.
+        *cache = Some((inv,
+            Instant::now() - Duration::from_secs(age as u64)));
+    }
+    true
+}
+
+fn save_inventory_disk_cache(inv: &Inventory) {
+    let body = inventory_to_json(
+        inv, crate::outside::now_secs() as i64).to_string();
+    let path = inventory_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Temp + rename: a crash mid-write never leaves a torn
+    // cache (corrupt cache would just re-read, but cheap).
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// Machine class for the estimate model. Battery/chassis
@@ -589,6 +705,7 @@ fn refresh_inventory(sampler: &mut DetailSampler) {
         INVENTORY_READS.load(Ordering::Relaxed), inv.class,
         inv.cpu_model, inv.ram_modules.len(), inv.drives.len(),
         inv.fan_count));
+    save_inventory_disk_cache(&inv);
     if let Ok(mut cache) = inventory_cache().write() {
         *cache = Some((inv, Instant::now()));
     }

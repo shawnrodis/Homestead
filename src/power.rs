@@ -37,6 +37,21 @@ use std::time::Duration;
 
 pub const POWER_PORT: u16 = 18781;
 
+/// Reverse-channel keepalive log throttle: true at most
+/// once per 10 minutes process-wide.
+fn reverse_log_due() -> bool {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = crate::outside::now_secs() as i64;
+    let last = LAST.load(Ordering::Relaxed);
+    if now - last >= 600
+        && LAST.compare_exchange(last, now, Ordering::Relaxed,
+            Ordering::Relaxed).is_ok() {
+        return true;
+    }
+    false
+}
+
 /// Who is serving the endpoint and where its state lives.
 /// Desktop default: user profile, machine id from beside
 /// phone.json. Windows service: ProgramData, machine id handed
@@ -733,7 +748,11 @@ fn dispatch_inner(
     }
     match (method, path) {
         ("GET", "/power/status") => {
-            if body["reverse_channel"].as_bool() == Some(true) {
+            if body["reverse_channel"].as_bool() == Some(true)
+                && reverse_log_due() {
+                // Keepalive arrives every 45 s; log at most
+                // every 10 min or the ring buffer is all
+                // keepalives (2026-12-25 field log).
                 crate::hap::tstat_log(
                     "outside: reverse channel connected (phone holds HS1 session; find requests push down it)");
             }

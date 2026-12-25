@@ -139,6 +139,15 @@ marker and never announces a staged build. Diagnostics log
 moved from Thermostat to Help. Machine classification for the
 estimate now uses battery/chassis evidence (Windows laptops
 and Mac desktops class correctly).
+Patched 2026-12-25: optimizations — presence publish backs
+off hard after a mailbox 429 (2 min doubling to 30 min;
+urgent offers unchanged), Companion reverse-channel
+reconnect backs off exponentially with jitter and only a
+session that lived a minute resets it, the HWinfo inventory
+cache persists on disk with its hourly TTL so service
+restarts skip the inventory burst, and GET /widgets answers
+conditional polls with 304 + ETag when the snapshot is
+unchanged (old widget hosts unaffected).
 
 - Companion's wattage is one stacked gauge: measured CPU+GPU watts
   in the load colour, then the estimated platform + PSU-loss watts

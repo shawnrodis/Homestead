@@ -2392,9 +2392,27 @@ object OutsideMailbox {
  * already re-registering over HS1. Mailbox offer/relay stays
  * as fallback only. Keepalive is one small status request
  * every 45 s (unchanged — Find My Phone depends on it);
- * reconnect to an asleep computer backs off 5 s -> 5 min,
- * reset instantly by a network change (kick).
+ * reconnect backs off exponentially with jitter (5 s ->
+ * 5 min), reset by a session that lived a minute or by a
+ * network change (kick).
  */
+/**
+ * Reverse-channel reconnect delay (patched 2026-12-25).
+ * Pure: exponential 5 s doubling to a 5-min cap, scaled by
+ * a jitter factor in [0.5, 1.0] so three computers (and
+ * three phones' worth of loops) never retry in lockstep.
+ * [failures] counts consecutive failures; a session that
+ * lived at least a minute resets the streak (see loop), a
+ * connect that drops immediately does not — that was the
+ * 5-second reconnect loop.
+ */
+fun reverseReconnectDelayMs(failures: Int, jitter01: Double): Long {
+    val shift = (failures - 1).coerceIn(0, 6)
+    val base = minOf(5_000L shl shift, 300_000L)
+    val j = jitter01.coerceIn(0.0, 1.0)
+    return (base * (0.5 + 0.5 * j)).toLong().coerceAtLeast(1_000L)
+}
+
 object ReverseChannel {
     private val running = ConcurrentHashMap<String, Boolean>()
     private val threads = ConcurrentHashMap<String, Thread>()
@@ -2432,12 +2450,14 @@ object ReverseChannel {
         running.clear()
     }
 
-    private fun sleepQuiet(ms: Long) {
-        try { Thread.sleep(ms) } catch (e: InterruptedException) { /* kicked */ }
+    /** True when kicked (network change) out of the sleep. */
+    private fun sleepQuiet(ms: Long): Boolean {
+        return try { Thread.sleep(ms); false }
+        catch (e: InterruptedException) { true }
     }
 
     private fun loop(ctx: Context, pcId: String) {
-        var backoffMs = 5_000L
+        var failures = 0
         while (running.containsKey(pcId)) {
             val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
             if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
@@ -2451,18 +2471,20 @@ object ReverseChannel {
             }
             val session = connect(ctx, pc, token)
             if (session == null) {
-                // Asleep/off: exponential backoff to 5 min so a
-                // sleeping desktop costs ~12 attempts/hour, not
-                // one a minute forever. Kick (network change)
-                // interrupts the sleep and resets via reconnect.
+                // Asleep/off: exponential backoff with jitter
+                // to 5 min so a sleeping desktop costs ~12
+                // attempts/hour, not one a minute forever.
+                // Kick (network change) interrupts the sleep.
+                failures++
+                val delay = reverseReconnectDelayMs(
+                    failures, kotlin.random.Random.nextDouble())
                 Routes.logThrottled(ctx, "reverse-backoff-${pc.id}",
                     "outside: reverse channel to ${pc.name} unreachable; " +
-                        "retrying in ${backoffMs / 1000}s")
-                sleepQuiet(backoffMs)
-                backoffMs = minOf(backoffMs * 2, 300_000L)
+                        "retrying in ${delay / 1000}s")
+                if (sleepQuiet(delay)) failures = 0 // kicked
                 continue
             }
-            backoffMs = 5_000L
+            val connectedAt = System.currentTimeMillis()
             sessions[pcId] = session
             DiagLog.log(ctx, "outside: reverse channel to ${pc.name} up " +
                 "(desktop can push find requests; no mailbox needed)")
@@ -2483,7 +2505,22 @@ object ReverseChannel {
                 sessions.remove(pcId, session)
                 session.close()
             }
-            sleepQuiet(backoffMs)
+            // A session that lived a minute proved the route:
+            // reset the streak instantly. A connect that
+            // dropped at once is another failure, so a
+            // flapping route backs off instead of looping
+            // every 5 s (patched 2026-12-25).
+            if (System.currentTimeMillis() - connectedAt >= 60_000) {
+                failures = 0
+                sleepQuiet(5_000)
+            } else {
+                failures++
+                if (sleepQuiet(reverseReconnectDelayMs(
+                        failures,
+                        kotlin.random.Random.nextDouble()))) {
+                    failures = 0 // kicked
+                }
+            }
         }
     }
 

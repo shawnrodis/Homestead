@@ -255,6 +255,71 @@ pub fn widgets_response(shared: &SharedWidgets, include_frames: bool)
     Some(body)
 }
 
+/// Conditional GET /widgets (patched 2026-12-25).
+/// Contract for widget hosts (Picket):
+///   - Every 200 response carries
+///     ETag: "w<fnv1a64-hex>-<generated_at_ms>" and
+///     Cache-Control: no-cache. The hash covers the exact
+///     snapshot content plus each camera's frame seq and
+///     the frames variant, so it changes iff the body a
+///     client would receive changes.
+///   - Send it back verbatim as If-None-Match on the next
+///     poll. Unchanged -> 304, empty body, same ETag.
+///     Changed (or no/garbled header, old clients) -> 200
+///     full snapshot as before.
+/// Demand is stamped on 304s too — a conditional poll is
+/// still a poll, camera pumps must not starve.
+pub fn widgets_etag(shared: &SharedWidgets, include_frames: bool)
+    -> Option<String> {
+    let g = shared.lock().ok()?;
+    if g.snapshot.is_null() {
+        return None;
+    }
+    Some(widgets_etag_of(&g.snapshot,
+        &g.frames.iter().map(|(id, f)| (id.as_str(), f.seq))
+            .collect::<Vec<_>>(), include_frames))
+}
+
+/// Pure etag computation over snapshot + frame seqs.
+pub fn widgets_etag_of(
+    snapshot: &Value,
+    frame_seqs: &[(&str, u64)],
+    include_frames: bool,
+) -> String {
+    // FNV-1a 64 over the canonical snapshot string. The
+    // snapshot is small (no frames); hashing it is far
+    // cheaper than serializing + sending it every poll,
+    // and generated_at_ms alone cannot cover frame_seq
+    // changes between snapshot publishes.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(snapshot.to_string().as_bytes());
+    mix(if include_frames { b"|frames" } else { b"|none" });
+    let mut seqs: Vec<(&str, u64)> = frame_seqs.to_vec();
+    seqs.sort();
+    for (id, seq) in seqs {
+        mix(b"|");
+        mix(id.as_bytes());
+        mix(b"=");
+        mix(seq.to_string().as_bytes());
+    }
+    let stamp = snapshot["generated_at_ms"].as_i64().unwrap_or(0);
+    format!("\"w{hash:016x}-{stamp}\"")
+}
+
+/// True when an If-None-Match header value matches the
+/// current etag (weak prefix and quoting tolerated). Pure.
+pub fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
+    let Some(v) = if_none_match else { return false };
+    let v = v.trim().trim_start_matches("W/").trim();
+    v == etag || v == "*"
+}
+
 fn encode_frame_jpeg(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || w > u16::MAX as usize
         || h > u16::MAX as usize || rgba.len() < w * h * 4 {
@@ -987,8 +1052,25 @@ fn process_connection(
     if cfg!(windows) && method == "GET" && path.split('?').next() == Some("/widgets") {
         let include_frames =
             query_param(&path, "frames").as_deref() != Some("none");
-        if let Some(body) = widgets_response(widgets, include_frames) {
-            return HttpReply::json(200, body.to_string());
+        if let Some(etag) = widgets_etag(widgets, include_frames) {
+            let headers = vec![
+                ("ETag".to_string(), etag.clone()),
+                ("Cache-Control".to_string(), "no-cache".to_string()),
+            ];
+            if etag_matches(if_none_match.as_deref(), &etag) {
+                // Still stamp demand: conditional polls keep
+                // camera pumps alive exactly like full ones.
+                if let Ok(mut g) = widgets.lock() {
+                    touch_widget_demand(&mut g);
+                }
+                return HttpReply { status: 304, body: Vec::new(),
+                    content_type: "application/json", headers };
+            }
+            if let Some(body) = widgets_response(widgets, include_frames) {
+                let mut reply = HttpReply::json(200, body.to_string());
+                reply.headers = headers;
+                return reply;
+            }
         }
     }
     handle_http(&method, &path, &body, &backend, sessions)
@@ -1098,6 +1180,36 @@ mod tests {
             Some(Duration::from_secs(20)), 20_000));
         assert!(!widget_idle_gap(
             Some(Duration::from_secs(2)), 2_000));
+    }
+
+    #[test]
+    fn widgets_etag_conditional_logic() {
+        let snap = json!({"app":"Homestead",
+            "generated_at_ms": 1234, "cameras":[]});
+        let a = widgets_etag_of(&snap, &[("c1", 7)], false);
+        // Stable for identical content, quoted w<hash>-<stamp>.
+        assert_eq!(a, widgets_etag_of(&snap, &[("c1", 7)], false));
+        assert!(a.starts_with("\"w") && a.ends_with("-1234\""));
+        // Frame seq, content, and variant each change it.
+        assert_ne!(a, widgets_etag_of(&snap, &[("c1", 8)], false));
+        assert_ne!(a, widgets_etag_of(&snap, &[("c1", 7)], true));
+        let snap2 = json!({"app":"Homestead",
+            "generated_at_ms": 1234, "cameras":[], "x": 1});
+        assert_ne!(a, widgets_etag_of(&snap2, &[("c1", 7)], false));
+        // Matching: exact, weak, star; old client (no
+        // header) and garbage never match -> full 200.
+        assert!(etag_matches(Some(&a), &a));
+        assert!(etag_matches(Some(&format!("W/{a}")), &a));
+        assert!(etag_matches(Some("*"), &a));
+        assert!(!etag_matches(None, &a));
+        assert!(!etag_matches(Some("\"wdeadbeef-1\""), &a));
+        assert!(!etag_matches(Some("garbage"), &a));
+        // Shared-state etag is None before first publish.
+        let shared = new_shared_widgets();
+        assert!(widgets_etag(&shared, false).is_none());
+        shared.lock().unwrap().snapshot = snap.clone();
+        assert_eq!(widgets_etag(&shared, false),
+            Some(widgets_etag_of(&snap, &[], false)));
     }
 
     #[test]

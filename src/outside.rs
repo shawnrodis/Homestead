@@ -146,6 +146,28 @@ const PRESENCE_HEARTBEAT: Duration = Duration::from_secs(6 * 3600);
 /// candidates (STUN port, mapping error text) cannot turn into
 /// a publish every manager tick and trip ntfy rate limits.
 const PRESENCE_MIN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Presence publish decision (patched 2026-12-25). Pure.
+/// Publish only when reachability content changed (debounced
+/// by PRESENCE_MIN_INTERVAL) or the slow heartbeat is due,
+/// and never inside a failure-backoff window. The field log
+/// showed a 429 retry every ~5 min all day: a failed publish
+/// left last_publish untouched, so heartbeat_due stayed true
+/// and every backoff expiry re-tried at the 5-min cap.
+pub fn presence_publish_due(
+    changed: bool,
+    since_last_publish: Option<Duration>,
+    retry_window_open: bool,
+) -> bool {
+    if !retry_window_open {
+        return false;
+    }
+    let heartbeat_due = since_last_publish
+        .map(|d| d >= PRESENCE_HEARTBEAT).unwrap_or(true);
+    let change_due = since_last_publish
+        .map(|d| d >= PRESENCE_MIN_INTERVAL).unwrap_or(true);
+    (changed && change_due) || heartbeat_due
+}
 const NTFY_BASE: &str = "https://ntfy.sh";
 
 fn log(line: &str) {
@@ -2231,7 +2253,7 @@ fn manager_loop(manager: Arc<Manager>) {
         } else {
             format!("On — {}.", parts.join(" · "))
         });
-        // Presence: on change (debounced) + 2-hour heartbeat.
+        // Presence: on change (debounced) + slow heartbeat.
         let presence = json!({
             "kind": "presence", "v": 1, "ts": now_secs(),
             "machine_id": manager.machine_id, "hostname": manager.hostname,
@@ -2260,14 +2282,10 @@ fn manager_loop(manager: Arc<Manager>) {
             }
             p.to_string()
         };
-        let heartbeat_due = last_publish
-            .map(|t| t.elapsed() >= PRESENCE_HEARTBEAT)
-            .unwrap_or(true);
-        let change_due = last_publish
-            .map(|t| t.elapsed() >= PRESENCE_MIN_INTERVAL)
-            .unwrap_or(true);
-        if ((presence_key != last_published_json && change_due) || heartbeat_due)
-            && Instant::now() >= publish_due {
+        if presence_publish_due(
+            presence_key != last_published_json,
+            last_publish.map(|t| t.elapsed()),
+            Instant::now() >= publish_due) {
             if let Some(keys) = manager.keys() {
                 let sealed = seal_mailbox(&keys, presence, PRESENCE_PAD);
                 match publish_mailbox_kind(&keys.topic(false), &sealed, PublishKind::Presence) {
@@ -2286,8 +2304,8 @@ fn manager_loop(manager: Arc<Manager>) {
                         // Respect the 429 backoff window when
                         // that is what failed; otherwise 60 s.
                         let retry = mailbox_backoff_remaining(PublishKind::Presence)
-                            .map(|r| r.max(Duration::from_secs(60)))
-                            .unwrap_or(Duration::from_secs(60));
+                            .map(|r| r.max(Duration::from_secs(300)))
+                            .unwrap_or(Duration::from_secs(300));
                         log(&format!(
                             "outside: presence publish failed ({e}); retrying in {}s",
                             retry.as_secs()
@@ -2349,12 +2367,20 @@ fn publish_backoff(kind: PublishKind) -> &'static Mutex<PublishBackoff> {
 }
 
 /// Backoff after the `strikes`-th consecutive 429. Pure.
-/// Presence caps at 5 min, urgent at 3 min; Retry-After is
-/// honored up to the cap, never an hour-long starvation.
+/// Presence is background chatter with a 6-hour heartbeat, so
+/// it backs off hard: 2 min doubling to a 30-min cap (was
+/// 60 s -> 5 min, which retried a rate-limited mailbox every
+/// 5 minutes all day in the 2026-12-25 field log). Urgent
+/// (offers/relay, user-initiated) is unchanged at 60 s -> 3
+/// min; the scopes are independent, so a presence 429 still
+/// cannot starve a ring. Retry-After honored up to the cap.
 fn mailbox_backoff_delay(kind: PublishKind, strikes: u32, retry_after_secs: Option<u64>) -> Duration {
-    let cap = match kind { PublishKind::Presence => 300, PublishKind::Urgent => 180 };
-    let exponential = 60u64
-        .saturating_mul(1u64 << strikes.saturating_sub(1).min(4))
+    let (base, cap): (u64, u64) = match kind {
+        PublishKind::Presence => (120, 1800),
+        PublishKind::Urgent => (60, 180),
+    };
+    let exponential = base
+        .saturating_mul(1u64 << strikes.saturating_sub(1).min(5))
         .min(cap);
     let secs = exponential.max(retry_after_secs.unwrap_or(0)).min(cap);
     Duration::from_secs(secs)
@@ -4058,22 +4084,38 @@ mod tests {
 
     #[test]
     fn mailbox_429_backoff_delay() {
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, None), Duration::from_secs(60));
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 2, None), Duration::from_secs(120));
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, None), Duration::from_secs(240));
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 4, None), Duration::from_secs(300));
-        // Capped in minutes however many strikes / Retry-After.
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 9, None), Duration::from_secs(300));
+        // Presence backs off hard (patched 2026-12-25): the
+        // old 60 s -> 5 min schedule retried a 429 mailbox
+        // every 5 minutes all day.
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, None), Duration::from_secs(120));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 2, None), Duration::from_secs(240));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, None), Duration::from_secs(480));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 4, None), Duration::from_secs(960));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 5, None), Duration::from_secs(1800));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 9, None), Duration::from_secs(1800));
+        // Urgent unchanged, independent scope.
+        assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 1, None), Duration::from_secs(60));
         assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 9, None), Duration::from_secs(180));
         assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(300)), Duration::from_secs(300));
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, Some(10)), Duration::from_secs(240));
-        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(99_999)), Duration::from_secs(300));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 3, Some(10)), Duration::from_secs(480));
+        assert_eq!(mailbox_backoff_delay(PublishKind::Presence, 1, Some(99_999)), Duration::from_secs(1800));
         assert_eq!(mailbox_backoff_delay(PublishKind::Urgent, 1, Some(99_999)), Duration::from_secs(180));
         // Presence cadence: 6-hour heartbeat backstop, with a
         // debounce floor for change-driven republishes.
         assert_eq!(PRESENCE_HEARTBEAT, Duration::from_secs(6 * 3600));
         assert!(PRESENCE_MIN_INTERVAL >= Duration::from_secs(60));
         assert!(PRESENCE_MIN_INTERVAL < PRESENCE_HEARTBEAT);
+        // Publish decision: unchanged content inside the
+        // heartbeat never publishes; changed content waits
+        // out the debounce; backoff window blocks all.
+        let m = Duration::from_secs(60);
+        assert!(!presence_publish_due(false, Some(m * 30), true));
+        assert!(presence_publish_due(false, Some(PRESENCE_HEARTBEAT), true));
+        assert!(presence_publish_due(false, None, true));
+        assert!(!presence_publish_due(true, Some(m), true));
+        assert!(presence_publish_due(true, Some(PRESENCE_MIN_INTERVAL), true));
+        assert!(!presence_publish_due(true, None, false));
+        assert!(!presence_publish_due(false, None, false));
     }
 
     #[test]

@@ -233,3 +233,21 @@ class UpdaterLogicTest {
         assertEquals("", Updater.changelogSnippet(""))
     }
 }
+
+class ReverseReconnectBackoffTest {
+    @Test fun exponentialWithJitter() {
+        // Jitter 1.0 = full base, 0.0 = half base.
+        assertEquals(5_000L, reverseReconnectDelayMs(1, 1.0))
+        assertEquals(2_500L, reverseReconnectDelayMs(1, 0.0))
+        assertEquals(10_000L, reverseReconnectDelayMs(2, 1.0))
+        assertEquals(20_000L, reverseReconnectDelayMs(3, 1.0))
+        assertEquals(160_000L, reverseReconnectDelayMs(6, 1.0))
+        // Capped at 5 min however long the streak.
+        assertEquals(300_000L, reverseReconnectDelayMs(7, 1.0))
+        assertEquals(300_000L, reverseReconnectDelayMs(99, 1.0))
+        assertEquals(150_000L, reverseReconnectDelayMs(99, 0.0))
+        // Out-of-range jitter clamped, never zero.
+        assertEquals(5_000L, reverseReconnectDelayMs(1, 5.0))
+        assertTrue(reverseReconnectDelayMs(0, 0.0) >= 1_000L)
+    }
+}

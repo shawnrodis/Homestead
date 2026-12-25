@@ -1146,7 +1146,7 @@ fn config_path() -> PathBuf {
 /// The directory holding config.json — sibling files (the macOS
 /// single-instance lock, the show-request signal, automatic
 /// backups) live here too.
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     config_path()
         .parent()
         .map(|p| p.to_path_buf())
