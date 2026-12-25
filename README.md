@@ -138,7 +138,11 @@ the installed build already was; it now confirms on the healthy
 marker and never announces a staged build. Diagnostics log
 moved from Thermostat to Help. Machine classification for the
 estimate now uses battery/chassis evidence (Windows laptops
-and Mac desktops class correctly).
+and Mac desktops class correctly). Widget snapshot stamp now
+means confirmed-current (advances every publish), so unchanged
+weather/thermostat/car data no longer raises a false stale
+alarm in Picket; the feed etag ignores the stamp so 304s
+still work.
 Patched 2026-12-25: optimizations — presence publish backs
 off hard after a mailbox 429 (2 min doubling to 30 min;
 urgent offers unchanged), Companion reverse-channel
