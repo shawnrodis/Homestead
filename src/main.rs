@@ -21236,7 +21236,13 @@ impl App {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
         let mut jump_to: Option<&'static str> = None;
-        let scroll_out = ui.horizontal(|ui| {
+        // Explicit row height (2026-12-25 field failure): a
+        // plain ui.horizontal here sized the row to the rail
+        // and clipped the scroll viewport into a black void
+        // below the first cards on both monitors.
+        let row_size = vec2(ui.available_width(), ui.available_height());
+        let scroll_out = ui.allocate_ui_with_layout(
+            row_size, Layout::left_to_right(Align::Min), |ui| {
             if show_rail {
                 ui.vertical(|ui| {
                     ui.set_width(168.0);
@@ -21284,14 +21290,19 @@ impl App {
                         // column otherwise. Same sections,
                         // same controls either way.
                         if two_col {
-                            ui.columns(2, |cols| {
-                                let ui = &mut cols[0];
+                            let col_w = ((max_w - 16.0) / 2.0).max(200.0);
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                ui.set_width(col_w);
                                 self.settings_section_accounts(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_appearance(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_connection(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_car_dronemobile(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_weather(ui, &pal, &sq, accent, sq_first);
-                                let ui = &mut cols[1];
+                                });
+                                ui.add_space(16.0);
+                                ui.vertical(|ui| {
+                                ui.set_width(col_w);
                                 self.settings_section_backup_restore(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_app_updates(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_startup_background(ui, &pal, &sq, accent, sq_first);
@@ -21299,6 +21310,7 @@ impl App {
                                 self.settings_section_thermostat(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_hidden_devices(ui, &pal, &sq, accent, sq_first);
                                 self.settings_section_help(ui, &pal, &sq, accent, sq_first);
+                                });
                             });
                         } else {
                             self.settings_section_accounts(ui, &pal, &sq, accent, sq_first);
@@ -26281,6 +26293,35 @@ mod tests {
         assert!(left.is_some() && right.is_some(), "{texts:?}");
         assert!(right.unwrap() > left.unwrap() + 400.0,
             "columns not split: {left:?} {right:?}");
+    }
+
+    #[test]
+    fn settings_portrait_tall_window_content_not_clipped() {
+        // Regression 2026-12-25: on the 2160x3840 portrait
+        // monitor Settings drew rail + two columns, then
+        // clipped every card at ~850px into a black void —
+        // ui.columns inside the ScrollArea capped content
+        // height at the first frame's allocation.
+        let mut app = test_app(Vec::new());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let texts = render_settings(&mut app, &ctx, vec2(2160.0, 3840.0), 3);
+        let (offset, content_h, inner_h, _top) =
+            app.settings_scroll_metrics.expect("scroll metrics");
+        assert!(content_h > 1500.0,
+            "content clipped: content_h={content_h} inner_h={inner_h} offset={offset}");
+        // Scroll viewport must fill the window below search,
+        // not stop at rail height (the black-void clip).
+        assert!(inner_h > 3400.0, "viewport short: inner_h={inner_h}");
+        let max_y = texts.iter().map(|t| t.1.y).fold(0.0f32, f32::max);
+        assert!(max_y > 1200.0, "nothing drawn low: max_y={max_y}");
+        // Landscape gate too.
+        let texts = render_settings(&mut app, &ctx, vec2(2560.0, 1440.0), 3);
+        let (_, content_h, inner_h, _) =
+            app.settings_scroll_metrics.expect("scroll metrics");
+        assert!(inner_h > 1200.0, "landscape viewport short: {inner_h}");
+        assert!(content_h > inner_h, "landscape content {content_h} <= {inner_h}");
+        let _ = texts;
     }
 
     #[test]

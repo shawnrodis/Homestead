@@ -130,6 +130,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-25: Settings scroll viewport clipped at rail
+height into a black void on wide windows; the rail/scroll row
+now takes the full window height and columns are manual.
+
 - Companion's wattage is one stacked gauge: measured CPU+GPU watts
   in the load colour, then the estimated platform + PSU-loss watts
   dimmer and hatched, scaled to the estimated total. The estimate
