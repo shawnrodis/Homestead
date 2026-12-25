@@ -130,6 +130,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-24 (desktop v2.7.0):** a Mac's RAM
+  gauge showed "--%" in Companion. The native-stats change
+  asked the 32-bit Mach entry point for the 64-bit VM
+  counters, which it rejects, so RAM came back empty while
+  CPU worked. It uses host_statistics64 now.
+
 - **Patched 2026-12-24 (Companion v0.10.0):** Computer
   stats over Mapped/Punch showed a bare "not found" with no
   gauges while sessions connected fine. The delta-stats

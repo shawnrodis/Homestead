@@ -1204,6 +1204,12 @@ mod os {
         fn host_statistics(host: u32, flavor: i32,
                            info: *mut c_void,
                            count: *mut u32) -> i32;
+        // HOST_VM_INFO64 is only served by the 64-bit
+        // entry point; host_statistics rejects the flavor
+        // (patched 2026-12-24: RAM showed --% on Mac).
+        fn host_statistics64(host: u32, flavor: i32,
+                             info: *mut c_void,
+                             count: *mut u32) -> i32;
         fn sysctlbyname(name: *const u8, old: *mut c_void,
                         old_len: *mut usize,
                         new: *mut c_void, new_len: usize) -> i32;
@@ -1232,7 +1238,7 @@ mod os {
         let mut buf = [0u32; 64];
         let mut count = 64u32;
         let rc = unsafe {
-            host_statistics(mach_host_self(), HOST_VM_INFO64,
+            host_statistics64(mach_host_self(), HOST_VM_INFO64,
                             buf.as_mut_ptr() as *mut c_void,
                             &mut count)
         };
