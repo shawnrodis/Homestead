@@ -128,6 +128,15 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.8.0
+
+- Settings uses the window: on wide windows a section rail on the
+  left jumps to any card, and the cards split into two columns
+  instead of one narrow column with wasted margins on both sides.
+  Every card collapses from its header (search, rail jumps and full
+  screenshots force cards open). Narrow windows keep the single
+  column. Same sections, same controls, nothing removed.
+
 ## What's new in 2.7.0
 
 - **Patched 2026-12-25 (desktop v2.7.0):** the Picket widget can now

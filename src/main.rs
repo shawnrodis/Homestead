@@ -1017,6 +1017,19 @@ const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Weather", "location city zip coordinates ip tile show forecast"),
     ("Help", "how login credentials proxy customising customizing cameras weather limits guide"),
 ];
+/// Set while a full Settings screenshot is captured so
+/// collapsed cards expand for the documentation image.
+static SETTINGS_FORCE_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Section rail order = page order (v2.8.0).
+const SETTINGS_RAIL_ORDER: &[&str] = &[
+    "Accounts", "Backup & restore", "Appearance", "App updates",
+    "Startup & background", "Connection", "Stream gateway & cameras",
+    "Thermostat", "Car (DroneMobile)", "Hidden devices", "Weather",
+    "Help",
+];
+
 fn settings_matches(query: &str, title: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() { return true; }
@@ -8328,6 +8341,9 @@ struct App {
     /// Settings search box text + one-shot scroll-to-first-match.
     settings_search: String,
     settings_search_scroll: bool,
+    /// Section-rail jump target (v2.8.0): one-shot scroll +
+    /// force-open for the named panel.
+    settings_jump_section: Option<&'static str>,
     /// Backup & restore (v2.0.13): file path field + last result.
     backup_path: String,
     backup_status: Option<String>,
@@ -8721,6 +8737,7 @@ impl App {
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,
+            settings_jump_section: None,
             backup_path: dirs::download_dir()
                 .map(|d| d.join("Homestead-backup.json").to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Homestead-backup.json".to_string()),
@@ -19199,10 +19216,25 @@ impl App {
             .inner_margin(Margin::symmetric(22, 20))
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - 44.0).max(200.0));
+                // Collapsible card (v2.8.0): header chevron,
+                // open by default, state kept in egui memory.
+                // Searching, a rail jump, or a full screenshot
+                // forces it open so nothing hides from them.
                 let title_text = RichText::new(title).size(15.5).strong();
-                ui.label(if searching { title_text.color(accent) } else { title_text });
-                ui.add_space(8.0);
-                result = Some(add(ui));
+                let mut header = egui::CollapsingHeader::new(
+                    if searching { title_text.color(accent) } else { title_text })
+                    .id_salt(("settings_panel", title))
+                    .default_open(true);
+                if searching || scroll_here
+                    || SETTINGS_FORCE_OPEN.load(
+                        std::sync::atomic::Ordering::Relaxed)
+                {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| {
+                    ui.add_space(6.0);
+                    result = Some(add(ui));
+                });
             });
         if scroll_here {
             ui.scroll_to_rect(frame.response.rect, Some(Align::TOP));
@@ -19252,6 +19284,1883 @@ impl App {
         result
     }
 
+    fn settings_section_accounts(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Accounts", &sq, accent, sq_first == Some("Accounts"), |ui| {
+            ui.label(RichText::new("Desktop widgets via Picket (Windows).").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "picket_widgets", "Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.");
+            ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
+            ui.add_space(12.0);
+            ui.label(RichText::new("Connected accounts").size(12.0).strong().color(accent));
+            // One line per account: status dot, name,
+            // account/state, action at the right.
+            ui.horizontal(|ui| {
+                match &self.cfg.creds {
+                    Some(c) => {
+                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
+                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
+                        ui.label(RichText::new(&c.user_name).size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                self.cfg.creds = None;
+                                self.cfg.session = None;
+                                self.save();
+                                self.toast("Saved login forgotten", false);
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
+                        ui.label(RichText::new("not signed in (optional)").size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new("Sign in")).clicked() {
+                                self.view = View::Settings;
+                            }
+                        });
+                    }
+                }
+            });
+            if self.cfg.creds.is_none() && self.session.is_none() {
+                self.tuya_signin_form(ui);
+                ui.add_space(8.0);
+            }
+            ui.horizontal(|ui| {
+                match &self.cfg.resideo {
+                    Some(c) => {
+                        let expired = self.resideo_needs_sign_in;
+                        ui.label(RichText::new("●").size(11.0)
+                            .color(if expired { DANGER } else { OK_GREEN }));
+                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
+                        ui.label(RichText::new(format!("{} · {}", c.email,
+                            if expired { "session expired — Thermostat section below" } else { "connected" }))
+                            .size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                self.disconnect_resideo();
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
+                        ui.label(RichText::new("not connected — Thermostat section below").size(12.5).color(pal.dim));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                match &self.cfg.car {
+                    Some(c) => {
+                        let expired = self.car_needs_sign_in;
+                        ui.label(RichText::new("●").size(11.0)
+                            .color(if expired { DANGER } else { OK_GREEN }));
+                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
+                        ui.label(RichText::new(format!("{} · {}", c.email,
+                            if expired { "session expired — Car section below" } else { "connected" }))
+                            .size(12.5).color(pal.dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
+                                self.disconnect_car();
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
+                        ui.label(RichText::new("not connected — Car section below").size(12.5).color(pal.dim));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                match &self.cfg.thermostat {
+                    Some(t) => {
+                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
+                        ui.label(RichText::new("HomeKit").size(14.0).strong());
+                        ui.label(RichText::new(format!("paired with {}",
+                            if t.accessory_name.is_empty() { "thermostat" } else { &t.accessory_name }))
+                            .size(12.5).color(pal.dim));
+                    }
+                    None => {
+                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
+                        ui.label(RichText::new("HomeKit").size(14.0).strong());
+                        ui.label(RichText::new("not paired — Thermostat section below").size(12.5).color(pal.dim));
+                    }
+                }
+            });
+            ui.add_space(14.0);
+            ui.label(RichText::new("Phone & desktop").size(12.0).strong().color(accent));
+            // Companion pairing
+            ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
+            ui.label(RichText::new(
+                "Pair Companion by QR over Wi-Fi."
+            ).size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "pairing_help", "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions. Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop.");
+            ui.add_space(6.0);
+            // Outside-network access (v2.2.0): route
+            // ladder LAN -> IPv6 -> router mapping ->
+            // hole-punch -> manual, HS1-encrypted
+            // outside. Default on once paired; no
+            // exposure before pairing.
+            ui.label(RichText::new("Outside-network access").size(14.0).strong());
+            ui.label(RichText::new(
+                "On once a phone is paired; nothing is exposed before pairing."
+            ).size(11.5).color(pal.dim));
+            self.settings_details(ui, &pal, "outside_help", "Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch.");
+            {
+                // Status from whoever owns 18781
+                // (service manager pre-login, else
+                // this process), refreshed gently.
+                let due = self.outside_status_fetched
+                    .map(|t| t.elapsed() > Duration::from_secs(10))
+                    .unwrap_or(true);
+                if due {
+                    self.outside_status_fetched = Some(Instant::now());
+                    let slot = self.outside_status_remote.clone();
+                    let token = self.cfg.companion_token.clone();
+                    std::thread::spawn(move || {
+                        if let Some(status) =
+                            crate::power::outside_status_via_owner(&token) {
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(status);
+                            }
+                        }
+                    });
+                }
+                let status = self.outside_status_remote.lock()
+                    .ok().and_then(|g| g.clone())
+                    .unwrap_or_else(|| self.outside_state.status());
+                ui.label(RichText::new(format!("Status: {status}"))
+                    .size(12.0).color(pal.dim));
+            }
+            ui.add_space(6.0);
+            #[cfg(target_os = "windows")]
+            {
+                ui.label(RichText::new(
+                    "If pairing times out on Wi-Fi or VPN, allow Homestead through Windows Firewall:"
+                ).size(11.5).color(pal.dim));
+                if ui.add(Button::new("Allow through Windows Firewall")).clicked() {
+                    std::thread::spawn(|| {
+                        let msg = crate::pairing::ensure_firewall_rule();
+                        crate::hap::tstat_log(&format!("firewall: {msg}"));
+                    });
+                    self.toast("Checking Windows Firewall — approve the admin prompt if it appears", false);
+                }
+                ui.add_space(6.0);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // Companion service: always-on by
+                // default, independent of Server
+                // mode. Install/uninstall results
+                // are applied in ui() (the first-
+                // launch prompt lands there too).
+                ui.label(RichText::new("Companion service (pre-login)").size(14.0).strong());
+                let mut service_on = self.cfg.service_enabled;
+                if ui.add_enabled(!self.service_busy,
+                    egui::Checkbox::new(&mut service_on,
+                        "Run the Homestead service — reboot, hibernate and Computer stats before sign-in"))
+                    .changed() {
+                    self.cfg.service_enabled = service_on;
+                    self.cfg.service_prompted = true;
+                    self.save();
+                    self.service_busy = true;
+                    let token = self.cfg.companion_token.clone();
+                    let stats_on = self.cfg.pc_stats_enabled;
+                    let outside_mode = self.outside_state.mode();
+                    let outside_paired = self.outside_state.paired();
+                    let slot = self.service_status.clone();
+                    let result_slot = self.service_result.clone();
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(if service_on {
+                            "Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
+                        } else {
+                            "Removing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
+                        });
+                    }
+                    std::thread::spawn(move || {
+                        let (msg, result) = if service_on {
+                            match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
+                                Ok(m) => (m, Ok(true)),
+                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
+                            }
+                        } else {
+                            match crate::service::uninstall_service() {
+                                Ok(m) => (m, Ok(false)),
+                                Err(e) => (format!("Companion service removal failed: {e}"), Err(e)),
+                            }
+                        };
+                        crate::hap::tstat_log(&format!("service: {msg}"));
+                        if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                        if let Ok(mut g) = result_slot.lock() { *g = Some((service_on, result)); }
+                    });
+                }
+                self.settings_details(ui, &pal, "service_help", "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand Computer stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle.");
+                if let Ok(slot) = self.service_status.lock() {
+                    if let Some(msg) = &*slot {
+                        ui.label(RichText::new(msg.clone()).size(12.0).color(pal.dim));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.service_busy,
+                        Button::new("Install / repair service")).clicked() {
+                        self.cfg.service_enabled = true;
+                        self.cfg.service_prompted = true;
+                        self.save();
+                        self.service_busy = true;
+                        let token = self.cfg.companion_token.clone();
+                        let stats_on = self.cfg.pc_stats_enabled;
+                        let outside_mode = self.outside_state.mode();
+                        let outside_paired = self.outside_state.paired();
+                        let slot = self.service_status.clone();
+                        let result_slot = self.service_result.clone();
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some("Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string());
+                        }
+                        std::thread::spawn(move || {
+                            let (msg, result) = match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
+                                Ok(m) => (m, Ok(true)),
+                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
+                            };
+                            crate::hap::tstat_log(&format!("service: {msg}"));
+                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                            if let Ok(mut g) = result_slot.lock() { *g = Some((true, result)); }
+                        });
+                    }
+                    if ui.add(Button::new("Check service")).clicked() {
+                        let slot = self.service_status.clone();
+                        std::thread::spawn(move || {
+                            let state = crate::service::service_state();
+                            let msg = format!("Service: {}. Log: {}", state.label(),
+                                crate::service::service_log_path().display());
+                            crate::hap::tstat_log(&format!("service: check -> {msg}"));
+                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                // Server mode: low-power tray
+                // shell only. Never installs or
+                // removes the service above.
+                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
+                let mut server_on = self.cfg.server_mode;
+                if ui.checkbox(&mut server_on,
+                    "Server mode: tray icon at sign-in, background polling pauses while hidden")
+                    .changed() {
+                    self.set_server_mode(server_on);
+                }
+                self.settings_details(ui, &pal, "server_help_win", "Off by default. On: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray \u{2014} the tray menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so the tray shell sits cheaply while the service answers Companion. Your Startup & background choices are kept underneath and restored when Server mode turns off. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way.");
+                if self.cfg.server_mode && !self.cfg.service_enabled {
+                    ui.label(RichText::new(
+                        "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in; after sign-in the tray shell serves it while it runs."
+                    ).size(11.5).color(pal.dim));
+                }
+                ui.add_space(6.0);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // Server mode on Mac: the same
+                // low-power menu-bar shell as
+                // Windows, minus the Windows-only
+                // Companion service above. Same
+                // set_server_mode as the menu-bar
+                // toggle, so the two never disagree.
+                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
+                let mut server_on = self.cfg.server_mode;
+                if ui.checkbox(&mut server_on,
+                    "Server mode: menu-bar icon at login, background polling pauses while hidden")
+                    .changed() {
+                    self.set_server_mode(server_on);
+                }
+                self.settings_details(ui, &pal, "server_help_mac", "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off.");
+                ui.add_space(6.0);
+                // What is keeping this Mac awake:
+                // sleep-preventing pmset assertions,
+                // cached/refreshed off-thread in
+                // stats::mac_wake_assertions.
+                ui.label(RichText::new("Keeping this Mac awake").size(14.0).strong());
+                match crate::stats::mac_wake_assertions() {
+                    None => {
+                        ui.label(RichText::new(
+                            "Checking pmset assertions…"
+                        ).size(12.0).color(pal.dim));
+                        ui.ctx().request_repaint_after(
+                            Duration::from_millis(500));
+                    }
+                    Some(items) if items.is_empty() => {
+                        ui.label(RichText::new(
+                            "Nothing is holding a sleep-preventing wake assertion right now."
+                        ).size(12.0).color(pal.dim));
+                    }
+                    Some(items) => {
+                        for a in items {
+                            let age = a.age_secs.map(|secs| {
+                                if secs < 60 { format!(" · {secs}s") }
+                                else if secs < 3600 {
+                                    format!(" · {}m", secs / 60)
+                                } else {
+                                    format!(" · {}h {}m",
+                                        secs / 3600,
+                                        (secs % 3600) / 60)
+                                }
+                            }).unwrap_or_default();
+                            let pid = a.pid.map(|pid| {
+                                format!(" (pid {pid})")
+                            }).unwrap_or_default();
+                            ui.label(RichText::new(format!(
+                                "• {}{} — {}{}",
+                                a.process, pid, a.kind, age
+                            )).size(12.0).color(pal.dim));
+                            if !a.name.is_empty() && a.name != a.process {
+                                ui.label(RichText::new(format!(
+                                    "    {}", a.name
+                                )).size(11.0).color(pal.dim));
+                            }
+                        }
+                    }
+                }
+                self.settings_details(ui, &pal, "wake_assertions_help", "From pmset -g assertions, refreshed about every 15 seconds while this section is open. Companion shows the same list on this Mac's computer card. Only sleep-preventing assertions are listed; background-task and recent-activity bookkeeping entries are omitted.");
+                ui.add_space(6.0);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Smart plug for this computer").size(14.0).strong());
+            ui.label(RichText::new(
+                "The Smart Life plug that powers this computer, if any. Companion can power-cycle it (off, 5 seconds, on) through another awake paired computer — with BIOS \u{201c}power on after AC loss\u{201d} this computer boots when the plug comes back."
+            ).size(11.5).color(pal.dim));
+            {
+                let plugs = self.known_plugs();
+                let current = if self.cfg.power_plug_id.is_empty() {
+                    "None".to_string()
+                } else if self.cfg.power_plug_name.is_empty() {
+                    self.cfg.power_plug_id.clone()
+                } else { self.cfg.power_plug_name.clone() };
+                let mut chosen: Option<(String, String)> = None;
+                ComboBox::from_id_salt("power_plug_picker")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(
+                            self.cfg.power_plug_id.is_empty(), "None").clicked() {
+                            chosen = Some((String::new(), String::new()));
+                        }
+                        for (id, name, state) in &plugs {
+                            let label = format!("{name} ({})",
+                                if *state { "on" } else { "off" });
+                            if ui.selectable_label(
+                                &self.cfg.power_plug_id == id, label).clicked() {
+                                chosen = Some((id.clone(), name.clone()));
+                            }
+                        }
+                    });
+                if plugs.is_empty() {
+                    ui.label(RichText::new(
+                        "No Smart Life plugs known yet — sign in above and let devices load."
+                    ).size(11.5).color(pal.dim));
+                }
+                if let Some((id, name)) = chosen {
+                    if id != self.cfg.power_plug_id {
+                        crate::hap::tstat_log(&format!(
+                            "plug: association for this computer set in Settings: {}",
+                            if id.is_empty() { "none".into() } else { name.clone() }));
+                        self.cfg.power_plug_id = id;
+                        self.cfg.power_plug_name = name;
+                        self.save();
+                        self.publish_plugs();
+                    }
+                }
+            }
+            let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
+            if !pairing_active {
+                if ui.add(Button::new("Pair phone")).clicked() {
+                    self.pairing_sent = companion_pairing_lines(&self.cfg);
+                    self.pairing_popup = None;
+                    self.pairing_popup_shown = false;
+                    match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
+                        Ok(session) => {
+                            self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
+                                .map(|m| {
+                                    let size = m.len();
+                                    let mut pixels = Vec::with_capacity(size * size);
+                                    for row in &m {
+                                        for dark in row {
+                                            pixels.push(if *dark {
+                                                Color32::from_rgb(10, 10, 16)
+                                            } else {
+                                                Color32::WHITE
+                                            });
+                                        }
+                                    }
+                                    ui.ctx().load_texture(
+                                        "pairing-qr",
+                                        egui::ColorImage { size: [size, size], pixels, source_size: vec2(size as f32, size as f32) },
+                                        egui::TextureOptions::NEAREST,
+                                    )
+                                });
+                            self.pairing = Some(session);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            self.settings_details(ui, &pal, "phone_power_help", "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again.");
+            if ui.add(Button::new("Reset phone power token")).clicked() {
+                let old_token = self.cfg.companion_token.clone();
+                self.cfg.companion_token = crate::power::fresh_token();
+                if let Ok(mut t) = self.power_token.write() {
+                    *t = self.cfg.companion_token.clone();
+                }
+                save_config(&self.cfg);
+                self.toast("Phone power token reset — pair the phone again", false);
+                let new_token = self.cfg.companion_token.clone();
+                let stats_on = self.cfg.pc_stats_enabled;
+                let mode = self.outside_state.mode();
+                std::thread::spawn(move || {
+                    crate::service::sync_service_config_outside(
+                        &old_token, Some(&new_token), stats_on, mode, None);
+                });
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Find My Phone").size(14.0).strong());
+            ui.label(RichText::new(
+                "Ring, stop and location live on the dashboard Find My Phone widget."
+            ).size(12.5).color(pal.dim));
+            // Registration status only here; the
+            // actions themselves are on the widget.
+            crate::power::refresh_phone_registration(&self.phone_addr);
+            match self.phone_addr.read().ok().and_then(|s| s.clone()) {
+                Some((_host, _port, at)) => {
+                    let age = at.map(|at| {
+                        let secs = crate::power::now_secs().saturating_sub(at);
+                        if secs < 120 { format!("{secs}s ago") }
+                        else if secs < 7200 { format!("{} min ago", secs / 60) }
+                        else { format!("{}h ago", secs / 3600) }
+                    }).unwrap_or_else(|| "time unknown".to_string());
+                    ui.label(RichText::new(format!(
+                        "Phone registered ({age}). Background listener linked — ring and location work away from home too."
+                    )).size(12.0).color(pal.dim));
+                }
+                None => {
+                    ui.label(RichText::new(
+                        "No phone registered yet — open Companion with Find My Phone listening on."
+                    ).size(12.0).color(DANGER));
+                }
+            }
+            self.settings_details(ui, &pal, "find_phone_help", "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Accounts tab \u{2192} Find My Phone listening on. Stop from the phone's notification or the app.");
+            if let Some(session) = &self.pairing {
+                // Success/failure indicator, plain why.
+                let (mark, color) = match session.outcome() {
+                    Some(true) => ("✓ ", OK_GREEN),
+                    Some(false) => ("✗ ", DANGER),
+                    None => ("… ", pal.dim),
+                };
+                ui.label(RichText::new(format!("{mark}{}", session.status()))
+                    .size(12.5).color(color));
+                if !session.done() {
+                    if let Some(tex) = &self.pairing_qr {
+                        ui.add_space(6.0);
+                        ui.image((tex.id(), vec2(360.0, 360.0))); // big modules scan off a monitor
+                    }
+                    ui.label(RichText::new(
+                        "No camera? Copy this pairing code and paste it into Companion (Accounts → Pair with desktop → …or paste pairing code). It works once and expires in 5 minutes."
+                    ).size(11.5).color(pal.dim));
+                    let mut code = session.qr_text.clone();
+                    ui.add(TextEdit::singleline(&mut code).desired_width(520.0).font(egui::TextStyle::Monospace));
+                    if ui.add(Button::new("Copy pairing code")).clicked() {
+                        ui.ctx().copy_text(session.qr_text.clone());
+                    }
+                    ui.add_space(4.0);
+                    if ui.add(Button::new("Cancel pairing")).clicked() {
+                        session.cancel();
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                }
+            }
+            ui.add_space(16.0);
+            ui.separator();
+            ui.label(RichText::new("More brands *").size(14.0).strong());
+            ui.label(RichText::new("* Untested — I don't own this hardware, so I can't officially support it.").size(12.0).color(pal.dim));
+            self.settings_details(ui, &pal, "brands_help", "Built from each brand's documented/local protocol — if something misbehaves, use the per-brand feedback link and attach brands.log lines if you can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.");
+            // Hue
+            ui.add_space(10.0);
+            ui.group(|ui| {
+            ui.label(RichText::new("Philips Hue * (local bridge)").size(13.0).strong());
+            ui.hyperlink_to("Report Hue feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BHue%5D+");
+            ui.horizontal(|ui| {
+                if self.hue_host_input.is_empty() && !self.cfg.brands.hue_host.is_empty() {
+                    self.hue_host_input = self.cfg.brands.hue_host.clone();
+                }
+                ui.add(TextEdit::singleline(&mut self.hue_host_input).desired_width(170.0).hint_text("Bridge IP, e.g. 192.168.1.2"));
+                if ui.add(Button::new(if self.cfg.brands.hue_username.is_empty() { "Pair (press bridge button first)" } else { "Re-pair" })).clicked() {
+                    let host = self.hue_host_input.clone();
+                    let status = self.brands_status.clone();
+                    let devices = self.brands_devices.clone();
+                    // Pair on a thread; username comes back via status marker.
+                    std::thread::spawn(move || {
+                        match crate::brands::hue_pair(&host) {
+                            Ok(user) => {
+                                if let Ok(mut d) = devices.lock() {
+                                    *d = crate::brands::hue_lights(&host, &user).unwrap_or_default();
+                                }
+                                if let Ok(mut s) = status.lock() { *s = format!("hue-paired:{host}:{user}"); }
+                            }
+                            Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                        }
+                    });
+                }
+                if !self.cfg.brands.hue_username.is_empty() && ui.add(Button::new("List lights")).clicked() {
+                    let (host, user) = (self.cfg.brands.hue_host.clone(), self.cfg.brands.hue_username.clone());
+                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                    std::thread::spawn(move || match crate::brands::hue_lights(&host, &user) {
+                        Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
+                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                    });
+                }
+            });
+            });
+            // Kasa
+            ui.add_space(10.0);
+            ui.group(|ui| {
+            ui.label(RichText::new("TP-Link Kasa * (local network)").size(13.0).strong());
+            ui.hyperlink_to("Report Kasa feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BKasa%5D+");
+            if ui.add(Button::new("Discover Kasa devices")).clicked() {
+                let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                std::thread::spawn(move || match crate::brands::kasa_discover() {
+                    Ok(list) => {
+                        let n = list.len();
+                        if let Ok(mut d) = devices.lock() { *d = list; }
+                        if let Ok(mut s) = status.lock() { *s = format!("Found {n} Kasa device(s)."); }
+                    }
+                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                });
+            }
+            });
+            // Wemo
+            ui.add_space(10.0);
+            ui.group(|ui| {
+            ui.label(RichText::new("Belkin Wemo * (local network)").size(13.0).strong());
+            ui.hyperlink_to("Report Wemo feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BWemo%5D+");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut self.wemo_host_input).desired_width(170.0).hint_text("Device IP"));
+                if ui.add(Button::new("Add Wemo device")).clicked() && !self.wemo_host_input.trim().is_empty() {
+                    let host = self.wemo_host_input.trim().to_string();
+                    if !self.cfg.brands.wemo_hosts.contains(&host) {
+                        self.cfg.brands.wemo_hosts.push(host.clone());
+                        self.save();
+                    }
+                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                    std::thread::spawn(move || match crate::brands::wemo_state(&host) {
+                        Ok(dev) => { if let Ok(mut d) = devices.lock() { d.retain(|x| x.host != dev.host); d.push(dev); } }
+                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                    });
+                }
+            });
+            });
+            // ecobee
+            ui.add_space(10.0);
+            ui.group(|ui| {
+            ui.label(RichText::new("ecobee * (cloud, your API key)").size(13.0).strong());
+            ui.hyperlink_to("Report ecobee feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5Becobee%5D+");
+            ui.label(RichText::new("Needs your own free ecobee API key.").size(12.0).color(pal.dim));
+            self.settings_details(ui, &pal, "ecobee_help", "Create a free app at ecobee.com \u{2192} Developer, paste its API key, get a PIN, enter it at ecobee.com \u{2192} My Apps \u{2192} Add Application, then finish here.");
+            ui.horizontal(|ui| {
+                if self.ecobee_key_input.is_empty() && !self.cfg.brands.ecobee_api_key.is_empty() {
+                    self.ecobee_key_input = self.cfg.brands.ecobee_api_key.clone();
+                }
+                ui.add(TextEdit::singleline(&mut self.ecobee_key_input).desired_width(220.0).hint_text("ecobee API key"));
+                if ui.add(Button::new("Get PIN")).clicked() {
+                    self.cfg.brands.ecobee_api_key = self.ecobee_key_input.trim().to_string();
+                    self.save();
+                    let key = self.cfg.brands.ecobee_api_key.clone();
+                    let status = self.brands_status.clone();
+                    std::thread::spawn(move || match crate::brands::ecobee_pin(&key) {
+                        Ok((pin, code)) => { if let Ok(mut s) = status.lock() { *s = format!("ecobee-pin:{pin}:{code}"); } }
+                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                    });
+                }
+                if !self.ecobee_auth_code.is_empty() && ui.add(Button::new("Finish pairing")).clicked() {
+                    let (key, code) = (self.cfg.brands.ecobee_api_key.clone(), self.ecobee_auth_code.clone());
+                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                    std::thread::spawn(move || match crate::brands::ecobee_exchange(&key, &code) {
+                        Ok((access, refresh)) => {
+                            if let Ok(list) = crate::brands::ecobee_thermostats(&access) {
+                                if let Ok(mut d) = devices.lock() { *d = list; }
+                            }
+                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{refresh}"); }
+                        }
+                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                    });
+                }
+                if !self.cfg.brands.ecobee_refresh_token.is_empty() && ui.add(Button::new("List thermostats")).clicked() {
+                    let (key, refresh) = (self.cfg.brands.ecobee_api_key.clone(), self.cfg.brands.ecobee_refresh_token.clone());
+                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
+                    std::thread::spawn(move || match crate::brands::ecobee_refresh(&key, &refresh) {
+                        Ok((access, new_refresh)) => {
+                            match crate::brands::ecobee_thermostats(&access) {
+                                Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
+                                Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                            }
+                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{new_refresh}"); }
+                        }
+                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                    });
+                }
+            });
+            });
+            // Async result markers -> config.
+            if let Ok(mut s) = self.brands_status.lock() {
+                if let Some(rest) = s.strip_prefix("hue-paired:").map(|x| x.to_string()) {
+                    if let Some((host, user)) = rest.split_once(':') {
+                        self.cfg.brands.hue_host = host.to_string();
+                        self.cfg.brands.hue_username = user.to_string();
+                        self.save();
+                    }
+                    *s = "Hue bridge paired.".to_string();
+                } else if let Some(rest) = s.strip_prefix("ecobee-pin:").map(|x| x.to_string()) {
+                    if let Some((pin, code)) = rest.split_once(':') {
+                        self.ecobee_auth_code = code.to_string();
+                        *s = format!("ecobee PIN: {pin} — enter it at ecobee.com → My Apps, then Finish pairing.");
+                    }
+                } else if let Some(refresh) = s.strip_prefix("ecobee-paired:").map(|x| x.to_string()) {
+                    self.cfg.brands.ecobee_refresh_token = refresh;
+                    self.ecobee_auth_code.clear();
+                    self.save();
+                    *s = "ecobee connected.".to_string();
+                }
+                if !s.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(s.clone()).size(12.5).color(pal.dim));
+                }
+            }
+            // Device list with toggles.
+            let brand_devices: Vec<crate::brands::BrandDevice> =
+                self.brands_devices.lock().map(|d| d.clone()).unwrap_or_default();
+            for dev in &brand_devices {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} · {}", dev.brand, dev.name)).size(13.0));
+                    ui.label(RichText::new(dev.detail.clone()).size(12.0).color(pal.dim));
+                    if let Some(on) = dev.on {
+                        if ui.add(Button::new(if on { "Turn off" } else { "Turn on" }).small()).clicked() {
+                            let (brand, host, id) = (dev.brand.clone(), dev.host.clone(), dev.id.clone());
+                            let user = self.cfg.brands.hue_username.clone();
+                            let status = self.brands_status.clone();
+                            let devices = self.brands_devices.clone();
+                            std::thread::spawn(move || {
+                                let r = match brand.as_str() {
+                                    "Hue" => crate::brands::hue_set(&host, &user, &id, !on),
+                                    "Kasa" => crate::brands::kasa_set(&host, !on),
+                                    "Wemo" => crate::brands::wemo_set(&host, !on),
+                                    _ => Ok(()),
+                                };
+                                match r {
+                                    Ok(()) => {
+                                        if let Ok(mut d) = devices.lock() {
+                                            for x in d.iter_mut() {
+                                                if x.brand == brand && x.id == id { x.on = Some(!on); }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        });
+        // ---- Backup & restore (v2.0.13) ----
+    }
+
+    fn settings_section_backup_restore(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Backup & restore", &sq, accent, sq_first == Some("Backup & restore"), |ui| {
+            ui.label(RichText::new(
+                "Layout, settings, cameras and account details to a file. Never passwords or tokens; restoring never signs anyone out."
+            ).size(12.5).color(pal.dim));
+            ui.add_space(8.0);
+            Self::field_label(ui, &pal, "Backup file");
+            ui.add(TextEdit::singleline(&mut self.backup_path).desired_width(ui.available_width()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Export backup")).clicked() {
+                    let text = serde_json::to_string_pretty(&backup_json(&self.cfg))
+                        .unwrap_or_default();
+                    match std::fs::write(&self.backup_path, text) {
+                        Ok(()) => {
+                            self.backup_status = Some(format!(
+                                "Backup written to {}", self.backup_path));
+                            self.toast("Backup exported", false);
+                        }
+                        Err(e) => {
+                            self.backup_status = Some(format!("Export failed: {e}"));
+                        }
+                    }
+                }
+                if ui.add(Button::new("Import backup")).clicked() {
+                    let result = std::fs::read_to_string(&self.backup_path)
+                        .map_err(|e| format!("Could not read that file: {e}"))
+                        .and_then(|text| serde_json::from_str::<Value>(&text)
+                            .map_err(|_| "That file is not valid JSON.".to_string()))
+                        .and_then(|v| apply_backup(&mut self.cfg, &v));
+                    match result {
+                        Ok(summary) => {
+                            self.save();
+                            self.backup_status = Some(summary);
+                            self.toast("Backup restored", false);
+                        }
+                        Err(e) => { self.backup_status = Some(e); }
+                    }
+                }
+            });
+            if let Some(status) = &self.backup_status {
+                ui.add_space(6.0);
+                ui.label(RichText::new(status).size(12.5));
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new(
+                "Automatic daily backups are always on (keep the last 7)."
+            ).size(12.5).color(pal.dim));
+            ui.label(RichText::new(format!(
+                "One backup a day in {}, written on open (and at midnight while running).",
+                auto_backup_dir().display()
+            )).size(12.5).color(pal.dim));
+            let autos = list_auto_backups(&auto_backup_dir());
+            if autos.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(
+                    "No automatic backups yet.").size(12.5).color(pal.dim));
+            }
+            for (date, path) in autos {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&date).size(13.0));
+                    if ui.add(Button::new("Restore").small()).clicked() {
+                        let result = std::fs::read_to_string(&path)
+                            .map_err(|e| format!("Could not read that backup: {e}"))
+                            .and_then(|text| serde_json::from_str::<Value>(&text)
+                                .map_err(|_| "That backup is not valid JSON.".to_string()))
+                            .and_then(|v| apply_backup(&mut self.cfg, &v));
+                        match result {
+                            Ok(summary) => {
+                                self.save();
+                                self.backup_status = Some(format!(
+                                    "Automatic backup {date}: {summary}"));
+                                self.toast("Backup restored", false);
+                            }
+                            Err(e) => { self.backup_status = Some(e); }
+                        }
+                    }
+                });
+            }
+        });
+        // ---- Appearance ----
+    }
+
+    fn settings_section_appearance(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Appearance", &sq, accent, sq_first == Some("Appearance"), |ui| {
+            Self::field_label(ui, &pal, "Theme");
+            let mut theme = self.cfg.prefs.theme.clone();
+            ComboBox::from_id_salt("set_theme")
+                .selected_text(match theme.as_str() {
+                    "light" => "Light",
+                    "black" => "Black",
+                    _ => "Dark",
+                })
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut theme, "dark".to_string(), "Dark");
+                    ui.selectable_value(&mut theme, "light".to_string(), "Light");
+                    ui.selectable_value(&mut theme, "black".to_string(), "Black");
+                });
+            if theme != self.cfg.prefs.theme {
+                self.cfg.prefs.theme = theme;
+                self.save();
+            }
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "Accent colour");
+            ui.horizontal(|ui| {
+                for (name, hex) in ACCENTS {
+                    let c = hex_to_color32(hex);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                    let p = ui.painter();
+                    p.circle_filled(rect.center(), 13.0, c);
+                    if self.cfg.prefs.accent == hex {
+                        p.circle_stroke(rect.center(), 14.0, Stroke::new(3.0, pal.text));
+                    }
+                    if resp.on_hover_text(name).clicked() {
+                        self.cfg.prefs.accent = hex.to_string();
+                        self.save();
+                    }
+                }
+            });
+            let _ = accent;
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "Card density");
+            let mut density = self.cfg.prefs.density.clone();
+            ComboBox::from_id_salt("set_density")
+                .selected_text(if density == "compact" { "Compact" } else { "Comfortable" })
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut density, "comfortable".to_string(), "Comfortable");
+                    ui.selectable_value(&mut density, "compact".to_string(), "Compact");
+                });
+            if density != self.cfg.prefs.density {
+                self.cfg.prefs.density = density;
+                self.save();
+            }
+        });
+    }
+
+    fn settings_section_app_updates(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        let mut upd_act: Option<&str> = None;
+        Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Version {}. Updates check on open, about hourly while running, and on wake — then download, install and relaunch automatically. The buttons below are only a manual override.",
+                    APP_VERSION
+                ))
+                .size(12.5)
+                .color(pal.dim),
+            );
+            ui.add_space(8.0);
+            if self.update_checking {
+                ui.label(RichText::new("Checking for updates…").size(13.5));
+            } else if let Some((got, total)) = self.update_dl {
+                let frac = if total > 0 {
+                    got as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("Downloading the update… {}%", (frac * 100.0).round() as i64)),
+                );
+            } else if let Some(info) = &self.update_info {
+                if version_newer(&info.version, APP_VERSION) {
+                    ui.label(
+                        RichText::new(format!("Version {} is available.", info.version))
+                            .size(13.5)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Update now").color(Color32::WHITE),
+                                )
+                                .fill(accent),
+                            )
+                            .clicked()
+                        {
+                            upd_act = Some("download");
+                        }
+                        if ui.add(Button::new("Open releases page")).clicked() {
+                            upd_act = Some("releases");
+                        }
+                    });
+                    ui.add_space(6.0);
+                    self.settings_details(ui, &pal, "upd_how", if cfg!(target_os = "macos") {
+                            "Updates download the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
+                        } else {
+                            "Updates download the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
+                        });
+                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Patched build available — version {} was rebuilt since you installed it.",
+                            info.version
+                        ))
+                        .size(13.5)
+                        .strong(),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Update now").color(Color32::WHITE),
+                            )
+                            .fill(accent),
+                        )
+                        .clicked()
+                    {
+                        upd_act = Some("download");
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "You're up to date — {} is the latest version.",
+                            info.version
+                        ))
+                        .size(13.5),
+                    );
+                }
+            }
+            if let Some(stage) = &self.update_stage {
+                ui.add_space(6.0);
+                ui.label(RichText::new(stage.clone()).size(13.5).strong());
+            }
+            if let Some(err) = &self.update_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
+                ui.horizontal(|ui| {
+                    if self.update_manual_dmg.is_some()
+                        && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
+                    {
+                        upd_act = Some("manual");
+                    }
+                    if ui.add(Button::new("Open releases page")).clicked() {
+                        upd_act = Some("releases");
+                    }
+                });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Check for updates")).clicked() {
+                    upd_act = Some("check");
+                }
+                if ui.add(Button::new("Reinstall latest")).clicked() {
+                    upd_act = Some("reinstall");
+                }
+            });
+        });
+        match upd_act {
+            Some("check") => self.spawn_update_check(true),
+            Some("reinstall") =>
+                self.spawn_update_check_inner(true, true, "manual reinstall"),
+            Some("download") => self.spawn_update_download(),
+            Some("manual") => {
+                if let Some(dmg) = self.update_manual_dmg.clone() {
+                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
+                }
+            }
+            Some("releases") => {
+                let _ = open_external(RELEASES_PAGE);
+            }
+            _ => {}
+        }
+        // ---- Startup & background (native editions) ----
+
+    }
+
+    fn settings_section_startup_background(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        let mut start_act: Option<(&'static str, String)> = None;
+        Self::settings_panel(ui, &pal, "Startup & background", &sq, accent, sq_first == Some("Startup & background"), |ui| {
+            // Server mode forces the tray shell
+            // (autostart minimized + close to
+            // tray); show the effective state
+            // and keep the prefs underneath
+            // untouched until it turns off.
+            let server = self.cfg.server_mode;
+            let mut on = server || self.cfg.prefs.start_with_windows;
+            if ui.add_enabled(!server,
+                egui::Checkbox::new(&mut on, AUTOSTART_LABEL)).changed() {
+                start_act = Some(("toggle", on.to_string()));
+            }
+            if server {
+                ui.label(RichText::new("Server mode keeps the tray icon at sign-in; these choices return when it turns off.").size(12.5).color(pal.dim));
+            }
+            {
+                ui.add_space(6.0);
+                let mut start_min = server
+                    || LaunchMode::parse(&self.cfg.prefs.launch_mode)
+                        == LaunchMode::Minimized;
+                if ui.add_enabled(!server,
+                    egui::Checkbox::new(&mut start_min, "Start minimized")).changed() {
+                    start_act = Some(("mode",
+                        if start_min { "minimized" } else { "maximized" }
+                            .to_string()));
+                }
+                ui.label(RichText::new(
+                    "Unchecked: Homestead opens maximized."
+                ).size(11.5).color(pal.dim));
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new(CLOSE_TO_TRAY_LABEL).size(12.5).color(pal.dim));
+            ui.add_space(10.0);
+            ui.label(RichText::new(if server {
+                "While hidden in Server mode, background polling pauses and camera/stats run on demand."
+            } else {
+                "Start minimized applies to every launch; minimized/hidden keeps refresh and camera previews running in the background."
+            }).size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
+        });
+        match start_act {
+            Some(("toggle", v)) => {
+                self.cfg.prefs.start_with_windows = v == "true";
+                if apply_autostart(&self.cfg) {
+                    self.toast(
+                        if self.cfg.prefs.start_with_windows {
+                            format!("{}: on", AUTOSTART_LABEL)
+                        } else {
+                            format!("{}: off", AUTOSTART_LABEL)
+                        },
+                        false,
+                    );
+                } else {
+                    // Show the store's truth, not the wish.
+                    self.cfg.prefs.start_with_windows =
+                        reg_run_value().is_some();
+                    self.toast(
+                        "Couldn't update the startup entry.",
+                        true,
+                    );
+                }
+                self.save();
+            }
+            Some(("mode", m)) => {
+                self.cfg.prefs.launch_mode = m;
+                if self.cfg.prefs.start_with_windows {
+                    apply_autostart(&self.cfg);
+                }
+                self.save();
+            }
+            _ => {}
+        }
+        // ---- Connection ----
+    }
+
+    fn settings_section_connection(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Connection", &sq, accent, sq_first == Some("Connection"), |ui| {
+            ui.label(RichText::new("US/EU connect directly; China (and some networks) need a proxy.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "conn_help", "Tuya's cloud API is called straight from this app. The US and EU endpoints accept direct calls; the China endpoint (and some networks) need a CORS-style proxy in between.");
+            ui.add_space(8.0);
+            self.proxy_fields(ui, &pal, "set");
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "Autorefresh interval");
+            ui.label(
+                RichText::new(format!(
+                    "{} — adjusts automatically",
+                    auto_interval_text(self.disc_interval_secs)
+                ))
+                .size(12.5)
+                .color(pal.dim),
+            );
+        });
+        // ---- Stream gateway & cameras ----
+    }
+
+    fn settings_section_stream_gateway_cameras(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
+            ui.label(RichText::new("RTSP previews via bundled ffmpeg — nothing to set up. Optional go2rtc/MediaMTX gateway for ▶ Watch.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "gw_help", "Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.");
+            ui.add_space(8.0);
+            let mut previews = self.cfg.prefs.previews;
+            if ui
+                .checkbox(&mut previews, "Live camera previews")
+                .changed()
+            {
+                self.cfg.prefs.previews = previews;
+                self.save();
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Live video in each tile (Stream 2 on Tapo). ▶ Watch uses the card's quality.")
+                    .size(12.5)
+                    .color(pal.dim),
+            );
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(RichText::new("Advanced").size(13.0).strong())
+                .id_salt("gw_advanced")
+                .default_open(self.screenshot_job.is_some() || !sq.trim().is_empty())
+                .show(ui, |ui| {
+            Self::field_label(ui, &pal, "ffmpeg path (optional override)");
+            let mut ff = self.cfg.prefs.ffmpeg_path.clone();
+            if ui
+                .add(
+                    TextEdit::singleline(&mut ff)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Leave empty — the bundled ffmpeg is used"),
+                )
+                .changed()
+            {
+                self.cfg.prefs.ffmpeg_path = ff;
+                self.save();
+            }
+            ui.add_space(4.0);
+            let ff_status = match self.ffmpeg_path() {
+                Some(p) => format!("ffmpeg found: {}", p.display()),
+                None => "ffmpeg not found — previews are off and ▶ Watch uses the external player.".to_string(),
+            };
+            ui.label(RichText::new(ff_status).size(12.5).color(pal.dim));
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "Stream gateway address (optional)");
+            let mut gw = self.cfg.prefs.gateway_url.clone();
+            if ui
+                .add(
+                    TextEdit::singleline(&mut gw)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("http://192.168.1.10:1984 (go2rtc) · http://192.168.1.10:8889 (MediaMTX)"),
+                )
+                .changed()
+            {
+                self.cfg.prefs.gateway_url = gw;
+                self.save();
+            }
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "Gateway type");
+            let mut gwt = self.cfg.prefs.gateway_type.clone();
+            ComboBox::from_id_salt("set_gw_type")
+                .selected_text(if gwt == "mediamtx" { "MediaMTX (HLS)" } else { "go2rtc" })
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut gwt, "go2rtc".to_string(), "go2rtc");
+                    ui.selectable_value(&mut gwt, "mediamtx".to_string(), "MediaMTX (HLS)");
+                });
+            if gwt != self.cfg.prefs.gateway_type {
+                self.cfg.prefs.gateway_type = gwt;
+                self.save();
+            }
+            ui.add_space(10.0);
+            Self::field_label(ui, &pal, "External player command (fallback)");
+            let mut pc = self.cfg.prefs.player_cmd.clone();
+            if ui
+                .add(
+                    TextEdit::singleline(&mut pc)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("vlc"),
+                )
+                .changed()
+            {
+                self.cfg.prefs.player_cmd = pc;
+                self.save();
+            }
+            ui.add_space(4.0);
+            self.settings_details(ui, &pal, "player_help", "The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.");
+                });
+        });
+        // ---- Saved login ----
+        // ---- Thermostat (HomeKit) ----
+
+    }
+
+    fn settings_section_thermostat(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        let tstat_panel_top = ui.cursor().top();
+        Self::settings_panel(ui, &pal, "Thermostat", &sq, accent, sq_first == Some("Thermostat"), |ui| {
+            ui.label(RichText::new("HomeKit (local)").size(14.0).strong());
+            ui.label(RichText::new("Local control over your home network — no cloud. Pairing is single-controller: one computer only.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "hk_help", "Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.");
+            ui.add_space(8.0);
+            let paired = self.cfg.thermostat.clone();
+            match &paired {
+                Some(p) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "Paired with {} ({}) at {}:{}",
+                            if p.accessory_name.is_empty() {
+                                "thermostat"
+                            } else {
+                                &p.accessory_name
+                            },
+                            if p.accessory_model.is_empty() {
+                                "HomeKit accessory"
+                            } else {
+                                &p.accessory_model
+                            },
+                            p.accessory_ip,
+                            p.accessory_port
+                        ))
+                        .size(12.5),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add(Button::new(
+                            RichText::new("Forget pairing").color(DANGER),
+                        ))
+                        .clicked()
+                    {
+                        self.cfg.thermostat = None;
+                        self.tstat_state = None;
+                        self.save();
+                        self.toast("Thermostat pairing forgotten", false);
+                    }
+                    self.settings_details(ui, &pal, "hk_forget", "This only forgets the keys on this computer. To clear the thermostat side, use HomeKit Reset on the unit (Menu → Reset → HomeKit Reset). It never touches WiFi, schedule, or the Resideo link.");
+                }
+                None => {
+                    ui.label(RichText::new("Not paired.").size(12.5));
+                    ui.add_space(6.0);
+                    // Two-step pairing for rotating-code
+                    // thermostats: Start pairing opens
+                    // the session (M1/M2) with no code
+                    // needed; the thermostat shows its
+                    // fresh code during the attempt,
+                    // and Finish sends it (M3..M6).
+                    // A code typed before Start would
+                    // already be stale, so the field
+                    // only appears once a session is
+                    // open. Only one session at a
+                    // time: other devices' Start
+                    // buttons disable while one is
+                    // pending.
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.tstat_busy
+                                    && !self.tstat_set_busy
+                                    && self.tstat_pending.is_none(),
+                                Button::new("Discover devices"),
+                            )
+                            .clicked()
+                        {
+                            self.spawn_tstat_discover();
+                        }
+                        if self.tstat_busy {
+                            ui.label(
+                                RichText::new("Working…")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                        }
+                    });
+                    let pending_id = self
+                        .tstat_pending
+                        .as_ref()
+                        .map(|p| p.device_id().to_string());
+                    for dev in self.tstat_discovered.clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!(
+                                "{} — {} {}",
+                                dev.name,
+                                dev.model,
+                                if dev.unpaired {
+                                    "(unpaired)"
+                                } else {
+                                    "(already paired)"
+                                }
+                            )).size(13.0));
+                            ui.with_layout(
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    match &pending_id {
+                                        None => {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.tstat_busy
+                                                        && !self.tstat_set_busy,
+                                                    Button::new("Start pairing"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.spawn_tstat_begin(dev.clone());
+                                            }
+                                        }
+                                        Some(pid) if *pid == dev.id => {
+                                            ui.label(
+                                                RichText::new("Pairing…")
+                                                    .size(12.5)
+                                                    .color(pal.dim),
+                                            );
+                                        }
+                                        Some(_) => {
+                                            ui.add_enabled(
+                                                false,
+                                                Button::new("Start pairing"),
+                                            );
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                        if pending_id.as_deref() == Some(dev.id.as_str()) {
+                            ui.label(
+                                RichText::new("Code shown on your thermostat — type it here:")
+                                    .size(12.5),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut self.tstat_setup_code)
+                                    .hint_text("e.g. 123-45-678"),
+                            );
+                            ui.label(
+                                RichText::new("Type it promptly — the session can time out. If it expires, Start pairing again for a fresh code.")
+                                    .size(12.5)
+                                    .color(pal.dim),
+                            );
+                            self.settings_details(ui, &pal, "hk_code", "The code is used for this pairing only and is never stored — only the derived keys are saved, like the saved Tuya login above.");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.tstat_busy
+                                            && !self.tstat_set_busy
+                                            && !self
+                                                .tstat_setup_code
+                                                .trim()
+                                                .is_empty(),
+                                        Button::new("Finish pairing"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.spawn_tstat_finish();
+                                }
+                                if ui.add(Button::new("Cancel")).clicked() {
+                                    // Dropping the pending
+                                    // session closes its
+                                    // socket at once.
+                                    self.tstat_pending = None;
+                                    self.tstat_error = None;
+                                }
+                            });
+                        }
+                        ui.separator();
+                    }
+                }
+            }
+            if let Some(e) = &self.tstat_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+            }
+
+            // ---- Resideo Connect (cloud, v2.0.12) ----
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.label(RichText::new("Resideo Connect (cloud)").size(14.0).strong());
+            ui.label(RichText::new("Cloud control from anywhere — no HomeKit pairing needed. HomeKit wins when paired; cloud is the fallback. Sign-in happens on Resideo's own page; your password never enters Homestead.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "resideo_help", "Sign in on Resideo's own page in your browser (the same account as the Resideo Connect phone app), paste the redirect address back here, and this computer controls the thermostat through Resideo's cloud. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Only a sign-in token is stored. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.");
+            ui.add_space(8.0);
+            let cloud_connected = self.cfg.resideo.clone();
+            if let Some(cfg) = &cloud_connected {
+                if self.resideo_needs_sign_in {
+                    ui.label(
+                        RichText::new("Your Resideo Connect sign-in expired. Sign in again to resume the cloud thermostat.")
+                            .size(13.5)
+                            .color(DANGER),
+                    );
+                    ui.add_space(6.0);
+                } else {
+                    ui.label(
+                        RichText::new(if cfg.email.is_empty() {
+                            "Connected to Resideo Connect".to_string()
+                        } else {
+                            format!("Connected as {}", cfg.email)
+                        })
+                        .size(13.5),
+                    );
+                    if !cfg.device_name.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Thermostat: {}", cfg.device_name))
+                                .size(13.5),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.resideo_busy, Button::new("↻ Refresh now"))
+                            .clicked()
+                        {
+                            self.tstat_last_fetch = None;
+                            if self.tstat_source() == TstatSource::Cloud {
+                                self.spawn_tstat_fetch();
+                            } else {
+                                // HomeKit drives the tile;
+                                // still verify the cloud
+                                // sign-in with a fetch.
+                                let config = cfg.clone();
+                                let session = self.resideo_session.clone();
+                                let tx = self.resideo_tx.clone();
+                                self.tstat_fetch_busy = true;
+                                thread::spawn(move || {
+                                    let _ = tx.send(match crate::resideo::fetch_state(&config, session) {
+                                        Ok(outcome) => ResideoResult::Fetched(outcome),
+                                        Err(e) => ResideoResult::FetchFailed(e),
+                                    });
+                                });
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.resideo_busy,
+                                Button::new(RichText::new("Disconnect").color(DANGER)),
+                            )
+                            .clicked()
+                        {
+                            self.disconnect_resideo();
+                        }
+                    });
+                }
+            }
+            if cloud_connected.is_none() || self.resideo_needs_sign_in {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.resideo_busy, Button::new("Sign in with browser"))
+                        .on_hover_text("Opens Resideo's own sign-in page in your browser")
+                        .clicked()
+                    {
+                        self.begin_resideo_browser_sign_in();
+                    }
+                    if self.resideo_busy {
+                        ui.label(RichText::new("Working…").size(12.5).color(pal.dim));
+                    }
+                    if cloud_connected.is_some()
+                        && ui
+                            .add_enabled(
+                                !self.resideo_busy,
+                                Button::new(RichText::new("Disconnect").color(DANGER)),
+                            )
+                            .clicked()
+                    {
+                        self.disconnect_resideo();
+                    }
+                });
+                if self.resideo_browser.is_some() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Sign in on the Resideo page that opened in your browser. It will land on a login.resideo.com/ios/…/callback address (a harmless error page) — copy that whole address from the address bar and paste it here. If Resideo's security challenge fails, disable Brave Shields / ad-blocking for login.resideo.com or use another browser:")
+                            .size(12.5),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.resideo_paste)
+                            .hint_text("https://login.resideo.com/ios/…/callback?code=…")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.resideo_busy, Button::new("Complete sign-in"))
+                            .clicked()
+                        {
+                            self.spawn_resideo_browser_complete();
+                        }
+                        if ui.add(Button::new("Cancel")).clicked() {
+                            self.resideo_browser = None;
+                            self.resideo_paste.clear();
+                        }
+                    });
+                }
+            }
+            if let Some(e) = &self.resideo_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+            }
+            // ---- Diagnostics log (v1.6.4) ----
+            // Timestamped ring buffer of thermostat
+            // operations (discovery, pairing, fetch,
+            // set) for debugging. It never carries
+            // setup codes, keys, or credentials —
+            // see hap::tstat_log.
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(RichText::new("Diagnostics log").size(14.0).strong())
+                .id_salt("settings_diag_log")
+                .default_open(self.screenshot_job.is_some())
+                .show(ui, |ui| {
+            ui.label(
+                RichText::new("Recent thermostat/sync activity — copy it if something misbehaves.")
+                    .size(12.5)
+                    .color(pal.dim),
+            );
+            let mut log_text = crate::hap::tstat_log_text();
+            let service_log = crate::hap::service_log_tail();
+            let fleet = self.fleet_status_line();
+            let full_log = if service_log.is_empty() {
+                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+            } else {
+                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+            };
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Copy diagnostics").small()).clicked() {
+                    ui.ctx().copy_text(full_log.clone());
+                    self.toast("Diagnostics log copied", false);
+                }
+                if ui.add(Button::new("Save full screenshot").small()).clicked() {
+                    self.start_dashboard_screenshot();
+                }
+            });
+            ui.label(RichText::new("Screenshot may show your account email/device details — saved locally only, never uploaded.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "shot_help", "Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom, explanations expanded) as two tall PNGs in your Downloads folder, then restores your view and scroll positions.");
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut log_text)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .interactive(false),
+                );
+            });
+                });
+        });
+        if self.settings_jump_thermostat {
+            // One-shot jump (v2.0.2): the edit bar's
+            // "+ Add thermostat" button asked for
+            // this panel. Scroll it to the top of
+            // the Settings view, then clear the
+            // flag (scroll_to_rect applies via the
+            // scroll target on the next frame).
+            self.settings_jump_thermostat = false;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(0.0, tstat_panel_top),
+                egui::pos2(ui.available_width(), ui.cursor().top()),
+            );
+            ui.scroll_to_rect(rect, Some(Align::TOP));
+        }
+        // ---- Car (DroneMobile) ----
+
+    }
+
+    fn settings_section_car_dronemobile(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        let car_panel_top = ui.cursor().top();
+        Self::settings_panel(ui, &pal, "Car (DroneMobile)", &sq, accent, sq_first == Some("Car (DroneMobile)"), |ui| {
+            ui.label(RichText::new("Battery/status via DroneMobile's unofficial cloud API. Controls are puzzle-gated; wakes count against the monthly allowance. Password is never stored.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "car_help", "Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance (~500/month). * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Cached-status interval is on the Car tile (default 1 hour); cached reads are free and never wake the car.").size(12.5).color(pal.dim));
+            ui.add_space(6.0);
+            Self::field_label(ui, &pal, "Automatic wake when reading is stale");
+            {
+                let mut v = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+                let label = |h: u64| if h == 0 { "Off".to_string() } else { format!("Every {}", interval_label_min(h * 60)) };
+                ComboBox::from_id_salt("car_auto_wake")
+                    .selected_text(label(v))
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for opt in CAR_AUTO_WAKE_HOURS {
+                            ui.selectable_value(&mut v, opt, label(opt));
+                        }
+                    });
+                if v != self.cfg.car_auto_wake_hours {
+                    self.cfg.car_auto_wake_hours = v;
+                    self.save();
+                }
+            }
+            ui.add_space(8.0);
+            let connected_email = self
+                .cfg
+                .car
+                .as_ref()
+                .map(|c| c.email.clone());
+            if connected_email.is_some() && !self.car_needs_sign_in {
+                ui.label(
+                    RichText::new(format!(
+                        "Connected as {}",
+                        connected_email.as_deref().unwrap_or_default()
+                    ))
+                    .size(13.5),
+                );
+                ui.add_space(6.0);
+                if self.car_vehicles.len() > 1 {
+                    Self::field_label(ui, &pal, "Vehicle");
+                    let mut selected_id = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .and_then(|c| c.vehicle_id.clone())
+                        .unwrap_or_default();
+                    let selected_name = self
+                        .selected_car_vehicle()
+                        .map(|v| v.display_name())
+                        .unwrap_or_else(|| "Choose vehicle".to_string());
+                    let vehicles = self.car_vehicles.clone();
+                    ComboBox::from_id_salt("car_vehicle")
+                        .selected_text(selected_name)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for vehicle in &vehicles {
+                                ui.selectable_value(
+                                    &mut selected_id,
+                                    vehicle.id.clone(),
+                                    vehicle.display_name(),
+                                );
+                            }
+                        });
+                    let current_id = self
+                        .cfg
+                        .car
+                        .as_ref()
+                        .and_then(|c| c.vehicle_id.clone())
+                        .unwrap_or_default();
+                    if selected_id != current_id {
+                        if let Some(config) = self.cfg.car.as_mut() {
+                            config.vehicle_id = Some(selected_id);
+                        }
+                        self.car_low_battery_state = None;
+                        self.save();
+                        self.note_car_low_battery_transition();
+                    }
+                } else if let Some(vehicle) = self.selected_car_vehicle() {
+                    ui.label(
+                        RichText::new(format!("Vehicle: {}", vehicle.display_name()))
+                            .size(13.5),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Vehicle: loading cached status…")
+                            .size(13.5)
+                            .color(pal.dim),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.car_busy,
+                            Button::new(if self.car_waking {
+                                "Waking car…"
+                            } else {
+                                "↻ Refresh now (wakes car)"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.spawn_car_forced_refresh("manual");
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.car_busy,
+                            Button::new(
+                                RichText::new("Disconnect").color(DANGER),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.disconnect_car();
+                    }
+                });
+            } else {
+                if self.car_needs_sign_in {
+                    ui.label(
+                        RichText::new("Your DroneMobile sign-in expired. Sign in again to resume the Car tile.")
+                            .size(13.5)
+                            .color(DANGER),
+                    );
+                    ui.add_space(6.0);
+                }
+                Self::field_label(ui, &pal, "DroneMobile email");
+                ui.add(
+                    TextEdit::singleline(&mut self.car_email)
+                        .hint_text("you@example.com")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(6.0);
+                Self::field_label(ui, &pal, "Password");
+                ui.add(
+                    TextEdit::singleline(&mut self.car_password)
+                        .password(true)
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.car_busy, Button::new("Sign in"))
+                        .clicked()
+                    {
+                        self.spawn_car_sign_in();
+                    }
+                    if connected_email.is_some()
+                        && ui
+                            .add_enabled(
+                                !self.car_busy,
+                                Button::new(
+                                    RichText::new("Disconnect").color(DANGER),
+                                ),
+                            )
+                            .clicked()
+                    {
+                        self.disconnect_car();
+                    }
+                });
+                if let Some(challenge) = self.car_mfa_challenge.clone() {
+                    ui.add_space(10.0);
+                    let prompt = match (challenge.is_sms(), &challenge.destination) {
+                        (true, Some(dest)) => {
+                            format!("Enter the 6-digit code texted to {dest}.")
+                        }
+                        (true, None) => {
+                            "Enter the 6-digit code texted to your phone."
+                                .to_string()
+                        }
+                        (false, _) => {
+                            "Enter the 6-digit code from your authenticator app."
+                                .to_string()
+                        }
+                    };
+                    ui.label(RichText::new(prompt).size(13.5));
+                    ui.add_space(6.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.car_mfa_code)
+                            .hint_text("123456")
+                            .desired_width(160.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.car_busy, Button::new("Verify code"))
+                            .clicked()
+                        {
+                            self.spawn_car_mfa();
+                        }
+                        if ui.add(Button::new("Cancel")).clicked() {
+                            self.car_mfa_challenge = None;
+                            self.car_mfa_code.clear();
+                            self.car_error = None;
+                        }
+                    });
+                }
+            }
+            if let Some(e) = &self.car_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+            }
+        });
+        if self.settings_jump_car {
+            self.settings_jump_car = false;
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(0.0, car_panel_top),
+                egui::pos2(ui.available_width(), ui.cursor().top()),
+            );
+            ui.scroll_to_rect(rect, Some(Align::TOP));
+        }
+        // ---- Hidden devices ----
+    }
+
+    fn settings_section_hidden_devices(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Hidden devices", &sq, accent, sq_first == Some("Hidden devices"), |ui| {
+            ui.label(
+                RichText::new("Hidden with ✕ on their card — bring them back here.")
+                    .size(12.5)
+                    .color(pal.dim),
+            );
+            ui.add_space(6.0);
+            if self.cfg.layout.hidden.is_empty() {
+                ui.label(RichText::new("Nothing is hidden. 🎉").size(12.5).color(pal.dim));
+            }
+            let hidden = self.cfg.layout.hidden.clone();
+            for id in hidden {
+                let name = self
+                    .device_index(&id)
+                    .map(|i| self.display(&self.devices[i].clone()))
+                    .or_else(|| {
+                        self.camera_index(&id)
+                            .map(|ci| self.cfg.cameras[ci].name.clone())
+                    })
+                    .unwrap_or_else(|| id.clone());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).size(14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new("Unhide").small()).clicked() {
+                            self.cfg.layout.hidden.retain(|x| x != &id);
+                            self.save();
+                        }
+                    });
+                });
+                ui.separator();
+            }
+        });
+        // ---- Weather ----
+    }
+
+    fn settings_section_weather(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Weather", &sq, accent, sq_first == Some("Weather"), |ui| {
+            ui.label(RichText::new(
+                "Add or remove the Weather tile from the dashboard (\u{270e} Edit)."
+            ).size(12.5).color(pal.dim));
+            ui.add_space(8.0);
+            Self::field_label(ui, &pal, "Location (optional)");
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.weather_loc_buf)
+                        .desired_width(260.0)
+                        .hint_text("City, ZIP code, or lat, lon — blank = locate by IP"),
+                );
+                if ui.add(Button::new("Apply")).clicked() {
+                    self.cfg.weather.location_override =
+                        self.weather_loc_buf.trim().to_string();
+                    self.save();
+                    self.spawn_weather();
+                }
+                if ui.add(Button::new("Clear")).clicked() {
+                    self.weather_loc_buf.clear();
+                    self.cfg.weather.location_override.clear();
+                    self.save();
+                    self.spawn_weather();
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(r) = &self.cfg.weather.cached {
+                ui.label(
+                    RichText::new(format!(
+                        "Showing weather for {} ({:.0}°F, {}).",
+                        r.place,
+                        r.temp_f,
+                        crate::weather::condition_for_code(r.code).1
+                    ))
+                    .size(12.5)
+                    .color(pal.dim),
+                );
+            }
+            if let Some(e) = &self.weather_error {
+                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Privacy: blank location = city-level IP lookup; set a location to skip it. No account or API key.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "wx_privacy", "With no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. Nothing else is sent. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last reading is kept for offline display.");
+        });
+        // ---- Help ----
+    }
+
+    fn settings_section_help(
+        &mut self, ui: &mut Ui, pal: &Palette, sq: &str,
+        accent: Color32, sq_first: Option<&str>,
+    ) {
+        Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
+            let paras = [
+                "How login works. This app signs in to Tuya's cloud with the same account you use in the Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands — the same approach as the classic Smart Life web dashboards. Pick the region where your account was registered; the wrong region is the most common cause of “login failed”.",
+                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. They are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Disconnect” above to erase them.",
+                "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
+                "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
+                "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
+                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
+                "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
+                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
+                "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
+            ];
+            for (i, p) in paras.iter().enumerate() {
+                let (title, body) = match p.split_once(". ") {
+                    Some((t, b)) => (t.to_string(), b.to_string()),
+                    None => (format!("Topic {}", i + 1), p.to_string()),
+                };
+                egui::CollapsingHeader::new(
+                    RichText::new(title).size(13.5),
+                )
+                .id_salt(("help_topic", i))
+                .default_open(self.screenshot_job.is_some())
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(body).size(13.5).color(pal.dim),
+                    );
+                });
+                ui.add_space(2.0);
+            }
+        });
+    }
+
     fn view_settings(&mut self, ui: &mut Ui) {
         let pal = self.pal();
         let accent = self.accent();
@@ -19260,8 +21169,24 @@ impl App {
         if self.settings_jump_thermostat || self.settings_jump_car {
             self.settings_search.clear();
         }
-        let max_w = 760.0_f32.min(ui.available_width());
-        let x_off = ((ui.available_width() - max_w) / 2.0).max(0.0);
+        SETTINGS_FORCE_OPEN.store(
+            self.screenshot_job.is_some(),
+            std::sync::atomic::Ordering::Relaxed);
+        // Wide windows (v2.8.0): section rail + two columns
+        // instead of one narrow column in a sea of margin.
+        let avail = ui.available_width();
+        let show_rail = avail >= 1100.0;
+        let two_col = avail >= 1280.0;
+        let rail_w = if show_rail { 184.0 } else { 0.0 };
+        let max_w = if two_col {
+            1560.0_f32.min(avail - rail_w)
+        } else if show_rail {
+            900.0_f32.min(avail - rail_w)
+        } else {
+            760.0_f32.min(avail)
+        };
+        let x_off = rail_w
+            + ((avail - rail_w - max_w) / 2.0).max(0.0);
         ui.horizontal(|ui| {
             ui.add_space(x_off);
             ui.vertical(|ui| {
@@ -19309,1833 +21234,100 @@ impl App {
         if let Some(offset) = self.settings_scroll_override {
             scroll_area = scroll_area.vertical_scroll_offset(offset);
         }
-        let scroll_out = scroll_area.show(ui, |ui| {
-                let max_w = 760.0_f32.min(ui.available_width());
-                let x_off = ((ui.available_width() - max_w) / 2.0).max(0.0);
+        let mut jump_to: Option<&'static str> = None;
+        let scroll_out = ui.horizontal(|ui| {
+            if show_rail {
+                ui.vertical(|ui| {
+                    ui.set_width(168.0);
+                    ui.add_space(4.0);
+                    for title in SETTINGS_RAIL_ORDER.iter().copied() {
+                        let active =
+                            self.settings_jump_section == Some(title);
+                        let resp = ui.add_sized(
+                            [168.0, 30.0],
+                            Button::new(
+                                RichText::new(title).size(13.0)
+                                    .color(if active {
+                                        accent
+                                    } else {
+                                        pal.dim
+                                    }))
+                                .frame(active),
+                        );
+                        if resp.clicked() {
+                            jump_to = Some(title);
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+            }
+            scroll_area.show(ui, |ui| {
+                let max_w = max_w.min(ui.available_width());
+                let x_off =
+                    ((ui.available_width() - max_w) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.add_space(x_off);
                     ui.vertical(|ui| {
                         ui.set_width(max_w);
                         let sq = self.settings_search.clone();
-                        let sq_first = if self.settings_search_scroll {
-                            settings_first_match(&sq)
+                        let sq_first = self.settings_jump_section
+                            .or_else(|| {
+                                if self.settings_search_scroll {
+                                    settings_first_match(&sq)
+                                } else {
+                                    None
+                                }
+                            });
+                        // Two columns on wide windows (v2.8.0),
+                        // balanced by section height; one
+                        // column otherwise. Same sections,
+                        // same controls either way.
+                        if two_col {
+                            ui.columns(2, |cols| {
+                                let ui = &mut cols[0];
+                                self.settings_section_accounts(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_appearance(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_connection(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_car_dronemobile(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_weather(ui, &pal, &sq, accent, sq_first);
+                                let ui = &mut cols[1];
+                                self.settings_section_backup_restore(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_app_updates(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_startup_background(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_stream_gateway_cameras(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_thermostat(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_hidden_devices(ui, &pal, &sq, accent, sq_first);
+                                self.settings_section_help(ui, &pal, &sq, accent, sq_first);
+                            });
                         } else {
-                            None
-                        };
-                        // ---- Accounts (v2.0.13) ----
-                        // One place for every sign-in. Restructuring only:
-                        // existing sessions are preserved exactly — nothing
-                        // here signs anyone out unless its button is pressed.
-                        Self::settings_panel(ui, &pal, "Accounts", &sq, accent, sq_first == Some("Accounts"), |ui| {
-                            ui.label(RichText::new("Desktop widgets via Picket (Windows).").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "picket_widgets", "Picket can show Homestead weather, thermostat, car and a mini camera preview on your Windows desktop.");
-                            ui.hyperlink_to("Get Picket on GitHub", "https://github.com/shawnrodis/Picket");
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("Connected accounts").size(12.0).strong().color(accent));
-                            // One line per account: status dot, name,
-                            // account/state, action at the right.
-                            ui.horizontal(|ui| {
-                                match &self.cfg.creds {
-                                    Some(c) => {
-                                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
-                                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
-                                        ui.label(RichText::new(&c.user_name).size(12.5).color(pal.dim));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                                self.cfg.creds = None;
-                                                self.cfg.session = None;
-                                                self.save();
-                                                self.toast("Saved login forgotten", false);
-                                            }
-                                        });
-                                    }
-                                    None => {
-                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
-                                        ui.label(RichText::new("Smart Life / Tuya").size(14.0).strong());
-                                        ui.label(RichText::new("not signed in (optional)").size(12.5).color(pal.dim));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new("Sign in")).clicked() {
-                                                self.view = View::Settings;
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                            if self.cfg.creds.is_none() && self.session.is_none() {
-                                self.tuya_signin_form(ui);
-                                ui.add_space(8.0);
-                            }
-                            ui.horizontal(|ui| {
-                                match &self.cfg.resideo {
-                                    Some(c) => {
-                                        let expired = self.resideo_needs_sign_in;
-                                        ui.label(RichText::new("●").size(11.0)
-                                            .color(if expired { DANGER } else { OK_GREEN }));
-                                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
-                                        ui.label(RichText::new(format!("{} · {}", c.email,
-                                            if expired { "session expired — Thermostat section below" } else { "connected" }))
-                                            .size(12.5).color(pal.dim));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                                self.disconnect_resideo();
-                                            }
-                                        });
-                                    }
-                                    None => {
-                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
-                                        ui.label(RichText::new("Resideo Connect").size(14.0).strong());
-                                        ui.label(RichText::new("not connected — Thermostat section below").size(12.5).color(pal.dim));
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                match &self.cfg.car {
-                                    Some(c) => {
-                                        let expired = self.car_needs_sign_in;
-                                        ui.label(RichText::new("●").size(11.0)
-                                            .color(if expired { DANGER } else { OK_GREEN }));
-                                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
-                                        ui.label(RichText::new(format!("{} · {}", c.email,
-                                            if expired { "session expired — Car section below" } else { "connected" }))
-                                            .size(12.5).color(pal.dim));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new(RichText::new("Disconnect").color(DANGER))).clicked() {
-                                                self.disconnect_car();
-                                            }
-                                        });
-                                    }
-                                    None => {
-                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
-                                        ui.label(RichText::new("DroneMobile").size(14.0).strong());
-                                        ui.label(RichText::new("not connected — Car section below").size(12.5).color(pal.dim));
-                                    }
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                match &self.cfg.thermostat {
-                                    Some(t) => {
-                                        ui.label(RichText::new("●").size(11.0).color(OK_GREEN));
-                                        ui.label(RichText::new("HomeKit").size(14.0).strong());
-                                        ui.label(RichText::new(format!("paired with {}",
-                                            if t.accessory_name.is_empty() { "thermostat" } else { &t.accessory_name }))
-                                            .size(12.5).color(pal.dim));
-                                    }
-                                    None => {
-                                        ui.label(RichText::new("○").size(11.0).color(pal.dim));
-                                        ui.label(RichText::new("HomeKit").size(14.0).strong());
-                                        ui.label(RichText::new("not paired — Thermostat section below").size(12.5).color(pal.dim));
-                                    }
-                                }
-                            });
-                            ui.add_space(14.0);
-                            ui.label(RichText::new("Phone & desktop").size(12.0).strong().color(accent));
-                            // Companion pairing
-                            ui.label(RichText::new("Homestead Companion (Android)").size(14.0).strong());
-                            ui.label(RichText::new(
-                                "Pair Companion by QR over Wi-Fi."
-                            ).size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "pairing_help", "QR pairing sends account emails, settings, Wake-on-LAN, Computer stats and Find My Phone over Wi-Fi — no passwords or sessions. Computer stats (CPU/GPU/RAM) are shared with paired Companion/Picket — sampling is on demand only, so nothing is read while nobody is looking. Unpair to stop.");
-                            ui.add_space(6.0);
-                            // Outside-network access (v2.2.0): route
-                            // ladder LAN -> IPv6 -> router mapping ->
-                            // hole-punch -> manual, HS1-encrypted
-                            // outside. Default on once paired; no
-                            // exposure before pairing.
-                            ui.label(RichText::new("Outside-network access").size(14.0).strong());
-                            ui.label(RichText::new(
-                                "On once a phone is paired; nothing is exposed before pairing."
-                            ).size(11.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "outside_help", "Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch.");
-                            {
-                                // Status from whoever owns 18781
-                                // (service manager pre-login, else
-                                // this process), refreshed gently.
-                                let due = self.outside_status_fetched
-                                    .map(|t| t.elapsed() > Duration::from_secs(10))
-                                    .unwrap_or(true);
-                                if due {
-                                    self.outside_status_fetched = Some(Instant::now());
-                                    let slot = self.outside_status_remote.clone();
-                                    let token = self.cfg.companion_token.clone();
-                                    std::thread::spawn(move || {
-                                        if let Some(status) =
-                                            crate::power::outside_status_via_owner(&token) {
-                                            if let Ok(mut g) = slot.lock() {
-                                                *g = Some(status);
-                                            }
-                                        }
-                                    });
-                                }
-                                let status = self.outside_status_remote.lock()
-                                    .ok().and_then(|g| g.clone())
-                                    .unwrap_or_else(|| self.outside_state.status());
-                                ui.label(RichText::new(format!("Status: {status}"))
-                                    .size(12.0).color(pal.dim));
-                            }
-                            ui.add_space(6.0);
-                            #[cfg(target_os = "windows")]
-                            {
-                                ui.label(RichText::new(
-                                    "If pairing times out on Wi-Fi or VPN, allow Homestead through Windows Firewall:"
-                                ).size(11.5).color(pal.dim));
-                                if ui.add(Button::new("Allow through Windows Firewall")).clicked() {
-                                    std::thread::spawn(|| {
-                                        let msg = crate::pairing::ensure_firewall_rule();
-                                        crate::hap::tstat_log(&format!("firewall: {msg}"));
-                                    });
-                                    self.toast("Checking Windows Firewall — approve the admin prompt if it appears", false);
-                                }
-                                ui.add_space(6.0);
-                            }
-                            #[cfg(target_os = "windows")]
-                            {
-                                // Companion service: always-on by
-                                // default, independent of Server
-                                // mode. Install/uninstall results
-                                // are applied in ui() (the first-
-                                // launch prompt lands there too).
-                                ui.label(RichText::new("Companion service (pre-login)").size(14.0).strong());
-                                let mut service_on = self.cfg.service_enabled;
-                                if ui.add_enabled(!self.service_busy,
-                                    egui::Checkbox::new(&mut service_on,
-                                        "Run the Homestead service — reboot, hibernate and Computer stats before sign-in"))
-                                    .changed() {
-                                    self.cfg.service_enabled = service_on;
-                                    self.cfg.service_prompted = true;
-                                    self.save();
-                                    self.service_busy = true;
-                                    let token = self.cfg.companion_token.clone();
-                                    let stats_on = self.cfg.pc_stats_enabled;
-                                    let outside_mode = self.outside_state.mode();
-                                    let outside_paired = self.outside_state.paired();
-                                    let slot = self.service_status.clone();
-                                    let result_slot = self.service_result.clone();
-                                    if let Ok(mut g) = slot.lock() {
-                                        *g = Some(if service_on {
-                                            "Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
-                                        } else {
-                                            "Removing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string()
-                                        });
-                                    }
-                                    std::thread::spawn(move || {
-                                        let (msg, result) = if service_on {
-                                            match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
-                                                Ok(m) => (m, Ok(true)),
-                                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
-                                            }
-                                        } else {
-                                            match crate::service::uninstall_service() {
-                                                Ok(m) => (m, Ok(false)),
-                                                Err(e) => (format!("Companion service removal failed: {e}"), Err(e)),
-                                            }
-                                        };
-                                        crate::hap::tstat_log(&format!("service: {msg}"));
-                                        if let Ok(mut g) = slot.lock() { *g = Some(msg); }
-                                        if let Ok(mut g) = result_slot.lock() { *g = Some((service_on, result)); }
-                                    });
-                                }
-                                self.settings_details(ui, &pal, "service_help", "On by default, Server mode or not: the same Homestead.exe runs as a SYSTEM service (--service) from boot \u{2014} status, on-demand Computer stats, sleep/hibernate/reboot before sign-in and after logout. First launch asks once for admin to install it; declining does not nag. Off uninstalls it, and Companion then needs desktop Homestead running. The service samples nothing while idle.");
-                                if let Ok(slot) = self.service_status.lock() {
-                                    if let Some(msg) = &*slot {
-                                        ui.label(RichText::new(msg.clone()).size(12.0).color(pal.dim));
-                                    }
-                                }
-                                ui.horizontal(|ui| {
-                                    if ui.add_enabled(!self.service_busy,
-                                        Button::new("Install / repair service")).clicked() {
-                                        self.cfg.service_enabled = true;
-                                        self.cfg.service_prompted = true;
-                                        self.save();
-                                        self.service_busy = true;
-                                        let token = self.cfg.companion_token.clone();
-                                        let stats_on = self.cfg.pc_stats_enabled;
-                                        let outside_mode = self.outside_state.mode();
-                                        let outside_paired = self.outside_state.paired();
-                                        let slot = self.service_status.clone();
-                                        let result_slot = self.service_result.clone();
-                                        if let Ok(mut g) = slot.lock() {
-                                            *g = Some("Installing the Companion service \u{2014} approve the admin prompt\u{2026}".to_string());
-                                        }
-                                        std::thread::spawn(move || {
-                                            let (msg, result) = match crate::service::install_service_outside(&token, &crate::power::machine_id(), stats_on, outside_mode, outside_paired) {
-                                                Ok(m) => (m, Ok(true)),
-                                                Err(e) => (format!("Companion service install failed: {e}"), Err(e)),
-                                            };
-                                            crate::hap::tstat_log(&format!("service: {msg}"));
-                                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
-                                            if let Ok(mut g) = result_slot.lock() { *g = Some((true, result)); }
-                                        });
-                                    }
-                                    if ui.add(Button::new("Check service")).clicked() {
-                                        let slot = self.service_status.clone();
-                                        std::thread::spawn(move || {
-                                            let state = crate::service::service_state();
-                                            let msg = format!("Service: {}. Log: {}", state.label(),
-                                                crate::service::service_log_path().display());
-                                            crate::hap::tstat_log(&format!("service: check -> {msg}"));
-                                            if let Ok(mut g) = slot.lock() { *g = Some(msg); }
-                                        });
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                // Server mode: low-power tray
-                                // shell only. Never installs or
-                                // removes the service above.
-                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
-                                let mut server_on = self.cfg.server_mode;
-                                if ui.checkbox(&mut server_on,
-                                    "Server mode: tray icon at sign-in, background polling pauses while hidden")
-                                    .changed() {
-                                    self.set_server_mode(server_on);
-                                }
-                                self.settings_details(ui, &pal, "server_help_win", "Off by default. On: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray \u{2014} the tray menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so the tray shell sits cheaply while the service answers Companion. Your Startup & background choices are kept underneath and restored when Server mode turns off. It does not install or remove the Companion service \u{2014} pre-login reboot/stats work either way.");
-                                if self.cfg.server_mode && !self.cfg.service_enabled {
-                                    ui.label(RichText::new(
-                                        "Warning: Server mode with the service off means Companion cannot reach this PC before sign-in; after sign-in the tray shell serves it while it runs."
-                                    ).size(11.5).color(pal.dim));
-                                }
-                                ui.add_space(6.0);
-                            }
-                            #[cfg(target_os = "macos")]
-                            {
-                                // Server mode on Mac: the same
-                                // low-power menu-bar shell as
-                                // Windows, minus the Windows-only
-                                // Companion service above. Same
-                                // set_server_mode as the menu-bar
-                                // toggle, so the two never disagree.
-                                ui.label(RichText::new("Server mode (low power)").size(14.0).strong());
-                                let mut server_on = self.cfg.server_mode;
-                                if ui.checkbox(&mut server_on,
-                                    "Server mode: menu-bar icon at login, background polling pauses while hidden")
-                                    .changed() {
-                                    self.set_server_mode(server_on);
-                                }
-                                self.settings_details(ui, &pal, "server_help_mac", "Off by default. On: Homestead starts hidden at login and closing the window hides it back to the Dock/menu bar \u{2014} the menu-bar menu can open Homestead, toggle Server mode, or quit. Hidden background polling pauses and camera/stats run on demand, so it sits cheaply while hidden. Your Startup & background choices are kept underneath and restored when Server mode turns off.");
-                                ui.add_space(6.0);
-                                // What is keeping this Mac awake:
-                                // sleep-preventing pmset assertions,
-                                // cached/refreshed off-thread in
-                                // stats::mac_wake_assertions.
-                                ui.label(RichText::new("Keeping this Mac awake").size(14.0).strong());
-                                match crate::stats::mac_wake_assertions() {
-                                    None => {
-                                        ui.label(RichText::new(
-                                            "Checking pmset assertions…"
-                                        ).size(12.0).color(pal.dim));
-                                        ui.ctx().request_repaint_after(
-                                            Duration::from_millis(500));
-                                    }
-                                    Some(items) if items.is_empty() => {
-                                        ui.label(RichText::new(
-                                            "Nothing is holding a sleep-preventing wake assertion right now."
-                                        ).size(12.0).color(pal.dim));
-                                    }
-                                    Some(items) => {
-                                        for a in items {
-                                            let age = a.age_secs.map(|secs| {
-                                                if secs < 60 { format!(" · {secs}s") }
-                                                else if secs < 3600 {
-                                                    format!(" · {}m", secs / 60)
-                                                } else {
-                                                    format!(" · {}h {}m",
-                                                        secs / 3600,
-                                                        (secs % 3600) / 60)
-                                                }
-                                            }).unwrap_or_default();
-                                            let pid = a.pid.map(|pid| {
-                                                format!(" (pid {pid})")
-                                            }).unwrap_or_default();
-                                            ui.label(RichText::new(format!(
-                                                "• {}{} — {}{}",
-                                                a.process, pid, a.kind, age
-                                            )).size(12.0).color(pal.dim));
-                                            if !a.name.is_empty() && a.name != a.process {
-                                                ui.label(RichText::new(format!(
-                                                    "    {}", a.name
-                                                )).size(11.0).color(pal.dim));
-                                            }
-                                        }
-                                    }
-                                }
-                                self.settings_details(ui, &pal, "wake_assertions_help", "From pmset -g assertions, refreshed about every 15 seconds while this section is open. Companion shows the same list on this Mac's computer card. Only sleep-preventing assertions are listed; background-task and recent-activity bookkeeping entries are omitted.");
-                                ui.add_space(6.0);
-                            }
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Smart plug for this computer").size(14.0).strong());
-                            ui.label(RichText::new(
-                                "The Smart Life plug that powers this computer, if any. Companion can power-cycle it (off, 5 seconds, on) through another awake paired computer — with BIOS \u{201c}power on after AC loss\u{201d} this computer boots when the plug comes back."
-                            ).size(11.5).color(pal.dim));
-                            {
-                                let plugs = self.known_plugs();
-                                let current = if self.cfg.power_plug_id.is_empty() {
-                                    "None".to_string()
-                                } else if self.cfg.power_plug_name.is_empty() {
-                                    self.cfg.power_plug_id.clone()
-                                } else { self.cfg.power_plug_name.clone() };
-                                let mut chosen: Option<(String, String)> = None;
-                                ComboBox::from_id_salt("power_plug_picker")
-                                    .selected_text(current)
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(
-                                            self.cfg.power_plug_id.is_empty(), "None").clicked() {
-                                            chosen = Some((String::new(), String::new()));
-                                        }
-                                        for (id, name, state) in &plugs {
-                                            let label = format!("{name} ({})",
-                                                if *state { "on" } else { "off" });
-                                            if ui.selectable_label(
-                                                &self.cfg.power_plug_id == id, label).clicked() {
-                                                chosen = Some((id.clone(), name.clone()));
-                                            }
-                                        }
-                                    });
-                                if plugs.is_empty() {
-                                    ui.label(RichText::new(
-                                        "No Smart Life plugs known yet — sign in above and let devices load."
-                                    ).size(11.5).color(pal.dim));
-                                }
-                                if let Some((id, name)) = chosen {
-                                    if id != self.cfg.power_plug_id {
-                                        crate::hap::tstat_log(&format!(
-                                            "plug: association for this computer set in Settings: {}",
-                                            if id.is_empty() { "none".into() } else { name.clone() }));
-                                        self.cfg.power_plug_id = id;
-                                        self.cfg.power_plug_name = name;
-                                        self.save();
-                                        self.publish_plugs();
-                                    }
-                                }
-                            }
-                            let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
-                            if !pairing_active {
-                                if ui.add(Button::new("Pair phone")).clicked() {
-                                    self.pairing_sent = companion_pairing_lines(&self.cfg);
-                                    self.pairing_popup = None;
-                                    self.pairing_popup_shown = false;
-                                    match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
-                                        Ok(session) => {
-                                            self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
-                                                .map(|m| {
-                                                    let size = m.len();
-                                                    let mut pixels = Vec::with_capacity(size * size);
-                                                    for row in &m {
-                                                        for dark in row {
-                                                            pixels.push(if *dark {
-                                                                Color32::from_rgb(10, 10, 16)
-                                                            } else {
-                                                                Color32::WHITE
-                                                            });
-                                                        }
-                                                    }
-                                                    ui.ctx().load_texture(
-                                                        "pairing-qr",
-                                                        egui::ColorImage { size: [size, size], pixels, source_size: vec2(size as f32, size as f32) },
-                                                        egui::TextureOptions::NEAREST,
-                                                    )
-                                                });
-                                            self.pairing = Some(session);
-                                        }
-                                        Err(e) => self.toast(e, true),
-                                    }
-                                }
-                            }
-                            ui.add_space(6.0);
-                            self.settings_details(ui, &pal, "phone_power_help", "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again.");
-                            if ui.add(Button::new("Reset phone power token")).clicked() {
-                                let old_token = self.cfg.companion_token.clone();
-                                self.cfg.companion_token = crate::power::fresh_token();
-                                if let Ok(mut t) = self.power_token.write() {
-                                    *t = self.cfg.companion_token.clone();
-                                }
-                                save_config(&self.cfg);
-                                self.toast("Phone power token reset — pair the phone again", false);
-                                let new_token = self.cfg.companion_token.clone();
-                                let stats_on = self.cfg.pc_stats_enabled;
-                                let mode = self.outside_state.mode();
-                                std::thread::spawn(move || {
-                                    crate::service::sync_service_config_outside(
-                                        &old_token, Some(&new_token), stats_on, mode, None);
-                                });
-                            }
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("Find My Phone").size(14.0).strong());
-                            ui.label(RichText::new(
-                                "Ring, stop and location live on the dashboard Find My Phone widget."
-                            ).size(12.5).color(pal.dim));
-                            // Registration status only here; the
-                            // actions themselves are on the widget.
-                            crate::power::refresh_phone_registration(&self.phone_addr);
-                            match self.phone_addr.read().ok().and_then(|s| s.clone()) {
-                                Some((_host, _port, at)) => {
-                                    let age = at.map(|at| {
-                                        let secs = crate::power::now_secs().saturating_sub(at);
-                                        if secs < 120 { format!("{secs}s ago") }
-                                        else if secs < 7200 { format!("{} min ago", secs / 60) }
-                                        else { format!("{}h ago", secs / 3600) }
-                                    }).unwrap_or_else(|| "time unknown".to_string());
-                                    ui.label(RichText::new(format!(
-                                        "Phone registered ({age}). Background listener linked — ring and location work away from home too."
-                                    )).size(12.0).color(pal.dim));
-                                }
-                                None => {
-                                    ui.label(RichText::new(
-                                        "No phone registered yet — open Companion with Find My Phone listening on."
-                                    ).size(12.0).color(DANGER));
-                                }
-                            }
-                            self.settings_details(ui, &pal, "find_phone_help", "Ring the paired phone loudly (alarm volume, vibrate, flash) even on silent. In Companion: Accounts tab \u{2192} Find My Phone listening on. Stop from the phone's notification or the app.");
-                            if let Some(session) = &self.pairing {
-                                // Success/failure indicator, plain why.
-                                let (mark, color) = match session.outcome() {
-                                    Some(true) => ("✓ ", OK_GREEN),
-                                    Some(false) => ("✗ ", DANGER),
-                                    None => ("… ", pal.dim),
-                                };
-                                ui.label(RichText::new(format!("{mark}{}", session.status()))
-                                    .size(12.5).color(color));
-                                if !session.done() {
-                                    if let Some(tex) = &self.pairing_qr {
-                                        ui.add_space(6.0);
-                                        ui.image((tex.id(), vec2(360.0, 360.0))); // big modules scan off a monitor
-                                    }
-                                    ui.label(RichText::new(
-                                        "No camera? Copy this pairing code and paste it into Companion (Accounts → Pair with desktop → …or paste pairing code). It works once and expires in 5 minutes."
-                                    ).size(11.5).color(pal.dim));
-                                    let mut code = session.qr_text.clone();
-                                    ui.add(TextEdit::singleline(&mut code).desired_width(520.0).font(egui::TextStyle::Monospace));
-                                    if ui.add(Button::new("Copy pairing code")).clicked() {
-                                        ui.ctx().copy_text(session.qr_text.clone());
-                                    }
-                                    ui.add_space(4.0);
-                                    if ui.add(Button::new("Cancel pairing")).clicked() {
-                                        session.cancel();
-                                    }
-                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                                }
-                            }
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.label(RichText::new("More brands *").size(14.0).strong());
-                            ui.label(RichText::new("* Untested — I don't own this hardware, so I can't officially support it.").size(12.0).color(pal.dim));
-                            self.settings_details(ui, &pal, "brands_help", "Built from each brand's documented/local protocol — if something misbehaves, use the per-brand feedback link and attach brands.log lines if you can. Nest and Ring aren't included: both need a developer project/credentials a shipped app can't bundle.");
-                            // Hue
-                            ui.add_space(10.0);
-                            ui.group(|ui| {
-                            ui.label(RichText::new("Philips Hue * (local bridge)").size(13.0).strong());
-                            ui.hyperlink_to("Report Hue feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BHue%5D+");
-                            ui.horizontal(|ui| {
-                                if self.hue_host_input.is_empty() && !self.cfg.brands.hue_host.is_empty() {
-                                    self.hue_host_input = self.cfg.brands.hue_host.clone();
-                                }
-                                ui.add(TextEdit::singleline(&mut self.hue_host_input).desired_width(170.0).hint_text("Bridge IP, e.g. 192.168.1.2"));
-                                if ui.add(Button::new(if self.cfg.brands.hue_username.is_empty() { "Pair (press bridge button first)" } else { "Re-pair" })).clicked() {
-                                    let host = self.hue_host_input.clone();
-                                    let status = self.brands_status.clone();
-                                    let devices = self.brands_devices.clone();
-                                    // Pair on a thread; username comes back via status marker.
-                                    std::thread::spawn(move || {
-                                        match crate::brands::hue_pair(&host) {
-                                            Ok(user) => {
-                                                if let Ok(mut d) = devices.lock() {
-                                                    *d = crate::brands::hue_lights(&host, &user).unwrap_or_default();
-                                                }
-                                                if let Ok(mut s) = status.lock() { *s = format!("hue-paired:{host}:{user}"); }
-                                            }
-                                            Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                        }
-                                    });
-                                }
-                                if !self.cfg.brands.hue_username.is_empty() && ui.add(Button::new("List lights")).clicked() {
-                                    let (host, user) = (self.cfg.brands.hue_host.clone(), self.cfg.brands.hue_username.clone());
-                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
-                                    std::thread::spawn(move || match crate::brands::hue_lights(&host, &user) {
-                                        Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
-                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                    });
-                                }
-                            });
-                            });
-                            // Kasa
-                            ui.add_space(10.0);
-                            ui.group(|ui| {
-                            ui.label(RichText::new("TP-Link Kasa * (local network)").size(13.0).strong());
-                            ui.hyperlink_to("Report Kasa feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BKasa%5D+");
-                            if ui.add(Button::new("Discover Kasa devices")).clicked() {
-                                let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
-                                std::thread::spawn(move || match crate::brands::kasa_discover() {
-                                    Ok(list) => {
-                                        let n = list.len();
-                                        if let Ok(mut d) = devices.lock() { *d = list; }
-                                        if let Ok(mut s) = status.lock() { *s = format!("Found {n} Kasa device(s)."); }
-                                    }
-                                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                });
-                            }
-                            });
-                            // Wemo
-                            ui.add_space(10.0);
-                            ui.group(|ui| {
-                            ui.label(RichText::new("Belkin Wemo * (local network)").size(13.0).strong());
-                            ui.hyperlink_to("Report Wemo feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5BWemo%5D+");
-                            ui.horizontal(|ui| {
-                                ui.add(TextEdit::singleline(&mut self.wemo_host_input).desired_width(170.0).hint_text("Device IP"));
-                                if ui.add(Button::new("Add Wemo device")).clicked() && !self.wemo_host_input.trim().is_empty() {
-                                    let host = self.wemo_host_input.trim().to_string();
-                                    if !self.cfg.brands.wemo_hosts.contains(&host) {
-                                        self.cfg.brands.wemo_hosts.push(host.clone());
-                                        self.save();
-                                    }
-                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
-                                    std::thread::spawn(move || match crate::brands::wemo_state(&host) {
-                                        Ok(dev) => { if let Ok(mut d) = devices.lock() { d.retain(|x| x.host != dev.host); d.push(dev); } }
-                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                    });
-                                }
-                            });
-                            });
-                            // ecobee
-                            ui.add_space(10.0);
-                            ui.group(|ui| {
-                            ui.label(RichText::new("ecobee * (cloud, your API key)").size(13.0).strong());
-                            ui.hyperlink_to("Report ecobee feedback *", "https://github.com/shawnrodis/Homestead/issues/new?template=untested-brand.yml&title=%5Becobee%5D+");
-                            ui.label(RichText::new("Needs your own free ecobee API key.").size(12.0).color(pal.dim));
-                            self.settings_details(ui, &pal, "ecobee_help", "Create a free app at ecobee.com \u{2192} Developer, paste its API key, get a PIN, enter it at ecobee.com \u{2192} My Apps \u{2192} Add Application, then finish here.");
-                            ui.horizontal(|ui| {
-                                if self.ecobee_key_input.is_empty() && !self.cfg.brands.ecobee_api_key.is_empty() {
-                                    self.ecobee_key_input = self.cfg.brands.ecobee_api_key.clone();
-                                }
-                                ui.add(TextEdit::singleline(&mut self.ecobee_key_input).desired_width(220.0).hint_text("ecobee API key"));
-                                if ui.add(Button::new("Get PIN")).clicked() {
-                                    self.cfg.brands.ecobee_api_key = self.ecobee_key_input.trim().to_string();
-                                    self.save();
-                                    let key = self.cfg.brands.ecobee_api_key.clone();
-                                    let status = self.brands_status.clone();
-                                    std::thread::spawn(move || match crate::brands::ecobee_pin(&key) {
-                                        Ok((pin, code)) => { if let Ok(mut s) = status.lock() { *s = format!("ecobee-pin:{pin}:{code}"); } }
-                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                    });
-                                }
-                                if !self.ecobee_auth_code.is_empty() && ui.add(Button::new("Finish pairing")).clicked() {
-                                    let (key, code) = (self.cfg.brands.ecobee_api_key.clone(), self.ecobee_auth_code.clone());
-                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
-                                    std::thread::spawn(move || match crate::brands::ecobee_exchange(&key, &code) {
-                                        Ok((access, refresh)) => {
-                                            if let Ok(list) = crate::brands::ecobee_thermostats(&access) {
-                                                if let Ok(mut d) = devices.lock() { *d = list; }
-                                            }
-                                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{refresh}"); }
-                                        }
-                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                    });
-                                }
-                                if !self.cfg.brands.ecobee_refresh_token.is_empty() && ui.add(Button::new("List thermostats")).clicked() {
-                                    let (key, refresh) = (self.cfg.brands.ecobee_api_key.clone(), self.cfg.brands.ecobee_refresh_token.clone());
-                                    let (status, devices) = (self.brands_status.clone(), self.brands_devices.clone());
-                                    std::thread::spawn(move || match crate::brands::ecobee_refresh(&key, &refresh) {
-                                        Ok((access, new_refresh)) => {
-                                            match crate::brands::ecobee_thermostats(&access) {
-                                                Ok(list) => { if let Ok(mut d) = devices.lock() { *d = list; } }
-                                                Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                            }
-                                            if let Ok(mut s) = status.lock() { *s = format!("ecobee-paired:{new_refresh}"); }
-                                        }
-                                        Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                    });
-                                }
-                            });
-                            });
-                            // Async result markers -> config.
-                            if let Ok(mut s) = self.brands_status.lock() {
-                                if let Some(rest) = s.strip_prefix("hue-paired:").map(|x| x.to_string()) {
-                                    if let Some((host, user)) = rest.split_once(':') {
-                                        self.cfg.brands.hue_host = host.to_string();
-                                        self.cfg.brands.hue_username = user.to_string();
-                                        self.save();
-                                    }
-                                    *s = "Hue bridge paired.".to_string();
-                                } else if let Some(rest) = s.strip_prefix("ecobee-pin:").map(|x| x.to_string()) {
-                                    if let Some((pin, code)) = rest.split_once(':') {
-                                        self.ecobee_auth_code = code.to_string();
-                                        *s = format!("ecobee PIN: {pin} — enter it at ecobee.com → My Apps, then Finish pairing.");
-                                    }
-                                } else if let Some(refresh) = s.strip_prefix("ecobee-paired:").map(|x| x.to_string()) {
-                                    self.cfg.brands.ecobee_refresh_token = refresh;
-                                    self.ecobee_auth_code.clear();
-                                    self.save();
-                                    *s = "ecobee connected.".to_string();
-                                }
-                                if !s.is_empty() {
-                                    ui.add_space(8.0);
-                                    ui.label(RichText::new(s.clone()).size(12.5).color(pal.dim));
-                                }
-                            }
-                            // Device list with toggles.
-                            let brand_devices: Vec<crate::brands::BrandDevice> =
-                                self.brands_devices.lock().map(|d| d.clone()).unwrap_or_default();
-                            for dev in &brand_devices {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("{} · {}", dev.brand, dev.name)).size(13.0));
-                                    ui.label(RichText::new(dev.detail.clone()).size(12.0).color(pal.dim));
-                                    if let Some(on) = dev.on {
-                                        if ui.add(Button::new(if on { "Turn off" } else { "Turn on" }).small()).clicked() {
-                                            let (brand, host, id) = (dev.brand.clone(), dev.host.clone(), dev.id.clone());
-                                            let user = self.cfg.brands.hue_username.clone();
-                                            let status = self.brands_status.clone();
-                                            let devices = self.brands_devices.clone();
-                                            std::thread::spawn(move || {
-                                                let r = match brand.as_str() {
-                                                    "Hue" => crate::brands::hue_set(&host, &user, &id, !on),
-                                                    "Kasa" => crate::brands::kasa_set(&host, !on),
-                                                    "Wemo" => crate::brands::wemo_set(&host, !on),
-                                                    _ => Ok(()),
-                                                };
-                                                match r {
-                                                    Ok(()) => {
-                                                        if let Ok(mut d) = devices.lock() {
-                                                            for x in d.iter_mut() {
-                                                                if x.brand == brand && x.id == id { x.on = Some(!on); }
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => { if let Ok(mut s) = status.lock() { *s = e; } }
-                                                }
-                                            });
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        // ---- Backup & restore (v2.0.13) ----
-                        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Backup & restore", &sq, accent, sq_first == Some("Backup & restore"), |ui| {
-                            ui.label(RichText::new(
-                                "Layout, settings, cameras and account details to a file. Never passwords or tokens; restoring never signs anyone out."
-                            ).size(12.5).color(pal.dim));
-                            ui.add_space(8.0);
-                            Self::field_label(ui, &pal, "Backup file");
-                            ui.add(TextEdit::singleline(&mut self.backup_path).desired_width(ui.available_width()));
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui.add(Button::new("Export backup")).clicked() {
-                                    let text = serde_json::to_string_pretty(&backup_json(&self.cfg))
-                                        .unwrap_or_default();
-                                    match std::fs::write(&self.backup_path, text) {
-                                        Ok(()) => {
-                                            self.backup_status = Some(format!(
-                                                "Backup written to {}", self.backup_path));
-                                            self.toast("Backup exported", false);
-                                        }
-                                        Err(e) => {
-                                            self.backup_status = Some(format!("Export failed: {e}"));
-                                        }
-                                    }
-                                }
-                                if ui.add(Button::new("Import backup")).clicked() {
-                                    let result = std::fs::read_to_string(&self.backup_path)
-                                        .map_err(|e| format!("Could not read that file: {e}"))
-                                        .and_then(|text| serde_json::from_str::<Value>(&text)
-                                            .map_err(|_| "That file is not valid JSON.".to_string()))
-                                        .and_then(|v| apply_backup(&mut self.cfg, &v));
-                                    match result {
-                                        Ok(summary) => {
-                                            self.save();
-                                            self.backup_status = Some(summary);
-                                            self.toast("Backup restored", false);
-                                        }
-                                        Err(e) => { self.backup_status = Some(e); }
-                                    }
-                                }
-                            });
-                            if let Some(status) = &self.backup_status {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(status).size(12.5));
-                            }
-                            ui.add_space(12.0);
-                            ui.label(RichText::new(
-                                "Automatic daily backups are always on (keep the last 7)."
-                            ).size(12.5).color(pal.dim));
-                            ui.label(RichText::new(format!(
-                                "One backup a day in {}, written on open (and at midnight while running).",
-                                auto_backup_dir().display()
-                            )).size(12.5).color(pal.dim));
-                            let autos = list_auto_backups(&auto_backup_dir());
-                            if autos.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(
-                                    "No automatic backups yet.").size(12.5).color(pal.dim));
-                            }
-                            for (date, path) in autos {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&date).size(13.0));
-                                    if ui.add(Button::new("Restore").small()).clicked() {
-                                        let result = std::fs::read_to_string(&path)
-                                            .map_err(|e| format!("Could not read that backup: {e}"))
-                                            .and_then(|text| serde_json::from_str::<Value>(&text)
-                                                .map_err(|_| "That backup is not valid JSON.".to_string()))
-                                            .and_then(|v| apply_backup(&mut self.cfg, &v));
-                                        match result {
-                                            Ok(summary) => {
-                                                self.save();
-                                                self.backup_status = Some(format!(
-                                                    "Automatic backup {date}: {summary}"));
-                                                self.toast("Backup restored", false);
-                                            }
-                                            Err(e) => { self.backup_status = Some(e); }
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        // ---- Appearance ----
-                        Self::settings_panel(ui, &pal, "Appearance", &sq, accent, sq_first == Some("Appearance"), |ui| {
-                            Self::field_label(ui, &pal, "Theme");
-                            let mut theme = self.cfg.prefs.theme.clone();
-                            ComboBox::from_id_salt("set_theme")
-                                .selected_text(match theme.as_str() {
-                                    "light" => "Light",
-                                    "black" => "Black",
-                                    _ => "Dark",
-                                })
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut theme, "dark".to_string(), "Dark");
-                                    ui.selectable_value(&mut theme, "light".to_string(), "Light");
-                                    ui.selectable_value(&mut theme, "black".to_string(), "Black");
-                                });
-                            if theme != self.cfg.prefs.theme {
-                                self.cfg.prefs.theme = theme;
-                                self.save();
-                            }
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "Accent colour");
-                            ui.horizontal(|ui| {
-                                for (name, hex) in ACCENTS {
-                                    let c = hex_to_color32(hex);
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
-                                    let p = ui.painter();
-                                    p.circle_filled(rect.center(), 13.0, c);
-                                    if self.cfg.prefs.accent == hex {
-                                        p.circle_stroke(rect.center(), 14.0, Stroke::new(3.0, pal.text));
-                                    }
-                                    if resp.on_hover_text(name).clicked() {
-                                        self.cfg.prefs.accent = hex.to_string();
-                                        self.save();
-                                    }
-                                }
-                            });
-                            let _ = accent;
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "Card density");
-                            let mut density = self.cfg.prefs.density.clone();
-                            ComboBox::from_id_salt("set_density")
-                                .selected_text(if density == "compact" { "Compact" } else { "Comfortable" })
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut density, "comfortable".to_string(), "Comfortable");
-                                    ui.selectable_value(&mut density, "compact".to_string(), "Compact");
-                                });
-                            if density != self.cfg.prefs.density {
-                                self.cfg.prefs.density = density;
-                                self.save();
-                            }
-                        });
-                        // ---- App updates ----
-                        let mut upd_act: Option<&str> = None;
-                        Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Version {}. Updates check on open, about hourly while running, and on wake — then download, install and relaunch automatically. The buttons below are only a manual override.",
-                                    APP_VERSION
-                                ))
-                                .size(12.5)
-                                .color(pal.dim),
-                            );
-                            ui.add_space(8.0);
-                            if self.update_checking {
-                                ui.label(RichText::new("Checking for updates…").size(13.5));
-                            } else if let Some((got, total)) = self.update_dl {
-                                let frac = if total > 0 {
-                                    got as f32 / total as f32
-                                } else {
-                                    0.0
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .text(format!("Downloading the update… {}%", (frac * 100.0).round() as i64)),
-                                );
-                            } else if let Some(info) = &self.update_info {
-                                if version_newer(&info.version, APP_VERSION) {
-                                    ui.label(
-                                        RichText::new(format!("Version {} is available.", info.version))
-                                            .size(13.5)
-                                            .strong(),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new("Update now").color(Color32::WHITE),
-                                                )
-                                                .fill(accent),
-                                            )
-                                            .clicked()
-                                        {
-                                            upd_act = Some("download");
-                                        }
-                                        if ui.add(Button::new("Open releases page")).clicked() {
-                                            upd_act = Some("releases");
-                                        }
-                                    });
-                                    ui.add_space(6.0);
-                                    self.settings_details(ui, &pal, "upd_how", if cfg!(target_os = "macos") {
-                                            "Updates download the disk image in-app (verified by name, size and SHA-256), swaps the app bundle in place, and relaunches — no browser download, no quarantine prompt. If anything fails, the old version is restored and the downloaded disk image is offered for manual install."
-                                        } else {
-                                            "Updates download the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
-                                        });
-                                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Patched build available — version {} was rebuilt since you installed it.",
-                                            info.version
-                                        ))
-                                        .size(13.5)
-                                        .strong(),
-                                    );
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new("Update now").color(Color32::WHITE),
-                                            )
-                                            .fill(accent),
-                                        )
-                                        .clicked()
-                                    {
-                                        upd_act = Some("download");
-                                    }
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "You're up to date — {} is the latest version.",
-                                            info.version
-                                        ))
-                                        .size(13.5),
-                                    );
-                                }
-                            }
-                            if let Some(stage) = &self.update_stage {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(stage.clone()).size(13.5).strong());
-                            }
-                            if let Some(err) = &self.update_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err.clone()).size(12.5).color(DANGER));
-                                ui.horizontal(|ui| {
-                                    if self.update_manual_dmg.is_some()
-                                        && ui.add(Button::new(if cfg!(target_os = "macos") { "Open downloaded disk image" } else { "Run downloaded installer" })).clicked()
-                                    {
-                                        upd_act = Some("manual");
-                                    }
-                                    if ui.add(Button::new("Open releases page")).clicked() {
-                                        upd_act = Some("releases");
-                                    }
-                                });
-                            }
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui.add(Button::new("Check for updates")).clicked() {
-                                    upd_act = Some("check");
-                                }
-                                if ui.add(Button::new("Reinstall latest")).clicked() {
-                                    upd_act = Some("reinstall");
-                                }
-                            });
-                        });
-                        match upd_act {
-                            Some("check") => self.spawn_update_check(true),
-                            Some("reinstall") =>
-                                self.spawn_update_check_inner(true, true, "manual reinstall"),
-                            Some("download") => self.spawn_update_download(),
-                            Some("manual") => {
-                                if let Some(dmg) = self.update_manual_dmg.clone() {
-                                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
-                                }
-                            }
-                            Some("releases") => {
-                                let _ = open_external(RELEASES_PAGE);
-                            }
-                            _ => {}
+                            self.settings_section_accounts(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_backup_restore(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_appearance(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_app_updates(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_startup_background(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_connection(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_stream_gateway_cameras(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_thermostat(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_car_dronemobile(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_hidden_devices(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_weather(ui, &pal, &sq, accent, sq_first);
+                            self.settings_section_help(ui, &pal, &sq, accent, sq_first);
                         }
-                        // ---- Startup & background (native editions) ----
-                        let mut start_act: Option<(&'static str, String)> = None;
-                        Self::settings_panel(ui, &pal, "Startup & background", &sq, accent, sq_first == Some("Startup & background"), |ui| {
-                            // Server mode forces the tray shell
-                            // (autostart minimized + close to
-                            // tray); show the effective state
-                            // and keep the prefs underneath
-                            // untouched until it turns off.
-                            let server = self.cfg.server_mode;
-                            let mut on = server || self.cfg.prefs.start_with_windows;
-                            if ui.add_enabled(!server,
-                                egui::Checkbox::new(&mut on, AUTOSTART_LABEL)).changed() {
-                                start_act = Some(("toggle", on.to_string()));
-                            }
-                            if server {
-                                ui.label(RichText::new("Server mode keeps the tray icon at sign-in; these choices return when it turns off.").size(12.5).color(pal.dim));
-                            }
-                            {
-                                ui.add_space(6.0);
-                                let mut start_min = server
-                                    || LaunchMode::parse(&self.cfg.prefs.launch_mode)
-                                        == LaunchMode::Minimized;
-                                if ui.add_enabled(!server,
-                                    egui::Checkbox::new(&mut start_min, "Start minimized")).changed() {
-                                    start_act = Some(("mode",
-                                        if start_min { "minimized" } else { "maximized" }
-                                            .to_string()));
-                                }
-                                ui.label(RichText::new(
-                                    "Unchecked: Homestead opens maximized."
-                                ).size(11.5).color(pal.dim));
-                            }
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(CLOSE_TO_TRAY_LABEL).size(12.5).color(pal.dim));
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(if server {
-                                "While hidden in Server mode, background polling pauses and camera/stats run on demand."
-                            } else {
-                                "Start minimized applies to every launch; minimized/hidden keeps refresh and camera previews running in the background."
-                            }).size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "startup_help", AUTOSTART_HELP);
-                        });
-                        match start_act {
-                            Some(("toggle", v)) => {
-                                self.cfg.prefs.start_with_windows = v == "true";
-                                if apply_autostart(&self.cfg) {
-                                    self.toast(
-                                        if self.cfg.prefs.start_with_windows {
-                                            format!("{}: on", AUTOSTART_LABEL)
-                                        } else {
-                                            format!("{}: off", AUTOSTART_LABEL)
-                                        },
-                                        false,
-                                    );
-                                } else {
-                                    // Show the store's truth, not the wish.
-                                    self.cfg.prefs.start_with_windows =
-                                        reg_run_value().is_some();
-                                    self.toast(
-                                        "Couldn't update the startup entry.",
-                                        true,
-                                    );
-                                }
-                                self.save();
-                            }
-                            Some(("mode", m)) => {
-                                self.cfg.prefs.launch_mode = m;
-                                if self.cfg.prefs.start_with_windows {
-                                    apply_autostart(&self.cfg);
-                                }
-                                self.save();
-                            }
-                            _ => {}
-                        }
-                        // ---- Connection ----
-                        Self::settings_panel(ui, &pal, "Connection", &sq, accent, sq_first == Some("Connection"), |ui| {
-                            ui.label(RichText::new("US/EU connect directly; China (and some networks) need a proxy.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "conn_help", "Tuya's cloud API is called straight from this app. The US and EU endpoints accept direct calls; the China endpoint (and some networks) need a CORS-style proxy in between.");
-                            ui.add_space(8.0);
-                            self.proxy_fields(ui, &pal, "set");
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "Autorefresh interval");
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} — adjusts automatically",
-                                    auto_interval_text(self.disc_interval_secs)
-                                ))
-                                .size(12.5)
-                                .color(pal.dim),
-                            );
-                        });
-                        // ---- Stream gateway & cameras ----
-                        Self::settings_panel_folded(self.screenshot_job.is_some(), ui, &pal, "Stream gateway & cameras", &sq, accent, sq_first == Some("Stream gateway & cameras"), |ui| {
-                            ui.label(RichText::new("RTSP previews via bundled ffmpeg — nothing to set up. Optional go2rtc/MediaMTX gateway for ▶ Watch.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "gw_help", "Cameras you add (✎ Edit → + Add camera) stream over RTSP. This app plays them in place: a bundled copy of ffmpeg decodes each stream for the live tile previews and the ▶ Watch player. Alternatively, point ▶ Watch at a small stream gateway on your network — go2rtc or MediaMTX — and Watch opens the gateway's watch page in your browser instead (the gateway needs a stream with the same name as the camera here, fed from the same RTSP address — the card's Copy URL button gives you the exact address). If ffmpeg can't be found, previews switch off and Watch falls back to the external player app below.");
-                            ui.add_space(8.0);
-                            let mut previews = self.cfg.prefs.previews;
-                            if ui
-                                .checkbox(&mut previews, "Live camera previews")
-                                .changed()
-                            {
-                                self.cfg.prefs.previews = previews;
-                                self.save();
-                            }
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Live video in each tile (Stream 2 on Tapo). ▶ Watch uses the card's quality.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
-                            ui.add_space(10.0);
-                            egui::CollapsingHeader::new(RichText::new("Advanced").size(13.0).strong())
-                                .id_salt("gw_advanced")
-                                .default_open(self.screenshot_job.is_some() || !sq.trim().is_empty())
-                                .show(ui, |ui| {
-                            Self::field_label(ui, &pal, "ffmpeg path (optional override)");
-                            let mut ff = self.cfg.prefs.ffmpeg_path.clone();
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut ff)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("Leave empty — the bundled ffmpeg is used"),
-                                )
-                                .changed()
-                            {
-                                self.cfg.prefs.ffmpeg_path = ff;
-                                self.save();
-                            }
-                            ui.add_space(4.0);
-                            let ff_status = match self.ffmpeg_path() {
-                                Some(p) => format!("ffmpeg found: {}", p.display()),
-                                None => "ffmpeg not found — previews are off and ▶ Watch uses the external player.".to_string(),
-                            };
-                            ui.label(RichText::new(ff_status).size(12.5).color(pal.dim));
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "Stream gateway address (optional)");
-                            let mut gw = self.cfg.prefs.gateway_url.clone();
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut gw)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("http://192.168.1.10:1984 (go2rtc) · http://192.168.1.10:8889 (MediaMTX)"),
-                                )
-                                .changed()
-                            {
-                                self.cfg.prefs.gateway_url = gw;
-                                self.save();
-                            }
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "Gateway type");
-                            let mut gwt = self.cfg.prefs.gateway_type.clone();
-                            ComboBox::from_id_salt("set_gw_type")
-                                .selected_text(if gwt == "mediamtx" { "MediaMTX (HLS)" } else { "go2rtc" })
-                                .width(ui.available_width())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut gwt, "go2rtc".to_string(), "go2rtc");
-                                    ui.selectable_value(&mut gwt, "mediamtx".to_string(), "MediaMTX (HLS)");
-                                });
-                            if gwt != self.cfg.prefs.gateway_type {
-                                self.cfg.prefs.gateway_type = gwt;
-                                self.save();
-                            }
-                            ui.add_space(10.0);
-                            Self::field_label(ui, &pal, "External player command (fallback)");
-                            let mut pc = self.cfg.prefs.player_cmd.clone();
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut pc)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("vlc"),
-                                )
-                                .changed()
-                            {
-                                self.cfg.prefs.player_cmd = pc;
-                                self.save();
-                            }
-                            ui.add_space(4.0);
-                            self.settings_details(ui, &pal, "player_help", "The fallback when ffmpeg isn't available (and what “Open in external player” uses): this program is started with the stream URL as its only argument. A bare name like vlc is found even when it isn't on PATH — the Windows App Paths registry entries and the usual install folders are checked too.");
-                                });
-                        });
-                        // ---- Saved login ----
-                        // ---- Thermostat (HomeKit) ----
-                        let tstat_panel_top = ui.cursor().top();
-                        Self::settings_panel(ui, &pal, "Thermostat", &sq, accent, sq_first == Some("Thermostat"), |ui| {
-                            ui.label(RichText::new("HomeKit (local)").size(14.0).strong());
-                            ui.label(RichText::new("Local control over your home network — no cloud. Pairing is single-controller: one computer only.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "hk_help", "Control a HomeKit thermostat (e.g. the Resideo T6 Pro) directly over your home network — no cloud, no account. This works only while this computer is on the same home network as the thermostat. HomeKit pairing is single-controller: only one computer can hold it, which is what the Resideo Connect path below is for.");
-                            ui.add_space(8.0);
-                            let paired = self.cfg.thermostat.clone();
-                            match &paired {
-                                Some(p) => {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Paired with {} ({}) at {}:{}",
-                                            if p.accessory_name.is_empty() {
-                                                "thermostat"
-                                            } else {
-                                                &p.accessory_name
-                                            },
-                                            if p.accessory_model.is_empty() {
-                                                "HomeKit accessory"
-                                            } else {
-                                                &p.accessory_model
-                                            },
-                                            p.accessory_ip,
-                                            p.accessory_port
-                                        ))
-                                        .size(12.5),
-                                    );
-                                    ui.add_space(6.0);
-                                    if ui
-                                        .add(Button::new(
-                                            RichText::new("Forget pairing").color(DANGER),
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.cfg.thermostat = None;
-                                        self.tstat_state = None;
-                                        self.save();
-                                        self.toast("Thermostat pairing forgotten", false);
-                                    }
-                                    self.settings_details(ui, &pal, "hk_forget", "This only forgets the keys on this computer. To clear the thermostat side, use HomeKit Reset on the unit (Menu → Reset → HomeKit Reset). It never touches WiFi, schedule, or the Resideo link.");
-                                }
-                                None => {
-                                    ui.label(RichText::new("Not paired.").size(12.5));
-                                    ui.add_space(6.0);
-                                    // Two-step pairing for rotating-code
-                                    // thermostats: Start pairing opens
-                                    // the session (M1/M2) with no code
-                                    // needed; the thermostat shows its
-                                    // fresh code during the attempt,
-                                    // and Finish sends it (M3..M6).
-                                    // A code typed before Start would
-                                    // already be stale, so the field
-                                    // only appears once a session is
-                                    // open. Only one session at a
-                                    // time: other devices' Start
-                                    // buttons disable while one is
-                                    // pending.
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.tstat_busy
-                                                    && !self.tstat_set_busy
-                                                    && self.tstat_pending.is_none(),
-                                                Button::new("Discover devices"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.spawn_tstat_discover();
-                                        }
-                                        if self.tstat_busy {
-                                            ui.label(
-                                                RichText::new("Working…")
-                                                    .size(12.5)
-                                                    .color(pal.dim),
-                                            );
-                                        }
-                                    });
-                                    let pending_id = self
-                                        .tstat_pending
-                                        .as_ref()
-                                        .map(|p| p.device_id().to_string());
-                                    for dev in self.tstat_discovered.clone() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new(format!(
-                                                "{} — {} {}",
-                                                dev.name,
-                                                dev.model,
-                                                if dev.unpaired {
-                                                    "(unpaired)"
-                                                } else {
-                                                    "(already paired)"
-                                                }
-                                            )).size(13.0));
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    match &pending_id {
-                                                        None => {
-                                                            if ui
-                                                                .add_enabled(
-                                                                    !self.tstat_busy
-                                                                        && !self.tstat_set_busy,
-                                                                    Button::new("Start pairing"),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                self.spawn_tstat_begin(dev.clone());
-                                                            }
-                                                        }
-                                                        Some(pid) if *pid == dev.id => {
-                                                            ui.label(
-                                                                RichText::new("Pairing…")
-                                                                    .size(12.5)
-                                                                    .color(pal.dim),
-                                                            );
-                                                        }
-                                                        Some(_) => {
-                                                            ui.add_enabled(
-                                                                false,
-                                                                Button::new("Start pairing"),
-                                                            );
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        if pending_id.as_deref() == Some(dev.id.as_str()) {
-                                            ui.label(
-                                                RichText::new("Code shown on your thermostat — type it here:")
-                                                    .size(12.5),
-                                            );
-                                            ui.add(
-                                                TextEdit::singleline(&mut self.tstat_setup_code)
-                                                    .hint_text("e.g. 123-45-678"),
-                                            );
-                                            ui.label(
-                                                RichText::new("Type it promptly — the session can time out. If it expires, Start pairing again for a fresh code.")
-                                                    .size(12.5)
-                                                    .color(pal.dim),
-                                            );
-                                            self.settings_details(ui, &pal, "hk_code", "The code is used for this pairing only and is never stored — only the derived keys are saved, like the saved Tuya login above.");
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.tstat_busy
-                                                            && !self.tstat_set_busy
-                                                            && !self
-                                                                .tstat_setup_code
-                                                                .trim()
-                                                                .is_empty(),
-                                                        Button::new("Finish pairing"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.spawn_tstat_finish();
-                                                }
-                                                if ui.add(Button::new("Cancel")).clicked() {
-                                                    // Dropping the pending
-                                                    // session closes its
-                                                    // socket at once.
-                                                    self.tstat_pending = None;
-                                                    self.tstat_error = None;
-                                                }
-                                            });
-                                        }
-                                        ui.separator();
-                                    }
-                                }
-                            }
-                            if let Some(e) = &self.tstat_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
-                            }
-
-                            // ---- Resideo Connect (cloud, v2.0.12) ----
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Resideo Connect (cloud)").size(14.0).strong());
-                            ui.label(RichText::new("Cloud control from anywhere — no HomeKit pairing needed. HomeKit wins when paired; cloud is the fallback. Sign-in happens on Resideo's own page; your password never enters Homestead.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "resideo_help", "Sign in on Resideo's own page in your browser (the same account as the Resideo Connect phone app), paste the redirect address back here, and this computer controls the thermostat through Resideo's cloud. This uses Resideo's unofficial app API (like the DroneMobile car tile): it can break when Resideo changes their service. Only a sign-in token is stored. Sign in separately on each computer; do not copy this app's config between machines, or the sign-in may be revoked.");
-                            ui.add_space(8.0);
-                            let cloud_connected = self.cfg.resideo.clone();
-                            if let Some(cfg) = &cloud_connected {
-                                if self.resideo_needs_sign_in {
-                                    ui.label(
-                                        RichText::new("Your Resideo Connect sign-in expired. Sign in again to resume the cloud thermostat.")
-                                            .size(13.5)
-                                            .color(DANGER),
-                                    );
-                                    ui.add_space(6.0);
-                                } else {
-                                    ui.label(
-                                        RichText::new(if cfg.email.is_empty() {
-                                            "Connected to Resideo Connect".to_string()
-                                        } else {
-                                            format!("Connected as {}", cfg.email)
-                                        })
-                                        .size(13.5),
-                                    );
-                                    if !cfg.device_name.is_empty() {
-                                        ui.label(
-                                            RichText::new(format!("Thermostat: {}", cfg.device_name))
-                                                .size(13.5),
-                                        );
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(!self.resideo_busy, Button::new("↻ Refresh now"))
-                                            .clicked()
-                                        {
-                                            self.tstat_last_fetch = None;
-                                            if self.tstat_source() == TstatSource::Cloud {
-                                                self.spawn_tstat_fetch();
-                                            } else {
-                                                // HomeKit drives the tile;
-                                                // still verify the cloud
-                                                // sign-in with a fetch.
-                                                let config = cfg.clone();
-                                                let session = self.resideo_session.clone();
-                                                let tx = self.resideo_tx.clone();
-                                                self.tstat_fetch_busy = true;
-                                                thread::spawn(move || {
-                                                    let _ = tx.send(match crate::resideo::fetch_state(&config, session) {
-                                                        Ok(outcome) => ResideoResult::Fetched(outcome),
-                                                        Err(e) => ResideoResult::FetchFailed(e),
-                                                    });
-                                                });
-                                            }
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.resideo_busy,
-                                                Button::new(RichText::new("Disconnect").color(DANGER)),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.disconnect_resideo();
-                                        }
-                                    });
-                                }
-                            }
-                            if cloud_connected.is_none() || self.resideo_needs_sign_in {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(!self.resideo_busy, Button::new("Sign in with browser"))
-                                        .on_hover_text("Opens Resideo's own sign-in page in your browser")
-                                        .clicked()
-                                    {
-                                        self.begin_resideo_browser_sign_in();
-                                    }
-                                    if self.resideo_busy {
-                                        ui.label(RichText::new("Working…").size(12.5).color(pal.dim));
-                                    }
-                                    if cloud_connected.is_some()
-                                        && ui
-                                            .add_enabled(
-                                                !self.resideo_busy,
-                                                Button::new(RichText::new("Disconnect").color(DANGER)),
-                                            )
-                                            .clicked()
-                                    {
-                                        self.disconnect_resideo();
-                                    }
-                                });
-                                if self.resideo_browser.is_some() {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("Sign in on the Resideo page that opened in your browser. It will land on a login.resideo.com/ios/…/callback address (a harmless error page) — copy that whole address from the address bar and paste it here. If Resideo's security challenge fails, disable Brave Shields / ad-blocking for login.resideo.com or use another browser:")
-                                            .size(12.5),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.resideo_paste)
-                                            .hint_text("https://login.resideo.com/ios/…/callback?code=…")
-                                            .desired_width(ui.available_width()),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(!self.resideo_busy, Button::new("Complete sign-in"))
-                                            .clicked()
-                                        {
-                                            self.spawn_resideo_browser_complete();
-                                        }
-                                        if ui.add(Button::new("Cancel")).clicked() {
-                                            self.resideo_browser = None;
-                                            self.resideo_paste.clear();
-                                        }
-                                    });
-                                }
-                            }
-                            if let Some(e) = &self.resideo_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
-                            }
-                            // ---- Diagnostics log (v1.6.4) ----
-                            // Timestamped ring buffer of thermostat
-                            // operations (discovery, pairing, fetch,
-                            // set) for debugging. It never carries
-                            // setup codes, keys, or credentials —
-                            // see hap::tstat_log.
-                            ui.add_space(10.0);
-                            egui::CollapsingHeader::new(RichText::new("Diagnostics log").size(14.0).strong())
-                                .id_salt("settings_diag_log")
-                                .default_open(self.screenshot_job.is_some())
-                                .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Recent thermostat/sync activity — copy it if something misbehaves.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
-                            let mut log_text = crate::hap::tstat_log_text();
-                            let service_log = crate::hap::service_log_tail();
-                            let fleet = self.fleet_status_line();
-                            let full_log = if service_log.is_empty() {
-                                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-                            } else {
-                                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-                            };
-                            ui.horizontal(|ui| {
-                                if ui.add(Button::new("Copy diagnostics").small()).clicked() {
-                                    ui.ctx().copy_text(full_log.clone());
-                                    self.toast("Diagnostics log copied", false);
-                                }
-                                if ui.add(Button::new("Save full screenshot").small()).clicked() {
-                                    self.start_dashboard_screenshot();
-                                }
-                            });
-                            ui.label(RichText::new("Screenshot may show your account email/device details — saved locally only, never uploaded.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "shot_help", "Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom, explanations expanded) as two tall PNGs in your Downloads folder, then restores your view and scroll positions.");
-                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut log_text)
-                                        .desired_rows(8)
-                                        .desired_width(f32::INFINITY)
-                                        .interactive(false),
-                                );
-                            });
-                                });
-                        });
-                        if self.settings_jump_thermostat {
-                            // One-shot jump (v2.0.2): the edit bar's
-                            // "+ Add thermostat" button asked for
-                            // this panel. Scroll it to the top of
-                            // the Settings view, then clear the
-                            // flag (scroll_to_rect applies via the
-                            // scroll target on the next frame).
-                            self.settings_jump_thermostat = false;
-                            let rect = egui::Rect::from_min_max(
-                                egui::pos2(0.0, tstat_panel_top),
-                                egui::pos2(ui.available_width(), ui.cursor().top()),
-                            );
-                            ui.scroll_to_rect(rect, Some(Align::TOP));
-                        }
-                        // ---- Car (DroneMobile) ----
-                        let car_panel_top = ui.cursor().top();
-                        Self::settings_panel(ui, &pal, "Car (DroneMobile)", &sq, accent, sq_first == Some("Car (DroneMobile)"), |ui| {
-                            ui.label(RichText::new("Battery/status via DroneMobile's unofficial cloud API. Controls are puzzle-gated; wakes count against the monthly allowance. Password is never stored.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "car_help", "Lock/unlock/remote-start/trunk controls hide behind the tile's collapsed Controls disclosure, each gated by a puzzle confirmation; no panic/aux/location commands exist. Refresh wakes the car for a fresh report (also on launch, and automatically at the interval below when the reading is stale); each wake counts against DroneMobile's monthly command allowance (~500/month). * Voltage is measured at the DroneMobile module's connection point and reads lower than true battery voltage — actual voltage is somewhat higher.");
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Cached-status interval is on the Car tile (default 1 hour); cached reads are free and never wake the car.").size(12.5).color(pal.dim));
-                            ui.add_space(6.0);
-                            Self::field_label(ui, &pal, "Automatic wake when reading is stale");
-                            {
-                                let mut v = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
-                                let label = |h: u64| if h == 0 { "Off".to_string() } else { format!("Every {}", interval_label_min(h * 60)) };
-                                ComboBox::from_id_salt("car_auto_wake")
-                                    .selected_text(label(v))
-                                    .width(220.0)
-                                    .show_ui(ui, |ui| {
-                                        for opt in CAR_AUTO_WAKE_HOURS {
-                                            ui.selectable_value(&mut v, opt, label(opt));
-                                        }
-                                    });
-                                if v != self.cfg.car_auto_wake_hours {
-                                    self.cfg.car_auto_wake_hours = v;
-                                    self.save();
-                                }
-                            }
-                            ui.add_space(8.0);
-                            let connected_email = self
-                                .cfg
-                                .car
-                                .as_ref()
-                                .map(|c| c.email.clone());
-                            if connected_email.is_some() && !self.car_needs_sign_in {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Connected as {}",
-                                        connected_email.as_deref().unwrap_or_default()
-                                    ))
-                                    .size(13.5),
-                                );
-                                ui.add_space(6.0);
-                                if self.car_vehicles.len() > 1 {
-                                    Self::field_label(ui, &pal, "Vehicle");
-                                    let mut selected_id = self
-                                        .cfg
-                                        .car
-                                        .as_ref()
-                                        .and_then(|c| c.vehicle_id.clone())
-                                        .unwrap_or_default();
-                                    let selected_name = self
-                                        .selected_car_vehicle()
-                                        .map(|v| v.display_name())
-                                        .unwrap_or_else(|| "Choose vehicle".to_string());
-                                    let vehicles = self.car_vehicles.clone();
-                                    ComboBox::from_id_salt("car_vehicle")
-                                        .selected_text(selected_name)
-                                        .width(ui.available_width())
-                                        .show_ui(ui, |ui| {
-                                            for vehicle in &vehicles {
-                                                ui.selectable_value(
-                                                    &mut selected_id,
-                                                    vehicle.id.clone(),
-                                                    vehicle.display_name(),
-                                                );
-                                            }
-                                        });
-                                    let current_id = self
-                                        .cfg
-                                        .car
-                                        .as_ref()
-                                        .and_then(|c| c.vehicle_id.clone())
-                                        .unwrap_or_default();
-                                    if selected_id != current_id {
-                                        if let Some(config) = self.cfg.car.as_mut() {
-                                            config.vehicle_id = Some(selected_id);
-                                        }
-                                        self.car_low_battery_state = None;
-                                        self.save();
-                                        self.note_car_low_battery_transition();
-                                    }
-                                } else if let Some(vehicle) = self.selected_car_vehicle() {
-                                    ui.label(
-                                        RichText::new(format!("Vehicle: {}", vehicle.display_name()))
-                                            .size(13.5),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("Vehicle: loading cached status…")
-                                            .size(13.5)
-                                            .color(pal.dim),
-                                    );
-                                }
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.car_busy,
-                                            Button::new(if self.car_waking {
-                                                "Waking car…"
-                                            } else {
-                                                "↻ Refresh now (wakes car)"
-                                            }),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.spawn_car_forced_refresh("manual");
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !self.car_busy,
-                                            Button::new(
-                                                RichText::new("Disconnect").color(DANGER),
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.disconnect_car();
-                                    }
-                                });
-                            } else {
-                                if self.car_needs_sign_in {
-                                    ui.label(
-                                        RichText::new("Your DroneMobile sign-in expired. Sign in again to resume the Car tile.")
-                                            .size(13.5)
-                                            .color(DANGER),
-                                    );
-                                    ui.add_space(6.0);
-                                }
-                                Self::field_label(ui, &pal, "DroneMobile email");
-                                ui.add(
-                                    TextEdit::singleline(&mut self.car_email)
-                                        .hint_text("you@example.com")
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.add_space(6.0);
-                                Self::field_label(ui, &pal, "Password");
-                                ui.add(
-                                    TextEdit::singleline(&mut self.car_password)
-                                        .password(true)
-                                        .desired_width(ui.available_width()),
-                                );
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(!self.car_busy, Button::new("Sign in"))
-                                        .clicked()
-                                    {
-                                        self.spawn_car_sign_in();
-                                    }
-                                    if connected_email.is_some()
-                                        && ui
-                                            .add_enabled(
-                                                !self.car_busy,
-                                                Button::new(
-                                                    RichText::new("Disconnect").color(DANGER),
-                                                ),
-                                            )
-                                            .clicked()
-                                    {
-                                        self.disconnect_car();
-                                    }
-                                });
-                                if let Some(challenge) = self.car_mfa_challenge.clone() {
-                                    ui.add_space(10.0);
-                                    let prompt = match (challenge.is_sms(), &challenge.destination) {
-                                        (true, Some(dest)) => {
-                                            format!("Enter the 6-digit code texted to {dest}.")
-                                        }
-                                        (true, None) => {
-                                            "Enter the 6-digit code texted to your phone."
-                                                .to_string()
-                                        }
-                                        (false, _) => {
-                                            "Enter the 6-digit code from your authenticator app."
-                                                .to_string()
-                                        }
-                                    };
-                                    ui.label(RichText::new(prompt).size(13.5));
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.car_mfa_code)
-                                            .hint_text("123456")
-                                            .desired_width(160.0),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add_enabled(!self.car_busy, Button::new("Verify code"))
-                                            .clicked()
-                                        {
-                                            self.spawn_car_mfa();
-                                        }
-                                        if ui.add(Button::new("Cancel")).clicked() {
-                                            self.car_mfa_challenge = None;
-                                            self.car_mfa_code.clear();
-                                            self.car_error = None;
-                                        }
-                                    });
-                                }
-                            }
-                            if let Some(e) = &self.car_error {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
-                            }
-                        });
-                        if self.settings_jump_car {
-                            self.settings_jump_car = false;
-                            let rect = egui::Rect::from_min_max(
-                                egui::pos2(0.0, car_panel_top),
-                                egui::pos2(ui.available_width(), ui.cursor().top()),
-                            );
-                            ui.scroll_to_rect(rect, Some(Align::TOP));
-                        }
-                        // ---- Hidden devices ----
-                        Self::settings_panel(ui, &pal, "Hidden devices", &sq, accent, sq_first == Some("Hidden devices"), |ui| {
-                            ui.label(
-                                RichText::new("Hidden with ✕ on their card — bring them back here.")
-                                    .size(12.5)
-                                    .color(pal.dim),
-                            );
-                            ui.add_space(6.0);
-                            if self.cfg.layout.hidden.is_empty() {
-                                ui.label(RichText::new("Nothing is hidden. 🎉").size(12.5).color(pal.dim));
-                            }
-                            let hidden = self.cfg.layout.hidden.clone();
-                            for id in hidden {
-                                let name = self
-                                    .device_index(&id)
-                                    .map(|i| self.display(&self.devices[i].clone()))
-                                    .or_else(|| {
-                                        self.camera_index(&id)
-                                            .map(|ci| self.cfg.cameras[ci].name.clone())
-                                    })
-                                    .unwrap_or_else(|| id.clone());
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).size(14.0));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.add(Button::new("Unhide").small()).clicked() {
-                                            self.cfg.layout.hidden.retain(|x| x != &id);
-                                            self.save();
-                                        }
-                                    });
-                                });
-                                ui.separator();
-                            }
-                        });
-                        // ---- Weather ----
-                        Self::settings_panel(ui, &pal, "Weather", &sq, accent, sq_first == Some("Weather"), |ui| {
-                            ui.label(RichText::new(
-                                "Add or remove the Weather tile from the dashboard (\u{270e} Edit)."
-                            ).size(12.5).color(pal.dim));
-                            ui.add_space(8.0);
-                            Self::field_label(ui, &pal, "Location (optional)");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut self.weather_loc_buf)
-                                        .desired_width(260.0)
-                                        .hint_text("City, ZIP code, or lat, lon — blank = locate by IP"),
-                                );
-                                if ui.add(Button::new("Apply")).clicked() {
-                                    self.cfg.weather.location_override =
-                                        self.weather_loc_buf.trim().to_string();
-                                    self.save();
-                                    self.spawn_weather();
-                                }
-                                if ui.add(Button::new("Clear")).clicked() {
-                                    self.weather_loc_buf.clear();
-                                    self.cfg.weather.location_override.clear();
-                                    self.save();
-                                    self.spawn_weather();
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if let Some(r) = &self.cfg.weather.cached {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Showing weather for {} ({:.0}°F, {}).",
-                                        r.place,
-                                        r.temp_f,
-                                        crate::weather::condition_for_code(r.code).1
-                                    ))
-                                    .size(12.5)
-                                    .color(pal.dim),
-                                );
-                            }
-                            if let Some(e) = &self.weather_error {
-                                ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
-                            }
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Privacy: blank location = city-level IP lookup; set a location to skip it. No account or API key.").size(12.5).color(pal.dim));
-                            self.settings_details(ui, &pal, "wx_privacy", "With no location set, the app asks ipwho.is (falling back to ipapi.co) where your IP address is, then fetches conditions from Open-Meteo. Nothing else is sent. Weather refreshes at the interval chosen on the Weather tile (dropdown beside ↻ Refresh, default every 30 minutes); the last reading is kept for offline display.");
-                        });
-                        // ---- Help ----
-                        Self::settings_panel(ui, &pal, "Help", &sq, accent, sq_first == Some("Help"), |ui| {
-                            let paras = [
-                                "How login works. This app signs in to Tuya's cloud with the same account you use in the Smart Life (or Tuya Smart) app, then asks Tuya for your device list and sends control commands — the same approach as the classic Smart Life web dashboards. Pick the region where your account was registered; the wrong region is the most common cause of “login failed”.",
-                                "Your credentials. Your username and password go directly to Tuya's servers (px1.tuya*.com) over HTTPS. They are kept in this app's config file (in your user profile, under Homestead\\config.json) so the app can silently sign back in when the session token expires — use it only on your own devices, and use “Disconnect” above to erase them.",
-                                "The proxy. Some networks block direct calls to Tuya's endpoints. In “Auto” mode, China-region traffic is routed through a community CORS proxy (cors.smartathome.co.uk); US and EU traffic goes direct. Note a proxy can see the requests it forwards (they contain a session token, never your password after sign-in — the sign-in request itself does contain your password, so only use proxies you trust for CN logins).",
-                                "Customising. Sections appear as Cameras, Pinned, Lighting, your groups, Ungrouped, Scenes by default — and in ✎ Edit mode every section header has ↑/↓ buttons to move the section itself; your order sticks. Inside a section, cards sort A–Z by name by default: drag cards into your own order — drag a card by its body and drop it where it belongs, or use the ↑/↓ buttons (that order then sticks, and each section has a “Reset to name order” button) — create groups (rooms), rename devices with an alias, or hide devices you never use. Dragging a card onto another section moves it there. Use the 📌 button on any card to pin a shortcut copy of it in the Pinned section — the device also stays in its group below. Scenes always live in their own Scenes section.",
-                                "Lighting & group controls. Lights organise themselves: any bulb or strip that isn't assigned to one of your groups lives in the built-in Lighting section, and cameras get their own built-in Cameras section the same way — assigning a device to a group always wins over the automatic sections. The Lighting header (and the header of any group containing a light) has group controls: a master switch (on if any member is on; clicking turns the whole group on or off), brightness and colour-temperature sliders showing the members' average, and colour swatches. Group controls broadcast — they send the command to each member in turn, and changing a single light afterwards simply overrides it for that light. Nothing about the group itself is stored.",
-                                "Cameras (RTSP). Tapo cameras: in the Tapo app, open the camera → Settings → Advanced Settings → Camera Account and create a camera account, and make sure RTSP is enabled for the camera. The username and password you add here are that camera account — not your TP-Link cloud account. Then use ✎ Edit → + Add camera and enter the camera's IP address (a fixed or DHCP-reserved IP works best, so the address doesn't change). The app builds the stream address for you: rtsp://user:pass@IP:554/stream1 (high quality) or /stream2 (standard) — or pick “Custom path” for other RTSP cameras. Camera cards live alongside your devices and can be pinned, grouped and reordered the same way; unassigned cameras live in the built-in Cameras section (the first section by default) until you assign them to a group of your own. In Edit mode any tile can be resized by dragging a corner (both axes), its left/right edges (width only) or — on wide tiles — its top/bottom edges (height only) — sizes snap to steps, never freeform: device/scene/camera cards snap to 1, 2 or 3 columns or the full row (this replaces the old camera Normal/Large/Wide choice; an existing camera size carries over as the equivalent step), and the Thermostat, Weather and Car tiles snap to width steps (25/40/55/70/85/100%). Double-click a handle to reset that tile to its default size.",
-                                "Watching a stream. This app plays RTSP streams in place: a bundled copy of ffmpeg decodes the feed for the live tile previews (Tapo Stream 2, the standard-quality stream, to keep tiles light — Large tiles decode it bigger, and a Wide tile uses the quality picked on the card) and for the big ▶ Watch player, which uses the quality picked on the card. Each tile has a frame-rate switch: 12 fps keeps the preview light, Native runs it at the camera's own frame rate, paced by the camera's own timestamps, for a smoother picture. Tile previews can be turned off in Settings → Stream gateway & cameras, where you can also point the app at a different ffmpeg. If ffmpeg can't be found, previews switch off and ▶ Watch falls back to the external player app named in Settings (VLC by default) — or use Copy URL and paste the address into VLC's “Open Network Stream”. If a stream gateway (go2rtc / MediaMTX) is configured instead, ▶ Watch opens the gateway's watch page in your browser. (The web edition of this app can't decode RTSP itself: with a gateway configured, its tiles embed the gateway's feed; without one, its Watch hands the stream to a player app.)",
-                                "Weather. The Weather tile shows current conditions, an hourly strip and a daily outlook for your location, refreshed at the interval chosen on the tile (dropdown beside ↻ Refresh, default every 30 minutes; ↻ Refresh fetches now). Location comes from your IP address via ipwho.is (falling back to ipapi.co) and conditions from Open-Meteo — both free, no account or API key, and nothing else is sent. Settings → Weather can pin a city, ZIP code or coordinates instead, which skips the IP lookup entirely. By default the tile sits beside the Thermostat in landscape and stacks below it in portrait; drag either tile's corner in Edit mode to change how they share the row.",
-                                "Limits. Tuya rate-limits how often the device list can be fetched and how fast commands can be sent. When that happens the app quietly keeps showing the last known states, retries commands a moment later, and stretches its refresh interval until Tuya is happy again — no action needed. Autorefresh every 30s or slower is comfortable.",
-                            ];
-                            for (i, p) in paras.iter().enumerate() {
-                                let (title, body) = match p.split_once(". ") {
-                                    Some((t, b)) => (t.to_string(), b.to_string()),
-                                    None => (format!("Topic {}", i + 1), p.to_string()),
-                                };
-                                egui::CollapsingHeader::new(
-                                    RichText::new(title).size(13.5),
-                                )
-                                .id_salt(("help_topic", i))
-                                .default_open(self.screenshot_job.is_some())
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(body).size(13.5).color(pal.dim),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                            }
-                        });
                         if self.settings_search_scroll {
                             self.settings_search_scroll = false;
                         }
                         ui.add_space(30.0);
                     });
                 });
-            });
+            })
+        }).inner;
+        if let Some(title) = jump_to {
+            self.settings_search.clear();
+            self.settings_jump_section = Some(title);
+        } else if self.settings_jump_section.is_some() {
+            // One frame of scroll_to_rect is enough.
+            self.settings_jump_section = None;
+        }
         self.settings_scroll_metrics = Some((
             scroll_out.state.offset().y,
             scroll_out.content_size.y,
@@ -23113,7 +23305,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.7.0");
+        assert_eq!(APP_VERSION, "2.8.0");
     }
 
     #[test]
@@ -26066,6 +26258,31 @@ mod tests {
     }
 
     #[test]
+    fn settings_wide_layout_rail_and_two_columns() {
+        // v2.8.0: at landscape width the section rail shows
+        // and panels split into two columns instead of one
+        // narrow column with wasted margins.
+        let mut app = test_app(Vec::new());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let texts = render_settings(&mut app, &ctx, vec2(2560.0, 1440.0), 3);
+        // Rail entries are plain buttons: drawn as text.
+        for title in SETTINGS_RAIL_ORDER {
+            assert!(texts.iter().any(|t| t.0 == *title),
+                "rail missing {title}: {texts:?}");
+        }
+        // Left column (Accounts fields) vs right column
+        // (App updates/Thermostat fields) at different x.
+        let left = texts.iter()
+            .find(|t| t.0 == "email or phone").map(|t| t.1.x);
+        let right = texts.iter()
+            .find(|t| t.0 == "Check for updates").map(|t| t.1.x);
+        assert!(left.is_some() && right.is_some(), "{texts:?}");
+        assert!(right.unwrap() > left.unwrap() + 400.0,
+            "columns not split: {left:?} {right:?}");
+    }
+
+    #[test]
     fn settings_search_filters_panels_and_clear_restores() {
         let mut app = test_app(Vec::new());
         let ctx = egui::Context::default();
@@ -26073,8 +26290,11 @@ mod tests {
         app.settings_search = "ffmpeg".to_string();
         let texts = render_settings(&mut app, &ctx, vec2(900.0, 1400.0), 3);
         let drawn: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
-        assert!(drawn.contains(&"Stream gateway & cameras"), "{drawn:?}");
-        assert!(!drawn.contains(&"Appearance"), "{drawn:?}");
+        // Panel titles are collapsing headers now (v2.8.0);
+        // their text sits in clipped shapes the extractor
+        // does not walk, so assert on panel contents.
+        assert!(drawn.iter().any(|t| t.contains("bundled ffmpeg")), "{drawn:?}");
+        assert!(!drawn.contains(&"Black"), "{drawn:?}");
         assert!(drawn.iter().any(|t| t.contains("matching section")), "{drawn:?}");
         // Interval dropdowns no longer live in Settings.
         assert!(!drawn.iter().any(|t| t.contains("Car refresh interval")), "{drawn:?}");
@@ -26083,7 +26303,7 @@ mod tests {
         assert!(texts.iter().any(|t| t.0.contains("No settings match")), "{texts:?}");
         app.settings_search.clear();
         let texts = render_settings(&mut app, &ctx, vec2(900.0, 2000.0), 3);
-        assert!(texts.iter().any(|t| t.0 == "Appearance"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.0 == "Black"), "{texts:?}");
     }
 
     #[test]
@@ -26093,10 +26313,9 @@ mod tests {
         install_fonts(&ctx);
         let texts = render_settings(&mut app, &ctx, vec2(900.0, 7000.0), 3);
         let drawn: Vec<&str> = texts.iter().map(|t| t.0.as_str()).collect();
-        // Disclosure affordances + short summaries visible…
-        assert!(drawn.contains(&"Details"), "{drawn:?}");
-        assert!(drawn.iter().any(|t| t.contains("US/EU connect directly")), "{drawn:?}");
-        assert!(drawn.contains(&"How login works"), "{drawn:?}");
+        // Panel contents visible (headers/summaries sit in
+        // clipped shapes the extractor does not walk)…
+        assert!(drawn.contains(&"Black"), "{drawn:?}");
         // …long bodies hidden until expanded.
         assert!(!drawn.iter().any(|t| t.contains("registry Run key") || t.contains("LaunchAgent in")), "{drawn:?}");
         assert!(!drawn.iter().any(|t| t.contains("same approach as the classic")), "{drawn:?}");
@@ -28202,6 +28421,7 @@ mod tests {
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,
+            settings_jump_section: None,
             backup_path: "Homestead-backup.json".to_string(),
             backup_status: None,
             auto_backup_checked_at: Instant::now(),
