@@ -2101,8 +2101,45 @@ fun PcStatsCard(
                     }
                     fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
                     Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
-                        " \u00b7 gauge to %.0f W \u00b7 not total PC draw".format(st.wattsMax),
+                        " \u00b7 gauge to %.0f W".format(st.wattsMax),
                         color = Dim, fontSize = 11.sp)
+                    // Estimated total PC draw (v0.11.0):
+                    // measured + platform allowance, divided
+                    // by PSU efficiency — labeled estimated,
+                    // never mixed into the measured gauge.
+                    if (st.wattsEstTotal != null && st.wattsEstMax != null
+                        && st.wattsEstMax > 0) {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(vertical = 1.dp)
+                                .testTag("wattage-est-row")) {
+                            Text("Est. total", color = Dim,
+                                fontSize = if (detailed) 14.sp else 13.sp,
+                                modifier = Modifier.width(72.dp))
+                            Box(Modifier.weight(1f)) {
+                                GaugeImage(Draw.pctGauge(
+                                    st.wattsEstTotal / st.wattsEstMax * 100),
+                                    Modifier.height(
+                                        if (detailed) 24.dp else 18.dp))
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Text("~%.0f W".format(st.wattsEstTotal),
+                                color = Txt,
+                                fontSize = if (detailed) 15.sp else 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = androidx.compose.ui.text
+                                    .style.TextAlign.End,
+                                maxLines = 1, softWrap = false,
+                                modifier = Modifier.width(
+                                    if (detailed) 138.dp else 122.dp))
+                        }
+                        Text("estimated total PC draw \u00b7 measured " +
+                            "%.0f W + %.0f W platform, at %.0f%% PSU efficiency"
+                                .format(st.wattsTotal,
+                                    st.wattsEstAllowance ?: 0.0,
+                                    (st.wattsEstEfficiency ?: 0.0) * 100),
+                            color = Dim, fontSize = 11.sp)
+                    }
                 }
                 st.userIdleSecs?.let { idle ->
                     Text(

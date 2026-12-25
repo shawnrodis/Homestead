@@ -116,6 +116,28 @@ impl PcStats {
                     })
                 }),
                 "source": self.watts_source,
+                // Estimated total PC draw (v2.8.0): separate
+                // from the measured total above, labeled
+                // estimated everywhere it renders.
+                "est_total": estimated_total_watts(
+                    self.cpu_watts, self.gpu_watts,
+                    std::env::consts::OS).map(|(t, _, _)| t),
+                "est_max": estimated_total_watts(
+                    self.cpu_watts, self.gpu_watts,
+                    std::env::consts::OS).and_then(|(_, a, e)| {
+                    self.watts_max.or_else(|| {
+                        combine_watts(self.cpu_watts, self.gpu_watts)
+                            .map(|t| watts_gauge_max(
+                                self.gpu_watts_limit,
+                                self.cpu_watts.unwrap_or(0.0), t))
+                    }).map(|m| ((m + a) / e / 50.0).ceil() * 50.0)
+                }),
+                "est_allowance": estimated_total_watts(
+                    self.cpu_watts, self.gpu_watts,
+                    std::env::consts::OS).map(|(_, a, _)| a),
+                "est_efficiency": estimated_total_watts(
+                    self.cpu_watts, self.gpu_watts,
+                    std::env::consts::OS).map(|(_, _, e)| e),
             },
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
@@ -322,6 +344,30 @@ pub fn combine_watts(cpu: Option<f64>, gpu: Option<f64>) -> Option<f64> {
         (None, None) => None,
         (c, g) => Some(c.unwrap_or(0.0) + g.unwrap_or(0.0)),
     }
+}
+
+/// Estimated total PC draw at the wall (v2.8.0, Shawn's ask
+/// 2026-12-25 — reversing the earlier measured-only rule for
+/// this separate, clearly-labeled gauge). Model: measured
+/// CPU+GPU plus a platform allowance for everything with no
+/// sensor (board, RAM, storage, fans, USB), divided by PSU
+/// efficiency. Class by what measured: a GPU board reading
+/// means a desktop with a dGPU; macOS means a laptop; CPU
+/// only elsewhere means a mini-PC/server. Returns
+/// (estimated total, allowance, efficiency) or None when
+/// nothing measured — no sensor, no estimate either.
+pub fn estimated_total_watts(
+    cpu: Option<f64>, gpu: Option<f64>, os: &str,
+) -> Option<(f64, f64, f64)> {
+    let measured = combine_watts(cpu, gpu)?;
+    let (allowance, efficiency) = if gpu.is_some() {
+        (45.0, 0.88)
+    } else if os == "macos" {
+        (8.0, 0.90)
+    } else {
+        (12.0, 0.85)
+    };
+    Some(((measured + allowance) / efficiency, allowance, efficiency))
 }
 
 /// LUID embedded in a GPU performance-counter instance name, e.g.
@@ -2007,6 +2053,25 @@ mod tests {
         // No sensor at all still hides.
         let w = &PcStats::default().to_json()["watts"];
         assert!(w["total"].is_null() && w["max"].is_null());
+    }
+
+    #[test]
+    fn estimated_total_watts_model() {
+        // Desktop dGPU: (140 measured + 45) / 0.88.
+        let (t, a, e) =
+            estimated_total_watts(Some(44.0), Some(96.0), "windows")
+                .unwrap();
+        assert!((t - 210.2).abs() < 0.1 && a == 45.0 && e == 0.88);
+        // N100 server CPU-only: (2 + 12) / 0.85.
+        let (t, _, _) =
+            estimated_total_watts(Some(2.0), None, "windows").unwrap();
+        assert!((t - 16.5).abs() < 0.1);
+        // Mac laptop: (2 + 8) / 0.90.
+        let (t, _, _) =
+            estimated_total_watts(Some(2.0), None, "macos").unwrap();
+        assert!((t - 11.1).abs() < 0.1);
+        // No sensor: no estimate.
+        assert!(estimated_total_watts(None, None, "windows").is_none());
     }
 
     #[test]

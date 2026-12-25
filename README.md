@@ -136,6 +136,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
   Every card collapses from its header (search, rail jumps and full
   screenshots force cards open). Narrow windows keep the single
   column. Same sections, same controls, nothing removed.
+- Companion v0.11.0 adds an estimated total PC draw gauge under the
+  measured CPU+GPU gauge: measured watts plus a platform allowance
+  (45 W desktop with dGPU, 12 W mini-PC/server, 8 W Mac laptop)
+  divided by PSU efficiency (88/85/90%). Labeled estimated with the
+  math shown; the measured gauge is unchanged.
 
 ## What's new in 2.7.0
 

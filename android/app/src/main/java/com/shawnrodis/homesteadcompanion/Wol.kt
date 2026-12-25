@@ -233,6 +233,13 @@ object Power {
         // hides, never estimated.
         val wattsTotal: Double? = null, val wattsMax: Double? = null,
         val wattsCpu: Double? = null, val wattsGpu: Double? = null,
+        // Estimated total PC draw (v0.11.0): desktop-computed
+        // from measured watts + platform allowance / PSU
+        // efficiency; always labeled estimated in the UI.
+        val wattsEstTotal: Double? = null,
+        val wattsEstMax: Double? = null,
+        val wattsEstAllowance: Double? = null,
+        val wattsEstEfficiency: Double? = null,
     )
 
     /** Gauge total/max from whatever components measured.
@@ -978,7 +985,7 @@ object Power {
             }
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
-        val (watts, wattsCpu, wattsGpu) = parseWatts(ctx, pc, o)
+        val (watts, wattsCpu, wattsGpu, wattsEst) = parseWatts(ctx, pc, o)
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
@@ -997,6 +1004,9 @@ object Power {
                 !o.isNull("user_idle_secs")) o.optLong("user_idle_secs") else null,
             wakeAssertions = parseWakeAssertions(o, "wake_assertions"),
             wattsTotal = watts.first, wattsMax = watts.second,
+            wattsEstTotal = wattsEst[0], wattsEstMax = wattsEst[1],
+            wattsEstAllowance = wattsEst[2],
+            wattsEstEfficiency = wattsEst[3],
             wattsCpu = wattsCpu, wattsGpu = wattsGpu,
         )
     }
@@ -1004,9 +1014,13 @@ object Power {
     // Parsed wattage with derivation + once-per-change log, so a
     // hidden gauge always says why (no watts object, all null,
     // or rendered with values).
+    data class Quadruple(
+        val gauge: Pair<Double?, Double?>, val cpu: Double?,
+        val gpu: Double?, val est: List<Double?>)
+
     private fun parseWatts(ctx: Context, pc: PairedPc?,
                            o: org.json.JSONObject):
-        Triple<Pair<Double?, Double?>, Double?, Double?> {
+        Quadruple {
         val w = o.optJSONObject("watts")
         fun wd(k: String) = w?.let {
             if (it.has(k) && !it.isNull(k)) it.getDouble(k) else null }
@@ -1032,7 +1046,9 @@ object Power {
                 DiagLog.log(ctx, "wattage $name: $state")
             }
         }
-        return Triple(gauge, cpu, gpu)
+        return Quadruple(gauge, cpu, gpu,
+            listOf(wd("est_total"), wd("est_max"),
+                wd("est_allowance"), wd("est_efficiency")))
     }
 
     data class TopProcess(
