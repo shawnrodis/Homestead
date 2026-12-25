@@ -58,7 +58,7 @@ pub fn dynamic(sampler: &mut DetailSampler, group: &str) -> Value {
 pub fn display_allowance_w() -> Option<f64> {
     #[cfg(target_os = "macos")]
     {
-        let text = run("ioreg", &["-rn", "AppleBacklightDisplay"])?;
+        let text = super::run("ioreg", &["-rn", "AppleBacklightDisplay"])?;
         let grab = |key: &str| -> Option<f64> {
             text.lines().find(|l| l.contains(key))
                 .and_then(|l| l.rsplit('=').next())
