@@ -53,7 +53,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Loopback only — never 0.0.0.0. The port is fixed so the web page
 /// knows where to look; it is not shown in user-facing copy.
@@ -117,6 +117,13 @@ pub struct WidgetShared {
     /// is open, so a 15 s window keeps Native preview identical
     /// while watched and lets ffmpeg stop entirely when not.
     pub last_poll: Option<Instant>,
+    /// Wall-clock twin of last_poll (patched 2026-12-25):
+    /// the monotonic clock pauses across sleep/hibernate,
+    /// so after wake last_poll looks seconds old while the
+    /// snapshot is from last night and the UI never got its
+    /// repaint wake. System time is the reference that
+    /// cannot lie about a hibernate gap.
+    pub last_poll_wall_ms: i64,
     /// UI wake handle, set by the UI thread on publish: a poll
     /// arriving after an idle stretch requests a repaint so
     /// suspended pumps restart immediately, not on the next
@@ -148,12 +155,29 @@ pub fn new_shared_widgets() -> SharedWidgets {
 /// suspended pumps restart immediately. Every widget route
 /// — snapshot and binary frame alike — must call this, or
 /// the preview would starve its own pump.
+pub fn wall_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// True when the gap since the last poll counts as idle by
+/// either clock. Pure, so the hibernate case is testable:
+/// monotonic gap tiny, wall gap hours.
+pub fn widget_idle_gap(monotonic: Option<Duration>, wall_gap_ms: i64) -> bool {
+    monotonic.map(|d| d >= Duration::from_secs(15)).unwrap_or(true)
+        || wall_gap_ms >= 15_000
+}
+
 fn touch_widget_demand(g: &mut WidgetShared) {
-    let was_idle = g
-        .last_poll
-        .map(|t| t.elapsed() >= Duration::from_secs(15))
-        .unwrap_or(true);
+    let now_ms = wall_now_ms();
+    let was_idle = widget_idle_gap(
+        g.last_poll.map(|t| t.elapsed()),
+        if g.last_poll_wall_ms > 0 { now_ms - g.last_poll_wall_ms } else { i64::MAX },
+    );
     g.last_poll = Some(Instant::now());
+    g.last_poll_wall_ms = now_ms;
     if was_idle {
         if let Some(ctx) = &g.wake_ctx {
             ctx.request_repaint();
@@ -936,6 +960,30 @@ fn process_connection(
                 .and_then(|s| s.parse::<u64>().ok()));
         return camera_frame_response(widgets, &id, since);
     }
+    // Explicit refresh demand from a widget host (patched
+    // 2026-12-25): Picket sends this on resume and whenever
+    // its staleness check sees old data, so the full app
+    // republishes and restarts camera pumps without the
+    // user opening it. Answered here: stamp demand, wake
+    // the UI, report the snapshot stamp we hold.
+    if cfg!(windows) && method == "POST"
+        && path.split('?').next() == Some("/widgets/refresh") {
+        let stamp = {
+            let mut g = match widgets.lock() {
+                Ok(g) => g,
+                Err(_) => return err_reply(500, "widget state unavailable"),
+            };
+            touch_widget_demand(&mut g);
+            if let Some(ctx) = &g.wake_ctx {
+                ctx.request_repaint();
+            }
+            g.snapshot.get("generated_at_ms").cloned()
+                .unwrap_or(Value::Null)
+        };
+        return HttpReply::json(200, json!({
+            "ok": true, "generated_at_ms": stamp,
+        }).to_string());
+    }
     if cfg!(windows) && method == "GET" && path.split('?').next() == Some("/widgets") {
         let include_frames =
             query_param(&path, "frames").as_deref() != Some("none");
@@ -1036,6 +1084,20 @@ mod tests {
             status,
             body: body.clone(),
         }
+    }
+
+    #[test]
+    fn widget_idle_gap_sees_hibernate_by_wall_clock() {
+        // Hibernate: monotonic clock paused (2 s gap) while
+        // wall time jumped ~15 h. Old code read not-idle and
+        // never woke the UI; the widget showed last night.
+        assert!(widget_idle_gap(
+            Some(Duration::from_secs(2)), 15 * 3600 * 1000));
+        assert!(widget_idle_gap(None, 0));
+        assert!(widget_idle_gap(
+            Some(Duration::from_secs(20)), 20_000));
+        assert!(!widget_idle_gap(
+            Some(Duration::from_secs(2)), 2_000));
     }
 
     #[test]

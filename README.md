@@ -130,6 +130,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-25 (desktop v2.7.0):** the Picket widget can now
+  tell live data from a pre-hibernate snapshot. The widget snapshot
+  carries generated_at_ms (system time of the last content change),
+  widget demand checks the wall clock as well as the monotonic one
+  (which pauses across hibernate, so the UI never got its wake), and
+  POST /widgets/refresh lets Picket ask for new data — republish and
+  camera pumps restart — without opening the full app.
+
 - **Patched 2026-12-24 (desktop v2.7.0):** a Mac's RAM
   gauge showed "--%" in Companion. The native-stats change
   asked the 32-bit Mach entry point for the 64-bit VM
