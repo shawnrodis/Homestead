@@ -13140,9 +13140,15 @@ impl App {
             "app": "Homestead",
             // System-time stamp so the Picket widget can tell
             // live data from a pre-hibernate snapshot (patched
-            // 2026-12-25). publish_widget_snapshot keeps the
-            // stamp of the last content change, so an unchanged
-            // snapshot ages honestly instead of looking fresh.
+            // 2026-12-25). The stamp advances on every publish:
+            // it means "Homestead confirmed this snapshot
+            // current at T", not "content last changed at T" —
+            // unchanged weather/thermostat/car values are still
+            // live data, and ageing the stamp on unchanged
+            // content raised a false stale alarm within minutes
+            // (field report 2026-12-25). Across hibernate the
+            // publish stops, the stamp freezes, and staleness
+            // detection still works.
             "generated_at_ms": now_ms(),
             "weather": weather, "car": car,
             "thermostat": thermostat, "cameras": cameras,
@@ -13178,26 +13184,10 @@ impl App {
             return;
         }
         self.widget_publish_at = Some(now);
-        let mut snap = self.widgets_snapshot();
+        let snap = self.widgets_snapshot();
         if let Ok(mut g) = self.widget_shared.lock() {
-            // Keep the previous stamp while content is
-            // unchanged: generated_at_ms means "when this
-            // data last changed", which is what a staleness
-            // check against system time needs.
-            let mut prev = g.snapshot.clone();
-            if let (Some(p), Some(s)) =
-                (prev.as_object_mut(), snap.as_object_mut())
-            {
-                let stamp = p.remove("generated_at_ms");
-                let fresh = s.remove("generated_at_ms");
-                if *p == *s {
-                    if let Some(stamp) = stamp {
-                        s.insert("generated_at_ms".into(), stamp);
-                    }
-                } else if let Some(fresh) = fresh {
-                    s.insert("generated_at_ms".into(), fresh);
-                }
-            }
+            // Stamp always advances (see widgets_snapshot):
+            // confirmed-current time, not last-change time.
             g.snapshot = snap;
         }
     }

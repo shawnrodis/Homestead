@@ -258,11 +258,13 @@ pub fn widgets_response(shared: &SharedWidgets, include_frames: bool)
 /// Conditional GET /widgets (patched 2026-12-25).
 /// Contract for widget hosts (Picket):
 ///   - Every 200 response carries
-///     ETag: "w<fnv1a64-hex>-<generated_at_ms>" and
-///     Cache-Control: no-cache. The hash covers the exact
-///     snapshot content plus each camera's frame seq and
-///     the frames variant, so it changes iff the body a
-///     client would receive changes.
+///     ETag: "w<fnv1a64-hex>" and Cache-Control: no-cache.
+///     The hash covers snapshot content EXCLUDING
+///     generated_at_ms (which advances on every publish as
+///     a confirmed-current stamp) plus each camera's frame
+///     seq and the frames variant, so it changes iff the
+///     meaningful body changes. A 304 therefore also means
+///     "confirmed current just now" for staleness checks.
 ///   - Send it back verbatim as If-None-Match on the next
 ///     poll. Unchanged -> 304, empty body, same ETag.
 ///     Changed (or no/garbled header, old clients) -> 200
@@ -298,7 +300,13 @@ pub fn widgets_etag_of(
             hash = hash.wrapping_mul(0x100000001b3);
         }
     };
-    mix(snapshot.to_string().as_bytes());
+    // Hash content without the confirmed-current stamp:
+    // it advances every publish and must not bust the etag.
+    let mut content = snapshot.clone();
+    if let Some(o) = content.as_object_mut() {
+        o.remove("generated_at_ms");
+    }
+    mix(content.to_string().as_bytes());
     mix(if include_frames { b"|frames" } else { b"|none" });
     let mut seqs: Vec<(&str, u64)> = frame_seqs.to_vec();
     seqs.sort();
@@ -308,8 +316,7 @@ pub fn widgets_etag_of(
         mix(b"=");
         mix(seq.to_string().as_bytes());
     }
-    let stamp = snapshot["generated_at_ms"].as_i64().unwrap_or(0);
-    format!("\"w{hash:016x}-{stamp}\"")
+    format!("\"w{hash:016x}\"")
 }
 
 /// True when an If-None-Match header value matches the
@@ -1187,9 +1194,15 @@ mod tests {
         let snap = json!({"app":"Homestead",
             "generated_at_ms": 1234, "cameras":[]});
         let a = widgets_etag_of(&snap, &[("c1", 7)], false);
-        // Stable for identical content, quoted w<hash>-<stamp>.
+        // Stable for identical content, quoted w<hash>.
         assert_eq!(a, widgets_etag_of(&snap, &[("c1", 7)], false));
-        assert!(a.starts_with("\"w") && a.ends_with("-1234\""));
+        assert!(a.starts_with("\"w") && a.ends_with("\""));
+        // Stamp-only change (confirmed-current advance)
+        // must NOT bust the etag, or 304s never happen.
+        let snap_restamped = json!({"app":"Homestead",
+            "generated_at_ms": 9999, "cameras":[]});
+        assert_eq!(a, widgets_etag_of(
+            &snap_restamped, &[("c1", 7)], false));
         // Frame seq, content, and variant each change it.
         assert_ne!(a, widgets_etag_of(&snap, &[("c1", 8)], false));
         assert_ne!(a, widgets_etag_of(&snap, &[("c1", 7)], true));
