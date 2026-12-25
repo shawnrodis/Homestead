@@ -147,3 +147,29 @@ fn estimate_none_without_any_watts() {
     let stats = crate::stats::PcStats::default();
     assert!(estimate(&stats).is_none());
 }
+
+#[test]
+fn classify_machine_battery_and_chassis() {
+    use super::classify_machine;
+    // Windows laptop by battery / chassis, desktop otherwise.
+    assert_eq!(classify_machine(false, "intel core i7", "xps 15",
+        "", true, &[], None), "laptop");
+    assert_eq!(classify_machine(false, "intel core i7", "xps",
+        "", false, &[9], None), "laptop");
+    assert_eq!(classify_machine(false, "ryzen 9 5900x", "x570",
+        "", false, &[3], None), "desktop");
+    assert_eq!(classify_machine(false, "intel n100", "mini pc",
+        "", false, &[], None), "mini");
+    // Linux DMI chassis_type single value.
+    assert_eq!(classify_machine(false, "intel core i5", "thinkpad",
+        "", false, &[], Some(10)), "laptop");
+    // Macs: MacBook/battery laptop, mini mini, iMac/Studio desktop.
+    assert_eq!(classify_machine(true, "apple m1", "macbook pro",
+        "MacBookPro18,3", true, &[], None), "laptop");
+    assert_eq!(classify_machine(true, "apple m2", "mac mini",
+        "Mac14,3", false, &[], None), "mini");
+    assert_eq!(classify_machine(true, "apple m1", "imac",
+        "iMac21,1", false, &[], None), "desktop");
+    assert_eq!(classify_machine(true, "apple m2 ultra", "mac studio",
+        "Mac14,14", false, &[], None), "desktop");
+}

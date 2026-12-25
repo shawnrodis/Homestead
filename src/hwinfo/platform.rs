@@ -108,7 +108,10 @@ use serde_json::json;
             "system" => format!("{PRE}$cs=Get-CimInstance Win32_ComputerSystem;\
                 $bb=Get-CimInstance Win32_BaseBoard;$bios=Get-CimInstance Win32_BIOS;\
                 $os=Get-CimInstance Win32_OperatingSystem;\
+                $enc=Get-CimInstance Win32_SystemEnclosure|Select-Object -First 1;\
+                $bat=@(Get-CimInstance Win32_Battery).Count;\
                 @{{system_model=$cs.Model;manufacturer=$cs.Manufacturer;\
+                chassis_types=@($enc.ChassisTypes);battery_present=($bat -gt 0);\
                 motherboard=($bb.Manufacturer+' '+$bb.Product);\
                 bios_version=$bios.SMBIOSBIOSVersion;\
                 os_name=$os.Caption;os_build=$os.BuildNumber;\
@@ -232,6 +235,10 @@ use serde_json::json;
                     "os_build": run("sw_vers", &["-buildVersion"])
                         .map(|s| s.trim().to_string()),
                     "model_id": sysctl("hw.model"),
+                    "battery_present": run("ioreg",
+                        &["-rn", "AppleSmartBattery"])
+                        .map(|t| t.contains("AppleSmartBattery"))
+                        .unwrap_or(false),
                 });
                 if let Some(text) = run("system_profiler",
                     &["SPHardwareDataType", "-json"]) {
@@ -596,6 +603,13 @@ use serde_json::json;
                         (a, b) => a.or(b),
                     },
                     "bios_version": dmi("bios_version"),
+                    "chassis_type": dmi("chassis_type")
+                        .and_then(|v| v.parse::<u64>().ok()),
+                    "battery_present": std::fs::read_dir(
+                        "/sys/class/power_supply")
+                        .map(|d| d.flatten().any(|e| e.file_name()
+                            .to_string_lossy().starts_with("BAT")))
+                        .unwrap_or(false),
                     "os_name": os_field("PRETTY_NAME"),
                     "os_version": os_field("VERSION_ID"),
                 })

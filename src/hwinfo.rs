@@ -471,6 +471,57 @@ fn current_inventory() -> Inventory {
         .unwrap_or_default()
 }
 
+/// Machine class for the estimate model. Battery/chassis
+/// evidence beats name heuristics: a Windows laptop (battery
+/// or laptop chassis type) is "laptop", a Mac desktop (Mac
+/// mini/iMac/Studio/Pro model, no battery) is "mini"/"desktop"
+/// instead of the old blanket Mac=laptop.
+pub fn classify_machine(
+    is_macos: bool, cpu_lc: &str, system_lc: &str,
+    model_id: &str, battery: bool,
+    chassis_types: &[u64], chassis_type: Option<u64>,
+) -> &'static str {
+    // SMBIOS chassis: 8 portable, 9 laptop, 10 notebook,
+    // 11 hand-held, 14 sub-notebook, 30 tablet, 31 convertible,
+    // 32 detachable.
+    let laptop_chassis = chassis_types.iter()
+        .chain(chassis_type.iter())
+        .any(|t| matches!(t, 8 | 9 | 10 | 11 | 14 | 30 | 31 | 32));
+    if is_macos {
+        let id = model_id.to_ascii_lowercase();
+        let name = system_lc;
+        if battery || id.contains("macbook")
+            || name.contains("macbook") {
+            return "laptop";
+        }
+        if id.contains("macmini") || name.contains("mac mini") {
+            return "mini";
+        }
+        if id.contains("imac") || id.contains("macstudio")
+            || id.contains("macpro") || name.contains("imac")
+            || name.contains("mac studio")
+            || name.contains("mac pro") {
+            return "desktop";
+        }
+        // Unknown Mac with no battery evidence: keep the old
+        // laptop default only when a battery exists (above);
+        // otherwise desktop is the safer allowance.
+        return "desktop";
+    }
+    if battery || laptop_chassis {
+        return "laptop";
+    }
+    if ["n100", "n95", "n5105", "j4125", "celeron",
+        "pentium silver", "atom"]
+        .iter().any(|k| cpu_lc.contains(k))
+        || ["mini", "nuc", "tiny", "micro", "sff"]
+            .iter().any(|k| system_lc.contains(k))
+    {
+        return "mini";
+    }
+    "desktop"
+}
+
 /// Read inventory from the static sources + one sensors
 /// pass for fan count. Called by the sampler thread only,
 /// at most hourly, only after Companion asked for stats.
@@ -489,18 +540,14 @@ fn refresh_inventory(sampler: &mut DetailSampler) {
         system["system_model"].as_str().unwrap_or(""),
         system["motherboard"].as_str().unwrap_or(""))
         .to_ascii_lowercase();
-    if cfg!(target_os = "macos") {
-        inv.class = "laptop";
-    } else if ["n100", "n95", "n5105", "j4125", "celeron",
-               "pentium silver", "atom"]
-        .iter().any(|k| model_lc.contains(k))
-        || ["mini", "nuc", "tiny", "micro", "sff"]
-            .iter().any(|k| system_lc.contains(k))
-    {
-        inv.class = "mini";
-    } else {
-        inv.class = "desktop";
-    }
+    inv.class = classify_machine(
+        cfg!(target_os = "macos"), &model_lc, &system_lc,
+        system["model_id"].as_str().unwrap_or(""),
+        system["battery_present"].as_bool().unwrap_or(false),
+        &system["chassis_types"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_u64()).collect::<Vec<u64>>())
+            .unwrap_or_default(),
+        system["chassis_type"].as_u64());
     if let Some(modules) = memory["modules"].as_array() {
         inv.ram_modules = modules.iter().map(|m| (
             m["capacity_gb"].as_f64().unwrap_or(0.0),

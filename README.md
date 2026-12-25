@@ -136,7 +136,9 @@ now takes the full window height and columns are manual.
 Patched 2026-12-25: the update banner kept announcing a patch
 the installed build already was; it now confirms on the healthy
 marker and never announces a staged build. Diagnostics log
-moved from Thermostat to Help.
+moved from Thermostat to Help. Machine classification for the
+estimate now uses battery/chassis evidence (Windows laptops
+and Mac desktops class correctly).
 
 - Companion's wattage is one stacked gauge: measured CPU+GPU watts
   in the load colour, then the estimated platform + PSU-loss watts
