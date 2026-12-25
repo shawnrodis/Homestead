@@ -1728,8 +1728,13 @@ object Routes {
         if (status == 401)
             throw ApiException("${pc.name} refused the pairing — pair with it again.")
         if (status != 200)
-            throw ApiException(respBody.optString("error")
-                .ifEmpty { "${pc.name} answered HTTP $status over HS1." })
+            // Carry the status: callers (delta-stats 404
+            // fallback) key off it, and the bare error text
+            // ("not found") hid it over HS1 rungs.
+            throw ApiException(
+                respBody.optString("error")
+                    .ifEmpty { "${pc.name} answered over HS1" } +
+                    " (HTTP $status)", status = status)
         return respBody
     }
 
@@ -1827,8 +1832,10 @@ object Routes {
                     throw ApiException(
                         "${pc.name} refused the pairing — pair with it again.")
                 if (status != 200)
-                    throw ApiException(respBody.optString("error")
-                        .ifEmpty { "${pc.name} answered HTTP $status over HS1." })
+                    throw ApiException(
+                        respBody.optString("error")
+                            .ifEmpty { "${pc.name} answered over relay" } +
+                            " (HTTP $status)", status = status)
                 if (path == "/power/stats")
                     relayStatsCache[pc.id] =
                         System.currentTimeMillis() to JSONObject(respBody.toString())

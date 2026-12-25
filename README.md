@@ -130,6 +130,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.7.0
 
+- **Patched 2026-12-24 (Companion v0.10.0):** Computer
+  stats over Mapped/Punch showed a bare "not found" with no
+  gauges while sessions connected fine. The delta-stats
+  fallback for an older desktop keyed off "404" in the error
+  text, but the HS1 rungs threw only the desktop's "not
+  found" with no status, so the fallback never fired off
+  the LAN route. HS1/relay errors now carry their HTTP
+  status, the fallback recognizes a 404 however it's
+  phrased, and definitive stats errors are logged by name
+  in diagnostics instead of failing silently.
+
 - **Patched 2026-12-24 (desktop v2.7.0, Companion
   v0.10.0):** fixed Computer stats showing "power endpoint
   error (HTTP 404)" with no gauges on the LAN route. The

@@ -1880,6 +1880,13 @@ fun PcStatsCard(
                     }.forEach { Power.recordAwake(ctx, it.id, true) }
                     Triple(st, true, null as String?)
                 } catch (e: Exception) {
+                    // Definitive answers were silent in
+                    // diagnostics (field 2026-12-24: "not found"
+                    // card, nothing in the log). Name them.
+                    if (!Power.isUnreachable(e.message))
+                        Routes.logThrottled(ctx,
+                            "stats-error-${thisPc?.id}",
+                            "stats: ${thisPc?.name} error — ${e.message}")
                     val unreachable = Power.isUnreachable(e.message)
                     Power.recordReachable(ctx, thisPc, !unreachable)
                     if (!unreachable) Power.clearCachedStats(ctx, thisPc)

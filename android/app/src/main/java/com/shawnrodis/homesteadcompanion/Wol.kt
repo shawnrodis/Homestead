@@ -891,6 +891,16 @@ object Power {
         }
     }
 
+    /** A 404 answer to delta stats, however the rung phrased
+     *  it: LAN HTTP carries "(HTTP 404)", HS1/relay used to
+     *  throw only the desktop's bare "not found" error text,
+     *  which slipped past the fallback and left gauges blank
+     *  over Mapped/Punch (field 2026-12-24). */
+    fun isStats404(e: Exception): Boolean =
+        (e as? ApiException)?.status == 404 ||
+            e.message?.contains("404") == true ||
+            e.message?.trim()?.equals("not found", true) == true
+
     private fun statsUncoalesced(ctx: Context, pc: PairedPc?,
                                  urgency: RouteUrgency): Stats {
         // Delta request: name the base sequence we hold; the
@@ -913,8 +923,7 @@ object Power {
                 "/power/stats", timeoutMs = 3000, pc = pc,
                 body = reqBody, urgency = urgency)
         } catch (e: Exception) {
-            if (reqBody == null ||
-                e.message?.contains("404") != true) throw e
+            if (reqBody == null || !isStats404(e)) throw e
             DiagLog.log(ctx, "stats: delta POST 404 from " +
                 "${pc?.name} (older desktop) — refetching full")
             pc?.let { deltaBases.remove(it.id) }

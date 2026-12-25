@@ -28,6 +28,22 @@ class WolTest {
         assertNull(t3); assertNull(m3)
     }
 
+    @Test fun stats404RecognizedOnEveryRung() {
+        // Field 2026-12-24: over Mapped/Punch the HS1 layer
+        // threw only the desktop's bare "not found", so the
+        // delta-stats fallback never fired and gauges stayed
+        // blank while sessions connected every 30 s.
+        assertTrue(Power.isStats404(ApiException("not found")))
+        assertTrue(Power.isStats404(
+            ApiException("not found (HTTP 404)", status = 404)))
+        assertTrue(Power.isStats404(ApiException(
+            "SERVER power endpoint error (HTTP 404).")))
+        assertTrue(!Power.isStats404(
+            ApiException("refused the pairing", status = 401)))
+        assertTrue(!Power.isStats404(
+            ApiException("SERVER unreachable — asleep")))
+    }
+
     @Test fun homeShowsOnlyConfirmedAwake() {
         val ids = listOf("mac", "desktop", "server")
         val activity = mapOf("mac" to 300L, "desktop" to 200L,
