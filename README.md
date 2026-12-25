@@ -133,6 +133,10 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 Patched 2026-12-25: Settings scroll viewport clipped at rail
 height into a black void on wide windows; the rail/scroll row
 now takes the full window height and columns are manual.
+Patched 2026-12-25: the update banner kept announcing a patch
+the installed build already was; it now confirms on the healthy
+marker and never announces a staged build. Diagnostics log
+moved from Thermostat to Help.
 
 - Companion's wattage is one stacked gauge: measured CPU+GPU watts
   in the load colour, then the estimated platform + PSU-loss watts

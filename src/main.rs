@@ -1016,7 +1016,7 @@ const SETTINGS_CATALOG: &[(&str, &str)] = &[
     ("Car (DroneMobile)", "dronemobile vehicle wake automatic stale allowance battery lock unlock remote start trunk sign in mfa"),
     ("Hidden devices", "unhide hidden camera device restore"),
     ("Weather", "location city zip coordinates ip tile show forecast"),
-    ("Help", "how login credentials proxy customising customizing cameras weather limits guide"),
+    ("Help", "how login credentials proxy customising customizing cameras weather limits guide diagnostics log copy screenshot support"),
 ];
 /// Set while a full Settings screenshot is captured so
 /// collapsed cards expand for the documentation image.
@@ -17077,7 +17077,8 @@ impl App {
     /// download, or install stage is pending.
     fn update_banner(&mut self, ui: &mut egui::Ui) {
         let Some(info) = self.update_info.clone() else { return };
-        let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
+        let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch)
+            && self.cfg.update.staged_fingerprint != info.fingerprint();
         if !(version_newer(&info.version, APP_VERSION)
             || patched
             || self.update_dl.is_some()
@@ -20175,7 +20176,8 @@ impl App {
                         } else {
                             "Updates download the installer in-app (verified by name, size and SHA-256), quits, installs silently, and relaunches — no installer wizard. If anything fails, the previous version is restored and the downloaded installer is offered for manual install."
                         });
-                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch) {
+                } else if patch_available(info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch)
+                    && self.cfg.update.staged_fingerprint != info.fingerprint() {
                     ui.label(
                         RichText::new(format!(
                             "Patched build available — version {} was rebuilt since you installed it.",
@@ -20754,50 +20756,6 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
             }
-            // ---- Diagnostics log (v1.6.4) ----
-            // Timestamped ring buffer of thermostat
-            // operations (discovery, pairing, fetch,
-            // set) for debugging. It never carries
-            // setup codes, keys, or credentials —
-            // see hap::tstat_log.
-            ui.add_space(10.0);
-            egui::CollapsingHeader::new(RichText::new("Diagnostics log").size(14.0).strong())
-                .id_salt("settings_diag_log")
-                .default_open(self.screenshot_job.is_some())
-                .show(ui, |ui| {
-            ui.label(
-                RichText::new("Recent thermostat/sync activity — copy it if something misbehaves.")
-                    .size(12.5)
-                    .color(pal.dim),
-            );
-            let mut log_text = crate::hap::tstat_log_text();
-            let service_log = crate::hap::service_log_tail();
-            let fleet = self.fleet_status_line();
-            let full_log = if service_log.is_empty() {
-                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-            } else {
-                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-            };
-            ui.horizontal(|ui| {
-                if ui.add(Button::new("Copy diagnostics").small()).clicked() {
-                    ui.ctx().copy_text(full_log.clone());
-                    self.toast("Diagnostics log copied", false);
-                }
-                if ui.add(Button::new("Save full screenshot").small()).clicked() {
-                    self.start_dashboard_screenshot();
-                }
-            });
-            ui.label(RichText::new("Screenshot may show your account email/device details — saved locally only, never uploaded.").size(12.5).color(pal.dim));
-            self.settings_details(ui, &pal, "shot_help", "Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom, explanations expanded) as two tall PNGs in your Downloads folder, then restores your view and scroll positions.");
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut log_text)
-                        .desired_rows(8)
-                        .desired_width(f32::INFINITY)
-                        .interactive(false),
-                );
-            });
-                });
         });
         if self.settings_jump_thermostat {
             // One-shot jump (v2.0.2): the edit bar's
@@ -21159,6 +21117,50 @@ impl App {
                 });
                 ui.add_space(2.0);
             }
+            // ---- Diagnostics log (v1.6.4) ----
+            // Timestamped ring buffer of thermostat
+            // operations (discovery, pairing, fetch,
+            // set) for debugging. It never carries
+            // setup codes, keys, or credentials —
+            // see hap::tstat_log.
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(RichText::new("Diagnostics log").size(14.0).strong())
+                .id_salt("settings_diag_log")
+                .default_open(self.screenshot_job.is_some())
+                .show(ui, |ui| {
+            ui.label(
+                RichText::new("Recent app activity — copy it if something misbehaves.")
+                    .size(12.5)
+                    .color(pal.dim),
+            );
+            let mut log_text = crate::hap::tstat_log_text();
+            let service_log = crate::hap::service_log_tail();
+            let fleet = self.fleet_status_line();
+            let full_log = if service_log.is_empty() {
+                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+            } else {
+                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
+            };
+            ui.horizontal(|ui| {
+                if ui.add(Button::new("Copy diagnostics").small()).clicked() {
+                    ui.ctx().copy_text(full_log.clone());
+                    self.toast("Diagnostics log copied", false);
+                }
+                if ui.add(Button::new("Save full screenshot").small()).clicked() {
+                    self.start_dashboard_screenshot();
+                }
+            });
+            ui.label(RichText::new("Screenshot may show your account email/device details — saved locally only, never uploaded.").size(12.5).color(pal.dim));
+            self.settings_details(ui, &pal, "shot_help", "Screenshot captures the entire dashboard AND all of Settings (scrolling each top to bottom, explanations expanded) as two tall PNGs in your Downloads folder, then restores your view and scroll positions.");
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut log_text)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .interactive(false),
+                );
+            });
+                });
         });
     }
 
@@ -22431,6 +22433,12 @@ impl eframe::App for App {
             let _ = std::fs::write(update_marker_path("update-ok.txt"),
                 &self.cfg.update.staged_fingerprint);
             crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
+            // Confirm now, not at the next check: otherwise the
+            // banner keeps announcing the patch this build
+            // already is (field report 2026-12-25).
+            if let Some(info) = self.pending_update() {
+                self.confirm_staged_install(&info);
+            }
         }
         // Companion service install/uninstall result (may come
         // from the first-launch prompt, before Settings opens).
