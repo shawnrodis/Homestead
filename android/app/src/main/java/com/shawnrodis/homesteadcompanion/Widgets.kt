@@ -73,6 +73,52 @@ object Draw {
         return gauge(lit, { color }).also { gaugeCache[key] = it }
     }
 
+    /** Stacked wattage: measured segments in the load
+     *  colour, estimated remainder dimmer with diagonal
+     *  hatching so measured vs estimated is unmistakable,
+     *  marker line at the exact measured boundary. */
+    fun stackedWattGauge(st: Gauges.StackedWatts): Bitmap {
+        val key = "stack|${st.measuredSegs}|${st.estSegs}|" +
+            "${(st.measuredFrac * 200).toInt()}"
+        gaugeCache[key]?.let {
+            gaugeCacheHits.incrementAndGet(); return it
+        }
+        gaugeCacheMisses.incrementAndGet()
+        val loadPct = st.estFrac * 100
+        val color = when {
+            loadPct >= 90 -> Pal.DANGER
+            loadPct >= 75 -> Pal.ORANGE
+            else -> Pal.GREEN
+        }
+        val dim = (color and 0x00FFFFFF) or 0x66000000
+        val bmp = gauge(st.measuredSegs + st.estSegs,
+            { i -> if (i < st.measuredSegs) color else dim },
+            marker = st.measuredFrac.toFloat())
+        // Hatch the estimated segments.
+        val c = Canvas(bmp)
+        val w = 1120; val h = 128; val n = Gauges.SEGMENTS
+        val gap = 20f
+        val segW = (w - (n - 1) * gap) / n
+        val hatch = paint(Pal.BG).apply {
+            strokeWidth = 9f
+            alpha = 150
+        }
+        for (i in st.measuredSegs until
+                st.measuredSegs + st.estSegs) {
+            val x = i * (segW + gap)
+            c.save()
+            c.clipRect(RectF(x, 12f, x + segW, h - 12f))
+            var hx = x - h
+            while (hx < x + segW) {
+                c.drawLine(hx, h.toFloat(), hx + h, 0f, hatch)
+                hx += 34f
+            }
+            c.restore()
+        }
+        gaugeCache[key] = bmp
+        return bmp
+    }
+
     fun voltageGauge(v: Double): Bitmap {
         val color = Gauges.voltageColor(v)
         return gauge(Gauges.voltageLit(v), { color })
@@ -423,16 +469,24 @@ object Widgets {
             stats.wattsCpu != null -> "CPU"
             else -> "GPU"
         }
-        v.setTextViewText(R.id.watts,
-            stats.wattsTotal?.let { "$wattsLabel %.0f W".format(it) } ?: "-- W")
+        v.setTextViewText(R.id.watts, when {
+            stats.wattsTotal != null && stats.wattsEstTotal != null ->
+                "$wattsLabel %.0f W \u00b7 ~%.0f W est."
+                    .format(stats.wattsTotal, stats.wattsEstTotal)
+            stats.wattsTotal != null ->
+                "$wattsLabel %.0f W".format(stats.wattsTotal)
+            else -> "-- W"
+        })
         try {
             v.setImageViewBitmap(R.id.cpu_gauge, Draw.pctGauge(stats.cpuPct))
             v.setImageViewBitmap(R.id.gpu_gauge, Draw.pctGauge(stats.gpuPct))
             v.setImageViewBitmap(R.id.vram_gauge, Draw.pctGauge(vramPct))
             v.setImageViewBitmap(R.id.ram_gauge, Draw.pctGauge(stats.ramPct))
-            val wattsPct = if (stats.wattsTotal != null && stats.wattsMax != null && stats.wattsMax > 0)
-                stats.wattsTotal / stats.wattsMax * 100 else null
-            v.setImageViewBitmap(R.id.watts_gauge, Draw.pctGauge(wattsPct))
+            val stacked = Gauges.stackedWatts(stats.wattsTotal,
+                stats.wattsEstTotal, stats.wattsEstMax, stats.wattsMax)
+            v.setImageViewBitmap(R.id.watts_gauge,
+                if (stacked != null) Draw.stackedWattGauge(stacked)
+                else Draw.pctGauge(null))
         } catch (e: Exception) {}
         return v
     }

@@ -240,6 +240,11 @@ object Power {
         val wattsEstMax: Double? = null,
         val wattsEstAllowance: Double? = null,
         val wattsEstEfficiency: Double? = null,
+        // Component-sum breakdown (v0.12.0): ram/storage/
+        // fans/board/usb/display watts + sources, for the
+        // estimate caption. Null on older desktops.
+        val wattsEstBreakdown: Map<String, Double>? = null,
+        val wattsEstClass: String? = null,
     )
 
     /** Gauge total/max from whatever components measured.
@@ -321,7 +326,7 @@ object Power {
     // sequence + desktop version. Any mismatch -> full snapshot.
     private class DeltaBase(
         val payload: org.json.JSONObject, val seq: Long,
-        val version: String,
+        val version: String, val fields: String? = null,
     )
     private val deltaBases =
         java.util.concurrent.ConcurrentHashMap<String, DeltaBase>()
@@ -885,16 +890,18 @@ object Power {
 
     fun stats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx),
               urgency: RouteUrgency = RouteUrgency.POLL_FOREGROUND,
-              ttlMs: Long = 900L): Stats {
+              ttlMs: Long = 900L,
+              fields: String? = null): Stats {
         val target = pc ?: Pcs.selected(ctx)
-        if (target == null) return statsUncoalesced(ctx, pc, urgency)
+        if (target == null)
+            return statsUncoalesced(ctx, pc, urgency, fields)
         // Manual refresh always fetches fresh (ttl 0) and resets
         // the asleep backoff; polling subscribers coalesce.
         val effectiveTtl = if (urgency == RouteUrgency.MANUAL) 0L else ttlMs
         if (urgency == RouteUrgency.MANUAL) Routes.resetBackoff(target.id)
-        return statsCoalescer.get(target.id, effectiveTtl,
-            { System.currentTimeMillis() }) {
-            statsUncoalesced(ctx, target, urgency)
+        return statsCoalescer.get(target.id + "|" + (fields ?: ""),
+            effectiveTtl, { System.currentTimeMillis() }) {
+            statsUncoalesced(ctx, target, urgency, fields)
         }
     }
 
@@ -909,16 +916,25 @@ object Power {
             e.message?.trim()?.equals("not found", true) == true
 
     private fun statsUncoalesced(ctx: Context, pc: PairedPc?,
-                                 urgency: RouteUrgency): Stats {
+                                 urgency: RouteUrgency,
+                                 fields: String? = null): Stats {
         // Delta request: name the base sequence we hold; the
         // desktop replies changed-fields-only when it still
         // holds that base, full snapshot otherwise (connect,
         // version change, reconnect, periodic backstop).
         val base = pc?.let { deltaBases[it.id] }
-        val reqBody = if (base != null && urgency != RouteUrgency.MANUAL)
-            org.json.JSONObject().put("_delta_base_seq", base.seq)
-                .put("_delta_version", base.version)
-            else null
+            ?.takeIf { it.fields == fields }
+        val reqBody = when {
+            base != null && urgency != RouteUrgency.MANUAL ->
+                org.json.JSONObject()
+                    .put("_delta_base_seq", base.seq)
+                    .put("_delta_version", base.version)
+                    .apply { if (fields != null)
+                        put("fields", fields) }
+            fields != null ->
+                org.json.JSONObject().put("fields", fields)
+            else -> null
+        }
         // Explicit POST when a delta body rides along:
         // HttpURLConnection silently rewrites GET+body to POST
         // on the LAN/VPN rungs, and older desktops 404 that.
@@ -960,7 +976,8 @@ object Power {
             }
             if (seq >= 0) {
                 deltaBases[pc.id] = DeltaBase(
-                    org.json.JSONObject(o.toString()), seq, version)
+                    org.json.JSONObject(o.toString()), seq, version,
+                    fields)
             } else {
                 deltaBases.remove(pc.id)
             }
@@ -986,6 +1003,18 @@ object Power {
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
         val (watts, wattsCpu, wattsGpu, wattsEst) = parseWatts(ctx, pc, o)
+        val estBreakdown = o.optJSONObject("watts")
+            ?.optJSONObject("est_breakdown")?.let { b ->
+                listOf("ram_w", "storage_w", "fans_w", "board_w",
+                    "usb_other_w", "display_w")
+                    .mapNotNull { k ->
+                        if (b.has(k) && !b.isNull(k))
+                            k to b.getDouble(k) else null
+                    }.toMap().takeIf { it.isNotEmpty() }
+            }
+        val estClass = o.optJSONObject("watts")
+            ?.optJSONObject("est_breakdown")
+            ?.optString("class")?.takeIf { it.isNotEmpty() }
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
@@ -1008,6 +1037,8 @@ object Power {
             wattsEstAllowance = wattsEst[2],
             wattsEstEfficiency = wattsEst[3],
             wattsCpu = wattsCpu, wattsGpu = wattsGpu,
+            wattsEstBreakdown = estBreakdown,
+            wattsEstClass = estClass,
         )
     }
 

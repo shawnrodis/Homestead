@@ -594,14 +594,17 @@ fn dedupe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String,
 /// with a full snapshot. Correctness: Companion merges the
 /// delta onto exactly the base it named, and merge(diff)==full
 /// is test-proven on both sides.
-fn delta_state() -> &'static std::sync::Mutex<(u64, Option<Value>, u64)> {
+fn delta_state()
+    -> &'static std::sync::Mutex<(u64, Option<Value>, u64, u32)>
+{
     static STATE: std::sync::OnceLock<
-        std::sync::Mutex<(u64, Option<Value>, u64)>> =
+        std::sync::Mutex<(u64, Option<Value>, u64, u32)>> =
         std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new((0, None, 0)))
+    STATE.get_or_init(|| std::sync::Mutex::new((0, None, 0, 0)))
 }
 
-fn delta_stats_reply(full: Value, request: &Value) -> Value {
+fn delta_stats_reply(full: Value, request: &Value,
+                     fields_mask: u32) -> Value {
     let mut state = delta_state().lock().unwrap();
     state.0 += 1;
     let seq = state.0;
@@ -612,9 +615,13 @@ fn delta_stats_reply(full: Value, request: &Value) -> Value {
         .unwrap_or(false);
     // Full snapshot on connect (no base), version change,
     // unknown base (reconnect), and every 60th reply.
+    // A fields change (basic <-> detail groups) forces a
+    // full snapshot: the delta base must carry exactly the
+    // groups the client asked for, nothing pushed beyond.
     let can_delta = base_version_ok
         && base_seq == Some(seq - 1)
         && state.1.is_some()
+        && state.3 == fields_mask
         && state.2 % 60 != 0;
     let reply = if can_delta {
         let prev = state.1.as_ref().unwrap();
@@ -633,6 +640,7 @@ fn delta_stats_reply(full: Value, request: &Value) -> Value {
         f
     };
     state.1 = Some(full);
+    state.3 = fields_mask;
     reply
 }
 
@@ -750,6 +758,11 @@ fn dispatch_inner(
         // on the LAN rung — that 404ed every delta poll.
         ("GET" | "POST", "/power/stats") => {
             crate::stats::note_demand();
+            // Demand groups (v2.9.0): only groups Companion
+            // explicitly asks for are sampled or sent. A
+            // basic poll's payload does not grow.
+            let fields_mask = crate::hwinfo::parse_fields(body);
+            crate::hwinfo::note_demand_mask(fields_mask);
             let mut full = stats.read().map(|s| s.to_json()).unwrap_or_else(|_| json!({"awake": true}));
             if let Some(o) = full.as_object_mut() {
                 o.insert("outside".into(), outside_json(ctx));
@@ -757,8 +770,14 @@ fn dispatch_inner(
                 o.insert("version".into(),
                     json!(env!("CARGO_PKG_VERSION")));
                 o.insert("caps".into(), json!(["relay_z"]));
+                if fields_mask != crate::hwinfo::BASIC_BIT {
+                    o.insert("fields".into(),
+                        json!(crate::hwinfo::fields_echo(fields_mask)));
+                    o.insert("detail".into(),
+                        crate::hwinfo::detail_json(fields_mask));
+                }
             }
-            (200, delta_stats_reply(full, body), None)
+            (200, delta_stats_reply(full, body, fields_mask), None)
         }
         ("POST", "/power/hibernate") | ("POST", "/power/sleep") | ("POST", "/power/reboot") => {
             let action = path.trim_start_matches("/power/").to_string();

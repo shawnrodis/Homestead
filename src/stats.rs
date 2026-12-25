@@ -67,10 +67,14 @@ pub struct PcStats {
     /// macOS only: sleep-preventing `pmset -g assertions`.
     /// None on other platforms / when pmset cannot be read.
     pub wake_assertions: Option<Vec<WakeAssertion>>,
+    /// GPU detail group (v2.9.0): temp/fan/clocks/driver,
+    /// read only while Companion asks for the gpu group.
+    pub gpu_detail: Option<Value>,
 }
 
 impl PcStats {
     pub fn to_json(&self) -> Value {
+        let est = crate::hwinfo::estimate(self);
         json!({
             "awake": true,
             "hostname": crate::power::hostname(),
@@ -119,25 +123,23 @@ impl PcStats {
                 // Estimated total PC draw (v2.8.0): separate
                 // from the measured total above, labeled
                 // estimated everywhere it renders.
-                "est_total": estimated_total_watts(
-                    self.cpu_watts, self.gpu_watts,
-                    std::env::consts::OS).map(|(t, _, _)| t),
-                "est_max": estimated_total_watts(
-                    self.cpu_watts, self.gpu_watts,
-                    std::env::consts::OS).and_then(|(_, a, e)| {
+                "est_total": est.as_ref().map(|e| e.total_w),
+                "est_max": est.as_ref()
+                    .and_then(|e| { let (a, eff) =
+                        (e.allowance_w, e.efficiency);
                     self.watts_max.or_else(|| {
                         combine_watts(self.cpu_watts, self.gpu_watts)
                             .map(|t| watts_gauge_max(
                                 self.gpu_watts_limit,
                                 self.cpu_watts.unwrap_or(0.0), t))
-                    }).map(|m| ((m + a) / e / 50.0).ceil() * 50.0)
+                    }).map(|m| ((m + a) / eff / 50.0).ceil() * 50.0)
                 }),
-                "est_allowance": estimated_total_watts(
-                    self.cpu_watts, self.gpu_watts,
-                    std::env::consts::OS).map(|(_, a, _)| a),
-                "est_efficiency": estimated_total_watts(
-                    self.cpu_watts, self.gpu_watts,
-                    std::env::consts::OS).map(|(_, _, e)| e),
+                "est_allowance": est.as_ref().map(|e| e.allowance_w),
+                "est_efficiency": est.as_ref().map(|e| e.efficiency),
+                // Component-sum breakdown (v2.9.0): where the
+                // allowance comes from, so Companion's caption
+                // can name the math instead of a flat guess.
+                "est_breakdown": est.as_ref().map(|e| e.breakdown_json()),
             },
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
@@ -305,7 +307,7 @@ pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
 /// power_limit_w]". Power fields may be "[N/A]" on some cards.
 pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>)> {
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-    if parts.len() != 4 && parts.len() != 6 {
+    if parts.len() != 4 && parts.len() < 6 {
         return None;
     }
     let watts = |i: usize| parts.get(i).and_then(|v| v.parse::<f64>().ok())
@@ -318,6 +320,25 @@ pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64
         watts(4),
         watts(5),
     ))
+}
+
+/// Extended nvidia-smi line (detail group): temp, fan,
+/// clocks, driver after the six basic fields. "[N/A]" and
+/// friends parse to absent, never fabricated.
+pub fn parse_nvidia_smi_detail(line: &str) -> Value {
+    let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+    let num = |i: usize| parts.get(i)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    crate::hwinfo::filter_empty(serde_json::json!({
+        "model": parts.first().copied(),
+        "temp_c": num(6),
+        "fan_pct": num(7),
+        "core_clock_mhz": num(8),
+        "mem_clock_mhz": num(9),
+        "driver_version": parts.get(10).copied()
+            .filter(|v| !v.is_empty() && *v != "[N/A]"),
+    }))
 }
 
 /// Dynamic gauge full-scale from measured limits/peaks only —
@@ -501,6 +522,14 @@ mod nvml {
         get_limit: unsafe extern "C" fn(Device, *mut c_uint) -> NvmlReturn,
         get_name: unsafe extern "C" fn(Device, *mut c_char, c_uint) -> NvmlReturn,
         name: String,
+        // Detail-group reads (v2.9.0), optional symbols.
+        get_temp: Option<unsafe extern "C" fn(
+            Device, c_uint, *mut c_uint) -> NvmlReturn>,
+        get_fan: Option<unsafe extern "C" fn(
+            Device, *mut c_uint) -> NvmlReturn>,
+        get_clock: Option<unsafe extern "C" fn(
+            Device, c_uint, *mut c_uint) -> NvmlReturn>,
+        driver_version: Option<String>,
     }
     // The library stays loaded for the process life (never
     // dlclosed); the device handle is only used from the GPU
@@ -573,6 +602,16 @@ mod nvml {
                     std::ffi::CStr::from_ptr(buf.as_ptr())
                         .to_string_lossy().into_owned()
                 } else { "NVIDIA GPU".to_string() };
+                let driver_version = sym::<unsafe extern "C" fn(
+                    *mut c_char, c_uint) -> NvmlReturn>(
+                    lib, "nvmlSystemGetDriverVersion")
+                    .and_then(|f| {
+                        let mut b = [0 as c_char; 80];
+                        if f(b.as_mut_ptr(), 80) == 0 {
+                            Some(std::ffi::CStr::from_ptr(b.as_ptr())
+                                .to_string_lossy().into_owned())
+                        } else { None }
+                    });
                 Some(Nvml {
                     device,
                     get_util: sym(lib, "nvmlDeviceGetUtilizationRates")?,
@@ -582,6 +621,10 @@ mod nvml {
                         "nvmlDeviceGetPowerManagementLimit")?,
                     get_name,
                     name,
+                    get_temp: sym(lib, "nvmlDeviceGetTemperature"),
+                    get_fan: sym(lib, "nvmlDeviceGetFanSpeed"),
+                    get_clock: sym(lib, "nvmlDeviceGetClockInfo"),
+                    driver_version,
                 })
             }
         }
@@ -614,6 +657,36 @@ mod nvml {
                     watts, limit))
             }
         }
+
+        /// Detail group: temp/fan/clocks/driver. Called only
+        /// while Companion asks for the gpu group.
+        pub fn detail(&self) -> serde_json::Value {
+            unsafe {
+                let mut temp: c_uint = 0;
+                // NVML_TEMPERATURE_GPU = 0
+                let temp_c = self.get_temp.and_then(|f|
+                    (f(self.device, 0, &mut temp) == 0 && temp > 0)
+                        .then_some(temp));
+                let mut fan: c_uint = 0;
+                let fan_pct = self.get_fan.and_then(|f|
+                    (f(self.device, &mut fan) == 0).then_some(fan));
+                // NVML_CLOCK_GRAPHICS = 0, NVML_CLOCK_MEM = 2
+                let clock = |kind: c_uint| -> Option<c_uint> {
+                    let mut mhz: c_uint = 0;
+                    self.get_clock.and_then(|f|
+                        (f(self.device, kind, &mut mhz) == 0
+                            && mhz > 0).then_some(mhz))
+                };
+                crate::hwinfo::filter_empty(serde_json::json!({
+                    "model": self.name,
+                    "temp_c": temp_c,
+                    "fan_pct": fan_pct,
+                    "core_clock_mhz": clock(0),
+                    "mem_clock_mhz": clock(2),
+                    "driver_version": self.driver_version,
+                }))
+            }
+        }
     }
 }
 
@@ -639,15 +712,23 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
             stats.gpu_watts = watts;
             stats.gpu_watts_limit = limit;
             stats.gpu_util_source = Some("nvml utilization.gpu".into());
+            if crate::hwinfo::group_demanded("gpu") {
+                stats.gpu_detail = Some(nv.detail());
+            }
             return;
         }
         // NVML read failed mid-run (driver reset?): fall back
         // to nvidia-smi for this sample, keep NVML for next.
     }
     GPU_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    let detail = crate::hwinfo::group_demanded("gpu");
     let mut cmd = std::process::Command::new("nvidia-smi");
     cmd.args([
-        "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit",
+        if detail {
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu,fan.speed,clocks.gr,clocks.mem,driver_version"
+        } else {
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit"
+        },
         "--format=csv,noheader,nounits",
     ]);
     crate::hide_console(&mut cmd);
@@ -664,6 +745,12 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
                 stats.gpu_watts = watts;
                 stats.gpu_watts_limit = limit;
                 stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
+                if detail {
+                    if let Some(line) = text.lines().next() {
+                        stats.gpu_detail =
+                            Some(parse_nvidia_smi_detail(line));
+                    }
+                }
                 return;
             }
         }
@@ -1418,7 +1505,7 @@ fn demanded_at(last: u64, now: u64) -> bool {
     last != 0 && now.saturating_sub(last) < DEMAND_WINDOW_MS
 }
 
-fn demanded() -> bool {
+pub fn demanded() -> bool {
     // Strictly on demand in every mode (v2.6.0). Server mode
     // keeps its other low-power behaviours; stats demand no
     // longer depends on it.
@@ -1443,6 +1530,9 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
     // Warm the cache for the first poll after launch.
     note_demand();
     let cache = Arc::new(RwLock::new(PcStats::default()));
+    // HWinfo detail groups + estimate inventory (v2.9.0):
+    // zero reads until Companion asks.
+    crate::hwinfo::start_detail_sampler(enabled.clone(), cache.clone());
     // GPU core on its own 1s thread: utilization.gpu is the metric
     // NVIDIA overlay shows, and at the old 6s cadence it visibly
     // lagged the overlay. nvidia-smi spawn ~1/s only while enabled.
@@ -1464,6 +1554,9 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_util_source = gpu.gpu_util_source;
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
+                        if gpu.gpu_detail.is_some() {
+                            slot.gpu_detail = gpu.gpu_detail;
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(if active { 1000 } else { 250 }));
@@ -1543,6 +1636,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_util_source = slot.gpu_util_source.clone();
                 stats.gpu_watts = slot.gpu_watts;
                 stats.gpu_watts_limit = slot.gpu_watts_limit;
+                stats.gpu_detail = slot.gpu_detail.clone();
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
                 stats.total_watts =

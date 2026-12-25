@@ -128,6 +128,27 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.9.0
+
+- Companion's wattage is one stacked gauge: measured CPU+GPU watts
+  in the load colour, then the estimated platform + PSU-loss watts
+  dimmer and hatched, scaled to the estimated total. The estimate
+  is a component sum from your actual inventory (RAM modules,
+  drives, fan count, board class, display on Mac laptops) divided
+  by an explicit PSU-efficiency assumption, with the breakdown in
+  the payload and named in Companion's caption. Inventory is read
+  once after Companion first asks for stats and cached hourly;
+  nothing is read while nobody polls.
+- HWinfo-level detail groups (CPU/GPU/memory/disk/network/system/
+  sensors/battery) exist behind the stats endpoint, sampled and
+  sent only for groups Companion explicitly asks for in a
+  `fields` request member. Basic polls are unchanged in shape and
+  cost; unasked groups never sample. Sensors come from
+  Libre/OpenHardwareMonitor WMI on Windows when running, IOReport
+  on Mac, hwmon on Linux — absent sources hide, never nag.
+- Companion v0.12.0 renders the stacked gauge in-app and in the
+  home widget.
+
 ## What's new in 2.8.0
 
 - Settings uses the window: on wide windows a section rail on the

@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 19
-        versionName = "0.11.0"
+        versionCode = 20
+        versionName = "0.12.0"
         // arm64-only (patched 2026-12-24): every phone this
         // runs on is arm64; the OpenVPN3/ML Kit/CameraX native
         // libs for armeabi-v7a/x86/x86_64 were dead download

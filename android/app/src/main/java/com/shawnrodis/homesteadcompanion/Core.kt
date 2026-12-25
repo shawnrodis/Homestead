@@ -132,6 +132,38 @@ object Gauges {
         else -> Pal.GREEN
     }
 
+    /** Stacked wattage gauge (v0.12.0): one bar scaled to
+     *  the estimated-total max; the first segment span is
+     *  measured CPU+GPU watts, the remainder is the
+     *  estimated platform + PSU-loss watts. Fractions are
+     *  exact (measured/scaleMax); segment counts round the
+     *  boundary to the 14-segment grid and a marker line
+     *  draws the exact boundary. No estimate -> measured
+     *  only, scaled to the measured max. */
+    data class StackedWatts(
+        val measuredFrac: Double, val estFrac: Double,
+        val measuredSegs: Int, val estSegs: Int,
+        val scaleMax: Double,
+    )
+    fun stackedWatts(measured: Double?, estTotal: Double?,
+                     estMax: Double?, measuredMax: Double?)
+        : StackedWatts? {
+        if (measured == null) return null
+        val scale = when {
+            estTotal != null && estMax != null && estMax > 0 -> estMax
+            measuredMax != null && measuredMax > 0 -> measuredMax
+            else -> return null
+        }
+        val mFrac = (measured / scale).coerceIn(0.0, 1.0)
+        val eFrac = if (estTotal != null)
+            (estTotal / scale).coerceIn(mFrac, 1.0) else mFrac
+        val mSegs = (mFrac * SEGMENTS).roundToInt()
+            .coerceIn(0, SEGMENTS)
+        val eSegs = ((eFrac * SEGMENTS).roundToInt()
+            .coerceIn(mSegs, SEGMENTS)) - mSegs
+        return StackedWatts(mFrac, eFrac, mSegs, eSegs, scale)
+    }
+
     fun cabinLit(tempF: Double): Int =
         ((tempF / 120.0).coerceIn(0.0, 1.0) * SEGMENTS).roundToInt().coerceAtMost(SEGMENTS)
 

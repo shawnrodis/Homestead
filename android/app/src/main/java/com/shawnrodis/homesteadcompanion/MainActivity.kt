@@ -2068,10 +2068,16 @@ fun PcStatsCard(
                         )
                     }
                 }
-                // Wattage gauge (v0.8.0): measured CPU+GPU
-                // watts only, scaled to this machine's gauge
-                // max; hidden entirely with no sensor.
-                if (st.wattsTotal != null && st.wattsMax != null && st.wattsMax > 0) {
+                // Wattage gauge (v0.8.0 measured; v0.12.0
+                // stacked): ONE bar scaled to the estimated
+                // total max — first span measured CPU+GPU in
+                // the load colour, remainder estimated
+                // platform + PSU loss dimmer and hatched, so
+                // measured vs estimated reads at a glance.
+                // Hidden entirely with no sensor/model.
+                val stacked = Gauges.stackedWatts(st.wattsTotal,
+                    st.wattsEstTotal, st.wattsEstMax, st.wattsMax)
+                if (st.wattsTotal != null && stacked != null) {
                     // Log only when the row actually composes —
                     // the parse log alone once claimed "rendered"
                     // while this row sat inside the macOS-only
@@ -2087,12 +2093,15 @@ fun PcStatsCard(
                             fontSize = if (detailed) 14.sp else 13.sp,
                             modifier = Modifier.width(72.dp))
                         Box(Modifier.weight(1f)) {
-                            GaugeImage(Draw.pctGauge(
-                                st.wattsTotal / st.wattsMax * 100),
+                            GaugeImage(Draw.stackedWattGauge(stacked),
                                 Modifier.height(if (detailed) 24.dp else 18.dp))
                         }
                         Spacer(Modifier.width(10.dp))
-                        Text("%.0f W".format(st.wattsTotal),
+                        Text(if (st.wattsEstTotal != null)
+                                "%.0f W \u00b7 ~%.0f W est."
+                                    .format(st.wattsTotal,
+                                        st.wattsEstTotal)
+                            else "%.0f W".format(st.wattsTotal),
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = androidx.compose.ui.text.style.TextAlign.End,
@@ -2101,43 +2110,32 @@ fun PcStatsCard(
                     }
                     fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
                     Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
-                        " \u00b7 gauge to %.0f W".format(st.wattsMax),
+                        " \u00b7 gauge to %.0f W".format(stacked.scaleMax),
                         color = Dim, fontSize = 11.sp)
-                    // Estimated total PC draw (v0.11.0):
-                    // measured + platform allowance, divided
-                    // by PSU efficiency — labeled estimated,
-                    // never mixed into the measured gauge.
-                    if (st.wattsEstTotal != null && st.wattsEstMax != null
-                        && st.wattsEstMax > 0) {
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                                .padding(vertical = 1.dp)
-                                .testTag("wattage-est-row")) {
-                            Text("Est. total", color = Dim,
-                                fontSize = if (detailed) 14.sp else 13.sp,
-                                modifier = Modifier.width(72.dp))
-                            Box(Modifier.weight(1f)) {
-                                GaugeImage(Draw.pctGauge(
-                                    st.wattsEstTotal / st.wattsEstMax * 100),
-                                    Modifier.height(
-                                        if (detailed) 24.dp else 18.dp))
+                    if (st.wattsEstTotal != null) {
+                        // Breakdown math, component-sum model:
+                        // name every allowance part that is
+                        // actually in the estimate.
+                        val parts = listOf(
+                            "ram_w" to "RAM", "storage_w" to "storage",
+                            "fans_w" to "fans", "board_w" to "board",
+                            "display_w" to "display",
+                            "usb_other_w" to "USB/other")
+                            .mapNotNull { (k, label) ->
+                                st.wattsEstBreakdown?.get(k)
+                                    ?.takeIf { it > 0 }
+                                    ?.let { "$label %.0f".format(it) }
                             }
-                            Spacer(Modifier.width(10.dp))
-                            Text("~%.0f W".format(st.wattsEstTotal),
-                                color = Txt,
-                                fontSize = if (detailed) 15.sp else 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = androidx.compose.ui.text
-                                    .style.TextAlign.End,
-                                maxLines = 1, softWrap = false,
-                                modifier = Modifier.width(
-                                    if (detailed) 138.dp else 122.dp))
-                        }
-                        Text("estimated total PC draw \u00b7 measured " +
-                            "%.0f W + %.0f W platform, at %.0f%% PSU efficiency"
-                                .format(st.wattsTotal,
-                                    st.wattsEstAllowance ?: 0.0,
-                                    (st.wattsEstEfficiency ?: 0.0) * 100),
+                        Text("estimated total \u00b7 hatched = " +
+                            if (parts.isNotEmpty())
+                                parts.joinToString(" + ") +
+                                    " W, at %.0f%% PSU efficiency"
+                                        .format((st.wattsEstEfficiency
+                                            ?: 0.0) * 100)
+                            else "%.0f W platform, at %.0f%% PSU efficiency"
+                                .format(st.wattsEstAllowance ?: 0.0,
+                                    (st.wattsEstEfficiency ?: 0.0)
+                                        * 100),
                             color = Dim, fontSize = 11.sp)
                     }
                 }

@@ -80,6 +80,23 @@ class WolTest {
         assertTrue("wattage row before wake block", wake > watts)
     }
 
+    @Test fun stackedWattsBoundaryExact() {
+        // 140 W measured, ~210 W estimated total, scale 600:
+        // measured boundary at exactly 140/600 of the bar.
+        val st = Gauges.stackedWatts(140.0, 210.0, 600.0, 450.0)!!
+        assertEquals(140.0 / 600.0, st.measuredFrac, 0.0001)
+        assertEquals(210.0 / 600.0, st.estFrac, 0.0001)
+        assertEquals(600.0, st.scaleMax, 0.001)
+        assertTrue(st.estSegs > 0)
+        assertTrue(st.measuredSegs + st.estSegs <= Gauges.SEGMENTS)
+        // No estimate: measured-only, measured scale.
+        val m = Gauges.stackedWatts(140.0, null, null, 450.0)!!
+        assertEquals(m.measuredFrac, m.estFrac, 0.0001)
+        assertEquals(0, m.estSegs)
+        // No measured: no gauge.
+        assertNull(Gauges.stackedWatts(null, 210.0, 600.0, 450.0))
+    }
+
     @Test fun parseMacColon() {
         assertArrayEquals(
             byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(),
