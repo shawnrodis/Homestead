@@ -1680,6 +1680,13 @@ mod power {
         /// signed module; see assets/pawnio). None = unprobed.
         #[cfg(target_os = "windows")]
         pawn: Option<Option<crate::pawnio::MsrEnergy>>,
+        /// Next PawnIO/WMI re-probe after a failed open. A
+        /// failed first open (driver busy during an update,
+        /// service restart race) used to hide CPU watts for
+        /// the process's whole life (field 2026-12-26: server
+        /// gauge vanished). Retry every 60 s instead.
+        #[cfg(target_os = "windows")]
+        sensor_retry_at: Option<Instant>,
         /// Windows LHM/OHM WMI fallback: None = unprobed,
         /// Some(false) = absent (never spawn PowerShell again),
         /// Some(true) = poll it (cached, it is not cheap).
@@ -1708,6 +1715,8 @@ mod power {
                 rapl_probed: false,
                 #[cfg(target_os = "windows")]
                 pawn: None,
+                #[cfg(target_os = "windows")]
+                sensor_retry_at: None,
                 wmi_ok: None,
                 wmi_cache: None,
                 #[cfg(target_os = "macos")]
@@ -1773,11 +1782,37 @@ mod power {
             // driver (installed by our installer) + signed
             // module embedded in this exe, reading the CPU's
             // own package-energy MSR. No separate app needed.
-            if self.pawn.is_none() {
+            let retry_due = self.sensor_retry_at
+                .map(|t| Instant::now() >= t).unwrap_or(true);
+            if (self.pawn.is_none()
+                || matches!(self.pawn, Some(None))) && retry_due {
                 self.pawn = Some(crate::pawnio::MsrEnergy::open());
+                if matches!(self.pawn, Some(None)) {
+                    self.sensor_retry_at = Some(Instant::now()
+                        + std::time::Duration::from_secs(60));
+                    // WMI fallback gets a fresh chance too.
+                    if self.wmi_ok == Some(false) {
+                        self.wmi_ok = None;
+                    }
+                }
             }
             if let Some(Some(msr)) = self.pawn.as_mut() {
-                return msr.sample();
+                let (w, source) = msr.sample();
+                if w.is_some() || source != "cpu sensor unavailable" {
+                    return (w, source);
+                }
+                // MSR read failing on a live handle (driver
+                // reset, sleep/hibernate, module evicted by
+                // another process): drop the handle and reopen
+                // shortly instead of hiding watts forever
+                // (field 2026-12-26: server total went -- while
+                // PawnIO had opened fine at service start).
+                crate::hap::tstat_log(
+                    "wattage: PawnIO MSR read failed; reopening driver");
+                self.pawn = None;
+                self.sensor_retry_at = Some(Instant::now()
+                    + std::time::Duration::from_secs(5));
+                return (None, "cpu sensor unavailable (reopening)");
             }
             // Fallback: Libre/OpenHardwareMonitor WMI if the
             // user runs one (pre-2.5.0 behaviour).
@@ -1891,7 +1926,7 @@ mod power {
             if self.logged_rendered != Some(rendered) {
                 self.logged_rendered = Some(rendered);
                 crate::hap::tstat_log(&format!(
-                    "wattage {}: cpu={} gpu={} total={} max={}",
+                    "wattage {}: cpu={} gpu={} total={} max={} source={source}",
                     if rendered { "rendered" } else { "hidden" },
                     stats.cpu_watts.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),
                     gpu.map(|w| format!("{w:.0}W")).unwrap_or_else(|| "--".into()),

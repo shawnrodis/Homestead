@@ -11,6 +11,30 @@ import androidx.work.workDataOf
 import androidx.work.WorkerParameters
 import java.util.concurrent.TimeUnit
 
+/** Stale-DroneMobile auto-wake decision (pure; field
+ *  2026-12-26: cached reads succeeded every ~30 min all night
+ *  while the module had not reported since 1:49 AM — a cached
+ *  read never wakes the car, so age grew to 7+ hours).
+ *  Wake when data age exceeds max(2 h, 2x cached interval);
+ *  failed wakes (no fresh report) retry no sooner than 2 h,
+ *  doubling to a 12 h cap, so a dead/unreachable car cannot
+ *  burn the ~500/month cellular wake budget. A fresh report
+ *  resets the streak. */
+object CarStaleWake {
+    fun thresholdMs(intervalMin: Int): Long =
+        maxOf(120L, 2L * intervalMin.coerceAtLeast(1)) * 60_000L
+    fun retryGapMs(failStreak: Int): Long =
+        minOf(12L, 2L shl failStreak.coerceIn(0, 3)) * 3_600_000L
+    fun shouldWake(nowMs: Long, updatedMs: Long?,
+                   intervalMin: Int, lastAutoWakeMs: Long,
+                   failStreak: Int): Boolean {
+        val updated = updatedMs ?: return false
+        if (nowMs - updated <= thresholdMs(intervalMin)) return false
+        return lastAutoWakeMs <= 0L ||
+            nowMs - lastAutoWakeMs >= retryGapMs(failStreak)
+    }
+}
+
 /** Single-flight operations (Resideo refresh rotation + DroneMobile
  *  allowance both want serialization), cache + widget updates. */
 object Repo {
@@ -125,15 +149,57 @@ object Repo {
         val cachedId = store.secret("drone_id")
         val cachedExp = store.get("drone_id_exp")?.toLongOrNull() ?: 0L
         try {
-            val out = if (wake) Drone.wake(token, store.secret("drone_device"), cachedId, cachedExp)
+            var out = if (wake) Drone.wake(token, store.secret("drone_device"), cachedId, cachedExp)
                 else Drone.fetch(token, store.secret("drone_device"), cachedId, cachedExp)
+            // Stale-data auto-wake: a successful cached read is
+            // not fresh data. If the module has not reported
+            // beyond the threshold, spend one bounded wake
+            // instead of re-checking cache forever.
+            if (!wake && CarStaleWake.shouldWake(
+                    System.currentTimeMillis(), out.car.updatedMs,
+                    store.carIntervalMin,
+                    store.get("drone_auto_wake_ms")?.toLongOrNull() ?: 0L,
+                    store.get("drone_auto_wake_fails")?.toIntOrNull() ?: 0)) {
+                val ageMin = out.car.updatedMs?.let {
+                    (System.currentTimeMillis() - it) / 60_000L }
+                DiagLog.log(ctx, "drone: data stale age_min=$ageMin — auto-waking car")
+                store.put("drone_auto_wake_ms",
+                    System.currentTimeMillis().toString())
+                try {
+                    val woken = Drone.wake(out.auth.refreshToken,
+                        out.auth.deviceKey ?: store.secret("drone_device"),
+                        out.auth.idToken, out.auth.idExpMs)
+                    out = woken
+                    if (woken.advanced == true) {
+                        store.put("drone_auto_wake_fails", null)
+                    } else {
+                        val fails = (store.get("drone_auto_wake_fails")
+                            ?.toIntOrNull() ?: 0) + 1
+                        store.put("drone_auto_wake_fails", fails.toString())
+                        DiagLog.log(ctx, "drone: auto-wake got no fresh " +
+                            "report (streak $fails, next retry in " +
+                            "${CarStaleWake.retryGapMs(fails) / 3_600_000L}h)")
+                    }
+                } catch (e: ApiException) {
+                    // Wake failure must not lose the cached read;
+                    // count it toward the bounded retry streak.
+                    val fails = (store.get("drone_auto_wake_fails")
+                        ?.toIntOrNull() ?: 0) + 1
+                    store.put("drone_auto_wake_fails", fails.toString())
+                    DiagLog.log(ctx, "drone: auto-wake failed " +
+                        "(streak $fails): ${e.message}")
+                    if (e.blocked || e.needsSignIn) throw e
+                }
+            } else if (wake && out.advanced == true) {
+                store.put("drone_auto_wake_fails", null)
+            }
             val (car, auth) = out.car to out.auth
             saveDroneAuth(store, auth)
             clearDroneBlock(store)
             logCar(ctx, if (wake) "wake refresh" else "refresh", car, out.advanced)
             val stamped = car.copy(fetchedMs = System.currentTimeMillis())
             store.car = stamped
-            store.put("car_error", if (wake && out.advanced == false)
+            store.put("car_error", if (out.advanced == false)
                 "Car didn't send a fresh report — showing last known status." else null)
             // Outside temp where the car is (phone location unless
             // overridden) for the jump-start warning. Best-effort:

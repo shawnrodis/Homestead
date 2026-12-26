@@ -88,6 +88,19 @@ object Wol {
         return list
     }
 
+    /** Targets surviving removal of paired computer [pcId]:
+     *  its linked target (explicit pcId, or power-linked by
+     *  host) goes with it — removing a computer removes it
+     *  entirely, it must not resurface in the Wake-on-LAN
+     *  section (field 2026-12-26). Manually added machines
+     *  (no pcId, not power-linked) stay. Pure. */
+    fun targetsAfterPcRemoval(targets: List<WolTarget>,
+                              pcId: String, host: String)
+        : List<WolTarget> = targets.filter { t ->
+            t.pcId != pcId &&
+                !(t.power && host.isNotEmpty() && t.host == host)
+        }
+
     fun remove(ctx: Context, id: String): List<WolTarget> {
         val list = targets(ctx).filter { it.id != id }
         saveTargets(ctx, list)
@@ -245,6 +258,12 @@ object Power {
         // estimate caption. Null on older desktops.
         val wattsEstBreakdown: Map<String, Double>? = null,
         val wattsEstClass: String? = null,
+        // Modeled CPU/GPU watts from the estimate breakdown,
+        // for when no sensor measured (gauge must not vanish
+        // silently; labeled modeled in the UI).
+        val wattsEstCpu: Double? = null,
+        val wattsEstGpu: Double? = null,
+        val wattsSource: String? = null,
     )
 
     /** Gauge total/max from whatever components measured.
@@ -643,8 +662,21 @@ object Power {
                         .put("plug_id", pc.plugId).put("plug_name", pc.plugName))
                 DiagLog.log(ctx, "plug: association synced to ${pc.name} (background)")
             } catch (e: Exception) {
+                // 404 here is by design on a current build: the
+                // plug is not in that computer's known Smart
+                // Life plugs (its GUI never listed them), so
+                // retrying every 5 min only spams the log.
+                // Back off 6 h; phone choice stands regardless.
+                val unknownPlug = e.message?.contains("404") == true
+                if (unknownPlug) plugSyncAt[pc.id] =
+                    System.currentTimeMillis() + 6 * 3_600_000L -
+                        5 * 60_000L
                 DiagLog.log(ctx, "plug: background sync to ${pc.name} " +
-                    "skipped (${e.message}) — phone choice stands")
+                    "skipped (${e.message}" +
+                    (if (unknownPlug)
+                        "; plug not in that computer's known plugs" +
+                            ", retrying in 6h" else "") +
+                    ") — phone choice stands")
             }
         }.apply { isDaemon = true }.start()
     }
@@ -1039,6 +1071,16 @@ object Power {
             wattsCpu = wattsCpu, wattsGpu = wattsGpu,
             wattsEstBreakdown = estBreakdown,
             wattsEstClass = estClass,
+            wattsEstCpu = o.optJSONObject("watts")
+                ?.optJSONObject("est_breakdown")?.let { b ->
+                    if (b.has("cpu_w") && !b.isNull("cpu_w"))
+                        b.getDouble("cpu_w") else null },
+            wattsEstGpu = o.optJSONObject("watts")
+                ?.optJSONObject("est_breakdown")?.let { b ->
+                    if (b.has("gpu_w") && !b.isNull("gpu_w"))
+                        b.getDouble("gpu_w") else null },
+            wattsSource = o.optJSONObject("watts")
+                ?.optString("source")?.takeIf { it.isNotEmpty() },
         )
     }
 

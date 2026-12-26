@@ -2075,9 +2075,22 @@ fun PcStatsCard(
                 // platform + PSU loss dimmer and hatched, so
                 // measured vs estimated reads at a glance.
                 // Hidden entirely with no sensor/model.
-                val stacked = Gauges.stackedWatts(st.wattsTotal,
-                    st.wattsEstTotal, st.wattsEstMax, st.wattsMax)
-                if (st.wattsTotal != null && stacked != null) {
+                // No sensor measured (e.g. server PawnIO open
+                // failed): fall back to the modeled CPU/GPU
+                // span from the estimate breakdown, labeled
+                // modeled — the gauge must not silently vanish
+                // (field 2026-12-26, SERVER-SHAWNR).
+                val modeledSpan = listOfNotNull(
+                    st.wattsEstCpu, st.wattsEstGpu)
+                    .takeIf { it.isNotEmpty() }?.sum()
+                val spanW = st.wattsTotal ?: modeledSpan
+                val modeled = st.wattsTotal == null
+                val stacked = Gauges.stackedWatts(spanW,
+                    st.wattsEstTotal,
+                    st.wattsEstMax ?: st.wattsEstTotal?.let {
+                        maxOf(50.0, Math.ceil(it * 1.5 / 50.0) * 50.0) },
+                    st.wattsMax)
+                if (spanW != null && stacked != null) {
                     // Log only when the row actually composes —
                     // the parse log alone once claimed "rendered"
                     // while this row sat inside the macOS-only
@@ -2089,7 +2102,7 @@ fun PcStatsCard(
                     Row(verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)
                             .testTag("wattage-row")) {
-                        Text(when { st.wattsCpu != null && st.wattsGpu != null -> "CPU+GPU"; st.wattsCpu != null -> "CPU W"; else -> "GPU W" }, color = Dim,
+                        Text(when { st.wattsCpu != null && st.wattsGpu != null -> "CPU+GPU"; st.wattsCpu != null || (modeled && st.wattsEstCpu != null) -> "CPU W"; else -> "GPU W" }, color = Dim,
                             fontSize = if (detailed) 14.sp else 13.sp,
                             modifier = Modifier.width(72.dp))
                         Box(Modifier.weight(1f)) {
@@ -2097,11 +2110,14 @@ fun PcStatsCard(
                                 Modifier.height(if (detailed) 24.dp else 18.dp))
                         }
                         Spacer(Modifier.width(10.dp))
-                        Text(if (st.wattsEstTotal != null)
-                                "%.0f W \u00b7 ~%.0f W est."
-                                    .format(st.wattsTotal,
-                                        st.wattsEstTotal)
-                            else "%.0f W".format(st.wattsTotal),
+                        Text(when {
+                                modeled && st.wattsEstTotal != null ->
+                                    "~%.0f W est.".format(st.wattsEstTotal)
+                                st.wattsEstTotal != null ->
+                                    "%.0f W \u00b7 ~%.0f W est."
+                                        .format(spanW, st.wattsEstTotal)
+                                else -> "%.0f W".format(spanW)
+                            },
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = androidx.compose.ui.text.style.TextAlign.End,
@@ -2109,8 +2125,13 @@ fun PcStatsCard(
                             modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
                     }
                     fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
-                    Text("measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
-                        " \u00b7 gauge to %.0f W".format(stacked.scaleMax),
+                    Text(if (modeled)
+                            "modeled (no sensor) \u00b7 CPU ${w(st.wattsEstCpu)}" +
+                                " \u00b7 GPU ${w(st.wattsEstGpu)}" +
+                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax)
+                        else
+                            "measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
+                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax),
                         color = Dim, fontSize = 11.sp)
                     if (st.wattsEstTotal != null) {
                         // Breakdown math, component-sum model:

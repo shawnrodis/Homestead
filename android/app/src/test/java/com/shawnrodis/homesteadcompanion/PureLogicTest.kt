@@ -251,3 +251,42 @@ class ReverseReconnectBackoffTest {
         assertTrue(reverseReconnectDelayMs(0, 0.0) >= 1_000L)
     }
 }
+
+class CarStaleWakeTest {
+    @Test fun wakesOnlyBeyondThreshold() {
+        val now = 100L * 3_600_000L
+        // 1 h old, 1 h interval: not stale enough.
+        assertTrue(!CarStaleWake.shouldWake(
+            now, now - 3_600_000L, 60, 0L, 0))
+        // 7 h old (field 2026-12-26): wake.
+        assertTrue(CarStaleWake.shouldWake(
+            now, now - 7 * 3_600_000L, 60, 0L, 0))
+        // Unknown timestamp: never wake blind.
+        assertTrue(!CarStaleWake.shouldWake(now, null, 60, 0L, 0))
+    }
+    @Test fun failedWakesBackOffBounded() {
+        val now = 100L * 3_600_000L
+        val stale = now - 7 * 3_600_000L
+        // Woke 1 h ago, failed once: retry gap is 4 h.
+        assertTrue(!CarStaleWake.shouldWake(
+            now, stale, 60, now - 3_600_000L, 1))
+        assertTrue(CarStaleWake.shouldWake(
+            now, stale, 60, now - 5 * 3_600_000L, 1))
+        // Gap caps at 12 h however long the streak.
+        assertEquals(12L * 3_600_000L, CarStaleWake.retryGapMs(9))
+    }
+}
+
+class PcRemovalTest {
+    @Test fun removalDeletesLinkedTargetKeepsManual() {
+        val linked = WolTarget("a", "SERVER", "AA:BB:CC:DD:EE:FF",
+            host = "192.168.1.5", power = true, pcId = "pc1")
+        val hostLinked = WolTarget("b", "DESKTOP", "AA:BB:CC:DD:EE:01",
+            host = "192.168.1.6", power = true)
+        val manual = WolTarget("c", "NAS", "AA:BB:CC:DD:EE:02",
+            host = "192.168.1.7")
+        val after = Wol.targetsAfterPcRemoval(
+            listOf(linked, hostLinked, manual), "pc1", "192.168.1.6")
+        assertEquals(listOf("c"), after.map { it.id })
+    }
+}

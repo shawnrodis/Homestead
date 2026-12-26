@@ -433,6 +433,12 @@ object Pcs {
             (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
 
     fun remove(ctx: Context, id: String) {
+        val removed = list(ctx).firstOrNull { it.id == id }
+        // Entirely gone: its Wake-on-LAN target goes too, or
+        // it resurfaces in the Wake-on-LAN section (the
+        // manager only hides targets linked to a paired PC).
+        Wol.saveTargets(ctx, Wol.targetsAfterPcRemoval(
+            Wol.targets(ctx), id, removed?.host ?: ""))
         val list = list(ctx).filter { it.id != id }
         Store(ctx).putSecret("power_token_$id", null)
         Store(ctx).put("pc_stats_json_$id", null)

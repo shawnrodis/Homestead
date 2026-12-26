@@ -152,6 +152,17 @@ cache persists on disk with its hourly TTL so service
 restarts skip the inventory burst, and GET /widgets answers
 conditional polls with 304 + ETag when the snapshot is
 unchanged (old widget hosts unaffected).
+Patched 2026-12-26: Companion auto-wakes the car when
+DroneMobile data goes stale (age beyond max(2 h, 2x the cached
+interval); failed wakes retry with 2 h doubling to 12 h backoff
+so a dead car can't burn the cellular wake budget) instead of
+re-reading cache forever. Removing a paired computer in
+Companion now deletes its Wake-on-LAN target too — entirely
+gone, manually added machines stay. Wattage: a failed PawnIO
+open retries every 60 s instead of hiding CPU watts for the
+process's life, and Companion shows the modeled estimate
+(labeled modeled) when no sensor measured instead of the
+gauge vanishing.
 
 - Companion's wattage is one stacked gauge: measured CPU+GPU watts
   in the load colour, then the estimated platform + PSU-loss watts
