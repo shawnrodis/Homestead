@@ -5483,6 +5483,7 @@ fn spawn_pump(
                                             h,
                                             rgba: buf.clone(),
                                             seq,
+                                            arrived_wall_ms: bridge::wall_now_ms(),
                                             encoded: None,
                                             jpeg: None,
                                         },
@@ -10084,14 +10085,36 @@ impl App {
         // hard. This is also the network-not-ready-yet safety
         // net after resume: if the first restart raced the
         // network coming back, the stall fires 20 s later.
-        // Skipped while only a widget host watches (the worker
-        // then doesn't forward frames to the UI, so arrivals
-        // legitimately stop updating here).
+        // Widget-only watching counts too (patched
+        // 2026-12-26): the worker stamps every frame's
+        // wall-clock arrival in shared state, so a pump that
+        // died across hibernate restarts while Homestead sits
+        // hidden in the tray — previously the watchdog only
+        // ran on screen and the Picket camera stayed frozen
+        // until the window was shown.
         {
             let now = Instant::now();
+            let wall = bridge::wall_now_ms();
+            let frame_age_ms: std::collections::HashMap<String, i64> =
+                self.widget_shared.lock().map(|g| g.frames.iter()
+                    .map(|(id, f)| (format!("cam:{id}"), wall - f.arrived_wall_ms))
+                    .collect()).unwrap_or_default();
             let stalled: Vec<String> = self.pumps.iter()
-                .filter(|(_, p)| p.ui_wants_frames.load(Ordering::Relaxed)
-                    && pump_stalled(p.state, p.stat_last_arrival, p.started_at, now))
+                .filter(|(k, p)| {
+                    if p.state == PumpState::Backoff { return false; }
+                    if p.ui_wants_frames.load(Ordering::Relaxed) {
+                        pump_stalled(p.state, p.stat_last_arrival, p.started_at, now)
+                    } else if demand {
+                        // Widget host watching: shared frame
+                        // arrival is the truth. No frame yet
+                        // counts from pump start.
+                        match frame_age_ms.get(*k) {
+                            Some(age) => *age >= (PUMP_STALL_SECS as i64) * 1000,
+                            None => now.duration_since(p.started_at)
+                                >= Duration::from_secs(PUMP_STALL_SECS),
+                        }
+                    } else { false }
+                })
                 .map(|(k, _)| k.clone()).collect();
             for k in stalled {
                 crate::hap::tstat_log(&format!(

@@ -94,6 +94,9 @@ pub struct WidgetFrame {
     pub h: usize,
     pub rgba: Vec<u8>,
     pub seq: u64,
+    /// Wall-clock arrival (patched 2026-12-26): lets the stall
+    /// watchdog work while only a widget host watches.
+    pub arrived_wall_ms: i64,
     /// PNG (base64) cache for `seq`, filled by the first poll that
     /// needs it so repeat polls of the same frame never re-encode.
     /// Legacy path: old Picket builds read frame_png from
@@ -168,6 +171,22 @@ pub fn wall_now_ms() -> i64 {
 pub fn widget_idle_gap(monotonic: Option<Duration>, wall_gap_ms: i64) -> bool {
     monotonic.map(|d| d >= Duration::from_secs(15)).unwrap_or(true)
         || wall_gap_ms >= 15_000
+}
+
+/// Throttled widget-route log (patched 2026-12-26): first
+/// request after an idle gap, then at most one line a minute,
+/// so a stale-after-resume report shows whether polls arrive.
+fn log_widget_request(route: &str, status: u16, stamp: Option<i64>) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LAST: AtomicI64 = AtomicI64::new(0);
+    let now = wall_now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if now - last >= 60_000 {
+        LAST.store(now, Ordering::Relaxed);
+        crate::hap::tstat_log(&format!(
+            "widget request {route} -> {status} snapshot_stamp={stamp:?} stamp_age_ms={}",
+            stamp.map(|t| now - t).unwrap_or(-1)));
+    }
 }
 
 fn touch_widget_demand(g: &mut WidgetShared) {
@@ -385,7 +404,8 @@ pub fn camera_frame_response(shared: &SharedWidgets, id: &str,
         ("Cache-Control".to_string(), "no-cache".to_string()),
     ];
     if since_seq == Some(seq) {
-        return HttpReply { status: 304, body: Vec::new(),
+        log_widget_request("GET /widgets", 304, None);
+                return HttpReply { status: 304, body: Vec::new(),
                            content_type: "image/jpeg", headers };
     }
     let jpeg = match (cached, rgba) {
@@ -1052,6 +1072,7 @@ fn process_connection(
             g.snapshot.get("generated_at_ms").cloned()
                 .unwrap_or(Value::Null)
         };
+        log_widget_request("POST /widgets/refresh", 200, stamp.as_i64());
         return HttpReply::json(200, json!({
             "ok": true, "generated_at_ms": stamp,
         }).to_string());
@@ -1070,10 +1091,12 @@ fn process_connection(
                 if let Ok(mut g) = widgets.lock() {
                     touch_widget_demand(&mut g);
                 }
+                log_widget_request("GET /widgets", 304, None);
                 return HttpReply { status: 304, body: Vec::new(),
                     content_type: "application/json", headers };
             }
             if let Some(body) = widgets_response(widgets, include_frames) {
+                log_widget_request("GET /widgets", 200, body.get("generated_at_ms").and_then(|v| v.as_i64()));
                 let mut reply = HttpReply::json(200, body.to_string());
                 reply.headers = headers;
                 return reply;
@@ -1242,7 +1265,7 @@ mod tests {
                     w: 960,
                     h: 540,
                     rgba: vec![128; 960 * 540 * 4],
-                    seq: 7,
+                    seq: 7, arrived_wall_ms: 0,
                     encoded: None,
                     jpeg: None,
                 },
@@ -1531,7 +1554,7 @@ mod tests {
                 rgba[i+3] = 255;
             } }
             g.frames.insert("c1".to_string(), WidgetFrame {
-                w, h, rgba, seq: 7, encoded: None, jpeg: None });
+                w, h, rgba, seq: 7, arrived_wall_ms: 0, encoded: None, jpeg: None });
         }
         let r = camera_frame_response(&shared, "c1", None);
         assert_eq!(r.status, 200);
