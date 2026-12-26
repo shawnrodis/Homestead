@@ -6647,8 +6647,9 @@ struct BridgePending {
 
 // ---------------------------------------------------------------------------
 // Auto-update — the desktop app checks the project's GitHub
-// releases on every fresh opening, about hourly while running
-// (tray-resident and Server-mode shell included), and on
+// releases on every fresh opening, every few minutes while
+// running (tray-resident and Server-mode shell included —
+// never waiting on the window/Settings being opened), and on
 // resume from sleep/hibernate. A newer version or a
 // same-version patch is then downloaded, verified, installed
 // and relaunched with no button press (v2.6.0); only the
@@ -6669,16 +6670,20 @@ const RELEASES_API: &str =
     "https://api.github.com/repos/shawnrodis/Homestead/releases?per_page=20";
 const RELEASES_PAGE: &str =
     "https://github.com/shawnrodis/Homestead/releases/latest";
-const UPDATE_PERIOD_MS: i64 = 60 * 60 * 1000;
-/// Periodic interval with jitter: 55–65 min, derived from the
+const UPDATE_PERIOD_MS: i64 = 5 * 60 * 1000;
+/// Periodic interval with jitter: 4–6 min, derived from the
 /// last check time so the due calculation is stable between
 /// passes and a fleet of machines does not check in lockstep.
+/// Checks are ETag-conditional (304s cost no rate limit), so
+/// a patch published while Homestead sits hidden in the tray
+/// installs itself within minutes — opening the window or
+/// Settings is never required.
 fn update_period_ms(last_check_ms: i64) -> i64 {
-    let jitter = (last_check_ms.unsigned_abs() % 600) as i64 * 1000;
-    UPDATE_PERIOD_MS - 5 * 60 * 1000 + jitter
+    let jitter = (last_check_ms.unsigned_abs() % 120) as i64 * 1000;
+    UPDATE_PERIOD_MS - 60 * 1000 + jitter
 }
 /// Backoff after a failed check/download/install attempt:
-/// 45 s, 2 m, 5 m, 15 m, then 30 m. The hourly periodic
+/// 45 s, 2 m, 5 m, 15 m, then 30 m. The periodic
 /// check keeps running underneath regardless.
 fn update_backoff_secs(attempt: u8) -> u64 {
     match attempt { 0 | 1 => 45, 2 => 120, 3 => 300, 4 => 900, _ => 1800 }
@@ -9386,7 +9391,7 @@ impl App {
         self.spawn_update_check_inner(manual, false, if manual { "manual" } else { "on open" });
     }
 
-    /// Periodic recheck while running (~hourly, jittered) —
+    /// Periodic recheck while running (~5 min, jittered) —
     /// tray-resident and Server-mode shell included, so a
     /// patch published after launch installs itself without a
     /// restart or a press. The repaint timer wakes the UI
@@ -9630,7 +9635,7 @@ impl App {
         // platform (the Setup .exe on Windows, the .dmg on macOS).
         if info.asset_name != expected_update_asset_name(&info.version) {
             crate::hap::tstat_log(&format!(
-                "update: refusing unexpected asset name {} for {} — not downloading; hourly check will re-look",
+                "update: refusing unexpected asset name {} for {} — not downloading; periodic check will re-look",
                 info.asset_name, info.version));
             self.update_error = Some(format!(
                 "Unexpected update file name “{}” — refusing to download it. Use the releases page instead.",
@@ -13853,7 +13858,7 @@ impl App {
                             }
                             // Automatic retry with backoff —
                             // network return is caught here and
-                            // by the hourly periodic check.
+                            // by the periodic check.
                             self.schedule_update_retry(&format!("check failed: {e}"));
                         }
                     }
@@ -20140,7 +20145,7 @@ impl App {
         Self::settings_panel(ui, &pal, "App updates", &sq, accent, sq_first == Some("App updates"), |ui| {
             ui.label(
                 RichText::new(format!(
-                    "Version {}. Updates check on open, about hourly while running, and on wake — then download, install and relaunch automatically. The buttons below are only a manual override.",
+                    "Version {}. Updates check on open, every few minutes while running in the background, and on wake — then download, install and relaunch automatically. The buttons below are only a manual override.",
                     APP_VERSION
                 ))
                 .size(12.5)
@@ -22430,7 +22435,7 @@ impl eframe::App for App {
         } else if let Some(t) = self.update_retry_at {
             // Wake for the retry even hidden in the tray —
             // without this the 45 s backoff waits for the
-            // next unrelated repaint (up to the hourly check).
+            // next unrelated repaint (up to the periodic check).
             ui.ctx().request_repaint_after(
                 t.saturating_duration_since(Instant::now()));
         }
@@ -26089,11 +26094,12 @@ mod tests {
 
     #[test]
     fn update_recheck_due_after_period() {
-        assert_eq!(UPDATE_PERIOD_MS, 60 * 60 * 1000);
-        // Jittered hourly: 55–65 min depending on last check.
+        assert_eq!(UPDATE_PERIOD_MS, 5 * 60 * 1000);
+        // Jittered: 4–6 min depending on last check, so a
+        // tray-hidden Homestead picks up patches promptly.
         for last in [0, 1, 123_456_789, 1_767_000_000_000] {
             let period = update_period_ms(last);
-            assert!((55 * 60 * 1000..=65 * 60 * 1000).contains(&period), "{period}");
+            assert!((4 * 60 * 1000..=6 * 60 * 1000).contains(&period), "{period}");
             assert!(update_check_due(last + period, last));
             assert!(!update_check_due(last + period - 1, last));
         }
