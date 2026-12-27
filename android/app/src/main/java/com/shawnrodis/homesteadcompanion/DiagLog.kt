@@ -130,9 +130,10 @@ object DiagLog {
                 " release=" + Build.VERSION.RELEASE + "\n\n" +
                 "Diagnostics log$note:\n```\n$tail\n```\n"
         }
-        val lines = log.lines()
-            .map { sanitize(it).replace("```", "'''") }
-            .ifEmpty { listOf("(log is empty)") }
+        val rawLines = log.lines()
+        val lines = if (rawLines.all { it.isBlank() })
+            listOf("(log is empty)")
+        else rawLines.map { sanitize(it).replace("```", "'''") }
         val kept = ArrayDeque<String>()
         var truncated = false
         for (line in lines.asReversed()) {
