@@ -241,6 +241,7 @@ class FindPhoneService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.installCrashHandler(this)
         DiagLog.log(this, "find-phone: service created")
         try {
             if (Build.VERSION.SDK_INT >= 34) {
@@ -742,6 +743,7 @@ class FindPhoneService : Service() {
  *  foreground service; nothing restarted it before). */
 class FindPhoneBootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        DiagLog.installCrashHandler(context)
         DiagLog.log(context, "find-phone: ${intent.action} received")
         FindPhone.ensureListening(context)
         Updater.schedule(context)

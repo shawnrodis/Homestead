@@ -121,7 +121,10 @@ fn tstat_log_buf() -> &'static std::sync::Mutex<std::collections::VecDeque<Strin
 /// through untouched, so ordinary lines (counts, statuses,
 /// durations) are byte-identical after sanitizing.
 pub fn sanitize_log_line(line: &str) -> String {
-    const KEYS: [&str; 3] = ["refresh_token", "access_token", "token"];
+    const KEYS: [&str; 9] = [
+        "refresh_token", "access_token", "token", "password",
+        "passwd", "api_key", "apikey", "secret", "authorization",
+    ];
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -202,7 +205,134 @@ pub fn sanitize_log_line(line: &str) -> String {
             }
         }
     }
-    out
+    redact_network_and_paths(&out)
+}
+
+/// Second sanitizer pass: IP addresses (loopback kept), camera
+/// URLs, URL userinfo, ntfy topics, and home-directory paths
+/// (which carry the username) never reach the diagnostics log,
+/// whichever call site or error string produced the line.
+fn redact_network_and_paths(line: &str) -> String {
+    let mut s = line.to_string();
+    // Camera URLs carry credentials and the camera address.
+    for scheme in ["rtsp://", "rtsps://"] {
+        // Advance past each replacement: the redacted text still
+        // contains the scheme, so rescanning from 0 never ends.
+        let mut search = 0;
+        while let Some(rel) = s[search..].to_ascii_lowercase().find(scheme) {
+            let start = search + rel;
+            let rest = &s[start + scheme.len()..];
+            let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|i| start + scheme.len() + i).unwrap_or(s.len());
+            s.replace_range(start..end, "rtsp://[redacted]");
+            search = start + "rtsp://[redacted]".len();
+            if search >= s.len() { break; }
+        }
+    }
+    // URL userinfo: scheme://user:pass@host
+    {
+        let lower = s.to_ascii_lowercase();
+        let mut search = 0;
+        while let Some(rel) = lower[search..].find("://") {
+            let auth_start = search + rel + 3;
+            let auth_end = s[auth_start..]
+                .find(|c: char| c == '/' || c.is_whitespace())
+                .map(|i| auth_start + i).unwrap_or(s.len());
+            if let Some(at) = s[auth_start..auth_end].rfind('@') {
+                s.replace_range(auth_start..auth_start + at, "[redacted]");
+                break;
+            }
+            search = auth_end.max(auth_start);
+            if search >= s.len() { break; }
+        }
+    }
+    // ntfy topic in a URL path.
+    if let Some(start) = s.to_ascii_lowercase().find("ntfy.sh/") {
+        let topic_start = start + "ntfy.sh/".len();
+        let end = s[topic_start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '?')
+            .map(|i| topic_start + i).unwrap_or(s.len());
+        if end > topic_start {
+            s.replace_range(topic_start..end, "[redacted]");
+        }
+    }
+    // Home paths: /Users/<name>/, /home/<name>/, \Users\<name>\
+    for marker in ["/Users/", "/home/", "\\Users\\"] {
+        let sep = if marker.starts_with('\\') { '\\' } else { '/' };
+        let mut search = 0;
+        while let Some(rel) = s[search..].find(marker) {
+            let name_start = search + rel + marker.len();
+            let name_end = s[name_start..].find(sep)
+                .map(|i| name_start + i).unwrap_or(s.len());
+            if name_end > name_start && &s[name_start..name_end] != "[user]" {
+                s.replace_range(name_start..name_end, "[user]");
+            }
+            search = name_start + "[user]".len();
+            if search >= s.len() { break; }
+        }
+    }
+    // IPv6-ish tokens (contain :: and only hex/colons/brackets).
+    {
+        let mut out = String::with_capacity(s.len());
+        for token in s.split_inclusive(|c: char| c.is_whitespace()) {
+            let core = token.trim_end();
+            let suffix = &token[core.len()..];
+            let bare = core.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ','));
+            let is_v6 = bare.contains("::")
+                && bare.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+            if is_v6 {
+                out.push_str("[ip]");
+                out.push_str(suffix);
+            } else {
+                out.push_str(token);
+            }
+        }
+        s = out;
+    }
+    // IPv4 addresses (loopback / unspecified kept: they name
+    // no device). Version strings have three parts, not four.
+    {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit()
+                && (i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.'))
+            {
+                let mut parts: Vec<&str> = Vec::new();
+                let mut j = i;
+                while parts.len() < 4 {
+                    let start = j;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() && j - start < 3 {
+                        j += 1;
+                    }
+                    if j == start { break; }
+                    parts.push(&s[start..j]);
+                    if parts.len() < 4 {
+                        if j < bytes.len() && bytes[j] == b'.' { j += 1; } else { break; }
+                    }
+                }
+                let is_ip = parts.len() == 4
+                    && parts.iter().all(|p| p.parse::<u16>().map(|v| v <= 255).unwrap_or(false))
+                    && (j >= bytes.len() || !(bytes[j].is_ascii_digit() || bytes[j] == b'.'));
+                if is_ip {
+                    let ip = &s[i..j];
+                    if ip == "127.0.0.1" || ip == "0.0.0.0" {
+                        out.push_str(ip);
+                    } else {
+                        out.push_str("[ip]");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+        s = out;
+    }
+    s
 }
 
 /// Push one timestamped line, evicting the oldest past the cap.
@@ -2877,6 +3007,31 @@ mod tests {
         ] {
             assert_eq!(sanitize_log_line(plain), plain);
         }
+    }
+
+    #[test]
+    fn sanitize_log_line_redacts_network_and_paths() {
+        assert_eq!(
+            sanitize_log_line("session with 192.168.1.50:18781 ended"),
+            "session with [ip]:18781 ended");
+        assert_eq!(
+            sanitize_log_line("bridge on 127.0.0.1:18780, version 2.9.0"),
+            "bridge on 127.0.0.1:18780, version 2.9.0");
+        assert_eq!(
+            sanitize_log_line("peer [fe80::1ff:fe23:4567] refused"),
+            "peer [ip] refused");
+        assert_eq!(
+            sanitize_log_line("ffmpeg rtsp://camuser:campass@192.168.1.9/stream1 died"),
+            "ffmpeg rtsp://[redacted] died");
+        assert_eq!(
+            sanitize_log_line("saved C:\\Users\\someone\\Downloads\\shot.png"),
+            "saved C:\\Users\\[user]\\Downloads\\shot.png");
+        assert_eq!(
+            sanitize_log_line("saved /Users/someone/Downloads/shot.png"),
+            "saved /Users/[user]/Downloads/shot.png");
+        assert_eq!(
+            sanitize_log_line("mailbox https://ntfy.sh/secret-topic-name poll"),
+            "mailbox https://ntfy.sh/[redacted] poll");
     }
 
     #[test]

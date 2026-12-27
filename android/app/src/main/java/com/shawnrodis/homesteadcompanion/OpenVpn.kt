@@ -644,6 +644,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.installCrashHandler(this)
         OpenVpn.attachService(this)
     }
 

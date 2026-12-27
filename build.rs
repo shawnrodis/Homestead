@@ -1,4 +1,11 @@
 fn main() {
+    // Build stamp for the startup/crash diagnostics lines: same
+    // version, different patch builds must be tellable apart.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    println!("cargo:rustc-env=HOMESTEAD_BUILD_STAMP={stamp}");
+    println!("cargo:rerun-if-changed=build.rs");
     // Only embed Windows resources when targeting Windows.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

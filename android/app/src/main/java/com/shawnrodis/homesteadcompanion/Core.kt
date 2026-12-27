@@ -248,6 +248,7 @@ object RefreshRates {
 /** Secrets (refresh tokens) encrypted with an Android Keystore key;
  *  passwords are never stored, same rule as desktop. */
 class Store(context: Context) {
+    private val appCtx = context.applicationContext
     private val prefs = context.getSharedPreferences("companion", Context.MODE_PRIVATE)
     init { batcherPrefs = prefs }
 
@@ -339,10 +340,22 @@ class Store(context: Context) {
 
     var carIntervalMin: Int
         get() = RefreshRates.valid(prefs.getInt("car_interval_min", RefreshRates.CAR_DEFAULT_MIN), RefreshRates.CAR_DEFAULT_MIN)
-        set(v) = prefs.edit().putInt("car_interval_min", RefreshRates.valid(v, RefreshRates.CAR_DEFAULT_MIN)).apply()
+        set(v) {
+            val valid = RefreshRates.valid(v, RefreshRates.CAR_DEFAULT_MIN)
+            if (valid != carIntervalMin) {
+                DiagLog.log(appCtx, "settings changed: car_interval_min=$valid")
+            }
+            prefs.edit().putInt("car_interval_min", valid).apply()
+        }
     var thermoIntervalMin: Int
         get() = RefreshRates.valid(prefs.getInt("thermo_interval_min", RefreshRates.THERMO_DEFAULT_MIN), RefreshRates.THERMO_DEFAULT_MIN)
-        set(v) = prefs.edit().putInt("thermo_interval_min", RefreshRates.valid(v, RefreshRates.THERMO_DEFAULT_MIN)).apply()
+        set(v) {
+            val valid = RefreshRates.valid(v, RefreshRates.THERMO_DEFAULT_MIN)
+            if (valid != thermoIntervalMin) {
+                DiagLog.log(appCtx, "settings changed: thermo_interval_min=$valid")
+            }
+            prefs.edit().putInt("thermo_interval_min", valid).apply()
+        }
 
     var car: CarState?
         get() = CarState.fromJson(get("car_json"))

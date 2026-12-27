@@ -106,27 +106,32 @@ object Updater {
         ctx: Context,
         force: Boolean,
         clearPending: Boolean = force,
+        trigger: String = "unknown",
     ): Update? = synchronized(checkLock) {
         val store = Store(ctx)
         reconcilePending(ctx, store, clearPending)
         val now = System.currentTimeMillis()
         val last = store.get("update_last_check")?.toLongOrNull() ?: 0L
         if (!force && now - last < THROTTLE_MS) {
-            return@synchronized cachedUpdate(store)
+            val cached = cachedUpdate(store)
+            DiagLog.log(ctx, "update: check ($trigger) throttled " +
+                "age_min=${(now - last) / 60000} cached=${cached != null}")
+            return@synchronized cached
         }
+        DiagLog.log(ctx, "update: check started ($trigger)")
         val newest = try {
             fetchNewest(store)
         } catch (e: NotModified) {
             store.put("update_last_check", now.toString())
             store.put("update_last_result", "not-modified (installed v$VERSION)")
-            DiagLog.log(ctx, "update: check not modified (ETag)")
+            DiagLog.log(ctx, "update: check ($trigger) not modified (ETag)")
             DiagLog.log(ctx, fleetLine(ctx))
             return@synchronized cachedUpdate(store)
         } catch (e: Exception) {
             // Do not record this as a successful check: the next
             // opening retries, as requested. The caller can still
             // show the last known update from cache meanwhile.
-            DiagLog.log(ctx, "update: check failed (${e.javaClass.simpleName})")
+            DiagLog.log(ctx, "update: check ($trigger) failed (${e.javaClass.simpleName})")
             throw e
         }
         store.put("update_last_check", now.toString())
@@ -366,8 +371,14 @@ object Updater {
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() } // no stale APKs pile up
         val file = File(dir, "Homestead-Companion-v${update.version}.apk")
+        DiagLog.log(ctx, "update: downloading v${update.version} " +
+            "(patched=${update.patched})")
+        val downloadStarted = System.currentTimeMillis()
         try {
             Http.download(ctx, update.url, file)
+            DiagLog.log(ctx, "update: download complete " +
+                "bytes=${file.length()} " +
+                "ms=${System.currentTimeMillis() - downloadStarted}")
             val parts = update.fingerprint.split("|")
             val expectedSize = parts.getOrNull(1)?.toLongOrNull()
             val expectedDigest = parts.getOrNull(3)
@@ -490,7 +501,7 @@ object Updater {
 class UpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
         return try {
-            val found = Updater.check(applicationContext, force = true, clearPending = false)
+            val found = Updater.check(applicationContext, force = true, clearPending = false, trigger = "background")
             if (found != null) {
                 DiagLog.log(applicationContext,
                     "update: background check found v${found.version} — auto-installing")

@@ -104,6 +104,8 @@ fun isRealName(name: String): Boolean {
 }
 
 object Pcs {
+    @Volatile private var lastParseFailLogMs = 0L
+
     /** Canonical computer order: alphabetical by display name,
      *  ignoring case. Host and id only break exact-name ties so
      *  the order stays deterministic. */
@@ -126,7 +128,15 @@ object Pcs {
                 sorted((0 until arr.length())
                     .map { PairedPc.fromJson(arr.getJSONObject(it)) }
                     .filter { it.id.isNotEmpty() && it.host.isNotEmpty() })
-            } catch (e: Exception) { emptyList() }
+            } catch (e: Exception) {
+                // Corrupt paired list must not read as "never paired".
+                if (System.currentTimeMillis() - lastParseFailLogMs > 60_000) {
+                    lastParseFailLogMs = System.currentTimeMillis()
+                    DiagLog.log(ctx, "pcs: paired list did not parse " +
+                        "(${e.javaClass.simpleName}) — treating as empty")
+                }
+                emptyList()
+            }
         }
         val host = store.get("power_host") ?: return emptyList()
         val token = store.secret("power_token") ?: return emptyList()

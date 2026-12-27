@@ -290,3 +290,17 @@ class PcRemovalTest {
         assertEquals(listOf("c"), after.map { it.id })
     }
 }
+
+class DiagLogSanitizeTest {
+    @Test fun redactsNetworkAndSecrets() {
+        assertEquals("pair: fetching payload from [ip]:18781",
+            DiagLog.sanitize("pair: fetching payload from 192.168.1.50:18781"))
+        assertEquals("bridge 127.0.0.1 ok",
+            DiagLog.sanitize("bridge 127.0.0.1 ok"))
+        assertEquals("find-phone: last-known gps [coords]",
+            DiagLog.sanitize("find-phone: last-known gps 37.54072, -77.43605"))
+        assertEquals("mailbox ntfy.sh/[redacted] poll",
+            DiagLog.sanitize("mailbox ntfy.sh/secret-topic poll"))
+        assertTrue(!DiagLog.sanitize("token=abc123 done").contains("abc123"))
+    }
+}

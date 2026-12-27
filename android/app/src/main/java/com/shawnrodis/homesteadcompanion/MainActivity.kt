@@ -89,9 +89,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagLog.installCrashHandler(this)
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
+        DiagLog.log(this,
+            "startup: Companion v${Updater.VERSION} " +
+            "android_sdk=${android.os.Build.VERSION.SDK_INT} " +
+            "device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+            "paired_pcs=${Pcs.list(this).size} " +
+            "intent_command=${pendingCommand != null} " +
+            "intent_tab=${pendingTab != null} " +
+            "intent_power=${pendingPower != null} " +
+            "restored=${savedInstanceState != null}")
         Repo.schedule(this)
         Updater.schedule(this)
         // Restart + re-register Find My Phone on every open: app
@@ -127,6 +137,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        DiagLog.log(this, "lifecycle: foreground")
         val snap = OpenVpn.snapshot(this)
         val consent = if (snap.hasProfile)
             OpenVpn.permissionIntent(this) else null
@@ -140,6 +151,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        DiagLog.log(this, "lifecycle: background")
         // Flush batched activity/cache writes before background.
         Store.flushBatched()
         OpenVpn.appBackground(this)
@@ -151,6 +163,9 @@ class MainActivity : ComponentActivity() {
         pendingCommand = intent.getStringExtra("car_command")
         pendingTab = intent.getStringExtra("tab")
         pendingPower = intent.getStringExtra("power_target")
+        DiagLog.log(this,
+            "lifecycle: new intent command=${pendingCommand != null} " +
+            "tab=${pendingTab != null} power=${pendingPower != null}")
     }
 }
 
@@ -206,7 +221,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         updateBannerSnoozed = null; updatePopupSnoozed = null
         Thread {
             try {
-                val found = Updater.check(ctx, force = true)
+                val found = Updater.check(ctx, force = true, trigger = "manual")
                 if (found != null) Updater.autoInstall(ctx, found, manual = true)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     busy = false; update = found
@@ -523,7 +538,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     refreshUnpairedWol()
                     updateBannerSnoozed = null; updatePopupSnoozed = null
                     attempt {
-                        val found = Updater.check(ctx, force = true)
+                        val found = Updater.check(ctx, force = true, trigger = "pull-refresh")
                         if (found != null) Updater.autoInstall(ctx, found)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             update = found
@@ -584,7 +599,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         Thread {
             val changelog = Updater.consumeChangelog(ctx)
             val found = try {
-                Updater.check(ctx, force = true, clearPending = false)
+                Updater.check(ctx, force = true, clearPending = false, trigger = "open")
             } catch (e: Exception) { Updater.cached(ctx) }
             if (found != null) {
                 try { Updater.autoInstall(ctx, found, fromOpening = true) } catch (e: Exception) {
@@ -604,7 +619,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     // above is the unthrottled one.
     LaunchedEffect(tab) {
         if (tab == 0) Thread {
-            val found = try { Updater.check(ctx, force = false) }
+            val found = try { Updater.check(ctx, force = false, trigger = "home-tab") }
                 catch (e: Exception) { Updater.cached(ctx) }
             android.os.Handler(android.os.Looper.getMainLooper()).post { update = found }
         }.start()

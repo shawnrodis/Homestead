@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod crash;
 mod hap;
 mod bridge;
 mod drone;
@@ -1156,7 +1157,8 @@ pub(crate) fn config_dir() -> PathBuf {
 fn load_config() -> Config {
     let path = config_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<Config>(&text) {
+        match serde_json::from_str::<Config>(&text) {
+            Ok(mut cfg) => {
             // v1.2.1 migration: cameras stored by older builds can
             // share one timestamp id, which made every camera after
             // the first uneditable/undeletable. Repair in place and
@@ -1166,6 +1168,17 @@ fn load_config() -> Config {
                 save_config(&cfg);
             }
             return cfg;
+            }
+            Err(e) => {
+                // A config that exists but does not parse must
+                // never fail silently into defaults — that
+                // looks like every setting reset itself.
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    crate::hap::tstat_log(&format!(
+                        "config: existing config.json did not parse ({e}) — starting from defaults, file left untouched"));
+                });
+            }
         }
     }
     Config::default()
@@ -1190,15 +1203,84 @@ fn write_file_atomic(path: &std::path::Path, text: &str)
     std::fs::rename(&tmp, path)
 }
 
+/// Non-sensitive settings snapshot for the diagnostics diff:
+/// key names and plain values only — never credentials, URLs,
+/// locations, device ids, or layout contents (counts only).
+fn settings_snapshot(cfg: &Config) -> Vec<(&'static str, String)> {
+    vec![
+        ("theme", cfg.prefs.theme.clone()),
+        ("density", cfg.prefs.density.clone()),
+        ("interval", cfg.prefs.interval.to_string()),
+        ("proxy_preset", cfg.prefs.proxy_preset.clone()),
+        ("gateway_type", cfg.prefs.gateway_type.clone()),
+        ("previews", cfg.prefs.previews.to_string()),
+        ("start_with_windows", cfg.prefs.start_with_windows.to_string()),
+        ("launch_mode", cfg.prefs.launch_mode.clone()),
+        ("close_to_tray", cfg.prefs.close_to_tray.to_string()),
+        ("weather_enabled", cfg.weather.enabled.to_string()),
+        ("weather_interval_min", cfg.weather.refresh_interval_min.to_string()),
+        ("car_poll_interval_min", cfg.car_poll_interval_min.to_string()),
+        ("car_auto_wake_hours", cfg.car_auto_wake_hours.to_string()),
+        ("pc_stats_enabled", cfg.pc_stats_enabled.to_string()),
+        ("diag_log_enabled", cfg.diag_log_enabled.to_string()),
+        ("auto_backup_enabled", cfg.auto_backup_enabled.to_string()),
+        ("service_enabled", cfg.service_enabled.to_string()),
+        ("server_mode", cfg.server_mode.to_string()),
+        ("outside_enabled", format!("{:?}", cfg.outside_enabled)),
+        ("cameras", cfg.cameras.len().to_string()),
+        ("groups", cfg.layout.groups.len().to_string()),
+        ("hidden_widgets", cfg.layout.hidden_widgets.len().to_string()),
+    ]
+}
+
+/// Write config, logging settings changes (diffed against the
+/// last write, so slider/layout churn coalesces through the
+/// debounce) and write failures (throttled) instead of
+/// swallowing them.
+fn write_config_logged(cfg: &Config) {
+    static LAST: std::sync::OnceLock<
+        std::sync::Mutex<Option<Vec<(&'static str, String)>>>> =
+        std::sync::OnceLock::new();
+    static LAST_FAIL_MS: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(0);
+    let snap = settings_snapshot(cfg);
+    if let Ok(mut last) = LAST.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        if let Some(prev) = last.as_ref() {
+            let changed: Vec<String> = snap.iter().zip(prev.iter())
+                .filter(|((_, v), (_, p))| v != p)
+                .map(|((k, v), _)| format!("{k}={v}"))
+                .collect();
+            if !changed.is_empty() {
+                crate::hap::tstat_log(&format!(
+                    "settings changed: {}", changed.join(" ")));
+            }
+        }
+        *last = Some(snap);
+    }
+    match serde_json::to_string_pretty(cfg)
+        .map_err(|e| e.to_string())
+        .and_then(|text| write_file_atomic(&config_path(), &text)
+            .map_err(|e| e.to_string()))
+    {
+        Ok(()) => {}
+        Err(e) => {
+            let now = now_ms();
+            if now - LAST_FAIL_MS.load(Ordering::Relaxed) >= 60_000 {
+                LAST_FAIL_MS.store(now, Ordering::Relaxed);
+                crate::hap::tstat_log(&format!(
+                    "config: save FAILED ({e}) — settings/layout may not persist"));
+            }
+        }
+    }
+}
+
 fn save_config(cfg: &Config) {
     // Immediate save (accounts, tokens, service state): also
     // supersedes any debounced pending save.
     if let Ok(mut pending) = pending_config_save().lock() {
         *pending = None;
     }
-    if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = write_file_atomic(&config_path(), &text);
-    }
+    write_config_logged(cfg);
 }
 
 /// Debounced config saves: layout/activity churn calls
@@ -1249,9 +1331,7 @@ fn flush_pending_config_save(force: bool) {
         }
     };
     if let Some(cfg) = due {
-        if let Ok(text) = serde_json::to_string_pretty(&cfg) {
-            let _ = write_file_atomic(&config_path(), &text);
-        }
+        write_config_logged(&cfg);
     }
 }
 
@@ -9016,6 +9096,18 @@ impl App {
             let _ = std::fs::remove_file(update_marker_path("update-rollback.txt"));
         }
         crate::hap::tstat_log(&app.fleet_status_line());
+        crate::hap::tstat_log(&format!(
+            "startup: Homestead {} build={} os={} arch={} launch_arg={:?} launch={:?} hidden={} server_mode={} diag=on cameras={} groups={} cached_devices={} tuya_session={} thermostat_paired={} resideo={} car={} weather={}",
+            APP_VERSION, crate::crash::BUILD_STAMP,
+            std::env::consts::OS, std::env::consts::ARCH,
+            app.arg_launch_mode, app.launch_mode, app.window_hidden,
+            app.cfg.server_mode, app.cfg.cameras.len(),
+            app.cfg.layout.groups.len(),
+            app.cfg.cache_devices.as_ref()
+                .and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+            app.session.is_some(), app.cfg.thermostat.is_some(),
+            app.cfg.resideo.is_some(), app.cfg.car.is_some(),
+            app.cfg.weather.enabled));
         // The on-open update check itself is deferred to
         // after the first frame (see deferred_init in ui());
         // the rollback quarantine above must land first.
@@ -10764,6 +10856,9 @@ impl App {
     /// quitting flag keeps close-to-tray from swallowing the
     /// close. Runs on the UI thread, from the tray queue.
     fn quit_now(&mut self, ctx: &egui::Context) {
+        crate::hap::tstat_log(&format!(
+            "quit: tray/menu-bar Quit after {}s uptime, hidden={}",
+            self.launch_started_at.elapsed().as_secs(), self.window_hidden));
         self.quitting = true;
         self.tray = None;
         for p in self.pumps.values() {
@@ -11270,6 +11365,20 @@ impl App {
         // below, or the reopened window would hide again.
         let focused_opt = ctx.input(|i| i.viewport().focused);
         let focused = focused_opt.unwrap_or(true);
+        if focused != self.prev_focused {
+            // Focus transitions, throttled: alt-tab storms must
+            // not evict the rest of the 200-line ring.
+            static LAST_FOCUS_LOG_MS: std::sync::atomic::AtomicI64 =
+                std::sync::atomic::AtomicI64::new(0);
+            let now = now_ms();
+            if now - LAST_FOCUS_LOG_MS.load(Ordering::Relaxed) >= 30_000 {
+                LAST_FOCUS_LOG_MS.store(now, Ordering::Relaxed);
+                crate::hap::tstat_log(&format!(
+                    "window focus {} (hidden={})",
+                    if focused { "gained" } else { "lost" },
+                    self.window_hidden));
+            }
+        }
         if focused && !self.prev_focused {
             self.kick_all_backoff();
         }
@@ -11331,6 +11440,8 @@ impl App {
                 ctx.send_viewport_cmd(hide_command_for_close_to_tray(cfg!(
                     target_os = "macos"
                 )));
+                crate::hap::tstat_log(
+                    "window close -> hidden to tray (background serving continues)");
                 self.window_hidden = true;
                 if !self.cfg.prefs.tray_notice_shown {
                     self.cfg.prefs.tray_notice_shown = true;
@@ -13936,6 +14047,9 @@ impl App {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("")
                                 .to_string();
+                            crate::hap::tstat_log(&format!(
+                                "update: download complete file={actual} bytes={}",
+                                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)));
                             if !expected.is_empty() && actual == expected {
                                 // The fingerprint is NOT promoted
                                 // here: download-complete is before
@@ -14553,6 +14667,9 @@ impl App {
             self.weather_busy = false;
             match result {
                 Ok(reading) => {
+                    if self.weather_error.is_some() {
+                        crate::hap::tstat_log("weather: refresh recovered");
+                    }
                     self.weather_error = None;
                     self.cfg.weather.cached = Some(reading);
                     self.save();
@@ -14560,7 +14677,11 @@ impl App {
                 Err(e) => {
                     // Keep the last reading; the tile marks it
                     // stale. No toast — weather failing quietly
-                    // must not nag.
+                    // must not nag. Log the transition only.
+                    if self.weather_error.as_deref() != Some(e.as_str()) {
+                        crate::hap::tstat_log(&format!(
+                            "weather: refresh failed ({e}); keeping last reading"));
+                    }
                     self.weather_error = Some(e);
                 }
             }
@@ -22541,8 +22662,14 @@ impl App {
                 flush_pending_config_save(true);
                 self.quitting = true;
                 match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
-                    Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Ok(_) => {
+                        crate::hap::tstat_log(
+                            "update: manual installer spawned; quitting to install");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     Err(e) => {
+                        crate::hap::tstat_log(&format!(
+                            "update: manual installer spawn FAILED ({e})"));
                         self.update_error = Some(format!(
                             "The installer was downloaded but could not be started: {}",
                             e
@@ -22626,6 +22753,19 @@ impl eframe::App for App {
             crate::hap::tstat_log(&format!(
                 "startup: first frame in {} ms",
                 self.launch_started.elapsed().as_millis()));
+        }
+        {
+            // DPI/scale transitions (monitor move, display
+            // rescale): one line per distinct value.
+            static LAST_PPP_BITS: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let ppp = ui.ctx().pixels_per_point();
+            if LAST_PPP_BITS.swap(ppp.to_bits(), Ordering::Relaxed)
+                != ppp.to_bits() {
+                crate::hap::tstat_log(&format!(
+                    "display scale: pixels_per_point={ppp:.3} zoom={:.3}",
+                    ui.ctx().zoom_factor()));
+            }
         }
         if !self.deferred_init_done {
             // Non-first-frame init, one pass after launch:
@@ -22861,6 +23001,7 @@ fn process_start() -> &'static std::sync::OnceLock<Instant> {
 }
 
 fn main() -> eframe::Result<()> {
+    crate::crash::install();
     let _ = process_start().set(Instant::now());
     // Server mode: same exe under SCM (--service) or elevated
     // install/uninstall. Before single-instance/GUI, always.
@@ -22945,11 +23086,17 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Homestead",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    );
+    if let Err(e) = &result {
+        crate::hap::tstat_log(&format!("startup: window/runtime failed ({e})"));
+        let _ = crate::crash::write_report(
+            "startup failure", &e.to_string());
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
