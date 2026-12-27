@@ -1,0 +1,168 @@
+//! "Send log": open a prefilled GitHub issue draft in the
+//! browser. Nothing is uploaded by the app and no token is
+//! involved — the user reads the draft, edits it, and submits
+//! it (or closes the tab) themselves.
+//!
+//! The log rides in the issue URL, so it is kept to the newest
+//! lines that fit a conservative URL budget, sanitized line by
+//! line on the way in (the log is already sanitized at write
+//! time; this is a second pass for anything pasted together
+//! from several log files).
+
+/// Whole-URL budget. GitHub and browsers accept more, but some
+/// handler in the chain (rundll32, a browser, a proxy) gets
+/// unhappy well before the theoretical limit; 6k is safe
+/// everywhere and still holds dozens of log lines.
+const MAX_URL_LEN: usize = 6000;
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn issue_body(log_tail: &str, truncated: bool) -> String {
+    let note = if truncated {
+        " (newest lines only — the full log was too long for a link; \
+         Copy diagnostics in the app grabs all of it)"
+    } else {
+        ""
+    };
+    format!(
+        "What happened:\n\n\n---\nHomestead {} (build {})\nOS: {} {}\n\n\
+         Diagnostics log{note}:\n```\n{log_tail}\n```\n",
+        env!("CARGO_PKG_VERSION"),
+        crate::crash::BUILD_STAMP,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+/// Prefilled new-issue URL for this repo carrying the tail of
+/// `log`. Guaranteed at most MAX_URL_LEN characters.
+pub fn issue_url(log: &str) -> String {
+    let title = format!("Log report (Homestead {})", env!("CARGO_PKG_VERSION"));
+    let base = format!(
+        "https://github.com/shawnrodis/Homestead/issues/new?title={}&body=",
+        percent_encode(&title)
+    );
+    // Sanitize again, and defang code fences so a log line
+    // cannot break out of the fenced block in the issue.
+    let clean: Vec<String> = log
+        .lines()
+        .map(|l| crate::hap::sanitize_log_line(l).replace("```", "'''"))
+        .collect();
+    let clean = if clean.is_empty() {
+        vec!["(log is empty)".to_string()]
+    } else {
+        clean
+    };
+    // Grow from the newest line backwards while the encoded
+    // URL still fits; a single over-long line keeps its tail.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut truncated = false;
+    for line in clean.iter().rev() {
+        let mut trial: Vec<&str> = vec![line.as_str()];
+        trial.extend(kept.iter().copied());
+        let url_len = base.len()
+            + percent_encode(&issue_body(&trial.join("\n"), true)).len();
+        if url_len <= MAX_URL_LEN {
+            kept = trial;
+        } else {
+            truncated = true;
+            if kept.is_empty() {
+                // Even one line overflows: binary-search the
+                // longest tail of it that fits.
+                let mut lo = 0usize;
+                let mut hi = line.len();
+                while lo < hi {
+                    let mid = (lo + hi + 1) / 2;
+                    let start = line.len() - mid;
+                    let start = (start..=line.len())
+                        .find(|i| line.is_char_boundary(*i))
+                        .unwrap_or(line.len());
+                    let len = base.len()
+                        + percent_encode(&issue_body(&line[start..], true)).len();
+                    if len <= MAX_URL_LEN {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let start = (line.len() - lo..=line.len())
+                    .find(|i| line.is_char_boundary(*i))
+                    .unwrap_or(line.len());
+                return format!(
+                    "{base}{}",
+                    percent_encode(&issue_body(&line[start..], true))
+                );
+            }
+            break;
+        }
+    }
+    if kept.len() < clean.len() {
+        truncated = true;
+    }
+    format!(
+        "{base}{}",
+        percent_encode(&issue_body(&kept.join("\n"), truncated))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_stays_within_budget_and_keeps_newest_lines() {
+        let log: String = (0..500)
+            .map(|i| format!("12:00:{:02} event number {i} with some detail text", i % 60))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let url = issue_url(&log);
+        assert!(url.len() <= MAX_URL_LEN, "url is {} chars", url.len());
+        assert!(url.starts_with(
+            "https://github.com/shawnrodis/Homestead/issues/new?title="));
+        // Newest line in, oldest out, truncation admitted.
+        assert!(url.contains("event%20number%20499"));
+        assert!(!url.contains("event%20number%200%20"));
+        assert!(url.contains("newest%20lines%20only"));
+    }
+
+    #[test]
+    fn short_log_is_kept_whole_without_truncation_note() {
+        let url = issue_url("12:00:01 started\n12:00:02 ready");
+        assert!(url.contains("started"));
+        assert!(url.contains("ready"));
+        assert!(!url.contains("newest%20lines%20only"));
+    }
+
+    #[test]
+    fn secrets_and_addresses_are_redacted_again() {
+        let url = issue_url(
+            "login token=abc123 from 192.168.1.50 rtsp://user:pass@cam/stream1");
+        assert!(!url.contains("abc123"));
+        assert!(!url.contains("192.168"));
+        assert!(!url.contains("pass%40cam"));
+    }
+
+    #[test]
+    fn one_huge_line_keeps_its_tail() {
+        let log = format!("{}TAIL-MARKER", "x".repeat(50_000));
+        let url = issue_url(&log);
+        assert!(url.len() <= MAX_URL_LEN);
+        assert!(url.contains("TAIL-MARKER"));
+    }
+
+    #[test]
+    fn empty_log_still_opens_a_draft() {
+        let url = issue_url("");
+        assert!(url.contains("log%20is%20empty"));
+    }
+}

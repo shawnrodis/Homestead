@@ -340,6 +340,42 @@ fn redact_network_and_paths(line: &str) -> String {
 /// into the diagnostics buffer by accident.
 pub static DIAG_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+
+/// Persistent GUI diagnostics file (config dir/diagnostics.log).
+/// The in-memory ring alone loses the previous session — its
+/// start/end lines and whatever led to a crash — exactly when
+/// they matter. Set once by the GUI entry point; the SYSTEM
+/// service keeps using HOMESTEAD_LOG_FILE instead.
+fn diag_file() -> &'static std::sync::Mutex<Option<std::path::PathBuf>> {
+    static FILE: std::sync::OnceLock<
+        std::sync::Mutex<Option<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    FILE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Point the diagnostics log at `path` and preload its tail
+/// into the ring, so Copy/Send log after a relaunch still show
+/// how the last session ended.
+pub fn set_diag_file(path: std::path::PathBuf) {
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(TSTAT_LOG_CAP);
+        let mut buf = match tstat_log_buf().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for line in &lines[start..] {
+            buf.push_back(sanitize_log_line(line));
+        }
+        while buf.len() > TSTAT_LOG_CAP {
+            buf.pop_front();
+        }
+    }
+    if let Ok(mut slot) = diag_file().lock() {
+        *slot = Some(path);
+    }
+}
+
 pub fn tstat_log(line: &str) {
     if !DIAG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { return; }
     let line = sanitize_log_line(line);
@@ -385,6 +421,22 @@ pub fn tstat_log(line: &str) {
     }
     while buf.len() > TSTAT_LOG_CAP {
         buf.pop_front();
+    }
+    drop(buf);
+    // Mirror to the persistent GUI log (dated lines, 1 MB
+    // rotation, already sanitized above).
+    let path = diag_file().lock().ok().and_then(|g| g.clone());
+    if let Some(path) = path {
+        use std::io::Write;
+        if std::fs::metadata(&path).map(|m| m.len() > 1_000_000)
+            .unwrap_or(false) {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{} {line}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        }
     }
 }
 

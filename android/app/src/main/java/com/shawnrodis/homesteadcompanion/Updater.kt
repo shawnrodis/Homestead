@@ -89,10 +89,21 @@ object Updater {
             "companion-update-check", ExistingPeriodicWorkPolicy.KEEP, req)
     }
 
+    /** Short fingerprint (name@updated digest=prefix) for log
+     *  lines: identifies the exact build without a huge line. */
+    fun fingerprintShort(fp: String?): String {
+        if (fp.isNullOrEmpty()) return "none recorded"
+        val parts = fp.split("|")
+        if (parts.size != 4) return fp.take(80)
+        val digest = parts[3].removePrefix("sha256:")
+        return "${parts[0]}@${parts[2]} digest=${digest.take(12)}"
+    }
+
     fun fleetLine(ctx: Context): String {
         val store = Store(ctx)
         val last = store.get("update_last_check")?.toLongOrNull() ?: 0L
         return "fleet: Homestead Companion v$VERSION role=companion " +
+            "fingerprint=${fingerprintShort(store.get("update_installed_fingerprint"))} " +
             "last-update-check=${if (last > 0) java.util.Date(last).toString() else "never"} " +
             "result=${store.get("update_last_result") ?: "none yet"}"
     }
@@ -131,7 +142,8 @@ object Updater {
             // Do not record this as a successful check: the next
             // opening retries, as requested. The caller can still
             // show the last known update from cache meanwhile.
-            DiagLog.log(ctx, "update: check ($trigger) failed (${e.javaClass.simpleName})")
+            DiagLog.log(ctx, "update: check ($trigger) failed " +
+                "error=${e.javaClass.simpleName}: ${e.message}")
             throw e
         }
         store.put("update_last_check", now.toString())
@@ -166,11 +178,13 @@ object Updater {
             ).joinToString("\n"))
             store.put("update_last_result",
                 "${if (found.patched) "patched" else "newer"} v${found.version} (installed v$VERSION)")
-            DiagLog.log(ctx, "update: ${if (found.patched) "patched build" else "v${found.version}"} available")
+            DiagLog.log(ctx, "update: ${if (found.patched) "patched build" else "v${found.version}"} available " +
+                "fingerprint=${fingerprintShort(found.fingerprint)}")
         } else {
             store.put("update_cached", null)
             store.put("update_last_result", "up-to-date (installed v$VERSION)")
-            DiagLog.log(ctx, "update: up to date (v$VERSION)")
+            DiagLog.log(ctx, "update: up to date (v$VERSION) " +
+                "fingerprint=${fingerprintShort(newest?.fingerprint)}")
         }
         DiagLog.log(ctx, fleetLine(ctx))
         found

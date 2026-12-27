@@ -29,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod crash;
+mod send_log;
 mod hap;
 mod bridge;
 mod drone;
@@ -2330,6 +2331,98 @@ fn open_external(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("{}", e))
+}
+
+/// Why this session is ending, for the session-end log line:
+/// set by the quit/update paths, "window-closed" otherwise.
+/// A missing session-end line after a session-start line is
+/// itself the signal (crash, kill, power loss).
+static SESSION_END_REASON: Mutex<&'static str> =
+    Mutex::new("window-closed");
+fn note_session_end_reason(reason: &'static str) {
+    if let Ok(mut slot) = SESSION_END_REASON.lock() {
+        *slot = reason;
+    }
+}
+
+/// Short form of an update fingerprint (name|size|updated|
+/// digest): asset name + digest prefix identify the exact
+/// build without a 200-character log line.
+fn fingerprint_short(fp: &str) -> String {
+    let parts: Vec<&str> = fp.split('|').collect();
+    if parts.len() == 4 {
+        let digest = parts[3].trim_start_matches("sha256:");
+        format!("{}@{} digest={}",
+            parts[0], parts[2],
+            &digest[..digest.len().min(12)])
+    } else if fp.is_empty() {
+        "none recorded".to_string()
+    } else {
+        fp.chars().take(80).collect()
+    }
+}
+
+/// OS name + version/build for the startup log line (the bare
+/// std::env::consts::OS says "windows", not which build).
+/// Cached; best-effort, "unknown" when the probe fails.
+fn os_version_string() -> String {
+    static CACHE: std::sync::OnceLock<String> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let read = |name: &str| -> Option<String> {
+                let mut cmd = Command::new("reg");
+                cmd.args(["query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "/v", name]);
+                hide_console(&mut cmd);
+                let out = cmd.output().ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines().find_map(|l| {
+                    let l = l.trim();
+                    let rest = l.strip_prefix(name)?.trim_start();
+                    let rest = rest.strip_prefix("REG_SZ")
+                        .or_else(|| rest.strip_prefix("REG_DWORD"))?
+                        .trim();
+                    (!rest.is_empty()).then(|| rest.to_string())
+                })
+            };
+            let product = read("ProductName")
+                .unwrap_or_else(|| "Windows".into());
+            let build = read("CurrentBuild").unwrap_or_default();
+            let ubr_raw = read("UBR").unwrap_or_default();
+            let ubr = u32::from_str_radix(
+                ubr_raw.trim_start_matches("0x"), 16)
+                .map(|v| v.to_string()).unwrap_or(ubr_raw);
+            let display = read("DisplayVersion").unwrap_or_default();
+            return format!("{product} {display} build {build}.{ubr}")
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let read = |arg: &str| -> String {
+                Command::new("sw_vers").arg(arg).output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout)
+                        .trim().to_string())
+                    .unwrap_or_default()
+            };
+            return format!("{} {} ({})",
+                read("-productName"), read("-productVersion"),
+                read("-buildVersion"))
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = ();
+            std::fs::read_to_string("/etc/os-release").ok()
+                .and_then(|t| t.lines().find_map(|l| {
+                    l.strip_prefix("PRETTY_NAME=")
+                        .map(|v| v.trim_matches('"').to_string())
+                }))
+                .unwrap_or_else(|| "unknown".into())
+        }
+    }).clone()
 }
 
 /// File name to look for on disk for a bare player name. The
@@ -9103,10 +9196,20 @@ impl App {
             let _ = std::fs::remove_file(update_marker_path("update-rollback.txt"));
         }
         crate::hap::tstat_log(&app.fleet_status_line());
+        // GPU adapter the renderer actually picked (wgpu):
+        // name + backend + driver, the trio behind every
+        // "flashes/stutters on my machine" report.
+        let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
+            let info = rs.adapter.get_info();
+            format!("{} backend={:?} type={:?} driver={} {}",
+                info.name, info.backend, info.device_type,
+                info.driver, info.driver_info)
+        }).unwrap_or_else(|| "none (no wgpu adapter)".into());
         crate::hap::tstat_log(&format!(
-            "startup: Homestead {} build={} os={} arch={} launch_arg={:?} launch={:?} hidden={} server_mode={} diag=on cameras={} groups={} cached_devices={} tuya_session={} thermostat_paired={} resideo={} car={} weather={}",
+            "startup: Homestead {} build={} os={} os_version=\"{}\" arch={} gpu=\"{gpu}\" display_ppp={:.3} launch_arg={:?} launch={:?} hidden={} server_mode={} diag=on cameras={} groups={} cached_devices={} tuya_session={} thermostat_paired={} resideo={} car={} weather={}",
             APP_VERSION, crate::crash::BUILD_STAMP,
-            std::env::consts::OS, std::env::consts::ARCH,
+            std::env::consts::OS, os_version_string(),
+            std::env::consts::ARCH, cc.egui_ctx.pixels_per_point(),
             app.arg_launch_mode, app.launch_mode, app.window_hidden,
             app.cfg.server_mode, app.cfg.cameras.len(),
             app.cfg.layout.groups.len(),
@@ -9746,8 +9849,10 @@ impl App {
     fn fleet_status_line(&self) -> String {
         let role = if self.cfg.server_mode { "server" }
             else if cfg!(target_os = "macos") { "mac" } else { "main" };
-        format!("fleet: Homestead {} role={} last-update-check={} result={}",
-            APP_VERSION, role,
+        format!("fleet: Homestead {} build={} fingerprint={} role={} last-update-check={} result={}",
+            APP_VERSION, crate::crash::BUILD_STAMP,
+            fingerprint_short(&self.cfg.update.installed_fingerprint),
+            role,
             if self.cfg.update.last_check_ms > 0 {
                 chrono::DateTime::from_timestamp_millis(self.cfg.update.last_check_ms)
                     .map(|t| t.with_timezone(&chrono::Local)
@@ -10874,6 +10979,7 @@ impl App {
     /// quitting flag keeps close-to-tray from swallowing the
     /// close. Runs on the UI thread, from the tray queue.
     fn quit_now(&mut self, ctx: &egui::Context) {
+        note_session_end_reason("tray-quit");
         crate::hap::tstat_log(&format!(
             "quit: tray/menu-bar Quit after {}s uptime, hidden={}",
             self.launch_started_at.elapsed().as_secs(), self.window_hidden));
@@ -13921,8 +14027,9 @@ impl App {
                             }
                             let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
                             crate::hap::tstat_log(&format!(
-                                "Update check result ({trigger}): latest {} (installed {}), asset {} updated {} — {}",
-                                info.version, APP_VERSION, info.asset_name, info.asset_updated_at, outcome
+                                "Update check result ({trigger}): latest {} (installed {}), asset {} updated {} fingerprint={} — {}",
+                                info.version, APP_VERSION, info.asset_name, info.asset_updated_at,
+                                fingerprint_short(&info.fingerprint()), outcome
                             ));
                             self.update_auto_retries = 0;
                             self.update_retry_at = None;
@@ -21318,7 +21425,7 @@ impl App {
                 .default_open(self.screenshot_job.is_some())
                 .show(ui, |ui| {
             ui.label(
-                RichText::new("Recent app activity — copy it if something misbehaves.")
+                RichText::new("Recent app activity — copy it if something misbehaves, or Send log opens a prefilled GitHub issue with the newest lines for you to review and submit. Nothing is sent automatically.")
                     .size(12.5)
                     .color(pal.dim),
             );
@@ -21334,6 +21441,21 @@ impl App {
                 if ui.add(Button::new("Copy diagnostics").small()).clicked() {
                     ui.ctx().copy_text(full_log.clone());
                     self.toast("Diagnostics log copied", false);
+                }
+                if ui.add(Button::new("Send log").small()).clicked() {
+                    // Newest main-log lines last so the URL tail
+                    // keeps them; brands/service logs fill in
+                    // behind. Opens a draft only — submitting
+                    // is the user's call in the browser.
+                    let send_text = format!(
+                        "--- brands.log ---\n{}\n--- Companion service log ---\n{service_log}\n{fleet}\n{log_text}",
+                        crate::brands::log_text());
+                    match open_external(&crate::send_log::issue_url(&send_text)) {
+                        Ok(()) => self.toast(
+                            "GitHub issue draft opened — review it, then submit", false),
+                        Err(e) => self.toast(
+                            format!("Could not open the browser: {e}"), true),
+                    }
                 }
                 if ui.add(Button::new("Save full screenshot").small()).clicked() {
                     self.start_dashboard_screenshot();
@@ -22654,6 +22776,7 @@ impl App {
         match spawned {
             Ok(_) => {
                 self.update_manual_install = false;
+                note_session_end_reason("update-install");
                 crate::hap::tstat_log("self-update helper spawned; quitting to install");
                 flush_pending_config_save(true);
                 self.quitting = true;
@@ -22682,6 +22805,7 @@ impl App {
                 self.quitting = true;
                 match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
                     Ok(_) => {
+                        note_session_end_reason("update-install");
                         crate::hap::tstat_log(
                             "update: manual installer spawned; quitting to install");
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -23056,6 +23180,14 @@ fn main() -> eframe::Result<()> {
     // App::new runs (an existing entry re-derives them; the
     // reconcile is idempotent, App::new's pass becomes a no-op).
     let argv_mode = launch_mode_from_args(&std::env::args().collect::<Vec<String>>());
+    // Persistent diagnostics (previous session's tail preloads
+    // into the ring) + the session-start marker. A start with
+    // no matching end means crash/kill/power loss.
+    let _ = std::fs::create_dir_all(config_dir());
+    crate::hap::set_diag_file(config_dir().join("diagnostics.log"));
+    crate::hap::tstat_log(&format!(
+        "session start: Homestead {APP_VERSION} build={} pid={} launch_arg={argv_mode:?}",
+        crate::crash::BUILD_STAMP, std::process::id()));
     let mut startup_cfg = load_config();
     reconcile_autostart(&mut startup_cfg);
     let launch = resolve_launch_mode(
@@ -23111,10 +23243,18 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     );
     if let Err(e) = &result {
-        crate::hap::tstat_log(&format!("startup: window/runtime failed ({e})"));
+        crate::hap::tstat_log(&format!(
+            "startup: window/runtime failed error={e}"));
         let _ = crate::crash::write_report(
             "startup failure", &e.to_string());
     }
+    crate::hap::tstat_log(&format!(
+        "session end: reason={} uptime={}s result={}",
+        SESSION_END_REASON.lock().map(|g| *g)
+            .unwrap_or("window-closed"),
+        process_start().get()
+            .map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        if result.is_ok() { "ok" } else { "runtime-error" }));
     result
 }
 
@@ -23139,6 +23279,15 @@ mod tests {
             path: path.into(),
             fps_mode: default_cam_fps_mode(),
         }
+    }
+
+    #[test]
+    fn fingerprint_short_names_asset_and_digest() {
+        assert_eq!(
+            fingerprint_short(
+                "Homestead-Setup-v2.9.0.exe|123|2026-12-27T00:00:00Z|sha256:abcdef0123456789"),
+            "Homestead-Setup-v2.9.0.exe@2026-12-27T00:00:00Z digest=abcdef012345");
+        assert_eq!(fingerprint_short(""), "none recorded");
     }
 
     #[test]

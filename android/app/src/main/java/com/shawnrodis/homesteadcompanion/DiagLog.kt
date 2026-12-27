@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
@@ -84,6 +85,77 @@ object DiagLog {
     }
 
     fun clear(ctx: Context) { try { file(ctx).delete() } catch (_: Exception) {} }
+
+    /** "Send log": a prefilled GitHub issue draft in the
+     *  browser. The app uploads nothing and holds no token —
+     *  the user reviews the draft and submits it themselves.
+     *  The log rides in the URL, so only the newest lines that
+     *  fit a conservative length budget go in, re-sanitized.
+     *  Returns false when no browser could be opened. */
+    fun sendLog(ctx: Context): Boolean = try {
+        val url = issueUrl(text(ctx), BuildConfig.VERSION_NAME)
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        true
+    } catch (_: Exception) { false }
+
+    // Whole-URL budget: safe for every browser/handler in the
+    // chain, still dozens of log lines.
+    private const val MAX_ISSUE_URL = 6000
+
+    private fun pct(s: String): String {
+        val sb = StringBuilder()
+        for (b in s.toByteArray(Charsets.UTF_8)) {
+            val v = b.toInt() and 0xFF
+            val c = v.toChar()
+            if (c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' ||
+                c == '-' || c == '_' || c == '.' || c == '~') sb.append(c)
+            else sb.append("%%%02X".format(v))
+        }
+        return sb.toString()
+    }
+
+    /** Pure URL builder (unit-tested): tail of [log], sanitized,
+     *  encoded URL never longer than MAX_ISSUE_URL. */
+    fun issueUrl(log: String, version: String): String {
+        val base = "https://github.com/shawnrodis/Homestead/issues/new" +
+            "?title=" + pct("Log report (Homestead Companion $version)") +
+            "&body="
+        fun body(tail: String, truncated: Boolean): String {
+            val note = if (truncated)
+                " (newest lines only — Copy diagnostics in the app" +
+                    " grabs the full log)" else ""
+            return "What happened:\n\n\n---\n" +
+                "Homestead Companion $version\n" +
+                "Android: sdk=" + Build.VERSION.SDK_INT +
+                " release=" + Build.VERSION.RELEASE + "\n\n" +
+                "Diagnostics log$note:\n```\n$tail\n```\n"
+        }
+        val lines = log.lines()
+            .map { sanitize(it).replace("```", "'''") }
+            .ifEmpty { listOf("(log is empty)") }
+        val kept = ArrayDeque<String>()
+        var truncated = false
+        for (line in lines.asReversed()) {
+            val trial = (listOf(line) + kept).joinToString("\n")
+            if (base.length + pct(body(trial, true)).length <= MAX_ISSUE_URL) {
+                kept.addFirst(line)
+            } else {
+                truncated = true
+                if (kept.isEmpty()) {
+                    // One line alone overflows: keep its tail.
+                    var tail = line
+                    while (tail.isNotEmpty() &&
+                        base.length + pct(body(tail, true)).length > MAX_ISSUE_URL) {
+                        tail = tail.drop(maxOf(1, tail.length / 8))
+                    }
+                    return base + pct(body(tail, true))
+                }
+                break
+            }
+        }
+        if (kept.size < lines.size) truncated = true
+        return base + pct(body(kept.joinToString("\n"), truncated))
+    }
 
     // --- Crash reports to Downloads ---
 

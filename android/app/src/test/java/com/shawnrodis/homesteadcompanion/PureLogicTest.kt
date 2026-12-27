@@ -304,3 +304,27 @@ class DiagLogSanitizeTest {
         assertTrue(!DiagLog.sanitize("token=abc123 done").contains("abc123"))
     }
 }
+
+class SendLogIssueUrlTest {
+    @Test fun keepsNewestLinesWithinUrlBudget() {
+        val log = (0 until 500).joinToString("\n") {
+            "2026-12-27 12:00:00 event number $it with some detail text"
+        }
+        val url = DiagLog.issueUrl(log, "0.12.0")
+        assertTrue(url.length <= 6000)
+        assertTrue(url.startsWith(
+            "https://github.com/shawnrodis/Homestead/issues/new?title="))
+        assertTrue(url.contains("event%20number%20499"))
+        assertTrue(!url.contains("event%20number%200%20"))
+        assertTrue(url.contains("newest%20lines%20only"))
+    }
+
+    @Test fun redactsAgainAndHandlesEmpty() {
+        val url = DiagLog.issueUrl(
+            "login token=abc123 from 192.168.1.50", "0.12.0")
+        assertTrue(!url.contains("abc123"))
+        assertTrue(!url.contains("192.168"))
+        assertTrue(DiagLog.issueUrl("", "0.12.0")
+            .contains("log%20is%20empty"))
+    }
+}

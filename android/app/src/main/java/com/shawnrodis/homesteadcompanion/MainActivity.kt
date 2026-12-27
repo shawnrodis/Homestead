@@ -93,10 +93,18 @@ class MainActivity : ComponentActivity() {
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
+        val dm = resources.displayMetrics
         DiagLog.log(this,
-            "startup: Companion v${Updater.VERSION} " +
-            "android_sdk=${android.os.Build.VERSION.SDK_INT} " +
+            "session start: Companion v${Updater.VERSION} " +
+            "version_code=${BuildConfig.VERSION_CODE} " +
+            "android=${android.os.Build.VERSION.RELEASE} " +
+            "sdk=${android.os.Build.VERSION.SDK_INT} " +
+            "build=${android.os.Build.DISPLAY} " +
             "device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+            "soc=${if (android.os.Build.VERSION.SDK_INT >= 31) android.os.Build.SOC_MODEL else android.os.Build.HARDWARE} " +
+            "display=${dm.widthPixels}x${dm.heightPixels} " +
+            "density_dpi=${dm.densityDpi} density=${dm.density} " +
+            "font_scale=${resources.configuration.fontScale} " +
             "paired_pcs=${Pcs.list(this).size} " +
             "intent_command=${pendingCommand != null} " +
             "intent_tab=${pendingTab != null} " +
@@ -156,6 +164,16 @@ class MainActivity : ComponentActivity() {
         Store.flushBatched()
         OpenVpn.appBackground(this)
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        // Session end: a start with no matching end means the
+        // process was killed/crashed in the background.
+        DiagLog.log(this,
+            "session end: reason=" +
+            (if (isFinishing) "finished" else "destroyed") +
+            " uptime_s=${(System.currentTimeMillis() - launchStartedMs) / 1000}")
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -2858,9 +2876,18 @@ fun SettingsTab(
     }
     CardBox {
         Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Always on — copy it if something misbehaves.", color = Dim, fontSize = 12.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Always on — copy it if something misbehaves, or Send log " +
+            "opens a prefilled GitHub issue to review and submit. " +
+            "Nothing is sent automatically.", color = Dim, fontSize = 12.sp)
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ActionChip("Copy diagnostics") { DiagLog.copy(ctx); run("Diagnostics log copied.") {} }
+            ActionChip("Send log") {
+                if (DiagLog.sendLog(ctx))
+                    run("GitHub issue draft opened — review it, then submit.") {}
+                else run("Could not open a browser for the issue draft.") {}
+            }
             ActionChip("Share") { DiagLog.share(ctx) }
             ActionChip("Clear", color = Danger) {
                 DiagLog.clear(ctx); run("Diagnostics log cleared.") {}
