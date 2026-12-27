@@ -1087,6 +1087,13 @@ struct UpdateCfg {
     /// If-None-Match, so an unchanged list costs no rate limit.
     #[serde(default)]
     etag: String,
+    /// When the ETag was last validated by an unconditional
+    /// (200) fetch. GitHub's releases-list ETag does not
+    /// reliably change when a same-version asset is replaced,
+    /// so a 304 can hide a patched build: conditional checks
+    /// are only trusted for an hour, manual checks never.
+    #[serde(default)]
+    etag_at_ms: i64,
     /// A newer/patched build found but not yet installed
     /// (download/install failed, or the restart is deferred).
     /// Persisted so a 304 (ETag) reply or a relaunch still
@@ -9558,7 +9565,18 @@ impl App {
         self.cfg.update.last_check_ms = now_ms();
         self.save();
         let tx = self.tx.clone();
-        let etag = self.cfg.update.etag.clone();
+        // Manual/reinstall: unconditional. Periodic: conditional
+        // only within an hour of the last unconditional fetch.
+        let etag_fresh = now_ms() - self.cfg.update.etag_at_ms
+            < 3_600_000;
+        let etag = if manual || reinstall || !etag_fresh {
+            if !self.cfg.update.etag.is_empty() {
+                crate::hap::tstat_log(
+                    "update: unconditional check (ETag bypassed — \
+                     asset replacement may not change it)");
+            }
+            String::new()
+        } else { self.cfg.update.etag.clone() };
         std::thread::spawn(move || {
             // Ok(None) = 304 Not Modified (ETag): the release
             // list is unchanged and the check cost no rate limit.
@@ -13878,6 +13896,7 @@ impl App {
                         Ok(Some((info, etag))) => {
                             if !etag.is_empty() {
                                 self.cfg.update.etag = etag;
+                                self.cfg.update.etag_at_ms = now_ms();
                             }
                             let newer = version_newer(&info.version, APP_VERSION);
                             let older = version_newer(APP_VERSION, &info.version);
