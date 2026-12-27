@@ -152,6 +152,14 @@ cache persists on disk with its hourly TTL so service
 restarts skip the inventory burst, and GET /widgets answers
 conditional polls with 304 + ETag when the snapshot is
 unchanged (old widget hosts unaffected).
+Patched 2026-12-26 (later): the Picket widget refreshes while
+Homestead is hidden in the tray — background housekeeping
+(source polls, camera pump sync/watchdog, snapshot publish)
+runs from eframe logic() on widget demand instead of only in
+ui() passes a hidden window never gets; the camera stall
+watchdog gives a fresh pump its full window instead of
+restarting it every second against a pre-hibernate frame;
+weather polls on cadence while a widget host watches.
 Patched 2026-12-26: Companion auto-wakes the car when
 DroneMobile data goes stale (age beyond max(2 h, 2x the cached
 interval); failed wakes retry with 2 h doubling to 12 h backoff

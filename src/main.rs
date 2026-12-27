@@ -4700,6 +4700,32 @@ fn pump_stalled(state: PumpState, last_arrival: Option<Instant>,
     now.duration_since(since) >= Duration::from_secs(PUMP_STALL_SECS)
 }
 
+/// Widget-only stall decision (patched 2026-12-26): the shared
+/// frame can predate this pump by hours (pre-hibernate frame,
+/// fresh pump after wake). Judging by frame age alone restarted
+/// the pump every pass — ffmpeg never got the seconds an RTSP
+/// connect needs, so the preview stayed frozen until the window
+/// was shown (field log 2026-12-26). A pump gets the full stall
+/// window from its own start; only then does an old/absent
+/// shared frame count as a stall, and the restart's fresh pump
+/// gets its own window (restart backoff by construction).
+fn widget_frame_stalled(frame_age_ms: Option<i64>, pump_age: Duration) -> bool {
+    if pump_age < Duration::from_secs(PUMP_STALL_SECS) {
+        return false;
+    }
+    frame_age_ms
+        .map(|age| age >= (PUMP_STALL_SECS as i64) * 1000)
+        .unwrap_or(true)
+}
+
+/// Weather polling gate (patched 2026-12-26): hidden pauses
+/// weather only when nobody is watching. A widget host polling
+/// the feed is a viewer — its weather must refresh on cadence
+/// in the tray, not freeze at the last foreground fetch.
+fn weather_poll_allowed(on_screen: bool, widget_recent: bool) -> bool {
+    on_screen || widget_recent
+}
+
 /// Whether a camera's TILE pump should exist at all (v1.2.2):
 /// previews on, camera not hidden, preview not user-paused, and
 /// the in-app player is NOT open for this camera — Tapo cameras
@@ -10113,11 +10139,10 @@ impl App {
                         // Widget host watching: shared frame
                         // arrival is the truth. No frame yet
                         // counts from pump start.
-                        match frame_age_ms.get(*k) {
-                            Some(age) => *age >= (PUMP_STALL_SECS as i64) * 1000,
-                            None => now.duration_since(p.started_at)
-                                >= Duration::from_secs(PUMP_STALL_SECS),
-                        }
+                        widget_frame_stalled(
+                            frame_age_ms.get(*k).copied(),
+                            now.duration_since(p.started_at),
+                        )
                     } else { false }
                 })
                 .map(|(k, _)| k.clone()).collect();
@@ -14544,9 +14569,15 @@ impl App {
 
     /// Configured cadence (default 30 min) while dashboard is up.
     fn maybe_weather(&mut self, ctx: &egui::Context) {
-        // No weather polling while hidden (display-only data);
-        // on show, a stale cache refreshes immediately below.
-        if !window_on_screen(ctx, self.window_hidden) {
+        // No weather polling while hidden with nobody watching
+        // (display-only data); a polling widget host counts as
+        // a viewer (patched 2026-12-26). On show, a stale cache
+        // refreshes immediately below.
+        if !weather_poll_allowed(
+            window_on_screen(ctx, self.window_hidden),
+            bridge::widget_polled_recently(
+                &self.widget_shared, Duration::from_secs(15)),
+        ) {
             ctx.request_repaint_after(Duration::from_secs(60));
             return;
         }
@@ -22383,6 +22414,40 @@ fn auto_ui_scale(unzoomed_width: f32) -> f32 {
 }
 
 impl eframe::App for App {
+    /// Hidden-window housekeeping (patched 2026-12-26).
+    /// eframe runs no ui() pass while the window is hidden, so
+    /// everything periodic that lived only in ui() — source
+    /// polls, camera pump sync/watchdog, widget snapshot
+    /// publish — froze in the tray and the Picket widget
+    /// served pre-hide data until Homestead was foregrounded.
+    /// logic() is called while hidden whenever a repaint is
+    /// requested (bridge widget polls poke one); run the same
+    /// background set the hidden ui() pass ran, then re-arm.
+    /// Visible windows skip this — ui() owns the work there.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if window_on_screen(ctx, self.window_hidden) {
+            return;
+        }
+        self.check_resume(ctx);
+        self.poll_net();
+        self.sync_pumps(ctx);
+        self.publish_widget_snapshot(false);
+        if !self.cfg.server_mode {
+            self.maybe_autorefresh(ctx);
+            self.maybe_poll_thermostat(ctx);
+            self.maybe_poll_car(ctx);
+            self.maybe_weather(ctx);
+            self.poll_pairing_outcome();
+        }
+        let widget_recent = bridge::widget_polled_recently(
+            &self.widget_shared, Duration::from_secs(15));
+        ctx.request_repaint_after(if widget_recent {
+            Duration::from_secs(1)
+        } else {
+            HIDDEN_HEARTBEAT
+        });
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if !self.first_frame_logged {
             self.first_frame_logged = true;
@@ -23909,6 +23974,33 @@ mod tests {
         assert!(!pump_stalled(Connecting, None, later, later));
         // Backoff owns its own recovery.
         assert!(!pump_stalled(Backoff, Some(t0), t0, later));
+    }
+
+    #[test]
+    fn widget_watchdog_gives_fresh_pump_its_window() {
+        // Pre-hibernate frame (hours old), pump just restarted
+        // after wake: NOT stalled — the 2026-12-26 restart loop
+        // killed ffmpeg every second before it could connect.
+        assert!(!widget_frame_stalled(
+            Some(8 * 3600 * 1000), Duration::from_secs(1)));
+        assert!(!widget_frame_stalled(None, Duration::from_secs(19)));
+        // Pump had its full window and still no fresh frame.
+        assert!(widget_frame_stalled(
+            Some(8 * 3600 * 1000),
+            Duration::from_secs(PUMP_STALL_SECS)));
+        assert!(widget_frame_stalled(
+            None, Duration::from_secs(PUMP_STALL_SECS)));
+        // Fresh frame flowing: never stalled.
+        assert!(!widget_frame_stalled(
+            Some(500), Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn weather_polls_for_widget_viewer_while_hidden() {
+        assert!(weather_poll_allowed(true, false));
+        assert!(weather_poll_allowed(false, true),
+            "hidden + Picket polling = viewer");
+        assert!(!weather_poll_allowed(false, false));
     }
 
     #[test]

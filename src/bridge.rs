@@ -197,10 +197,13 @@ fn touch_widget_demand(g: &mut WidgetShared) {
     );
     g.last_poll = Some(Instant::now());
     g.last_poll_wall_ms = now_ms;
-    if was_idle {
-        if let Some(ctx) = &g.wake_ctx {
-            ctx.request_repaint();
-        }
+    // Always poke: while hidden, eframe runs logic() (the
+    // background housekeeping) only on a repaint request, and
+    // a steady 2 s poll is never "idle" — gating on was_idle
+    // meant hidden passes never ran at all (2026-12-26).
+    let _ = was_idle;
+    if let Some(ctx) = &g.wake_ctx {
+        ctx.request_repaint();
     }
 }
 
@@ -404,7 +407,7 @@ pub fn camera_frame_response(shared: &SharedWidgets, id: &str,
         ("Cache-Control".to_string(), "no-cache".to_string()),
     ];
     if since_seq == Some(seq) {
-        log_widget_request("GET /widgets", 304, None);
+        log_widget_request("GET /widgets/camera/frame", 304, None);
                 return HttpReply { status: 304, body: Vec::new(),
                            content_type: "image/jpeg", headers };
     }
@@ -1088,10 +1091,12 @@ fn process_connection(
             if etag_matches(if_none_match.as_deref(), &etag) {
                 // Still stamp demand: conditional polls keep
                 // camera pumps alive exactly like full ones.
-                if let Ok(mut g) = widgets.lock() {
+                let stamp = if let Ok(mut g) = widgets.lock() {
                     touch_widget_demand(&mut g);
-                }
-                log_widget_request("GET /widgets", 304, None);
+                    g.snapshot.get("generated_at_ms")
+                        .and_then(|v| v.as_i64())
+                } else { None };
+                log_widget_request("GET /widgets", 304, stamp);
                 return HttpReply { status: 304, body: Vec::new(),
                     content_type: "application/json", headers };
             }
