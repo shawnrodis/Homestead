@@ -104,7 +104,7 @@ Refreshing wakes the car for a fresh report, as does opening Homestead, and it a
 
 Add Tapo or other RTSP cameras in Edit mode. Video plays inside the tile, always contain-fit so the whole feed stays visible and nothing is cropped. Watch opens a larger player. Each tile has a 12 fps / Native frame-rate switch, and desktop tiles can record to MP4 in your Downloads folder.
 
-On Windows and Mac, a bundled FFmpeg decodes the stream, paced by the camera's own frame timestamps. If no FFmpeg is found beside the app, at the optional path in Settings, or on `PATH`, previews turn off and Watch falls back to an external player (VLC by default) or a configured stream gateway.
+On Windows and Mac, a bundled FFmpeg decodes the stream, paced by the camera's own frame timestamps. Full-rate decode runs only while the window is on screen, the Picket widget is polling, or the big player is open; otherwise each camera stays connected decoding keyframes only, so the picture is current the moment you return. If no FFmpeg is found beside the app, at the optional path in Settings, or on `PATH`, previews turn off and Watch falls back to an external player (VLC by default) or a configured stream gateway.
 
 Browsers cannot decode RTSP, so the web edition needs a stream gateway (go2rtc or MediaMTX) for in-page video. Without one, Watch hands the stream to a player app.
 
@@ -130,6 +130,13 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-27: camera decode only runs full-rate while
+someone is watching (window on screen, Picket widget polling,
+or the big player). With nobody watching, each camera pump
+drops to keyframe-only decode with the RTSP connection held
+open, so the tile shows a current picture the moment you come
+back instead of a cold reconnect — and a stalled warm pump
+still recovers on its own while hidden, hibernate included.
 Patched 2026-12-25: Settings scroll viewport clipped at rail
 height into a black void on wide windows; the rail/scroll row
 now takes the full window height and columns are manual.

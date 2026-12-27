@@ -4723,6 +4723,44 @@ fn ffmpeg_args(url: &str, w: usize, h: usize, native_fps: bool) -> Vec<String> {
     args
 }
 
+/// ffmpeg arguments for a WARM pump (patched 2026-12-27):
+/// nobody is watching, so keep the RTSP socket open but decode
+/// keyframes only (`-skip_frame nokey` — the decoder drops
+/// every non-key frame before decoding it). Passthrough vsync
+/// matters here: without it ffmpeg duplicates the sparse
+/// keyframes back up to the stream rate, republishing the same
+/// picture with a fresh arrival stamp. No fps filter for the
+/// same reason, and no audio. The latest keyframe stays in the
+/// shared widget frame with its honest arrival stamp, so a
+/// viewer returning gets a current picture immediately while
+/// the full-rate pump reconnects behind it.
+fn ffmpeg_args_warm(url: &str, w: usize, h: usize) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-rtsp_transport".to_string(),
+        "tcp".to_string(),
+        "-skip_frame".to_string(),
+        "nokey".to_string(),
+        "-i".to_string(),
+        url.to_string(),
+        "-an".to_string(),
+        "-vf".to_string(),
+        format!(
+            "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2",
+            w, h, w, h
+        ),
+        "-vsync".to_string(),
+        "0".to_string(),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        "rgba".to_string(),
+        "-".to_string(),
+    ]
+}
+
 /// The bundled ffmpeg's file name for a macOS architecture
 /// (v1.4.0): the CI ships one static build per architecture in
 /// the .app's Resources under these exact names, and the app
@@ -4889,14 +4927,23 @@ fn pump_stalled(state: PumpState, last_arrival: Option<Instant>,
 /// window from its own start; only then does an old/absent
 /// shared frame count as a stall, and the restart's fresh pump
 /// gets its own window (restart backoff by construction).
-fn widget_frame_stalled(frame_age_ms: Option<i64>, pump_age: Duration) -> bool {
-    if pump_age < Duration::from_secs(PUMP_STALL_SECS) {
+fn widget_frame_stalled(frame_age_ms: Option<i64>, pump_age: Duration,
+                        stall_secs: u64) -> bool {
+    if pump_age < Duration::from_secs(stall_secs) {
         return false;
     }
     frame_age_ms
-        .map(|age| age >= (PUMP_STALL_SECS as i64) * 1000)
+        .map(|age| age >= (stall_secs as i64) * 1000)
         .unwrap_or(true)
 }
+
+/// Stall window for a WARM pump: keyframes arrive once per
+/// GOP, and some cameras use a long GOP, so the watched 20 s
+/// window would restart a healthy warm pump. 90 s still
+/// recovers a socket killed by hibernate well before the
+/// next viewer in the common case, and a viewer returning
+/// sooner restarts the pump into watched mode anyway.
+const WARM_STALL_SECS: u64 = 90;
 
 /// Weather polling gate (patched 2026-12-26): hidden pauses
 /// weather only when nobody is watching. A widget host polling
@@ -4921,14 +4968,36 @@ fn tile_pump_wanted(
     previews && !hidden && !user_paused && !player_holds_this
 }
 
-/// Idle audit: camera decode runs only for an actual viewer —
-/// the window on screen, the big player, or a widget host
-/// (Picket) that polled /widgets within the demand window.
-/// Minimized/tray with Picket open still decodes at full Native
-/// rate exactly as before; minimized/tray with nobody watching
-/// stops ffmpeg entirely instead of decoding 24/7 on the server.
+/// Idle audit: full camera decode runs only for an actual
+/// viewer — the window on screen, the big player, or a widget
+/// host (Picket) that polled /widgets within the demand
+/// window. Minimized/tray with Picket open still decodes at
+/// full Native rate exactly as before. With nobody watching
+/// (patched 2026-12-27) tile pumps drop to WARM: the RTSP
+/// socket stays open decoding keyframes only, so the latest
+/// picture is already current when a viewer returns instead
+/// of a cold connect — without decoding full video 24/7.
 fn pump_demand(on_screen: bool, widget_recent: bool, player_open: bool) -> bool {
     on_screen || widget_recent || player_open
+}
+
+/// Decode mode for tile pumps, from viewer demand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DecodeMode {
+    Watched,
+    Warm,
+}
+
+fn decode_mode(demand: bool) -> DecodeMode {
+    if demand { DecodeMode::Watched } else { DecodeMode::Warm }
+}
+
+/// Whether a shared frame is fresh enough to seed a returning
+/// viewer's tile while the full-rate pump reconnects. Older
+/// than this it is not shown at all — Connecting… is honest,
+/// a minutes-old picture with no age on it is not.
+fn seed_frame_fresh(age_ms: i64) -> bool {
+    (0..=3_000).contains(&age_ms)
 }
 
 /// Window actually visible to a human (not tray-hidden, not
@@ -5442,6 +5511,9 @@ fn pts_show_step(
 /// One running (or backing-off) frame pump, owned by the UI thread.
 struct Pump {
     state: PumpState,
+    /// Warm pump: keyframe-only decode, nobody watching.
+    /// Never paced, never feeds the UI texture directly.
+    warm: bool,
     source_key: String,
     w: usize,
     h: usize,
@@ -5557,7 +5629,17 @@ impl Pump {
     fn note_ended(&mut self, reason: Option<String>) {
         if self.state != PumpState::Backoff {
             self.state = PumpState::Backoff;
-            self.retry_at = Some(Instant::now() + pump_backoff(self.streak));
+            // Warm pumps retry on a slow floor: nobody is
+            // watching, so a camera that is down overnight
+            // should not respawn ffmpeg every few seconds.
+            // A returning viewer restarts into watched mode
+            // immediately regardless of this timer.
+            let delay = if self.warm {
+                pump_backoff(self.streak).max(Duration::from_secs(60))
+            } else {
+                pump_backoff(self.streak)
+            };
+            self.retry_at = Some(Instant::now() + delay);
             self.streak += 1;
             if reason.is_some() {
                 self.last_error = reason;
@@ -5582,6 +5664,7 @@ fn spawn_pump(
     w: usize,
     h: usize,
     native_fps: bool,
+    warm: bool,
     source_key: String,
     ctx: &egui::Context,
     // Widget frame sink: (camera id, shared widget state). The
@@ -5605,7 +5688,11 @@ fn spawn_pump(
         let url = url.to_string();
         thread::spawn(move || {
             let mut cmd = Command::new(&ff);
-            cmd.args(ffmpeg_args(&url, w, h, native_fps))
+            cmd.args(if warm {
+                ffmpeg_args_warm(&url, w, h)
+            } else {
+                ffmpeg_args(&url, w, h, native_fps)
+            })
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -5738,6 +5825,7 @@ fn spawn_pump(
     }
     Pump {
         state: PumpState::Connecting,
+        warm,
         source_key,
         w,
         h,
@@ -5751,8 +5839,9 @@ fn spawn_pump(
         last_error: None,
         // The pacer follows the frame-rate mode: Native tiles
         // pace, 12 fps tiles and the Watch player don't (the
-        // fps filter already regularizes those).
-        paced: native_fps,
+        // fps filter already regularizes those). Warm pumps
+        // never pace — keyframes go to the shared frame only.
+        paced: native_fps && !warm,
         queue: VecDeque::new(),
         pts_rx,
         pts_by_seq: HashMap::new(),
@@ -8420,6 +8509,8 @@ struct App {
     // live camera previews (v1.2.0): frame pumps keyed "cam:{id}"
     // (tiles) and "player" (the big player window).
     pumps: HashMap<String, Pump>,
+    /// Last camera decode mode, for transition logging.
+    last_decode_mode: Option<DecodeMode>,
     /// Force-retry requests for pump keys (v1.2.2): filled by the
     /// tile Retry button, Watch/tile clicks, a successful player
     /// connection and window focus/visible kicks; consumed (and
@@ -8883,6 +8974,7 @@ impl App {
             disc_freq_streak: 0,
             disc_interval_secs: DISC_INTERVAL_FLOOR_SECS,
             pumps: HashMap::new(),
+            last_decode_mode: None,
             pump_force: HashSet::new(),
             pump_restart: HashSet::new(),
             cam_gen: HashMap::new(),
@@ -10223,47 +10315,45 @@ impl App {
     /// repaint is armed for the earliest one so an idle window
     /// can't strand a feed. One pump per key, never duplicates.
     fn sync_pumps(&mut self, ctx: &egui::Context) {
-        // Idle audit demand gate: no viewer (window off screen,
-        // no widget host polling, no player) => desired stays
-        // empty below and every pump stops, ffmpeg included.
-        // A slow wake re-checks demand; a widget poll after idle
-        // also wakes us directly via the bridge wake_ctx.
+        // Viewer demand gate: full decode only while someone
+        // watches (window on screen, widget host polling, or
+        // the big player). Nobody watching => tile pumps go
+        // WARM (patched 2026-12-27): RTSP socket held open,
+        // keyframes only, latest picture kept current in the
+        // shared frame so a returning viewer sees it at once
+        // while the full-rate pump reconnects. A widget poll
+        // or a window show pokes a repaint directly, so the
+        // slow hidden heartbeat is wake enough otherwise.
         let on_screen = window_on_screen(ctx, self.window_hidden);
         let widget_recent =
             bridge::widget_polled_recently(&self.widget_shared, Duration::from_secs(15));
-        // v2.6.0: demand gate in every mode, not just Server
-        // mode. Hidden in tray with no Picket polling and no
-        // player open suspends decode; showing the window or a
-        // widget poll restarts pumps on the next pass.
-        let demand =
-            pump_demand(on_screen, widget_recent, self.player_for.is_some());
+        let player_open = self.player_for.is_some();
+        let demand = pump_demand(on_screen, widget_recent, player_open);
+        let mode = decode_mode(demand);
+        if self.last_decode_mode != Some(mode) {
+            crate::hap::tstat_log(&format!(
+                "camera decode mode: {} (viewers: window={} widget={} player={}, pumps={})",
+                match mode { DecodeMode::Watched => "watched", DecodeMode::Warm => "warm keyframe-only" },
+                on_screen as u8, widget_recent as u8, player_open as u8,
+                self.pumps.len(),
+            ));
+            self.last_decode_mode = Some(mode);
+        }
         if !demand {
-            if !self.pumps.is_empty() {
-                crate::hap::tstat_log(
-                    "camera pumps suspended: window off screen and no widget host polling",
-                );
-                // Free retained widget frames/PNGs while suspended.
-                if let Ok(mut g) = self.widget_shared.lock() {
-                    g.frames.clear();
-                }
-            }
-            // No demand means off screen with no widget host and
-            // no player; a widget poll or a window show pokes a
-            // repaint directly, so the slow hidden heartbeat is
-            // wake enough to re-check demand.
             ctx.request_repaint_after(HIDDEN_HEARTBEAT);
         }
         for p in self.pumps.values() {
-            p.ui_wants_frames.store(on_screen, Ordering::Relaxed);
+            p.ui_wants_frames
+                .store(on_screen && !p.warm, Ordering::Relaxed);
         }
         if let Ok(mut g) = self.widget_shared.lock() {
             if g.wake_ctx.is_none() {
                 g.wake_ctx = Some(ctx.clone());
             }
         }
-        let ff = if demand { self.ffmpeg_path() } else { None };
+        let ff = self.ffmpeg_path();
         let mut desired: HashMap<String, String> = HashMap::new(); // key -> source key
-        let mut specs: HashMap<String, (String, usize, usize, bool)> = HashMap::new(); // key -> (url, w, h, native_fps)
+        let mut specs: HashMap<String, (String, usize, usize, bool, bool)> = HashMap::new(); // key -> (url, w, h, native_fps, warm)
         if let Some(ffp) = &ff {
             for cam in &self.cfg.cameras {
                 let item = format!("cam:{}", cam.id);
@@ -10282,11 +10372,15 @@ impl App {
                     // pump on its own.
                     let (url, w, h) = tile_feed(cam, cam_feed_size(&self.cfg.layout, &item));
                     let native = cam_native_fps(cam);
+                    // Mode rides in the source key: watched<->warm
+                    // restarts ffmpeg with the other arg set.
+                    let warm = mode == DecodeMode::Warm;
                     desired.insert(
                         item.clone(),
-                        format!("{}|g{}", pump_source_key(ffp, &url, w, h, native), gen),
+                        format!("{}|g{}|{}", pump_source_key(ffp, &url, w, h, native), gen,
+                            if warm { "warm" } else { "watched" }),
                     );
-                    specs.insert(item, (url, w, h, native));
+                    specs.insert(item, (url, w, h, native, warm));
                 }
             }
             if let Some(item) = &self.player_for {
@@ -10302,7 +10396,7 @@ impl App {
                             gen
                         ),
                     );
-                    specs.insert("player".to_string(), (url, PLAYER_W, PLAYER_H, false));
+                    specs.insert("player".to_string(), (url, PLAYER_W, PLAYER_H, false, false));
                 }
             }
         }
@@ -10345,25 +10439,32 @@ impl App {
                 self.widget_shared.lock().map(|g| g.frames.iter()
                     .map(|(id, f)| (format!("cam:{id}"), wall - f.arrived_wall_ms))
                     .collect()).unwrap_or_default();
-            let stalled: Vec<String> = self.pumps.iter()
-                .filter(|(k, p)| {
-                    if p.state == PumpState::Backoff { return false; }
+            let stalled: Vec<(String, u64)> = self.pumps.iter()
+                .filter_map(|(k, p)| {
+                    if p.state == PumpState::Backoff { return None; }
                     if p.ui_wants_frames.load(Ordering::Relaxed) {
                         pump_stalled(p.state, p.stat_last_arrival, p.started_at, now)
-                    } else if demand {
-                        // Widget host watching: shared frame
-                        // arrival is the truth. No frame yet
-                        // counts from pump start.
+                            .then_some((k.clone(), PUMP_STALL_SECS))
+                    } else {
+                        // Widget host watching, or warm: shared
+                        // frame arrival is the truth. No frame
+                        // yet counts from pump start. Warm gets
+                        // the longer window (sparse keyframes);
+                        // its watchdog still runs hidden, so a
+                        // socket killed by hibernate recovers
+                        // without the window ever showing.
+                        let secs = if p.warm { WARM_STALL_SECS } else { PUMP_STALL_SECS };
                         widget_frame_stalled(
-                            frame_age_ms.get(*k).copied(),
+                            frame_age_ms.get(k).copied(),
                             now.duration_since(p.started_at),
-                        )
-                    } else { false }
+                            secs,
+                        ).then_some((k.clone(), secs))
+                    }
                 })
-                .map(|(k, _)| k.clone()).collect();
-            for k in stalled {
+                .collect();
+            for (k, secs) in stalled {
                 crate::hap::tstat_log(&format!(
-                    "camera pump stalled (no frames for {PUMP_STALL_SECS}s): {k} — restarting"));
+                    "camera pump stalled (no frames for {secs}s): {k} — restarting"));
                 self.pump_restart.insert(k);
             }
         }
@@ -10384,7 +10485,7 @@ impl App {
                 match pump_action(state, matches, force, due, restart) {
                     PumpAction::Keep => {}
                     action => {
-                        if let Some((url, w, h, native)) = specs.get(k) {
+                        if let Some((url, w, h, native, warm)) = specs.get(k) {
                             let sink_id = if k == "player" {
                                 self.player_for
                                     .as_deref()
@@ -10399,9 +10500,11 @@ impl App {
                                 *w,
                                 *h,
                                 *native,
+                                *warm,
                                 want.clone(),
                                 ctx,
-                                sink_id.map(|id| (id, self.widget_shared.clone())),
+                                sink_id.clone()
+                                    .map(|id| (id, self.widget_shared.clone())),
                             );
                             if let Some(mut old) = self.pumps.remove(k) {
                                 if action == PumpAction::RetryDue {
@@ -10410,8 +10513,39 @@ impl App {
                                 np.texture = old.texture.take();
                                 old.stop();
                             }
-                            if np.texture.is_none() {
-                                np.texture = self.held_textures.remove(k);
+                            if *warm {
+                                // Entering warm: drop the tile
+                                // texture. It would only age in
+                                // place and could be shown stale
+                                // on return; the shared keyframe
+                                // (honest stamp) seeds the tile
+                                // instead when a viewer comes back.
+                                np.texture = None;
+                            } else if np.texture.is_none() {
+                                // Instant picture on return: seed
+                                // from the warm pump's latest
+                                // keyframe if it is still fresh;
+                                // live frames replace it as the
+                                // reconnect lands. No LIVE badge
+                                // until a real frame arrives
+                                // (state is Connecting).
+                                let seed = sink_id.as_ref().and_then(|id| {
+                                    let g = self.widget_shared.lock().ok()?;
+                                    let f = g.frames.get(id)?;
+                                    (f.w == *w && f.h == *h
+                                        && seed_frame_fresh(
+                                            bridge::wall_now_ms() - f.arrived_wall_ms))
+                                    .then(|| f.rgba.clone())
+                                });
+                                if let Some(rgba) = seed {
+                                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                                        [*w, *h], &rgba);
+                                    np.texture = Some(ctx.load_texture(
+                                        format!("pump-{}", k), img,
+                                        egui::TextureOptions::LINEAR));
+                                } else {
+                                    np.texture = self.held_textures.remove(k);
+                                }
                             }
                             self.pumps.insert(k.clone(), np);
                             // Decision-level diagnostics: a
@@ -10419,7 +10553,8 @@ impl App {
                             // and stats, so it must be visible
                             // in the log, not silent.
                             crate::hap::tstat_log(&format!(
-                                "camera pump (re)started: {k} ({action:?})"
+                                "camera pump (re)started: {k} ({action:?}{})",
+                                if *warm { ", warm" } else { "" }
                             ));
                         }
                     }
@@ -10709,11 +10844,15 @@ impl App {
             // (minimized + Picket): the worker feeds Picket
             // directly, the UI only drains at 1 s so the frame
             // channel cannot grow — no 20 passes/s rendering an
-            // invisible dashboard.
+            // invisible dashboard. Warm-only: nothing to drain
+            // but Ended notices, so the slow heartbeat is wake
+            // enough (watchdog granularity included).
             let tick = if window_on_screen(ctx, self.window_hidden) {
                 Duration::from_millis(50)
-            } else {
+            } else if demand {
                 Duration::from_secs(1)
+            } else {
+                HIDDEN_HEARTBEAT
             };
             ctx.request_repaint_after(tick);
         }
@@ -24182,6 +24321,7 @@ mod tests {
         let (_pts_tx, pts_rx) = channel::<(u64, f64)>();
         let mut p = Pump {
             state: PumpState::Connecting,
+            warm: false,
             source_key: "k".into(),
             w: TILE_W,
             h: TILE_H,
@@ -24323,17 +24463,18 @@ mod tests {
         // after wake: NOT stalled — the 2026-12-26 restart loop
         // killed ffmpeg every second before it could connect.
         assert!(!widget_frame_stalled(
-            Some(8 * 3600 * 1000), Duration::from_secs(1)));
-        assert!(!widget_frame_stalled(None, Duration::from_secs(19)));
+            Some(8 * 3600 * 1000), Duration::from_secs(1), PUMP_STALL_SECS));
+        assert!(!widget_frame_stalled(
+            None, Duration::from_secs(19), PUMP_STALL_SECS));
         // Pump had its full window and still no fresh frame.
         assert!(widget_frame_stalled(
             Some(8 * 3600 * 1000),
-            Duration::from_secs(PUMP_STALL_SECS)));
+            Duration::from_secs(PUMP_STALL_SECS), PUMP_STALL_SECS));
         assert!(widget_frame_stalled(
-            None, Duration::from_secs(PUMP_STALL_SECS)));
+            None, Duration::from_secs(PUMP_STALL_SECS), PUMP_STALL_SECS));
         // Fresh frame flowing: never stalled.
         assert!(!widget_frame_stalled(
-            Some(500), Duration::from_secs(3600)));
+            Some(500), Duration::from_secs(3600), PUMP_STALL_SECS));
     }
 
     #[test]
@@ -24417,6 +24558,55 @@ mod tests {
         assert!(pump_demand(false, true, false), "Picket polling while minimized");
         assert!(pump_demand(false, false, true), "big player open");
         assert!(!pump_demand(false, false, false), "tray/minimized, nobody watching");
+    }
+
+    #[test]
+    fn warm_mode_decodes_keyframes_only() {
+        // Nobody watching => warm; any viewer => watched.
+        assert_eq!(decode_mode(true), DecodeMode::Watched);
+        assert_eq!(decode_mode(false), DecodeMode::Warm);
+        let url = "rtsp://u:p@host:554/stream2";
+        let args = ffmpeg_args_warm(url, TILE_W, TILE_H);
+        // Keyframe-only decode, set before the input.
+        let skip = args.iter().position(|a| a == "-skip_frame").unwrap();
+        assert_eq!(args[skip + 1], "nokey");
+        assert!(skip < args.iter().position(|a| a == "-i").unwrap());
+        // Passthrough: no duplicated keyframes with fresh stamps,
+        // no fps filter, no audio, no timestamp logging.
+        assert!(args.iter().any(|a| a == "-vsync"));
+        assert!(args.iter().any(|a| a == "-an"));
+        assert!(!args.iter().any(|a| a.contains("fps=")));
+        assert!(!args.iter().any(|a| a.contains("showinfo")));
+        // Same scaled raw RGBA output the worker reads.
+        assert!(args.iter().any(|a| a.starts_with("scale=480:270")));
+        let tail = &args[args.len() - 5..];
+        assert_eq!(tail, ["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+        // Watched args never skip frames.
+        assert!(!ffmpeg_args(url, TILE_W, TILE_H, true)
+            .iter().any(|a| a == "-skip_frame"));
+        assert!(!ffmpeg_args(url, TILE_W, TILE_H, false)
+            .iter().any(|a| a == "-skip_frame"));
+    }
+
+    #[test]
+    fn warm_watchdog_and_seed_freshness() {
+        // Warm stall window is longer than watched (sparse
+        // keyframes) but still finite: a dead warm socket
+        // recovers hidden, and a fresh pump gets its window.
+        assert!(WARM_STALL_SECS > PUMP_STALL_SECS);
+        assert!(!widget_frame_stalled(
+            Some(30_000), Duration::from_secs(3600), WARM_STALL_SECS),
+            "keyframe 30 s old is healthy for a warm pump");
+        assert!(widget_frame_stalled(
+            Some(120_000), Duration::from_secs(3600), WARM_STALL_SECS));
+        assert!(!widget_frame_stalled(
+            None, Duration::from_secs(30), WARM_STALL_SECS),
+            "fresh warm pump still connecting");
+        // Seed only a genuinely current keyframe.
+        assert!(seed_frame_fresh(0));
+        assert!(seed_frame_fresh(3_000));
+        assert!(!seed_frame_fresh(3_001));
+        assert!(!seed_frame_fresh(-1));
     }
 
     #[test]
@@ -28863,6 +29053,7 @@ mod tests {
             disc_freq_streak: 0,
             disc_interval_secs: DISC_INTERVAL_FLOOR_SECS,
             pumps: HashMap::new(),
+            last_decode_mode: None,
             pump_force: HashSet::new(),
             pump_restart: HashSet::new(),
             cam_gen: HashMap::new(),
