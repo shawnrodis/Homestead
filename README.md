@@ -152,6 +152,12 @@ cache persists on disk with its hourly TTL so service
 restarts skip the inventory burst, and GET /widgets answers
 conditional polls with 304 + ETag when the snapshot is
 unchanged (old widget hosts unaffected).
+Patched 2026-12-26 (latest): auto-update completes while
+Homestead is hidden in the tray — periodic check, retry
+timer, staged-helper install/relaunch, and the healthy
+marker now run from hidden housekeeping, not only ui()
+passes; start-minimized launches run the on-open check too.
+Fullscreen-game restart deferral remains the only wait.
 Patched 2026-12-26 (later): the Picket widget refreshes while
 Homestead is hidden in the tray — background housekeeping
 (source polls, camera pump sync/watchdog, snapshot publish)

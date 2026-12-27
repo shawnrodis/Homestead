@@ -22413,6 +22413,166 @@ fn auto_ui_scale(unzoomed_width: f32) -> f32 {
     (unzoomed_width / 1500.0).clamp(0.70, 1.15)
 }
 
+impl App {
+    /// Auto-update housekeeping that must run hidden in the
+    /// tray exactly as visible: retry timer, periodic check,
+    /// healthy-first-launch marker, staged-helper spawn
+    /// (fullscreen-game restart deferral is the only wait).
+    /// Called from logic() while hidden and ui() while
+    /// visible; every step is idempotent/take-based, so a
+    /// frame that runs both cannot double-fire.
+    fn update_housekeeping(&mut self, ctx: &egui::Context) {
+    if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
+        self.update_retry_at = None;
+        self.spawn_update_check_inner(false, false, "retry");
+    } else if let Some(t) = self.update_retry_at {
+        // Wake for the retry even hidden in the tray —
+        // without this the 45 s backoff waits for the
+        // next unrelated repaint (up to the periodic check).
+        ctx.request_repaint_after(
+            t.saturating_duration_since(Instant::now()));
+    }
+    self.maybe_periodic_update_check(ctx);
+    // Healthy-first-launch marker for the update helper:
+    // after ~20 s of UI passes with a staged fingerprint,
+    // this build has proven it starts — the helper then
+    // keeps it instead of rolling back.
+    if !self.update_ok_written
+        && !self.cfg.update.staged_fingerprint.is_empty()
+        && self.launch_started_at.elapsed() >= Duration::from_secs(20) {
+        self.update_ok_written = true;
+        let _ = std::fs::write(update_marker_path("update-ok.txt"),
+            &self.cfg.update.staged_fingerprint);
+        crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
+        // Confirm now, not at the next check: otherwise the
+        // banner keeps announcing the patch this build
+        // already is (field report 2026-12-25).
+        if let Some(info) = self.pending_update() {
+            self.confirm_staged_install(&info);
+        }
+    }
+    // A staged self-update: spawn the helper (waits for
+    // this pid, installs, relaunches; rollback on failure),
+    // then quit for real — close-to-tray must not hide.
+    // Download/verify/stage already ran in the background
+    // (low-priority thread, no window/focus steal, even
+    // mid-game); only this restart/swap defers, and only
+    // while another app is fullscreen, until it ends. No
+    // active-use wait — otherwise
+    // the staged build installs and relaunches right away,
+    // tray/Server mode included. Settings/layout/sessions
+    // are untouched either way.
+    let update_deferred = if self.update_launch_plan.is_some() {
+        let defer = !self.update_manual_install
+            && external_fullscreen_active();
+        if defer {
+            if self.update_deferred_since.is_none() {
+                self.update_deferred_since = Some(Instant::now());
+                crate::hap::tstat_log(
+                    "update: staged; restart deferred while another app is fullscreen");
+                self.update_stage = Some(
+                    "Update ready — it will install itself when the fullscreen app closes"
+                        .to_string());
+            }
+            ctx.request_repaint_after(Duration::from_secs(15));
+        } else if self.update_deferred_since.is_some() {
+            crate::hap::tstat_log("update: deferral over — installing now");
+            self.update_deferred_since = None;
+        }
+        defer
+    } else { false };
+    if !update_deferred {
+    if let Some(plan) = self.update_launch_plan.take() {
+        let pid = std::process::id().to_string();
+        let spawned = match &plan {
+            UpdatePlan::Mac(plan) => Command::new("/bin/sh")
+                .arg(&plan.helper_script).arg(&pid)
+                .arg(&plan.target_app).arg(&plan.staged_app)
+                .arg(&plan.backup_app).arg(&plan.log_file)
+                .arg(&plan.dmg_path).arg(&plan.ok_marker)
+                .arg(&plan.rollback_marker).arg(&plan.fingerprint)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn(),
+            UpdatePlan::Windows(plan) => {
+                let mut cmd = Command::new("powershell.exe");
+                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass",
+                          "-WindowStyle", "Hidden", "-File"])
+                    .arg(&plan.helper_script)
+                    .arg(&pid).arg(&plan.installer)
+                    .arg(&plan.exe_path).arg(&plan.install_dir)
+                    .arg(&plan.log_file).arg(&plan.ok_marker)
+                    .arg(&plan.rollback_marker).arg(&plan.fingerprint)
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                cmd.spawn()
+            }
+        };
+        match spawned {
+            Ok(_) => {
+                self.update_manual_install = false;
+                crate::hap::tstat_log("self-update helper spawned; quitting to install");
+                flush_pending_config_save(true);
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.update_stage = None;
+                self.update_error = Some(format!(
+                    "Could not start the update helper ({e}). Retrying automatically; the manual install button also works."
+                ));
+                self.schedule_update_retry(&format!("helper spawn failed: {e}"));
+            }
+        }
+    }
+    }
+    // A verified update download (v1.4.0: the install step is
+    // platform-shaped — see UpdateInstall).
+    if let Some(path) = self.update_launch.take() {
+        match update_install_for(std::env::consts::OS) {
+            UpdateInstall::WindowsSelfUpdate => {
+                // Run the installer, then exit so the per-user
+                // installer can replace this app while it isn't
+                // running. An installer exit is a real exit —
+                // close-to-tray must not turn it into a hide.
+                flush_pending_config_save(true);
+                self.quitting = true;
+                match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
+                    Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(e) => {
+                        self.update_error = Some(format!(
+                            "The installer was downloaded but could not be started: {}",
+                            e
+                        ));
+                    }
+                }
+            }
+            UpdateInstall::MacSelfUpdate => {
+                // Manual fallback only (self-update staging
+                // normally handles macOS): open the .dmg so
+                // the user can drag the app into Applications.
+                match Command::new("open").arg(&path).spawn() {
+                    Ok(_) => self.toast(
+                        "Update downloaded — drag the app into Applications to replace this copy, then relaunch.",
+                        false,
+                    ),
+                    Err(e) => {
+                        self.update_error = Some(format!(
+                            "The update was downloaded but the disk image could not be opened: {}",
+                            e
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    }
+
+}
+
 impl eframe::App for App {
     /// Hidden-window housekeeping (patched 2026-12-26).
     /// eframe runs no ui() pass while the window is hidden, so
@@ -22428,8 +22588,20 @@ impl eframe::App for App {
         if window_on_screen(ctx, self.window_hidden) {
             return;
         }
+        // Start-minimized/hidden launch never gets a first
+        // ui() frame: run deferred init (incl. on-open update
+        // check) here too, once.
+        if !self.deferred_init_done {
+            self.deferred_init_done = true;
+            start_plug_watcher(self.plug_net.clone());
+            self.publish_plugs();
+            self.maybe_auto_backup();
+            self.spawn_update_check(false);
+            crate::hap::tstat_log("Update check on open started (hidden)");
+        }
         self.check_resume(ctx);
         self.poll_net();
+        self.update_housekeeping(ctx);
         self.sync_pumps(ctx);
         self.publish_widget_snapshot(false);
         if !self.cfg.server_mode {
@@ -22494,35 +22666,7 @@ impl eframe::App for App {
             }
         }
         self.apply_style(ui.ctx());
-        if self.update_retry_at.map(|t| Instant::now() >= t).unwrap_or(false) {
-            self.update_retry_at = None;
-            self.spawn_update_check_inner(false, false, "retry");
-        } else if let Some(t) = self.update_retry_at {
-            // Wake for the retry even hidden in the tray —
-            // without this the 45 s backoff waits for the
-            // next unrelated repaint (up to the periodic check).
-            ui.ctx().request_repaint_after(
-                t.saturating_duration_since(Instant::now()));
-        }
-        self.maybe_periodic_update_check(ui.ctx());
-        // Healthy-first-launch marker for the update helper:
-        // after ~20 s of UI passes with a staged fingerprint,
-        // this build has proven it starts — the helper then
-        // keeps it instead of rolling back.
-        if !self.update_ok_written
-            && !self.cfg.update.staged_fingerprint.is_empty()
-            && self.launch_started_at.elapsed() >= Duration::from_secs(20) {
-            self.update_ok_written = true;
-            let _ = std::fs::write(update_marker_path("update-ok.txt"),
-                &self.cfg.update.staged_fingerprint);
-            crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
-            // Confirm now, not at the next check: otherwise the
-            // banner keeps announcing the patch this build
-            // already is (field report 2026-12-25).
-            if let Some(info) = self.pending_update() {
-                self.confirm_staged_install(&info);
-            }
-        }
+        self.update_housekeeping(ui.ctx());
         // Companion service install/uninstall result (may come
         // from the first-launch prompt, before Settings opens).
         if let Some((want_on, result)) = self.service_result.lock().ok()
@@ -22588,124 +22732,6 @@ impl eframe::App for App {
         // (or quiet cancellation) happens.
         if self.drag.is_some() || self.drag_pending.is_some() {
             self.update_drag(ui.ctx());
-        }
-        // A staged self-update: spawn the helper (waits for
-        // this pid, installs, relaunches; rollback on failure),
-        // then quit for real — close-to-tray must not hide.
-        // Download/verify/stage already ran in the background
-        // (low-priority thread, no window/focus steal, even
-        // mid-game); only this restart/swap defers, and only
-        // while another app is fullscreen, until it ends. No
-        // active-use wait — otherwise
-        // the staged build installs and relaunches right away,
-        // tray/Server mode included. Settings/layout/sessions
-        // are untouched either way.
-        let update_deferred = if self.update_launch_plan.is_some() {
-            let defer = !self.update_manual_install
-                && external_fullscreen_active();
-            if defer {
-                if self.update_deferred_since.is_none() {
-                    self.update_deferred_since = Some(Instant::now());
-                    crate::hap::tstat_log(
-                        "update: staged; restart deferred while another app is fullscreen");
-                    self.update_stage = Some(
-                        "Update ready — it will install itself when the fullscreen app closes"
-                            .to_string());
-                }
-                ui.ctx().request_repaint_after(Duration::from_secs(15));
-            } else if self.update_deferred_since.is_some() {
-                crate::hap::tstat_log("update: deferral over — installing now");
-                self.update_deferred_since = None;
-            }
-            defer
-        } else { false };
-        if !update_deferred {
-        if let Some(plan) = self.update_launch_plan.take() {
-            let pid = std::process::id().to_string();
-            let spawned = match &plan {
-                UpdatePlan::Mac(plan) => Command::new("/bin/sh")
-                    .arg(&plan.helper_script).arg(&pid)
-                    .arg(&plan.target_app).arg(&plan.staged_app)
-                    .arg(&plan.backup_app).arg(&plan.log_file)
-                    .arg(&plan.dmg_path).arg(&plan.ok_marker)
-                    .arg(&plan.rollback_marker).arg(&plan.fingerprint)
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                    .spawn(),
-                UpdatePlan::Windows(plan) => {
-                    let mut cmd = Command::new("powershell.exe");
-                    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass",
-                              "-WindowStyle", "Hidden", "-File"])
-                        .arg(&plan.helper_script)
-                        .arg(&pid).arg(&plan.installer)
-                        .arg(&plan.exe_path).arg(&plan.install_dir)
-                        .arg(&plan.log_file).arg(&plan.ok_marker)
-                        .arg(&plan.rollback_marker).arg(&plan.fingerprint)
-                        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                    }
-                    cmd.spawn()
-                }
-            };
-            match spawned {
-                Ok(_) => {
-                    self.update_manual_install = false;
-                    crate::hap::tstat_log("self-update helper spawned; quitting to install");
-                    flush_pending_config_save(true);
-                    self.quitting = true;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(e) => {
-                    self.update_stage = None;
-                    self.update_error = Some(format!(
-                        "Could not start the update helper ({e}). Retrying automatically; the manual install button also works."
-                    ));
-                    self.schedule_update_retry(&format!("helper spawn failed: {e}"));
-                }
-            }
-        }
-        }
-        // A verified update download (v1.4.0: the install step is
-        // platform-shaped — see UpdateInstall).
-        if let Some(path) = self.update_launch.take() {
-            match update_install_for(std::env::consts::OS) {
-                UpdateInstall::WindowsSelfUpdate => {
-                    // Run the installer, then exit so the per-user
-                    // installer can replace this app while it isn't
-                    // running. An installer exit is a real exit —
-                    // close-to-tray must not turn it into a hide.
-                    flush_pending_config_save(true);
-                    self.quitting = true;
-                    match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
-                        Ok(_) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => {
-                            self.update_error = Some(format!(
-                                "The installer was downloaded but could not be started: {}",
-                                e
-                            ));
-                        }
-                    }
-                }
-                UpdateInstall::MacSelfUpdate => {
-                    // Manual fallback only (self-update staging
-                    // normally handles macOS): open the .dmg so
-                    // the user can drag the app into Applications.
-                    match Command::new("open").arg(&path).spawn() {
-                        Ok(_) => self.toast(
-                            "Update downloaded — drag the app into Applications to replace this copy, then relaunch.",
-                            false,
-                        ),
-                        Err(e) => {
-                            self.update_error = Some(format!(
-                                "The update was downloaded but the disk image could not be opened: {}",
-                                e
-                            ));
-                        }
-                    }
-                }
-            }
         }
         // Hidden-render gate, every mode: while off screen
         // (tray or minimized) do not render the invisible
