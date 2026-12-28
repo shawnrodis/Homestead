@@ -245,6 +245,8 @@ object OpenVpn {
      *  still connecting; a manual one never is. */
     @Volatile private var autoStarted = false
     @Volatile private var autoStartedMs = 0L
+    @Volatile private var lastLanNoActionLogMs = 0L
+    @Volatile private var lastDeferBlockLogMs = 0L
 
     private fun onWifi(ctx: Context): Boolean = try {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -318,6 +320,9 @@ object OpenVpn {
             // All refused fast; verdict falls when grace ends
             // unless a LAN success lands first.
             val appCtx = ctx.applicationContext
+            DiagLog.log(ctx, "openvpn: lan probe all failed, " +
+                "verdict scheduled in " +
+                "${probe.msUntilVerdict(now)}ms unless LAN answers")
             handler.postDelayed({
                 if (lanDeferralPending && lanProbe === probe &&
                     probe.verdictDue(System.currentTimeMillis()))
@@ -358,10 +363,25 @@ object OpenVpn {
                 "home proven")
             autoStarted = false
             stop(ctx, "LAN reachable via $pcName")
+            DiagLog.log(ctx, "openvpn: tunnel cancel issued " +
+                "reason=lan-reachable pc=$pcName " +
+                "state_after=${state.name}")
             if (state == VpnState.OFF || state == VpnState.CONNECTING)
                 setState(ctx, VpnState.OFF,
                     "Tunnel off — home network reachable; starts " +
                         "automatically if needed.")
+            return
+        }
+        // LAN success but no cancel: say why, at most once
+        // a minute, so a future log never leaves it ambiguous.
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastLanNoActionLogMs > 60_000) {
+            lastLanNoActionLogMs = nowMs
+            DiagLog.log(ctx, "openvpn: LAN reachable via " +
+                "$pcName, no tunnel action " +
+                "(autoStarted=$autoStarted foreground=$foreground " +
+                "wifi=${onWifi(ctx)} vpn_state=${state.name} " +
+                "deferralPending=$lanDeferralPending)")
         }
     }
 
@@ -541,6 +561,12 @@ object OpenVpn {
 
     @Synchronized
     fun stop(ctx: Context, reason: String) {
+        if (autoStartedMs > 0 && (state == VpnState.CONNECTING ||
+                state == VpnState.CONNECTED))
+            DiagLog.log(ctx, "openvpn: tunnel stopping " +
+                "reason=$reason state=${state.name} " +
+                "autoStarted=$autoStarted lifetime_ms=" +
+                "${System.currentTimeMillis() - autoStartedMs}")
         autoStarted = false
         cancelDisconnectLater()
         val service = serviceRef?.get()
@@ -597,7 +623,9 @@ object OpenVpn {
             else "never"
             DiagLog.log(ctx, "openvpn: auto-connect decision=" +
                 "$decision network=${networkType(ctx)} " +
-                "lan_proof_age=$lanAge vpn_state=${snap.state.name}")
+                "lan_proof_age=$lanAge vpn_state=${snap.state.name} " +
+                "paired=${Pcs.list(ctx).size} " +
+                "autoStarted=$autoStarted)")
             if (decision == LanFirstDecision.DEFER_LAN_PROBE) {
                 setState(ctx, VpnState.OFF,
                     "Tunnel off — on Wi-Fi; starts automatically " +
@@ -705,8 +733,20 @@ object OpenVpn {
         // its VPN rung in the same second the app opens used
         // to start the tunnel before the awake PC's LAN
         // answer landed. Explicit Test routes may.
-        if (lanDeferralPending && !explicitTest)
+        if (lanDeferralPending && !explicitTest) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastDeferBlockLogMs > 30_000) {
+                lastDeferBlockLogMs = nowMs
+                val probe = lanProbe
+                DiagLog.log(ctx, "openvpn: route ladder VPN " +
+                    "rung held by LAN deferral " +
+                    "(failed=${probe?.failedCount ?: 0}/" +
+                    "${probe?.expectedIds?.size ?: 0} " +
+                    "probe_age_ms=" +
+                    "${probe?.let { nowMs - it.startedMs } ?: -1})")
+            }
             return "waiting for LAN probe verdict (on Wi-Fi)"
+        }
         if (snap.state == VpnState.AUTH_FAILED && !explicitTest)
             return "authentication failed — check the OpenVPN username/password in Accounts"
         if (snap.state == VpnState.PERMISSION_NEEDED && !explicitTest)
