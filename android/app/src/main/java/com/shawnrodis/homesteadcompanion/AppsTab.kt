@@ -137,6 +137,11 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var loading by remember { mutableStateOf(false) }
     // Per-app action progress: "appId" -> status line.
     val progress = remember { mutableStateMapOf<String, String>() }
+    // Button lock: pressed action disables that app's
+    // buttons (progress shown) until terminal landed/failed;
+    // double-tap cannot retrigger. Unlock keeps the reason.
+    val actionLock = remember { Fleet.ActionLock() }
+    val busyApps = remember { mutableStateMapOf<String, Boolean>() }
     var confirmFor by remember {
         mutableStateOf<Pair<String, Fleet.FleetApp>?>(null) }
     var logsFor by remember { mutableStateOf<Fleet.FleetApp?>(null) }
@@ -165,6 +170,12 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     app: Fleet.FleetApp?, confirm: Boolean = false,
                     onDone: (Fleet.LrStatus) -> Unit = {}) {
         val key = app?.id ?: "(catalog)"
+        if (!actionLock.tryAcquire(key)) {
+            DiagLog.log(ctx, "lr-action ${pc.name}: double-press " +
+                "ignored action=$action app=$key (locked until terminal)")
+            return
+        }
+        busyApps[key] = true
         progress[key] = "$action queued…"
         Thread {
             try {
@@ -180,6 +191,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 }
                 android.os.Handler(android.os.Looper.getMainLooper())
                     .post {
+                        actionLock.release(key)
+                        busyApps[key] = false
                         progress[key] = "$action: ${done.state}" +
                             (done.detail?.let { " — $it" } ?: "") +
                             if (done.relaunch == true)
@@ -192,7 +205,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             } catch (e: Exception) {
                 android.os.Handler(android.os.Looper.getMainLooper())
                     .post {
-                        progress[key] = "$action failed: ${e.message}"
+                        actionLock.release(key)
+                        busyApps[key] = false
+                        progress[key] = "$action failed: ${e.message} — tap to retry"
                         actionMsg = e.message
                         onDone(Fleet.LrStatus("", "failed",
                             e.message, null))
@@ -315,7 +330,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionChip("Refresh catalog") {
+            ActionChip(if (busyApps["(catalog)"] == true) "Refreshing catalog…" else "Refresh catalog", enabled = busyApps["(catalog)"] != true) {
                 queueAction(selected, "refresh", null) { refresh() }
             }
             val owed = catalog.apps.filter {
@@ -324,7 +339,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 if (owed.isEmpty()) "Update all (none owed)"
                 else "Update all (${owed.size})",
                 filled = owed.isNotEmpty(),
-                enabled = owed.isNotEmpty()) {
+                enabled = owed.isNotEmpty() &&
+                    owed.none { busyApps[it.id] == true }) {
                 // Sequential per-app queue with a landed
                 // confirmation per app (LR sequences the
                 // installs; Companion confirms each result).
@@ -409,33 +425,47 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val appBusy = busyApps[app.id] == true
                     if (app.installed == true) {
-                        ActionChip("Update", filled =
-                            verdict == "Update owed") {
-                            queueAction(selected, "update", app) {
-                                refresh() }
+                        // No Update button once current: the
+                        // tile confirmation (version/patch/
+                        // updated + progress line) persists
+                        // instead of a silent disappearance.
+                        if (verdict != "Current") {
+                            ActionChip(
+                                if (appBusy) "Working…" else "Update",
+                                filled = verdict == "Update owed",
+                                enabled = !appBusy) {
+                                queueAction(selected, "update", app) {
+                                    refresh() }
+                            }
                         }
-                        ActionChip("Force") {
+                        ActionChip("Force", enabled = !appBusy) {
                             confirmFor = "force" to app }
-                        ActionChip("Open") {
+                        ActionChip("Open", enabled = !appBusy) {
                             queueAction(selected, "open", app) }
-                        ActionChip("Close") {
+                        ActionChip("Close", enabled = !appBusy) {
                             queueAction(selected, "close", app) }
                         if (app.rollbackAvailable == true) {
                             ActionChip("Rollback" +
                                 (app.previousVersion?.let {
-                                    " to v$it" } ?: "")) {
+                                    " to v$it" } ?: ""),
+                                enabled = !appBusy) {
                                 confirmFor = "rollback" to app }
                         }
-                        ActionChip("Uninstall", color = Danger) {
+                        ActionChip("Uninstall", color = Danger,
+                            enabled = !appBusy) {
                             confirmFor = "uninstall" to app }
                     } else {
-                        ActionChip("Install", filled = true) {
+                        ActionChip(
+                            if (appBusy) "Working…" else "Install",
+                            filled = true, enabled = !appBusy) {
                             queueAction(selected, "install", app) {
                                 refresh() }
                         }
                     }
-                    ActionChip("Logs") { logsFor = app }
+                    ActionChip("Logs", enabled = !appBusy) {
+                        logsFor = app }
                 }
             }
         }

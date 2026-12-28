@@ -854,9 +854,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
+                            enabled = !busy,
                             onClick = { run("Downloading update…") { Updater.downloadAndInstall(ctx, u) } },
                             colors = ButtonDefaults.buttonColors(containerColor = Accent),
-                        ) { Text("Update now") }
+                        ) { Text(if (busy) "Updating…" else "Update now") }
                     }
                 }
             }
@@ -3275,6 +3276,8 @@ fun SettingsTab(
     onCheckUpdates: () -> Unit, updateMsg: String?, onCaptureAll: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    var updBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(updateMsg) { if (updateMsg != null) updBusy = false }
     Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
     WidgetsTab()
     CardBox {
@@ -3284,8 +3287,12 @@ fun SettingsTab(
             Text("v${Updater.VERSION}", color = Dim, fontSize = 12.sp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ActionChip("Check", onClick = onCheckUpdates)
-            ActionChip("Reinstall") {
+            ActionChip(if (updBusy) "Working…" else "Check",
+                enabled = !updBusy) {
+                updBusy = true; onCheckUpdates() }
+            ActionChip(if (updBusy) "Working…" else "Reinstall",
+                enabled = !updBusy) {
+                updBusy = true
                 run("Downloading latest build…") {
                     val latest = Updater.latest(ctx)
                         ?: throw ApiException("No companion build found (or it would be a downgrade).")

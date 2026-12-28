@@ -7347,6 +7347,14 @@ fn parse_version(s: &str) -> Vec<u64> {
 
 /// True when `latest` is a strictly newer X.Y.Z than `current`
 /// (numeric: 1.10.0 > 1.9.0).
+/// Update buttons lock while any update work is in
+/// flight (pure): checking, staged stage text, or a
+/// download channel open.
+fn update_buttons_locked(checking: bool, stage: bool,
+                         downloading: bool) -> bool {
+    checking || stage || downloading
+}
+
 fn version_newer(latest: &str, current: &str) -> bool {
     let a = parse_version(latest);
     let b = parse_version(current);
@@ -21154,9 +21162,17 @@ impl App {
                     );
                     ui.add_space(8.0);
                     if ui
-                        .add(
+                        .add_enabled(
+                            !update_buttons_locked(
+                                self.update_checking,
+                                self.update_stage.is_some(),
+                                self.update_dl.is_some()),
                             Button::new(
-                                RichText::new("Update now").color(Color32::WHITE),
+                                RichText::new(
+                                    if self.update_stage.is_some() {
+                                        "Updating…"
+                                    } else { "Update now" })
+                                .color(Color32::WHITE),
                             )
                             .fill(accent),
                         )
@@ -21193,11 +21209,26 @@ impl App {
                 });
             }
             ui.add_space(8.0);
+            // Button lock: while checking/downloading/
+            // installing, update buttons disable with the
+            // stage as progress; double-press cannot
+            // retrigger. Terminal state unlocks with the
+            // stage/error line above naming the outcome.
+            let upd_busy = update_buttons_locked(
+                self.update_checking,
+                self.update_stage.is_some(),
+                self.update_dl.is_some());
             ui.horizontal(|ui| {
-                if ui.add(Button::new("Check for updates")).clicked() {
+                if ui.add_enabled(!upd_busy, Button::new(
+                    if self.update_checking {
+                        "Checking…"
+                    } else { "Check for updates" })).clicked() {
                     upd_act = Some("check");
                 }
-                if ui.add(Button::new("Reinstall latest")).clicked() {
+                if ui.add_enabled(!upd_busy, Button::new(
+                    if upd_busy && !self.update_checking {
+                        "Updating…"
+                    } else { "Reinstall latest" })).clicked() {
                     upd_act = Some("reinstall");
                 }
             });
@@ -24579,6 +24610,10 @@ mod tests {
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
         assert_eq!(APP_VERSION, "2.11.0");
+        assert!(update_buttons_locked(true, false, false));
+        assert!(update_buttons_locked(false, true, false));
+        assert!(update_buttons_locked(false, false, true));
+        assert!(!update_buttons_locked(false, false, false));
     }
 
     #[test]

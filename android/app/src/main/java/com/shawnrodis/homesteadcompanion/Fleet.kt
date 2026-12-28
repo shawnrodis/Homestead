@@ -496,6 +496,19 @@ object Fleet {
             relaunch = boolOrNull(o, "relaunch"))
     }
 
+    /** Double-press lock for remote actions: first press
+     *  acquires, repeats are refused until the terminal
+     *  result releases it. Pure, unit-tested. */
+    class ActionLock {
+        private val locked = mutableSetOf<String>()
+        @Synchronized fun tryAcquire(key: String): Boolean =
+            locked.add(key)
+        @Synchronized fun release(key: String) {
+            locked.remove(key) }
+        @Synchronized fun isLocked(key: String): Boolean =
+            key in locked
+    }
+
     val terminalStates = setOf(
         "done", "ok", "success", "succeeded", "landed",
         "failed", "error", "uac_needed", "needs_uac",

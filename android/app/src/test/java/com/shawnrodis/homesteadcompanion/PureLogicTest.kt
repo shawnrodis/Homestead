@@ -464,6 +464,20 @@ class SendLogIssueUrlTest {
         assertTrue(!Routes.relayExcluded("/power/status"))
     }
 
+    @Test fun actionLockDoublePress() {
+        val lock = Fleet.ActionLock()
+        assertTrue(lock.tryAcquire("picket"))
+        // Double-tap cannot retrigger while locked.
+        assertTrue(!lock.tryAcquire("picket"))
+        assertTrue(lock.isLocked("picket"))
+        // Other apps unaffected.
+        assertTrue(lock.tryAcquire("papertrail"))
+        // Terminal releases; retry allowed after failure.
+        lock.release("picket")
+        assertTrue(!lock.isLocked("picket"))
+        assertTrue(lock.tryAcquire("picket"))
+    }
+
     @Test fun fleetGzipRoundtrip() {
         val text = "log line with some detail\n".repeat(200)
         val encoded = Fleet.gzipB64(text)
