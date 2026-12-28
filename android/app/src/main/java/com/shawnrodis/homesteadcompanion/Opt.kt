@@ -248,6 +248,47 @@ object LanFirst {
     }
 }
 
+/** What counts as proof the tunnel is not needed on Wi-Fi.
+ *  Direct LAN answering is the obvious proof, but it is not
+ *  the only one: a desktop answering through the router's
+ *  mapped port while the phone is on Wi-Fi (hairpin at home)
+ *  means a working direct route already exists, and LAN
+ *  having answered minutes ago means one transient LAN
+ *  timeout (AP hiccup, desktop busy) must not start the
+ *  tunnel either. Either source, fresh within the window,
+ *  holds the LAN-probe failure verdict. Relay never counts:
+ *  it answers from anywhere. Mapped off Wi-Fi never counts:
+ *  that is the normal away route. */
+object HomeProof {
+    /** How long a LAN/mapped success keeps holding the
+     *  tunnel off on Wi-Fi without a fresh success. Matches
+     *  the route ladder's preferred-route freshness. */
+    const val WINDOW_MS = 15 * 60_000L
+
+    private fun fresh(atMs: Long, nowMs: Long): Boolean =
+        atMs > 0 && nowMs - atMs < WINDOW_MS
+
+    /** "lan", "mapped", "lan+mapped", or null when neither
+     *  source is fresh. Caller gates mapped on Wi-Fi. */
+    fun freshSource(
+        lastLanSuccessMs: Long, lastMappedSuccessMs: Long,
+        nowMs: Long,
+    ): String? {
+        val lan = fresh(lastLanSuccessMs, nowMs)
+        val mapped = fresh(lastMappedSuccessMs, nowMs)
+        return when {
+            lan && mapped -> "lan+mapped"
+            lan -> "lan"
+            mapped -> "mapped"
+            else -> null
+        }
+    }
+
+    /** Age in whole seconds for decision logs, -1 = never. */
+    fun ageSecs(atMs: Long, nowMs: Long): Long =
+        if (atMs > 0) (nowMs - atMs) / 1000 else -1
+}
+
 /** Align periodic background work to a shared epoch grid so
  *  car/thermostat/widget wakeups land in the same window
  *  instead of scattering across the hour. Returns the initial

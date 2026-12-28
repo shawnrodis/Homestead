@@ -175,6 +175,39 @@ class LanFirstTest {
     }
 }
 
+class HomeProofTest {
+    private val now = 10_000_000L
+
+    @Test fun recentLanOrMappedCounts() {
+        // LAN answered minutes earlier, direct probe now
+        // timing out: still home proof.
+        assertEquals("lan", HomeProof.freshSource(
+            now - 3 * 60_000, 0, now))
+        // Desktops answer via mapped on Wi-Fi while direct
+        // LAN times out: home proof, no tunnel.
+        assertEquals("mapped", HomeProof.freshSource(
+            0, now - 30_000, now))
+        assertEquals("lan+mapped", HomeProof.freshSource(
+            now - 60_000, now - 30_000, now))
+    }
+
+    @Test fun staleOrNeverIsNoProof() {
+        assertNull(HomeProof.freshSource(0, 0, now))
+        assertNull(HomeProof.freshSource(
+            now - HomeProof.WINDOW_MS, 0, now))
+        assertNull(HomeProof.freshSource(
+            0, now - HomeProof.WINDOW_MS - 1, now))
+        // One fresh source still counts beside a stale one.
+        assertEquals("mapped", HomeProof.freshSource(
+            now - HomeProof.WINDOW_MS - 1, now - 1_000, now))
+    }
+
+    @Test fun ageSecsForLogs() {
+        assertEquals(-1L, HomeProof.ageSecs(0, now))
+        assertEquals(90L, HomeProof.ageSecs(now - 90_500, now))
+    }
+}
+
 class LanProbeTrackerTest {
     @Test fun oneAsleepPcIsNotAVerdict() {
         // Shawn's 09:11 log: asleep PC refused in the same

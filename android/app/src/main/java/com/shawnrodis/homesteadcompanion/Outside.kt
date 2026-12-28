@@ -1345,6 +1345,7 @@ object Routes {
     // replays the last failure; manual work never waits.
     private val ladderBackoff = ConcurrentHashMap<String, LadderBackoff>()
     @Volatile private var lastLanSuccessMs = 0L
+    @Volatile private var lastMappedSuccessMs = 0L
     // Change-only route/reverse logging + 5-minute summaries.
     val logThrottle = LogThrottle()
     // Desktops that advertised relay compression (presence /
@@ -1362,6 +1363,7 @@ object Routes {
     }
 
     fun lastLanSuccessMs(): Long = lastLanSuccessMs
+    fun lastMappedSuccessMs(): Long = lastMappedSuccessMs
     fun peerSupportsRelayZ(pcId: String): Boolean =
         relayZPeers[pcId] == true
 
@@ -1426,7 +1428,14 @@ object Routes {
         lastRouteAt[pc.id] = System.currentTimeMillis()
         if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
-            OpenVpn.lanProbeSucceeded(ctx, pc.name)
+            OpenVpn.homeProofSucceeded(ctx, pc.name, "lan")
+        }
+        if (rung == Rung.MAPPED) {
+            // Mapped answering while on Wi-Fi is home proof
+            // too (hairpin): OpenVpn gates on Wi-Fi, since
+            // mapped from cellular is just the away route.
+            lastMappedSuccessMs = System.currentTimeMillis()
+            OpenVpn.homeProofSucceeded(ctx, pc.name, "mapped")
         }
         // Any proven route ends the asleep backoff instantly.
         ladderBackoff[pc.id]?.reset()

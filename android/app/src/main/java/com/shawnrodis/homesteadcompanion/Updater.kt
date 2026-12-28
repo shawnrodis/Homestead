@@ -581,6 +581,11 @@ class UpdateInstallReceiver : BroadcastReceiver() {
             .setContentIntent(pending)
             .setAutoCancel(true)
             .build()
-        try { nm.notify(18783, notif) } catch (e: Exception) { /* no notif permission */ }
+        // Own id: 18783 is the OpenVPN foreground-service
+        // notification; posting this HIGH prompt on it
+        // replaced that notification under a different
+        // channel. Reserved: 18782 listen, 18783 OpenVPN,
+        // 18784 ring, 18785 here.
+        try { nm.notify(18785, notif) } catch (e: Exception) { /* no notif permission */ }
     }
 }
