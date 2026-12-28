@@ -10,8 +10,9 @@ import android.content.Intent
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.Ringtone
+import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
@@ -265,6 +266,182 @@ object FindPhone {
         }
     }
 
+    // ---- Ring sound choice (Accounts → Find My Phone) ----
+    // Picked in the system ringtone/alarm picker, or a custom
+    // audio file via OpenDocument with a persisted read grant.
+    // Only the URI + display title are stored; logs name the
+    // title only, never the URI/path (a custom file's path is
+    // the user's business, and exception messages can carry it,
+    // so ring-sound failures log the exception class only).
+    // No choice stored = default alarm, the original behavior.
+    private const val RING_URI_KEY = "find_ring_uri"
+    private const val RING_TITLE_KEY = "find_ring_title"
+    private const val RING_KIND_KEY = "find_ring_kind"
+    const val RING_KIND_SYSTEM = "system"
+    const val RING_KIND_CUSTOM = "custom"
+
+    fun defaultRingUri(): Uri? =
+        RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+
+    /** Stored choice URI, or null for the default alarm. */
+    fun ringUri(ctx: Context): Uri? =
+        Store(ctx).get(RING_URI_KEY)?.takeIf { it.isNotBlank() }
+            ?.let { try { Uri.parse(it) } catch (e: Exception) { null } }
+
+    /** "system", "custom", or null when on the default alarm. */
+    fun ringKind(ctx: Context): String? =
+        if (ringUri(ctx) == null) null else Store(ctx).get(RING_KIND_KEY)
+
+    /** Display title of the current choice, for UI + logs. */
+    fun ringTitle(ctx: Context): String {
+        val stored = Store(ctx).get(RING_TITLE_KEY)?.takeIf { it.isNotBlank() }
+        if (ringUri(ctx) != null && stored != null) return stored
+        if (ringUri(ctx) != null) return titleForUri(ctx, ringUri(ctx)!!, "Chosen sound")
+        val def = defaultRingUri()?.let { titleForUri(ctx, it, "") }
+        return if (def.isNullOrBlank()) "Default alarm" else "Default alarm ($def)"
+    }
+
+    /** Human title for a sound URI: ringtone title, else the
+     *  document display name, else [fallback]. Never returns a
+     *  URI or path — a title that looks like one is refused. */
+    fun titleForUri(ctx: Context, uri: Uri, fallback: String): String {
+        fun clean(s: String?): String? = s?.trim()
+            ?.takeIf { it.isNotBlank() && !it.contains("://") }
+            ?.substringAfterLast('/')
+            ?.takeIf { it.isNotBlank() }
+        try {
+            clean(RingtoneManager.getRingtone(ctx, uri)?.getTitle(ctx))
+                ?.let { return it }
+        } catch (e: Exception) {}
+        try {
+            ctx.contentResolver.query(
+                uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) clean(cursor.getString(0))?.let { return it }
+            }
+        } catch (e: Exception) {}
+        return fallback
+    }
+
+    /** Save a picked sound (null URI = back to default alarm).
+     *  Replacing/clearing a custom file releases its persisted
+     *  read grant so grants do not pile up. */
+    fun setRingChoice(ctx: Context, uri: Uri?, title: String, kind: String?) {
+        val store = Store(ctx)
+        val oldUri = ringUri(ctx)
+        val oldKind = store.get(RING_KIND_KEY)
+        if (oldKind == RING_KIND_CUSTOM && oldUri != null && oldUri != uri) {
+            try {
+                ctx.contentResolver.releasePersistableUriPermission(
+                    oldUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (e: Exception) {}
+        }
+        store.put(RING_URI_KEY, uri?.toString())
+        store.put(RING_TITLE_KEY, if (uri == null) null else title)
+        store.put(RING_KIND_KEY, if (uri == null) null else kind)
+        DiagLog.log(ctx, "find-phone: ring sound set kind=${kind ?: "default"} " +
+            "title='${if (uri == null) ringTitle(ctx) else title}'")
+    }
+
+    private fun preparePlayer(ctx: Context, uri: Uri, loop: Boolean): MediaPlayer {
+        val player = MediaPlayer()
+        try {
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build())
+            player.setDataSource(ctx, uri)
+            player.isLooping = loop
+            // Synchronous prepare: a missing/unreadable/corrupt
+            // choice throws here, where the caller can fall back
+            // to the default alarm instead of ringing silently.
+            player.prepare()
+            return player
+        } catch (e: Exception) {
+            try { player.release() } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    private fun playUri(ctx: Context, uri: Uri, loop: Boolean): MediaPlayer =
+        preparePlayer(ctx, uri, loop).apply { start() }
+
+    /** Pick-time check for a custom file: prepares (without
+     *  playing) so an unreadable/corrupt pick is refused up
+     *  front instead of only failing at ring time. Blocking —
+     *  call off the main thread. */
+    fun canPlay(ctx: Context, uri: Uri): Boolean = try {
+        preparePlayer(ctx, uri, loop = false).release()
+        true
+    } catch (e: Exception) {
+        DiagLog.log(ctx, "find-phone: picked sound title=" +
+            "'${titleForUri(ctx, uri, "Custom audio")}' cannot play " +
+            "(${e.javaClass.simpleName})")
+        false
+    }
+
+    /** Start the ring sound, looping on the alarm stream (the
+     *  caller has already raised alarm volume / lifted DND).
+     *  A stored choice that is missing or unreadable falls back
+     *  to the default alarm — a silent ring is the one outcome
+     *  Find My Phone must never produce. Null only if even the
+     *  default cannot play. */
+    fun startRingSound(ctx: Context): MediaPlayer? =
+        startChosenOrDefault(ctx, loop = true, what = "ring").first
+
+    /** One-shot preview of the current choice at the current
+     *  alarm volume (volume is NOT raised for a preview).
+     *  Returns the player plus a note when it fell back to the
+     *  default or could not play at all. Caller stops/releases. */
+    fun startPreview(ctx: Context): Pair<MediaPlayer?, String?> =
+        startChosenOrDefault(ctx, loop = false, what = "preview")
+
+    private fun startChosenOrDefault(
+        ctx: Context, loop: Boolean, what: String,
+    ): Pair<MediaPlayer?, String?> {
+        val chosen = ringUri(ctx)
+        if (chosen != null) {
+            val title = ringTitle(ctx)
+            try {
+                val player = playUri(ctx, chosen, loop)
+                DiagLog.log(ctx, "find-phone: $what sound playing " +
+                    "kind=${ringKind(ctx)} title='$title'")
+                return player to null
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "find-phone: $what sound title='$title' " +
+                    "unreadable (${e.javaClass.simpleName}) — " +
+                    "falling back to default alarm")
+                val fallback = playDefault(ctx, loop, what)
+                return fallback to if (fallback != null)
+                    "Chosen sound could not be read — using the default alarm."
+                else "Chosen sound could not be read, and the default alarm failed too."
+            }
+        }
+        val player = playDefault(ctx, loop, what)
+        return player to if (player == null) "Default alarm could not play." else null
+    }
+
+    private fun playDefault(ctx: Context, loop: Boolean, what: String): MediaPlayer? {
+        val uri = defaultRingUri() ?: run {
+            DiagLog.log(ctx, "find-phone: $what sound NULL (no default alarm/ringtone URI)")
+            return null
+        }
+        return try {
+            val player = playUri(ctx, uri, loop)
+            DiagLog.log(ctx, "find-phone: $what sound playing " +
+                "kind=default title='${titleForUri(ctx, uri, "Default alarm")}'")
+            player
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: $what default alarm failed " +
+                "(${e.javaClass.simpleName})")
+            null
+        }
+    }
+
     /** Ring channel ids, oldest first. A channel whose importance
      *  the user (or a system restore) lowered below HIGH, or whose
      *  DND bypass was switched off, can never be raised again by
@@ -411,7 +588,7 @@ object FindPhone {
 class FindPhoneService : Service() {
     private var server: ServerSocket? = null
     @Volatile private var ringing = false
-    private var ringtone: Ringtone? = null
+    private var ringPlayer: MediaPlayer? = null
     private var savedAlarmVolume: Int? = null
     private var savedInterruptionFilter: Int? = null
     private var flashThread: Thread? = null
@@ -810,21 +987,15 @@ class FindPhoneService : Service() {
                 AudioManager.STREAM_ALARM,
                 audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0,
             )
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            DiagLog.log(this, "find-phone: alarm volume $savedAlarmVolume->${audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)} uri=$uri ringerMode=${audio.ringerMode}")
-            ringtone = RingtoneManager.getRingtone(this, uri)?.apply {
-                audioAttributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                if (Build.VERSION.SDK_INT >= 28) isLooping = true
-                play()
-            }
-            DiagLog.log(this, "find-phone: ringtone ${if (ringtone == null) "NULL (no sound!)" else "playing=${ringtone?.isPlaying}"}")
+            // Title only in the log, never the sound's URI/path.
+            DiagLog.log(this, "find-phone: alarm volume $savedAlarmVolume->${audio.getStreamMaxVolume(AudioManager.STREAM_ALARM)} sound='${FindPhone.ringTitle(this)}' kind=${FindPhone.ringKind(this) ?: "default"} ringerMode=${audio.ringerMode}")
+            // Chosen sound (system picker / custom file), looping
+            // on the alarm stream; unreadable choice falls back
+            // to the default alarm inside startRingSound.
+            ringPlayer = FindPhone.startRingSound(this)
+            DiagLog.log(this, "find-phone: ring sound ${if (ringPlayer == null) "NULL (no sound!)" else "playing=${ringPlayer?.isPlaying}"}")
         } catch (e: Exception) {
-            DiagLog.log(this, "find-phone: ringtone failed ${e.javaClass.simpleName}: ${e.message}")
+            DiagLog.log(this, "find-phone: ring sound failed ${e.javaClass.simpleName}")
         }
         try {
             val vibrator = if (Build.VERSION.SDK_INT >= 31)
@@ -1022,8 +1193,9 @@ class FindPhoneService : Service() {
             savedInterruptionFilter?.let { nm.setInterruptionFilter(it) }
         } catch (e: Exception) {}
         savedInterruptionFilter = null
-        try { ringtone?.stop() } catch (e: Exception) {}
-        ringtone = null
+        try { ringPlayer?.stop() } catch (e: Exception) {}
+        try { ringPlayer?.release() } catch (e: Exception) {}
+        ringPlayer = null
         try {
             val audio = getSystemService(AUDIO_SERVICE) as AudioManager
             savedAlarmVolume?.let { audio.setStreamVolume(AudioManager.STREAM_ALARM, it, 0) }

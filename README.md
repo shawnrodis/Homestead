@@ -130,6 +130,11 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-28 (Companion v0.12.0): Find My Phone ring
+sound is pickable in Companion Accounts → Find My Phone —
+a system ringtone/alarm or a custom audio file, with preview.
+The choice persists across reboots; if it ever goes missing
+or unreadable the ring falls back to the default alarm.
 Patched 2026-12-27 (Companion v0.12.0): Find My Phone ringing
 now puts a big Stop ringing button on the phone itself — a
 full-screen ring alert over the lock screen, a Stop ringing

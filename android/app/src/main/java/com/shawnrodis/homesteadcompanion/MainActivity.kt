@@ -3606,6 +3606,76 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
     val ctx = LocalContext.current
     var listening by remember { mutableStateOf(FindPhone.isListening(ctx)) }
     var msg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    // Ring sound choice: system ringtone/alarm picker or a
+    // custom audio file. Title only is shown/logged, never a path.
+    var ringTick by remember { mutableIntStateOf(0) }
+    var previewPlayer by remember {
+        mutableStateOf<android.media.MediaPlayer?>(null)
+    }
+    fun stopPreview() {
+        try { previewPlayer?.stop() } catch (e: Exception) {}
+        try { previewPlayer?.release() } catch (e: Exception) {}
+        previewPlayer = null
+    }
+    DisposableEffect(Unit) { onDispose { stopPreview() } }
+    val systemRingPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            @Suppress("DEPRECATION")
+            val picked = result.data?.getParcelableExtra<Uri>(
+                android.media.RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+            stopPreview()
+            if (picked == null || picked == FindPhone.defaultRingUri()) {
+                FindPhone.setRingChoice(ctx, null, "", null)
+                msg = "Ring sound: default alarm" to false
+            } else {
+                val title = FindPhone.titleForUri(ctx, picked, "System sound")
+                FindPhone.setRingChoice(
+                    ctx, picked, title, FindPhone.RING_KIND_SYSTEM)
+                msg = "Ring sound: $title" to false
+            }
+            ringTick++
+        }
+    }
+    val customRingPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            stopPreview()
+            msg = "Checking that audio file…" to false
+            Thread {
+                var error: String? = null
+                var title = "Custom audio"
+                try {
+                    // Persisted read grant: the ring service must
+                    // still read this file after a reboot, long
+                    // after the picker grant would have expired.
+                    ctx.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    title = FindPhone.titleForUri(ctx, uri, "Custom audio")
+                    if (!FindPhone.canPlay(ctx, uri))
+                        error = "That file could not be played — pick another audio file."
+                } catch (e: Exception) {
+                    error = "That file could not be kept readable — pick another audio file."
+                }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (error != null) {
+                        try {
+                            ctx.contentResolver.releasePersistableUriPermission(
+                                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        } catch (e: Exception) {}
+                        msg = error to true
+                    } else {
+                        FindPhone.setRingChoice(
+                            ctx, uri, title, FindPhone.RING_KIND_CUSTOM)
+                        msg = "Ring sound: $title" to false
+                    }
+                    ringTick++
+                }
+            }.start()
+        }
+    }
     Text("Find My Phone", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
     CardBox {
         Text(if (listening) "● Listening — always on once paired" else "Pair a computer to turn listening on",
@@ -3626,6 +3696,68 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
                 }
             }
         }
+        key(ringTick) {
+            Text(
+                "Ring sound: ${FindPhone.ringTitle(ctx)}" +
+                    when (FindPhone.ringKind(ctx)) {
+                        FindPhone.RING_KIND_CUSTOM -> " (custom file)"
+                        FindPhone.RING_KIND_SYSTEM -> " (system)"
+                        else -> ""
+                    },
+                color = Txt, fontSize = 13.sp,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ActionChip("System ringtone") {
+                stopPreview()
+                systemRingPicker.launch(
+                    Intent(android.media.RingtoneManager.ACTION_RINGTONE_PICKER)
+                        .putExtra(
+                            android.media.RingtoneManager.EXTRA_RINGTONE_TYPE,
+                            android.media.RingtoneManager.TYPE_ALARM or
+                                android.media.RingtoneManager.TYPE_RINGTONE)
+                        .putExtra(
+                            android.media.RingtoneManager.EXTRA_RINGTONE_TITLE,
+                            "Find My Phone ring")
+                        .putExtra(
+                            android.media.RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT,
+                            true)
+                        .putExtra(
+                            android.media.RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT,
+                            false)
+                        .putExtra(
+                            android.media.RingtoneManager.EXTRA_RINGTONE_EXISTING_URI,
+                            FindPhone.ringUri(ctx) ?: FindPhone.defaultRingUri())
+                )
+            }
+            ActionChip("Custom audio") {
+                customRingPicker.launch(arrayOf("audio/*"))
+            }
+            if (previewPlayer != null) {
+                ActionChip("Stop preview", color = Danger) { stopPreview() }
+            } else {
+                ActionChip("Preview") {
+                    val (player, note) = FindPhone.startPreview(ctx)
+                    previewPlayer = player
+                    player?.setOnCompletionListener { stopPreview() }
+                    if (note != null) msg = note to (player == null)
+                }
+            }
+        }
+        if (FindPhone.ringKind(ctx) != null) {
+            ActionChip("Use default alarm") {
+                stopPreview()
+                FindPhone.setRingChoice(ctx, null, "", null)
+                msg = "Ring sound: default alarm" to false
+                ringTick++
+            }
+        }
+        Text(
+            "Preview plays at the current alarm volume; a real ring " +
+                "raises it to max. If a picked sound ever goes missing, " +
+                "the ring falls back to the default alarm.",
+            color = Dim, fontSize = 11.sp,
+        )
         msg?.let { (text, isError) ->
             Text(text, color = if (isError) Danger else Green, fontSize = 12.sp)
         }
