@@ -267,7 +267,7 @@ object FindPhone {
         }
     }
 
-    // ---- Ring sound choice (Accounts → Find My Phone) ----
+    // ---- Ring sound choice (Settings → Find My Phone) ----
     // Picked in the system ringtone/alarm picker, or a custom
     // audio file via OpenDocument with a persisted read grant.
     // Only the URI + display title are stored; logs name the
@@ -854,7 +854,7 @@ class FindPhoneService : Service() {
         if (!fine && !coarse) {
             DiagLog.log(this, "find-phone: location refused — permission not granted")
             return null to "location permission not granted — in Companion, " +
-                "Accounts tab, Find My Phone, tap Grant location"
+                "Settings tab, Find My Phone, tap Grant location"
         }
         val lm = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
         if (Build.VERSION.SDK_INT >= 28 && !lm.isLocationEnabled) {

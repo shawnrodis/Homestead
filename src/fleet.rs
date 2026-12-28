@@ -34,23 +34,29 @@ use std::time::SystemTime;
 pub struct FleetApp {
     pub slug: &'static str,
     pub label: &'static str,
+    /// Launching Reality state.json id: the GitHub repo
+    /// name ("LaunchingReality", "PhotoCraftExpress"),
+    /// NOT the slug. Matching slug-to-id directly was the
+    /// 2026-12-28 field bug: patch/updated/latest were
+    /// unknown on every tile whose repo name differs.
+    pub lr_id: &'static str,
     /// "homestead" | "roaming" | "documents" | "scan" |
     /// "phone_web_only"
     pub kind: &'static str,
 }
 
 pub const FLEET_APPS: &[FleetApp] = &[
-    FleetApp { slug: "homestead", label: "Homestead", kind: "homestead" },
-    FleetApp { slug: "picket", label: "Picket", kind: "roaming" },
-    FleetApp { slug: "launching-reality", label: "Launching Reality", kind: "documents" },
-    FleetApp { slug: "utilitycloset", label: "Utility Closet", kind: "roaming" },
-    FleetApp { slug: "masteringreality", label: "Mastering Reality", kind: "documents" },
-    FleetApp { slug: "papertrail", label: "PaperTrail", kind: "scan" },
-    FleetApp { slug: "filenamerai", label: "File Namer AI", kind: "scan" },
-    FleetApp { slug: "levelingreality", label: "Leveling Reality", kind: "scan" },
-    FleetApp { slug: "photocraft", label: "PhotoCraft", kind: "phone_web_only" },
-    FleetApp { slug: "toolbox", label: "Toolbox", kind: "phone_web_only" },
-    FleetApp { slug: "lumpiacraft", label: "Lumpiacraft", kind: "phone_web_only" },
+    FleetApp { slug: "homestead", label: "Homestead", lr_id: "Homestead", kind: "homestead" },
+    FleetApp { slug: "picket", label: "Picket", lr_id: "Picket", kind: "roaming" },
+    FleetApp { slug: "launching-reality", label: "Launching Reality", lr_id: "LaunchingReality", kind: "documents" },
+    FleetApp { slug: "utilitycloset", label: "Utility Closet", lr_id: "UtilityCloset", kind: "roaming" },
+    FleetApp { slug: "masteringreality", label: "Mastering Reality", lr_id: "MasteringReality", kind: "documents" },
+    FleetApp { slug: "papertrail", label: "PaperTrail", lr_id: "PaperTrail", kind: "scan" },
+    FleetApp { slug: "filenamerai", label: "File Namer AI", lr_id: "FileNamerAI", kind: "scan" },
+    FleetApp { slug: "levelingreality", label: "Leveling Reality", lr_id: "LevelingReality", kind: "scan" },
+    FleetApp { slug: "photocraft", label: "PhotoCraft", lr_id: "PhotoCraftExpress", kind: "phone_web_only" },
+    FleetApp { slug: "toolbox", label: "Toolbox", lr_id: "Toolbox", kind: "phone_web_only" },
+    FleetApp { slug: "lumpiacraft", label: "Lumpiacraft", lr_id: "Lumpiacraft", kind: "phone_web_only" },
 ];
 
 pub fn fleet_app(slug: &str) -> Option<&'static FleetApp> {
@@ -330,12 +336,18 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         "installed_version": clean_str(&v["installed_version"]),
         "latest_version": clean_str(&v["latest_version"]),
         "patch_at": v["patch_at"].clone(),
+        "installed_patch_at": v["installed_patch_at"].clone(),
         "last_updated_at": v["last_updated_at"].clone(),
         "update_state": clean_str(&v["update_state"]),
         "force_backoff": v["force_backoff"].clone(),
         "rollback_available": v["rollback_available"].as_bool()
             .or_else(|| v["previous_installer_available"].as_bool()),
-        "previous_version": clean_str(&v["previous_version"]),
+        // LR schema names it rollback_version; the broker
+        // read previous_version only, so it was always null.
+        "previous_version": clean_str(&v["rollback_version"])
+            .or_else(|| clean_str(&v["previous_version"])),
+        "busy": clean_str(&v["busy"]),
+        "note": clean_str(&v["note"]),
     })
 }
 
@@ -407,22 +419,62 @@ pub fn human_age(secs: u64) -> String {
     else { format!("{}d", secs / 86_400) }
 }
 
+/// Canonical id form: alphanumerics only, lowercased.
+/// "LaunchingReality", "launching-reality", and
+/// "Launching Reality" all land on the same key.
+pub fn canonical_id(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// The LR state entry for one registry app, matched on
+/// repo id / slug / label in canonical form. PhotoCraft's
+/// repo (PhotoCraftExpress) is why lr_id exists: neither
+/// slug nor label canonicalizes to it.
+pub fn lr_entry<'a>(app: &FleetApp, lr: &'a Value)
+    -> Option<&'a Value> {
+    let want = [canonical_id(app.lr_id),
+                canonical_id(app.slug),
+                canonical_id(app.label)];
+    lr["apps"].as_array().and_then(|apps| {
+        apps.iter().find(|a| {
+            a["id"].as_str()
+                .map(|id| want.contains(&canonical_id(id)))
+                .unwrap_or(false)
+                || a["label"].as_str()
+                    .map(|l| canonical_id(l) == want[2])
+                    .unwrap_or(false)
+        })
+    })
+}
+
+/// LR command app id for a Companion slug: the id LR
+/// itself advertises (its resolve is repo/name, so
+/// "launching-reality" and "photocraft" never matched),
+/// else the known repo name. Non-registry ids pass
+/// through only when LR advertises them verbatim.
+pub fn lr_command_app(app: &str, lr: &Value) -> String {
+    if let Some(fa) = fleet_app(app) {
+        if let Some(entry) = lr_entry(fa, lr) {
+            if let Some(id) = entry["id"].as_str() {
+                return id.to_string();
+            }
+        }
+        return fa.lr_id.to_string();
+    }
+    app.to_string()
+}
+
 /// Version facts for one registry app from LR state.
 /// Homestead's installed version is this binary's own —
 /// proof, not a guess. Latest is only ever what LR state
 /// says; absent state means unknown, never "current".
 pub fn app_versions(slug: &str, lr: &Value)
     -> (Option<bool>, Option<String>, Option<String>) {
-    let entry = lr["apps"].as_array().and_then(|apps| {
-        apps.iter().find(|a| {
-            a["id"].as_str() == Some(slug)
-                || a["id"].as_str()
-                    .map(|id| id.replace(['_', ' '], "-")
-                        .to_lowercase() == slug)
-                    .unwrap_or(false)
-        })
-    });
-    let installed = entry.and_then(|e| e["installed"].as_bool());
+    let entry = fleet_app(slug)
+        .and_then(|app| lr_entry(app, lr));
+    let mut installed = entry
+        .and_then(|e| e["installed"].as_bool());
     let mut installed_version = entry
         .and_then(|e| clean_str(&e["installed_version"]));
     let mut latest = entry
@@ -430,8 +482,21 @@ pub fn app_versions(slug: &str, lr: &Value)
     if slug == "homestead" {
         installed_version = Some(env!("CARGO_PKG_VERSION").into());
     }
-    if slug == "launching-reality" && installed_version.is_none() {
-        installed_version = clean_str(&lr["lr_version"]);
+    if slug == "launching-reality" {
+        // LR's own tile comes from its own state: a state
+        // file existing proves LR is installed there, and
+        // lr_version is its version even when its catalog
+        // has no self entry / no latest yet.
+        if installed_version.is_none() {
+            installed_version = clean_str(&lr["lr_version"]);
+        }
+        if installed.is_none()
+            && lr["state_present"].as_bool() == Some(true) {
+            installed = Some(true);
+        }
+        if latest.is_none() {
+            latest = installed_version.clone();
+        }
     }
     if lr["state_present"].as_bool() != Some(true) {
         latest = None;
@@ -441,12 +506,19 @@ pub fn app_versions(slug: &str, lr: &Value)
 
 /// Catalog metadata for every registry app. No paths.
 pub fn catalog_json(roots: &[ProfileRoot], lr: &Value) -> Vec<Value> {
+    catalog_json_with_base(roots, lr, None)
+}
+
+/// Catalog with the LR base dir, so tiles can carry an
+/// icon fingerprint (the icon bytes ride /power/lr-icon,
+/// phone-cached by this fingerprint).
+pub fn catalog_json_with_base(
+    roots: &[ProfileRoot], lr: &Value, base: Option<&Path>,
+) -> Vec<Value> {
     FLEET_APPS.iter().map(|app| {
         let (installed, installed_version, latest) =
             app_versions(app.slug, lr);
-        let entry = lr["apps"].as_array().and_then(|apps| {
-            apps.iter().find(|a| a["id"].as_str() == Some(app.slug))
-        });
+        let entry = lr_entry(app, lr);
         let (log_state, log_mtime, log_size, crash) =
             if app.kind == "phone_web_only" {
                 ("phone_web_only", None, None, None)
@@ -480,8 +552,14 @@ pub fn catalog_json(roots: &[ProfileRoot], lr: &Value) -> Vec<Value> {
             "installed": installed,
             "installed_version": installed_version,
             "latest_version": latest,
+            "lr_id": app.lr_id,
             "patch_at": entry.map(|e| e["patch_at"].clone())
                 .unwrap_or(Value::Null),
+            "installed_patch_at": entry
+                .map(|e| e["installed_patch_at"].clone())
+                .unwrap_or(Value::Null),
+            "icon_fingerprint": base
+                .and_then(|b| icon_fingerprint(b, app)),
             "last_updated_at": entry
                 .map(|e| e["last_updated_at"].clone())
                 .unwrap_or(Value::Null),
@@ -491,8 +569,75 @@ pub fn catalog_json(roots: &[ProfileRoot], lr: &Value) -> Vec<Value> {
                 .and_then(|e| e["rollback_available"].as_bool()),
             "previous_version": entry
                 .and_then(|e| clean_str(&e["previous_version"])),
+            "busy": entry.and_then(|e| clean_str(&e["busy"])),
+            "note": entry.and_then(|e| clean_str(&e["note"])),
         })
     }).collect()
+}
+
+// ---- app icons (LR cache) ----
+
+/// LR caches README icons at cache/icons/<Repo>.png with
+/// display thumbnails under cache/icons/thumbs/
+/// <Repo>-<px>-<hash>.png. The broker serves the smallest
+/// thumbnail (else the raw icon when bounded) so Companion
+/// tiles show the real icon; slug-only, fixed repo name,
+/// PNG magic checked, size capped. None = no icon cached
+/// (Companion falls back to an initial-letter tile).
+pub fn find_app_icon(base: &Path, app: &FleetApp)
+    -> Option<PathBuf> {
+    let icons = base.join("cache").join("icons");
+    let prefix = format!("{}-", app.lr_id);
+    let mut thumbs: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(icons.join("thumbs")) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && name.ends_with(".png") {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() && m.len() <= 512 * 1024 {
+                        thumbs.push((m.len(), e.path()));
+                    }
+                }
+            }
+        }
+    }
+    thumbs.sort();
+    if let Some((_, path)) = thumbs.into_iter().next() {
+        return Some(path);
+    }
+    let raw = icons.join(format!("{}.png", app.lr_id));
+    match std::fs::metadata(&raw) {
+        Ok(m) if m.is_file() && m.len() <= 512 * 1024 => Some(raw),
+        _ => None,
+    }
+}
+
+/// "size-mtime" fingerprint for the phone icon cache.
+pub fn icon_fingerprint(base: &Path, app: &FleetApp)
+    -> Option<String> {
+    let path = find_app_icon(base, app)?;
+    let (mtime, size) = file_stamp(&path)?;
+    let secs = mtime.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    Some(format!("{size}-{secs}"))
+}
+
+/// Icon PNG bytes, magic-checked and bounded.
+pub fn read_app_icon(base: &Path, app: &FleetApp)
+    -> Option<Vec<u8>> {
+    let path = find_app_icon(base, app)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > 512 * 1024 || bytes.len() < 8
+        || &bytes[1..4] != b"PNG" {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub fn icon_b64(base: &Path, app: &FleetApp) -> Option<String> {
+    use base64::Engine as _;
+    read_app_icon(base, app).map(|b|
+        base64::engine::general_purpose::STANDARD.encode(b))
 }
 
 // ---- query parsing ----
@@ -972,6 +1117,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn lr_repo_ids_map_to_slugs() {
+        // Real LR state.json shape (schema 1): id is the
+        // GitHub repo name, rollback_version (not
+        // previous_version), installed_patch_at present.
+        let (dir, root) = temp_root("lrids");
+        let base = root.documents[0].join("Launching Reality");
+        std::fs::create_dir_all(&base).unwrap();
+        let app = |id: &str, label: &str, iv: &str| json!({
+            "id": id, "label": label, "installed": true,
+            "installed_version": iv, "latest_version": iv,
+            "patch_at": 111, "installed_patch_at": 100,
+            "last_updated_at": 222, "update_state": "current",
+            "force_backoff": null, "rollback_available": true,
+            "rollback_version": "0.0.9", "busy": "", "note": "",
+        });
+        std::fs::write(base.join("state.json"), json!({
+            "schema": 1, "schema_version": 1,
+            "generated_at": 999_000, "lr_version": "0.1.0",
+            "catalog": { "last_success_at": 999_000 },
+            "updates_owed_count": 0,
+            "apps": [
+                app("Homestead", "Homestead", "2.11.0"),
+                app("Picket", "Picket", "1.3.0"),
+                app("LaunchingReality", "Launching Reality", "0.1.0"),
+                app("UtilityCloset", "Utility Closet", "1.2.6"),
+                app("PhotoCraftExpress", "PhotoCraft Express", "0.2.11"),
+            ],
+        }).to_string()).unwrap();
+        let lr = read_lr_state(Some(&base), 1_000_000);
+        let catalog = catalog_json(&[root.clone()], &lr);
+        let by_id = |id: &str| catalog.iter()
+            .find(|a| a["id"] == id).unwrap().clone();
+        for (slug, iv) in [("homestead", "2.11.0"),
+                           ("picket", "1.3.0"),
+                           ("utilitycloset", "1.2.6"),
+                           ("photocraft", "0.2.11")] {
+            let a = by_id(slug);
+            assert_eq!(a["installed"], true, "{slug}");
+            assert_eq!(a["installed_version"], iv, "{slug}");
+            assert_eq!(a["latest_version"], iv, "{slug}");
+            assert_eq!(a["patch_at"], 111, "{slug}");
+            assert_eq!(a["installed_patch_at"], 100, "{slug}");
+            assert_eq!(a["last_updated_at"], 222, "{slug}");
+            assert_eq!(a["previous_version"], "0.0.9", "{slug}");
+        }
+        // LR self tile from its own state.
+        let lr_tile = by_id("launching-reality");
+        assert_eq!(lr_tile["installed"], true);
+        assert_eq!(lr_tile["installed_version"], "0.1.0");
+        assert_eq!(lr_tile["latest_version"], "0.1.0");
+        assert_eq!(lr_tile["patch_at"], 111);
+        // Command ids translate slug -> repo id LR resolves.
+        assert_eq!(lr_command_app("launching-reality", &lr),
+                   "LaunchingReality");
+        assert_eq!(lr_command_app("photocraft", &lr),
+                   "PhotoCraftExpress");
+        assert_eq!(lr_command_app("picket", &lr), "Picket");
+        // Icon: thumbnail preferred, fingerprint stable.
+        let thumbs = base.join("cache").join("icons")
+            .join("thumbs");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        std::fs::write(thumbs.join("Picket-144-0123456789abcdef.png"),
+            b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let picket = fleet_app("picket").unwrap();
+        assert!(icon_fingerprint(&base, picket).is_some());
+        assert!(icon_b64(&base, picket).is_some());
+        assert!(icon_b64(&base,
+            fleet_app("toolbox").unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn delta_pull_and_rotation() {

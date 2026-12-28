@@ -21,6 +21,28 @@ import org.json.JSONObject
  *  polling is, with a longer cap in the background. */
 enum class RouteUrgency { MANUAL, POLL_FOREGROUND, POLL_BACKGROUND }
 
+/** Per-rung cooldown decision (pure). Cooldowns throttle
+ *  polling only: an explicit user tap (MANUAL — Apps
+ *  refresh, fleet fetch, stats refresh, any command)
+ *  always climbs the ladder, even when every rung failed
+ *  seconds ago while polling. Field 2026-12-28: DESKTOP
+ *  read unreachable with every route "cooldown-skipped"
+ *  on a manual Apps fetch while LAN stats had just
+ *  worked. The last-proven rung also always tries.
+ *  Returns seconds left when the rung should be skipped,
+ *  else 0. */
+fun rungCooldownSkipSecs(
+    urgency: RouteUrgency, isLastRoute: Boolean,
+    isRelay: Boolean, failedAtMs: Long, cooldownMs: Long,
+    nowMs: Long,
+): Long {
+    if (urgency == RouteUrgency.MANUAL) return 0L
+    if (!isRelay && isLastRoute) return 0L
+    if (failedAtMs == 0L) return 0L
+    val left = cooldownMs - (nowMs - failedAtMs)
+    return if (left > 0) left / 1000 else 0L
+}
+
 /**
  * Exponential backoff after a FULL route-ladder failure for one
  * computer (every rung failed — it is asleep/off). 30 s doubling

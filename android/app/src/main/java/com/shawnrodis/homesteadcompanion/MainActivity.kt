@@ -416,6 +416,10 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     busy = false; update = found
                     updateMsg = when {
+                        found == null && Updater.rateLimitUntil(ctx) > 0 ->
+                            "GitHub rate limit — backing off until " +
+                                "${java.util.Date(Updater.rateLimitUntil(ctx))}. " +
+                                "No check was sent."
                         found == null -> "You're up to date (v${Updater.VERSION})."
                         found.patched -> "Patched build v${found.version} — installing automatically."
                         else -> "Update v${found.version} — installing automatically."
@@ -3153,7 +3157,6 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
     }
 
     OpenVpnCard(run)
-    FindPhoneCard(run)
 }
 
 @Composable
@@ -3194,6 +3197,7 @@ fun SettingsTab(
     LaunchedEffect(updateMsg) { if (updateMsg != null) updBusy = false }
     Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
     WidgetsTab()
+    FindPhoneCard(run)
     CardBox {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Updates", fontWeight = FontWeight.Bold, color = Txt,
@@ -3753,7 +3757,7 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
     }
 }
 
-/** Find My Phone status + test/stop (Accounts tab). Always
+/** Find My Phone status + test/stop (Settings tab). Always
  *  listening once paired; only Force stop stops it. */
 @Composable
 fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {

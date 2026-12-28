@@ -1157,8 +1157,34 @@ fn fleet_dispatch(
         o
     };
 
+    if path.starts_with("/power/lr-icon") {
+        // Tile icon from LR's icon cache, slug-only.
+        // Relay never carries it (lr- prefix exclusion).
+        let pairs = parse_query(path);
+        let slug = query_get(&pairs, "app").unwrap_or("");
+        let Some(app) = fleet_app(slug) else {
+            return (400, json!({ "error": "unknown_app",
+                "app": slug }), None);
+        };
+        let icon = base.as_deref()
+            .and_then(|b| icon_b64(b, app));
+        return match icon {
+            Some(b64) => (200, envelope(json!({
+                "app": slug,
+                "icon_png_b64": b64,
+                "icon_fingerprint": base.as_deref()
+                    .and_then(|b| icon_fingerprint(b, app)),
+            })), None),
+            None => (404, json!({
+                "error": "icon_not_found", "app": slug,
+                "detail": "no cached Launching Reality icon for this app",
+            }), None),
+        };
+    }
+
     if path.starts_with("/power/lr-state") {
-        let apps = catalog_json(&roots, &lr);
+        let apps = catalog_json_with_base(
+            &roots, &lr, base.as_deref());
         crate::hap::tstat_log(&format!(
             "power: lr-state fetched installed={} lr_version={} stale={} served_by={served_by} peer={}",
             lr["installed"], lr["lr_version"].as_str()
@@ -1236,8 +1262,12 @@ fn fleet_dispatch(
             "power: lr-action action={action} app={} id={id} confirm={confirm} served_by={served_by} peer={}",
             if app.is_empty() { "(catalog)" } else { app },
             peer_identity_label(body)));
+        // LR resolves commands by repo/name; Companion
+        // speaks slugs. Translate here, at the broker.
+        let lr_app = if app.is_empty() { String::new() }
+            else { lr_command_app(app, &lr) };
         return match write_lr_command(
-            &base, id, action, app, confirm, now) {
+            &base, id, action, &lr_app, confirm, now) {
             Ok((state, existing)) => (200, envelope(json!({
                 "id": id, "action": action, "app": app,
                 "state": state, "existing": existing,
@@ -1259,7 +1289,8 @@ fn fleet_dispatch(
             "detail": "logs are fetched by app slug only" }), None);
     }
     if query_get(&pairs, "catalog") == Some("1") {
-        let apps = catalog_json(&roots, &lr);
+        let apps = catalog_json_with_base(
+            &roots, &lr, base.as_deref());
         crate::hap::tstat_log(&format!(
             "power: fleet catalog fetched apps={} lr_installed={} served_by={served_by} peer={}",
             apps.len(), lr["installed"],
@@ -1452,6 +1483,7 @@ fn dispatch_inner(
     if matches!(method, "GET" | "POST")
         && (path.starts_with("/power/logs")
             || path.starts_with("/power/lr-state")
+            || path.starts_with("/power/lr-icon")
             || path.starts_with("/power/lr-action")
             || path.starts_with("/power/lr-status")) {
         return fleet_dispatch(method, path, body, ctx);
@@ -1554,10 +1586,12 @@ fn dispatch_inner(
                 // unelevated: merge the service's CPU
                 // temp/watts so Companion never sees a
                 // silent null while a sensor exists.
-                if !ctx.service
-                    && (o.get("cpu_temp_c")
-                            .map(|v| v.is_null()).unwrap_or(true)
-                        || o["watts"]["cpu"].is_null()) {
+                // Always ask the service (2 s cached): even
+                // when the GUI measured CPU itself, the
+                // payload must name via + service_build
+                // instead of unknown/unknown (field
+                // 2026-12-28 17:24, 62C/48W measured).
+                if !ctx.service {
                     if let Some(tok) = ctx.token.as_ref()
                         .and_then(|t| t.read().ok()
                             .map(|t| t.clone())) {
@@ -1569,22 +1603,60 @@ fn dispatch_inner(
                                     .map(|d| d.as_millis() as u64)
                                     .unwrap_or(0);
                                 merge_sensor_stats(o, &sensor, now);
+                                // Service answered: its build
+                                // is known even when the GUI
+                                // supplied the reading itself.
+                                if let Some(b) =
+                                    sensor["build_stamp"].as_str() {
+                                    o.insert(
+                                        "cpu_sensor_build".into(),
+                                        json!(b));
+                                }
                             }
                             Err(why) => {
-                                let reason = o
-                                    .get("cpu_temp_source")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("no reading")
-                                    .to_string();
-                                o.insert(
-                                    "cpu_temp_missing_reason"
-                                        .into(), json!(format!(
-                                    "desktop: {reason}; service: {why}")));
-                                o.insert("cpu_sensor_via".into(),
-                                    json!("none"));
+                                let measured = o
+                                    .get("cpu_temp_c")
+                                    .map(|v| v.is_number())
+                                    .unwrap_or(false)
+                                    || o["watts"]["cpu"].is_number();
+                                if measured {
+                                    // GUI measured it; a dead
+                                    // sensor port does not make
+                                    // the reading unprovenanced.
+                                    o.insert(
+                                        "cpu_sensor_via".into(),
+                                        json!("desktop"));
+                                    o.insert(
+                                        "cpu_sensor_missing_reason"
+                                            .into(), json!(why));
+                                } else {
+                                    let reason = o
+                                        .get("cpu_temp_source")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("no reading")
+                                        .to_string();
+                                    o.insert(
+                                        "cpu_temp_missing_reason"
+                                            .into(), json!(format!(
+                                        "desktop: {reason}; service: {why}")));
+                                    o.insert(
+                                        "cpu_sensor_via".into(),
+                                        json!("none"));
+                                }
                             }
                         }
                     }
+                }
+                if o.get("cpu_sensor_via").is_none() {
+                    // Serving process measured (or not): name
+                    // it, never leave via to default unknown.
+                    let measured = o.get("cpu_temp_c")
+                        .map(|v| v.is_number()).unwrap_or(false)
+                        || o["watts"]["cpu"].is_number();
+                    o.insert("cpu_sensor_via".into(), json!(
+                        if !measured { "none" }
+                        else if ctx.service { "service" }
+                        else { "desktop" }));
                 }
                 {
                     // Transition-only diag: who served, merge

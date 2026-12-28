@@ -1,6 +1,9 @@
 package com.shawnrodis.homesteadcompanion
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.io.File
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -36,6 +39,10 @@ object Fleet {
         val crashHint: String? = null,
         val rollbackAvailable: Boolean? = null,
         val previousVersion: String? = null,
+        val installedPatchAt: String? = null,
+        val iconFingerprint: String? = null,
+        val busy: String? = null,
+        val note: String? = null,
     )
 
     data class Catalog(
@@ -89,8 +96,23 @@ object Fleet {
 
     /** Timestamp display: epoch secs/ms -> local date-time,
      *  ISO strings pass through, null stays unknown. */
+    /** "v1.3.0", or an em dash when unknown — never
+     *  "vunknown" (field 2026-12-28). */
+    fun versionLabel(v: String?): String =
+        if (v.isNullOrEmpty() || v == "unknown") "—"
+        else if (v.startsWith("v")) v else "v$v"
+
+    /** Initials for the fallback tile when no icon is
+     *  cached on the computer. */
+    fun initials(label: String): String =
+        label.split(Regex("[^A-Za-z0-9]+"))
+            .filter { it.isNotEmpty() }
+            .take(2).joinToString("") { it.first().uppercase() }
+            .ifEmpty { "?" }
+
     fun timeLabel(raw: String?): String {
-        if (raw.isNullOrEmpty()) return "unknown"
+        if (raw.isNullOrEmpty() || raw == "0" || raw == "null")
+            return "—"
         val n = raw.toLongOrNull() ?: return raw
         val ms = if (n > 1_000_000_000_000L) n else n * 1000
         return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
@@ -110,19 +132,30 @@ object Fleet {
      *  LR explicitly says current); missing proof is
      *  unknown, never current. */
     fun updateVerdict(app: FleetApp): String {
+        if (app.logState == "phone_web_only")
+            return "Phone/web only"
         val state = (app.updateState ?: "").lowercase()
-        if (state.contains("owed") || state.contains("available")
-            || state.contains("update") && !state.contains("up-to-date")
-            && !state.contains("current")) return "Update owed"
+        if (state == "owed" || state.contains("owed")
+            || state.contains("available")) return "Update owed"
         if (app.installed == false) return "Not installed"
         val iv = app.installedVersion
         val lv = app.latestVersion
-        if (iv != null && lv != null) {
-            return if (iv == lv && app.patchAt == null)
-                "Current" else "Update owed"
-        }
+        if (iv != null && lv != null && iv != lv)
+            return "Update owed"
+        // Same version: a patch is owed only when the
+        // installed patch is provably older than the
+        // latest patch. patch_at alone is just the latest
+        // asset's publish time — its presence owed an
+        // update on every tile (field 2026-12-28).
+        val ip = app.installedPatchAt?.toLongOrNull()
+        val lp = app.patchAt?.toLongOrNull()
+        if (ip != null && lp != null && ip < lp)
+            return "Update owed"
         if (state.contains("current")
             || state.contains("up-to-date")) return "Current"
+        if (iv != null && lv != null && iv == lv
+            && ip != null && lp != null && ip >= lp)
+            return "Current"
         return "Unknown"
     }
 
@@ -146,6 +179,11 @@ object Fleet {
                 lastUpdatedAt = if (a.isNull("last_updated_at"))
                     null else a.opt("last_updated_at")?.toString(),
                 updateState = str(a, "update_state"),
+                installedPatchAt = if (a.isNull("installed_patch_at"))
+                    null else a.opt("installed_patch_at")?.toString(),
+                iconFingerprint = str(a, "icon_fingerprint"),
+                busy = str(a, "busy"),
+                note = str(a, "note"),
                 crashSuspected = a.optBoolean("crash_suspected"),
                 crashHint = str(a, "crash_hint"),
                 rollbackAvailable = boolOrNull(a, "rollback_available"),
@@ -343,12 +381,57 @@ object Fleet {
                 drift += "$label differs: " + entries.joinToString(
                     ", ") { (pc, app) ->
                     "$pc v${app.installedVersion}" +
-                        (app.patchAt?.let { " patch $it" } ?: "")
+                        (app.installedPatchAt?.let { " patch $it" } ?: "")
                 }
             }
         }
         return Health(reachable, pcs.size, owed, stale, drift,
             crashes)
+    }
+
+    // ---- tile icons (broker-served, phone-cached) ----
+
+    private val iconMem = mutableMapOf<String, Bitmap>()
+
+    /** Real app icon from the computer's Launching
+     *  Reality icon cache, cached on the phone by the
+     *  catalog fingerprint so repeat opens fetch nothing.
+     *  Null = no icon cached there (initial tile instead);
+     *  never throws. Blocking. */
+    fun icon(ctx: Context, pc: PairedPc, app: FleetApp): Bitmap? {
+        val fp = app.iconFingerprint ?: return null
+        val key = "${pc.id}|${app.id}|$fp"
+        synchronized(iconMem) { iconMem[key]?.let { return it } }
+        val dir = File(ctx.cacheDir, "fleet-icons")
+        val file = File(dir, key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".png")
+        val bytes = try {
+            if (file.isFile && file.length() > 0) file.readBytes()
+            else {
+                val o = Power.call(ctx, "GET",
+                    "/power/lr-icon?app=${app.id}",
+                    timeoutMs = 15000, pc = pc, body = peerBody())
+                val b64 = str(o, "icon_png_b64") ?: return null
+                val decoded = Base64.getDecoder().decode(b64)
+                dir.mkdirs()
+                // Bound the cache: drop this app's old icons.
+                dir.listFiles()?.filter {
+                    it.name.startsWith(
+                        "${pc.id}_${app.id}_".replace(
+                            Regex("[^A-Za-z0-9._-]"), "_"))
+                        && it != file
+                }?.forEach { it.delete() }
+                file.writeBytes(decoded)
+                decoded
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "fleet icon ${pc.name}/${app.id}: " +
+                "unavailable (${e.message}) — initial tile")
+            return null
+        }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: return null
+        synchronized(iconMem) { iconMem[key] = bmp }
+        return bmp
     }
 
     // ---- broker calls (blocking) ----

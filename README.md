@@ -191,6 +191,34 @@ at startup.
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
 
+Patched 2026-12-28 (desktop v2.11.0 Windows +
+Companion v0.14.0): the Apps tiles showed "vunknown"
+and unknown patch/updated times everywhere. Launching
+Reality names apps by repo ("LaunchingReality",
+"PhotoCraftExpress") and the broker was matching
+Companion slugs against those ids, so most tiles never
+found their state; matching is canonical now, the
+Launching Reality tile comes from its own state,
+rollback versions read the field Launching Reality
+actually writes, and remote actions translate slugs to
+repo ids before queueing. Unknowns show as —, never
+"vunknown", and phone/web-only apps (PhotoCraft,
+Toolbox, Lumpiacraft) no longer offer a Windows
+Install. The Apps tab is a tile grid like Launching
+Reality's now — real app icons from its cache (initial
+tiles when none is cached), two columns on a phone,
+tap a tile for its actions and logs. A manual Apps or
+stats fetch no longer gets every route
+"cooldown-skipped" after polling failures; cooldowns
+throttle polling only, while a GitHub rate limit on
+the Companion update check now backs off honestly
+until GitHub's reset instead of retrying every open.
+Stats always name where the CPU reading came from
+(desktop vs service) and the service build, even when
+the desktop measured it itself. Find My Phone moved
+from Accounts to Settings; Accounts is sign-ins,
+pairing, and OpenVPN only.
+
 Patched 2026-12-28 (Companion v0.14.0): the Apps tab was
 showing Accounts and the Accounts tab was showing Settings
 — the new tab never got wired into the tab dispatch, so

@@ -1,6 +1,11 @@
 package com.shawnrodis.homesteadcompanion
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -10,7 +15,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -145,6 +153,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var confirmFor by remember {
         mutableStateOf<Pair<String, Fleet.FleetApp>?>(null) }
     var logsFor by remember { mutableStateOf<Fleet.FleetApp?>(null) }
+    var expandedId by remember { mutableStateOf<String?>(null) }
     var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
@@ -315,7 +324,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 "unknown until it runs once.",
                 color = Orange, fontSize = 12.sp)
         } else {
-            Text("v${catalog.lrVersion ?: "unknown"} · " +
+            Text("${Fleet.versionLabel(catalog.lrVersion)} · " +
                 "state ${Fleet.ageLabel(catalog.lrAgeSecs)} · " +
                 "catalog ${Fleet.ageLabel(catalog.catalogAgeSecs)}" +
                 if (catalog.lrStale) " · STALE" else "",
@@ -332,9 +341,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     Fleet.timeLabel(it),
                     color = Dim, fontSize = 11.sp) }
         }
-        Text("Homestead v${catalog.homesteadVersion ?: "unknown"} " +
-            "build=${catalog.buildStamp ?: "unknown"} " +
-            "served_by=${catalog.servedBy ?: "unknown"}",
+        Text("Homestead ${Fleet.versionLabel(catalog.homesteadVersion)} " +
+            "build=${catalog.buildStamp ?: "—"} " +
+            "served_by=${catalog.servedBy ?: "—"}",
             color = Dim, fontSize = 11.sp)
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -388,91 +397,122 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
 
     CopyAllLogsButton()
 
-    catalog.apps.forEach { app ->
-        key(app.id) {
-            val verdict = Fleet.updateVerdict(app)
-            CardBox(borderColor = if (app.crashSuspected) Orange
-                else Border) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(app.label, fontWeight = FontWeight.Bold,
-                            color = Txt, fontSize = 14.sp)
-                        Text(when (app.installed) {
-                            true -> "Installed"
-                            false -> "Not installed"
-                            null -> "Installed: unknown"
-                        } + " · v${app.installedVersion ?: "unknown"}" +
-                            " · latest v${app.latestVersion ?: "unknown"}",
-                            color = Dim, fontSize = 11.sp)
-                    }
-                    Text(verdict, fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = when (verdict) {
-                            "Update owed" -> Orange
-                            "Current" -> Green
-                            else -> Dim
-                        })
-                }
-                if (app.crashSuspected) {
-                    Text("Crash suspected in log tail" +
-                        (app.crashHint?.let { ": $it" } ?: ""),
-                        color = Orange, fontSize = 11.sp)
-                }
-                Text("Patch: ${Fleet.timeLabel(app.patchAt)} · " +
-                    "Last updated: " +
-                    Fleet.timeLabel(app.lastUpdatedAt) +
-                    " · Log: ${when (app.logState) {
-                        "available" -> "available"
-                        "phone_web_only" -> "phone/web only"
-                        "not_found" -> "not found"
-                        else -> "unknown"
-                    }}",
-                    color = Dim, fontSize = 11.sp)
-                progress[app.id]?.let {
-                    Text(it, color = Dim, fontSize = 11.sp) }
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val appBusy = busyApps[app.id] == true
-                    if (app.installed == true) {
-                        // No Update button once current: the
-                        // tile confirmation (version/patch/
-                        // updated + progress line) persists
-                        // instead of a silent disappearance.
-                        if (verdict != "Current") {
-                            ActionChip(
-                                if (appBusy) "Working…" else "Update",
-                                filled = verdict == "Update owed",
-                                enabled = !appBusy) {
-                                queueAction(selected, "update", app) {
-                                    refresh() }
+    // Tile grid, Launching Reality style: icon, name,
+    // status, versions, patch/updated. Two columns on a
+    // phone in portrait, more when wider. Tap a tile to
+    // expand its actions below the grid.
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = (maxWidth / 170.dp).toInt()
+            .coerceIn(2, 4)
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            catalog.apps.chunked(columns).forEach { rowApps ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()) {
+                    rowApps.forEach { app ->
+                        key(app.id) {
+                            AppTile(selected, app,
+                                expanded = expandedId == app.id,
+                                busy = busyApps[app.id] == true,
+                                progress = progress[app.id],
+                                modifier = Modifier.weight(1f)) {
+                                expandedId =
+                                    if (expandedId == app.id) null
+                                    else app.id
                             }
                         }
-                        ActionChip("Force", enabled = !appBusy) {
-                            confirmFor = "force" to app }
-                        ActionChip("Open", enabled = !appBusy) {
-                            queueAction(selected, "open", app) }
-                        ActionChip("Close", enabled = !appBusy) {
-                            queueAction(selected, "close", app) }
-                        if (app.rollbackAvailable == true) {
-                            ActionChip("Rollback" +
-                                (app.previousVersion?.let {
-                                    " to v$it" } ?: ""),
-                                enabled = !appBusy) {
-                                confirmFor = "rollback" to app }
-                        }
-                        ActionChip("Uninstall", color = Danger,
-                            enabled = !appBusy) {
-                            confirmFor = "uninstall" to app }
-                    } else {
+                    }
+                    repeat(columns - rowApps.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+
+    catalog.apps.firstOrNull { it.id == expandedId }?.let { app ->
+        val verdict = Fleet.updateVerdict(app)
+        val appBusy = busyApps[app.id] == true
+        val phoneOnly = app.logState == "phone_web_only"
+        CardBox(borderColor = Accent) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AppIcon(selected, app, 40.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(app.label, fontWeight = FontWeight.Bold,
+                        color = Txt, fontSize = 15.sp)
+                    Text(installedLine(app), color = Dim,
+                        fontSize = 11.sp)
+                }
+                Text(verdict, fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = verdictColor(verdict))
+            }
+            Text("Patch: " +
+                Fleet.timeLabel(app.installedPatchAt
+                    ?: app.patchAt) +
+                " · Last updated: " +
+                Fleet.timeLabel(app.lastUpdatedAt) +
+                " · Log: ${logLabel(app)}",
+                color = Dim, fontSize = 11.sp)
+            app.busy?.takeIf { it.isNotEmpty() }?.let {
+                Text(it, color = Orange, fontSize = 11.sp) }
+            app.note?.takeIf { it.isNotEmpty() }?.let {
+                Text(it, color = Dim, fontSize = 11.sp) }
+            if (app.crashSuspected) {
+                Text("Crash suspected in log tail" +
+                    (app.crashHint?.let { ": $it" } ?: ""),
+                    color = Orange, fontSize = 11.sp)
+            }
+            progress[app.id]?.let {
+                Text(it, color = Dim, fontSize = 11.sp) }
+            if (phoneOnly) {
+                Text("${app.label} is phone/web only — " +
+                    "there is no Windows install to manage " +
+                    "on ${selected.name}.",
+                    color = Dim, fontSize = 11.sp)
+            }
+            @OptIn(ExperimentalLayoutApi::class)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!phoneOnly && app.installed == true) {
+                    // No Update button once current: the tile
+                    // confirmation persists instead.
+                    if (verdict != "Current") {
                         ActionChip(
-                            if (appBusy) "Working…" else "Install",
-                            filled = true, enabled = !appBusy) {
-                            queueAction(selected, "install", app) {
+                            if (appBusy) "Working…" else "Update",
+                            filled = verdict == "Update owed",
+                            enabled = !appBusy) {
+                            queueAction(selected, "update", app) {
                                 refresh() }
                         }
                     }
+                    ActionChip("Force", enabled = !appBusy) {
+                        confirmFor = "force" to app }
+                    ActionChip("Open", enabled = !appBusy) {
+                        queueAction(selected, "open", app) }
+                    ActionChip("Close", enabled = !appBusy) {
+                        queueAction(selected, "close", app) }
+                    if (app.rollbackAvailable == true) {
+                        ActionChip("Rollback" +
+                            (app.previousVersion?.let {
+                                " to ${Fleet.versionLabel(it)}" }
+                                ?: ""),
+                            enabled = !appBusy) {
+                            confirmFor = "rollback" to app }
+                    }
+                    ActionChip("Uninstall", color = Danger,
+                        enabled = !appBusy) {
+                        confirmFor = "uninstall" to app }
+                } else if (!phoneOnly && app.installed == false) {
+                    ActionChip(
+                        if (appBusy) "Working…" else "Install",
+                        filled = true, enabled = !appBusy) {
+                        queueAction(selected, "install", app) {
+                            refresh() }
+                    }
+                }
+                if (!phoneOnly) {
                     ActionChip("Logs", enabled = !appBusy) {
                         logsFor = app }
                 }
@@ -524,5 +564,116 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     }
     logsFor?.let { app ->
         FleetLogsViewer(selected, app) { logsFor = null }
+    }
+}
+
+private fun installedLine(app: Fleet.FleetApp): String =
+    (when (app.installed) {
+        true -> "Installed"
+        false -> "Not installed"
+        null -> "Installed: —"
+    }) + " · ${Fleet.versionLabel(app.installedVersion)}" +
+        " · latest ${Fleet.versionLabel(app.latestVersion)}"
+
+private fun logLabel(app: Fleet.FleetApp): String =
+    when (app.logState) {
+        "available" -> "available"
+        "phone_web_only" -> "phone/web only"
+        "not_found" -> "not found"
+        else -> "—"
+    }
+
+@Composable
+private fun verdictColor(verdict: String) = when (verdict) {
+    "Update owed" -> Orange
+    "Current" -> Green
+    else -> Dim
+}
+
+/** Real icon from the computer's Launching Reality cache
+ *  (phone-cached by fingerprint), initial-letter tile
+ *  while loading / when none is cached. */
+@Composable
+fun AppIcon(pc: PairedPc, app: Fleet.FleetApp,
+            size: androidx.compose.ui.unit.Dp) {
+    val ctx = LocalContext.current
+    var bmp by remember(pc.id, app.id, app.iconFingerprint) {
+        mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(pc.id, app.id, app.iconFingerprint) {
+        if (app.iconFingerprint != null) Thread {
+            val loaded = Fleet.icon(ctx, pc, app)
+            android.os.Handler(android.os.Looper.getMainLooper())
+                .post { bmp = loaded }
+        }.apply { isDaemon = true }.start()
+    }
+    val loaded = bmp
+    if (loaded != null) {
+        Image(loaded.asImageBitmap(), app.label,
+            Modifier.size(size)
+                .clip(RoundedCornerShape(12.dp)))
+    } else {
+        Box(Modifier.size(size)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Bg)
+            .border(1.dp, Border, RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center) {
+            Text(Fleet.initials(app.label), color = Accent,
+                fontWeight = FontWeight.Bold,
+                fontSize = (size.value * 0.36f).sp)
+        }
+    }
+}
+
+/** One Launching-Reality-style grid tile. Fixed content,
+ *  single-line labels with ellipsis — nothing clips or
+ *  wraps mid-word at two-column phone width. */
+@Composable
+fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
+            expanded: Boolean, busy: Boolean,
+            progress: String?, modifier: Modifier = Modifier,
+            onTap: () -> Unit) {
+    val verdict = Fleet.updateVerdict(app)
+    Column(modifier
+        .clip(RoundedCornerShape(14.dp))
+        .background(Card)
+        .border(if (expanded) 1.5.dp else 1.dp,
+            if (expanded) Accent
+            else if (app.crashSuspected) Orange else Border,
+            RoundedCornerShape(14.dp))
+        .clickable { onTap() }
+        .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AppIcon(pc, app, 44.dp)
+            Spacer(Modifier.weight(1f))
+            Text(if (busy) "Working…" else verdict,
+                fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                color = verdictColor(verdict), maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis)
+        }
+        Text(app.label, fontWeight = FontWeight.Bold,
+            color = Txt, fontSize = 13.sp, maxLines = 1,
+            softWrap = false, overflow = TextOverflow.Ellipsis)
+        Text(installedLine(app), color = Dim, fontSize = 10.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text("Patch ${Fleet.timeLabel(app.installedPatchAt ?: app.patchAt)}",
+            color = Dim, fontSize = 10.sp, maxLines = 1,
+            softWrap = false, overflow = TextOverflow.Ellipsis)
+        Text("Updated ${Fleet.timeLabel(app.lastUpdatedAt)}",
+            color = Dim, fontSize = 10.sp, maxLines = 1,
+            softWrap = false, overflow = TextOverflow.Ellipsis)
+        if (app.crashSuspected) {
+            Text("Crash suspected", color = Orange,
+                fontSize = 10.sp, maxLines = 1, softWrap = false)
+        }
+        progress?.let {
+            Text(it, color = Dim, fontSize = 10.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Text(if (expanded) "Tap to collapse"
+            else "Tap for actions",
+            color = Accent, fontSize = 10.sp, maxLines = 1,
+            softWrap = false)
     }
 }

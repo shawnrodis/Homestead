@@ -559,3 +559,73 @@ class CompanionTabsTest {
             CompanionTabs.APPS, "Apps"))
     }
 }
+
+class FleetTileTest {
+    private fun app(
+        logState: String = "available",
+        installed: Boolean? = true,
+        iv: String? = "1.3.0", lv: String? = "1.3.0",
+        patchAt: String? = "200", installedPatchAt: String? = "200",
+        state: String? = "current",
+    ) = Fleet.FleetApp("picket", "Picket", logState, installed,
+        iv, lv, patchAt, "300", state,
+        installedPatchAt = installedPatchAt)
+
+    @Test fun unknownNeverFormatsAsVunknown() {
+        assertEquals("—", Fleet.versionLabel(null))
+        assertEquals("—", Fleet.versionLabel("unknown"))
+        assertEquals("v1.3.0", Fleet.versionLabel("1.3.0"))
+        assertEquals("—", Fleet.timeLabel(null))
+        assertEquals("—", Fleet.timeLabel("0"))
+        assertEquals("LR", Fleet.initials("Launching Reality"))
+        assertEquals("P", Fleet.initials("Picket"))
+    }
+
+    @Test fun verdictPatchAndPhoneOnly() {
+        // patch_at present alone must not owe an update.
+        assertEquals("Current", Fleet.updateVerdict(app()))
+        assertEquals("Update owed", Fleet.updateVerdict(
+            app(installedPatchAt = "100", state = "unknown")))
+        assertEquals("Phone/web only", Fleet.updateVerdict(
+            app(logState = "phone_web_only", installed = false,
+                iv = null, state = "unknown")))
+        assertEquals("Unknown", Fleet.updateVerdict(
+            app(iv = null, lv = null, patchAt = null,
+                installedPatchAt = null, state = "unknown")))
+        assertEquals("Not installed", Fleet.updateVerdict(
+            app(installed = false)))
+    }
+
+    @Test fun manualTapBypassesRungCooldown() {
+        // Every rung failed 1 s ago, 60 s cooldown: polling
+        // skips, an explicit tap never does.
+        assertTrue(rungCooldownSkipSecs(
+            RouteUrgency.POLL_FOREGROUND, false, false,
+            1_000, 60_000, 2_000) > 0)
+        assertEquals(0L, rungCooldownSkipSecs(
+            RouteUrgency.MANUAL, false, false,
+            1_000, 60_000, 2_000))
+        // Last-proven rung always tries while polling.
+        assertEquals(0L, rungCooldownSkipSecs(
+            RouteUrgency.POLL_FOREGROUND, true, false,
+            1_000, 60_000, 2_000))
+        // Relay keeps its cooldown even when last-proven.
+        assertTrue(rungCooldownSkipSecs(
+            RouteUrgency.POLL_FOREGROUND, true, true,
+            1_000, 60_000, 2_000) > 0)
+    }
+
+    @Test fun githubRateLimitBackoffMath() {
+        val now = 1_700_000_000_000L
+        assertEquals(now + 120_000,
+            Updater.rateLimitUntilMs("120", null, now))
+        assertEquals(now + 3_600_000,
+            Updater.rateLimitUntilMs(null,
+                ((now / 1000) + 3600).toString(), now))
+        assertEquals(now + 3_600_000,
+            Updater.rateLimitUntilMs(null, null, now))
+        // Past reset still backs off at least a minute.
+        assertEquals(now + 60_000,
+            Updater.rateLimitUntilMs(null, "100", now))
+    }
+}

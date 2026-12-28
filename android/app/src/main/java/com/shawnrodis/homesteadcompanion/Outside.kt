@@ -2027,12 +2027,14 @@ object Routes {
                     Rung.VPN -> 60_000L
                     else -> 20_000L
                 }
-                val cooldownBypass = rung != Rung.RELAY &&
-                    (rung == lastRoute[pc.id] || rung == preferred)
-                if (!cooldownBypass &&
-                    now - failedAt < cooldown && failedAt != 0L) {
+                val skipSecs = rungCooldownSkipSecs(
+                    urgency,
+                    rung == lastRoute[pc.id] || rung == preferred,
+                    rung == Rung.RELAY, failedAt, cooldown,
+                    System.currentTimeMillis())
+                if (skipSecs > 0) {
                     outcomes[rung] = "skipped (cooldown " +
-                        "${(cooldown - (now - failedAt)) / 1000}s left after earlier failure)"
+                        "${skipSecs}s left after earlier failure)"
                     continue
                 }
                 val budget = when (rung) {
@@ -2049,7 +2051,14 @@ object Routes {
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
                         body, requestId, budget)
-                    clearCooldown(pc.id, rung)
+                    // Proven contact invalidates every
+                    // rung's earlier failure for this PC.
+                    rungFailedAt.keys
+                        .filter { it.startsWith("${pc.id}|") }
+                        .forEach {
+                            rungFailedAt.remove(it)
+                            rungCooldownMs.remove(it)
+                        }
                     noteRoute(ctx, pc, rung)
                     cacheCandidates(ctx, pc, result)
                     return result

@@ -129,6 +129,19 @@ object Updater {
                 "age_min=${(now - last) / 60000} cached=${cached != null}")
             return@synchronized cached
         }
+        val rateUntil = store.get("update_rate_limit_until")
+            ?.toLongOrNull() ?: 0L
+        if (now < rateUntil) {
+            // GitHub said back off: even a manual tap
+            // respects it (route cooldowns are the ones a
+            // tap bypasses). Cached update still shows.
+            val cached = cachedUpdate(store)
+            DiagLog.log(ctx, "update: check ($trigger) " +
+                "skipped — GitHub rate-limit backoff until " +
+                "${java.util.Date(rateUntil)} " +
+                "cached=${cached != null}")
+            return@synchronized cached
+        }
         DiagLog.log(ctx, "update: check started ($trigger)")
         val newest = try {
             fetchNewest(store)
@@ -190,6 +203,32 @@ object Updater {
         found
     }
 
+    /** When a GitHub rate-limit backoff ends (pure):
+     *  Retry-After seconds wins, else X-RateLimit-Reset
+     *  epoch seconds, else one hour. Never in the past,
+     *  capped at 24 h. */
+    fun rateLimitUntilMs(retryAfter: String?,
+                         resetEpochSecs: String?,
+                         nowMs: Long): Long {
+        val retry = retryAfter?.toLongOrNull()
+        val reset = resetEpochSecs?.toLongOrNull()
+        val until = when {
+            retry != null && retry > 0 -> nowMs + retry * 1000
+            reset != null && reset > 0 -> reset * 1000
+            else -> nowMs + 60 * 60 * 1000L
+        }
+        return until.coerceIn(nowMs + 60_000L,
+            nowMs + 24 * 60 * 60 * 1000L)
+    }
+
+    /** Persisted GitHub backoff end, 0 when none/expired. */
+    fun rateLimitUntil(ctx: Context): Long {
+        val until = Store(ctx).get("update_rate_limit_until")
+            ?.toLongOrNull() ?: 0L
+        return if (until > System.currentTimeMillis()) until
+            else 0L
+    }
+
     /** Last known update, for showing the banner if this
      *  opening's check cannot reach GitHub. */
     fun cached(ctx: Context): Update? = cachedUpdate(Store(ctx))
@@ -236,7 +275,19 @@ object Updater {
         val r = Http.request("GET", RELEASES, headers = headers)
         if (r.status == 304) throw NotModified()
         if (r.status == 403 || r.status == 429) {
-            throw ApiException("GitHub rate limit (HTTP ${r.status}).")
+            // Honest backoff: honor GitHub's reset, persist
+            // it, and stop hammering on every open/hour.
+            val until = rateLimitUntilMs(
+                r.header("Retry-After"),
+                r.header("X-RateLimit-Reset"),
+                System.currentTimeMillis())
+            store.put("update_rate_limit_until", until.toString())
+            store.put("update_last_result",
+                "GitHub rate limit (HTTP ${r.status}) — " +
+                    "backing off until ${java.util.Date(until)}")
+            throw ApiException("GitHub rate limit " +
+                "(HTTP ${r.status}) — backing off until " +
+                "${java.util.Date(until)}.")
         }
         if (r.status != 200) throw ApiException("Update check failed (HTTP ${r.status}).")
         r.header("ETag")?.let { store.put("update_etag", it) }
