@@ -909,10 +909,28 @@ class FindPhoneService : Service() {
 
     private fun notification(text: String, stopAction: Boolean = false, urgent: Boolean = false): Notification {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "Find My Phone", NotificationManager.IMPORTANCE_LOW)
-            )
+        if (Build.VERSION.SDK_INT >= 26 && !urgent) {
+            // Listening notification as quiet as Android allows:
+            // IMPORTANCE_MIN collapses it into the minimized/
+            // silent section. Existing channels can't be lowered
+            // by re-creating them, so this is a fresh channel id
+            // and the old IMPORTANCE_LOW one is deleted. The
+            // ring alert uses its own HIGH channel, unaffected.
+            val ch = NotificationChannel(CHANNEL, "Find My Phone",
+                NotificationManager.IMPORTANCE_MIN).apply {
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+            }
+            nm.createNotificationChannel(ch)
+            nm.deleteNotificationChannel(OLD_CHANNEL)
+            val actual = nm.getNotificationChannel(CHANNEL)?.importance
+            if (actual != lastLoggedListenImportance) {
+                lastLoggedListenImportance = actual
+                DiagLog.log(this, "find-phone: listen channel $CHANNEL " +
+                    "importance=$actual (MIN=${NotificationManager.IMPORTANCE_MIN}) badge=false")
+            }
         }
         // Fresh channel id if the old one's importance/bypass was
         // lowered — re-creating an existing channel cannot raise
@@ -928,6 +946,12 @@ class FindPhoneService : Service() {
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)
             .setOngoing(true)
+            .setShowWhen(false)
+        if (!urgent) {
+            @Suppress("DEPRECATION")
+            builder.setPriority(Notification.PRIORITY_MIN)
+            builder.setSilent(true)
+        }
         if (urgent) {
             // Alarm-style alert: heads-up/full-screen over the
             // lock screen, with the big in-app Stop overlay
@@ -967,7 +991,9 @@ class FindPhoneService : Service() {
     }
 
     companion object {
-        private const val CHANNEL = "find_phone"
+        private const val CHANNEL = "find_phone_listen_min"
+        private const val OLD_CHANNEL = "find_phone"
+        private var lastLoggedListenImportance: Int? = null
         private const val NOTIF_ID = 18782
         private const val RING_NOTIF_ID = 18784
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
