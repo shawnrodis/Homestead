@@ -1119,6 +1119,13 @@ struct UpdateCfg {
     staged_fingerprint: String,
     #[serde(default)]
     staged_at_ms: i64,
+    /// BUILD_STAMP of the binary that staged the install.
+    /// Confirmation requires the relaunched binary's stamp to
+    /// differ — otherwise the installer never replaced the
+    /// exe (locked by another instance, field 2026-12-28)
+    /// and the old build must not confirm its own update.
+    #[serde(default)]
+    staged_from_build: String,
     #[serde(default)]
     pending_notes: String,
     /// A build that crashed on first launch and was rolled
@@ -9554,7 +9561,9 @@ impl App {
             // Never quarantine a proven-healthy build.
             let ok_fp = std::fs::read_to_string(
                 update_marker_path("update-ok.txt"))
-                .map(|c| c.trim().to_string()).unwrap_or_default();
+                .map(|c| c.trim().split('|').next()
+                    .unwrap_or("").to_string())
+                .unwrap_or_default();
             let marker_age_ms = std::fs::metadata(
                 update_marker_path("update-rollback.txt"))
                 .and_then(|m| m.modified()).ok()
@@ -10173,10 +10182,39 @@ impl App {
         // The update-ok marker is the reliable proof (a Mac
         // bundle's exe mtime predates staging); exe mtime is
         // the fallback.
+        // Marker = "fingerprint|build_stamp" of the binary
+        // that proved healthy. It only confirms when that
+        // stamp differs from the staging binary's — the old
+        // exe relaunched after a locked-file install failure
+        // writes the marker too (field 2026-12-28 13:14) and
+        // must not confirm. Legacy markers without a stamp
+        // fall through to the exe-mtime verdict.
         let marker_ok = std::fs::read_to_string(
             update_marker_path("update-ok.txt"))
-            .map(|c| c.trim() == info.fingerprint())
+            .map(|c| {
+                let c = c.trim();
+                match c.split_once('|') {
+                    Some((fp, stamp)) => fp == info.fingerprint()
+                        && stamp != self.cfg.update.staged_from_build
+                        && stamp == crate::crash::BUILD_STAMP,
+                    None => false,
+                }
+            })
             .unwrap_or(false);
+        if !marker_ok
+            && !self.cfg.update.staged_from_build.is_empty()
+            && self.cfg.update.staged_from_build
+                == crate::crash::BUILD_STAMP
+            && now_ms() - self.cfg.update.staged_at_ms > 60_000 {
+            crate::hap::tstat_log(&format!(
+                "update: staged install of {} did not replace the exe (build {} unchanged) — will retry automatically",
+                info.version, crate::crash::BUILD_STAMP));
+            self.cfg.update.staged_fingerprint.clear();
+            self.cfg.update.staged_at_ms = 0;
+            self.cfg.update.staged_from_build.clear();
+            self.save();
+            return StagedVerdict::Failed;
+        }
         let verdict = if marker_ok { StagedVerdict::Confirmed }
             else { staged_verdict(self.cfg.update.staged_at_ms,
                                   exe_mtime_ms(), now_ms()) };
@@ -10197,6 +10235,7 @@ impl App {
                 }
                 self.cfg.update.staged_fingerprint.clear();
                 self.cfg.update.staged_at_ms = 0;
+                self.cfg.update.staged_from_build.clear();
                 if self.cfg.update.changelog_toast_fingerprint
                     != info.fingerprint() {
                     self.cfg.update.changelog_toast_fingerprint =
@@ -10216,6 +10255,7 @@ impl App {
                     info.version));
                 self.cfg.update.staged_fingerprint.clear();
                 self.cfg.update.staged_at_ms = 0;
+                self.cfg.update.staged_from_build.clear();
                 self.save();
             }
             StagedVerdict::Waiting => {}
@@ -14691,6 +14731,8 @@ impl App {
                                     info.version));
                                 self.cfg.update.staged_fingerprint = info.fingerprint();
                                 self.cfg.update.staged_at_ms = now_ms();
+                                self.cfg.update.staged_from_build =
+                                    crate::crash::BUILD_STAMP.to_string();
                                 self.cfg.update.dismissed_patch.clear();
                                 self.save();
                             }
@@ -23188,7 +23230,8 @@ impl App {
         };
         if !fp.is_empty() {
             let _ = std::fs::write(
-                update_marker_path("update-ok.txt"), &fp);
+                update_marker_path("update-ok.txt"),
+                format!("{fp}|{}", crate::crash::BUILD_STAMP));
             if self.cfg.update.quarantined_fingerprint == fp {
                 self.cfg.update.quarantined_fingerprint.clear();
                 self.cfg.update.quarantined_at_ms = 0;

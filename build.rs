@@ -1,10 +1,19 @@
 fn main() {
     // Build stamp for the startup/crash diagnostics lines: same
     // version, different patch builds must be tellable apart.
-    let stamp = std::time::SystemTime::now()
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0);
+    // Include the commit (CI provides GITHUB_SHA) so every
+    // patch build is uniquely identifiable, and rerun when it
+    // changes — a cached build-script output must never freeze
+    // the stamp across patches.
+    let sha = std::env::var("GITHUB_SHA").unwrap_or_default();
+    let short: String = sha.chars().take(7).collect();
+    let stamp = if short.is_empty() { format!("{secs}") }
+        else { format!("{secs}-{short}") };
     println!("cargo:rustc-env=HOMESTEAD_BUILD_STAMP={stamp}");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-changed=build.rs");
     // Only embed Windows resources when targeting Windows.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

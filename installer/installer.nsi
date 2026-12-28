@@ -69,7 +69,16 @@ Section "Homestead" SecApp
     Goto svc_stop_poll
   svc_stop_done:
   SetOutPath "$INSTDIR"
+  ; A second GUI instance (or the service) locks the exe and
+  ; silent File then fails WITHOUT replacing it — the update
+  ; "succeeded" into the old build (field 2026-12-28 13:14).
+  ; Windows allows renaming a running exe: move it aside first,
+  ; extract fresh, delete the old copy (a still-running old
+  ; instance keeps its renamed image; next launch is new).
+  Delete "$INSTDIR\Homestead.exe.old"
+  Rename "$INSTDIR\Homestead.exe" "$INSTDIR\Homestead.exe.old"
   File "Homestead.exe"
+  Delete "$INSTDIR\Homestead.exe.old"
   ; Icon file beside the exe: shortcuts and DisplayIcon point at
   ; this newly-named .ico instead of the exe, so Windows drops
   ; the shell-cached old icon instead of keeping it for the same

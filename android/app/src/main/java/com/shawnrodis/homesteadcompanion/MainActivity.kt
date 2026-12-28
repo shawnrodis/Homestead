@@ -1976,7 +1976,14 @@ fun PcStatsCard(
     var awake by remember(thisPc?.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(awake) { onAwakeChange?.invoke(awake) }
     var error by remember(thisPc?.id) { mutableStateOf<String?>(null) }
-    var lastSeenMs by remember(thisPc?.id) { mutableStateOf(0L) }
+    // Persisted per PC: a fresh card/process must still know
+    // when this computer last answered (field 2026-12-28:
+    // last_seen_age_s=-1 while it was seen minutes earlier).
+    var lastSeenMs by remember(thisPc?.id) {
+        mutableStateOf(
+            ctx.getSharedPreferences("companion", 0)
+                .getLong("lastSeen-${thisPc?.id}", 0L))
+    }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var wakeOpen by remember(thisPc?.id) { mutableStateOf(false) }
     var sensorsOpen by remember(thisPc?.id) { mutableStateOf(false) }
@@ -2060,6 +2067,9 @@ fun PcStatsCard(
                 stats = result.first
                 error = null
                 lastSeenMs = System.currentTimeMillis()
+                ctx.getSharedPreferences("companion", 0).edit()
+                    .putLong("lastSeen-${thisPc?.id}", lastSeenMs)
+                    .apply()
             } else {
                 // No stale stats once a fresh poll fails.
                 stats = null
