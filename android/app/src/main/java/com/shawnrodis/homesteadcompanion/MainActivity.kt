@@ -2296,7 +2296,7 @@ fun PcStatsCard(
                             ?.let { "GPU" + it.replace(" \u00b7", "") },
                     ).takeIf { it.isNotEmpty() }
                         ?.joinToString(" \u00b7 ", prefix = " \u00b7 ")
-                        ?: 
+                        ?: ""
                     Text(if (modeled)
                             "modeled (no sensor) \u00b7 CPU ${w(st.wattsEstCpu)}" +
                                 " \u00b7 GPU ${w(st.wattsEstGpu)}" +

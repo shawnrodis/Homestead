@@ -1083,7 +1083,7 @@ object Power {
         // Age in the state string would log every poll; log
         // only presence/source/stale transitions.
         val tempsKey = tempsState.replace(
-            Regex(" age_ms=\d+"), "")
+            Regex(" age_ms=\\d+"), "")
         val tName = pc?.name ?: o.optString("hostname", "Desktop")
         synchronized(tempsLogged) {
             if (tempsLogged[tName] != tempsKey) {
