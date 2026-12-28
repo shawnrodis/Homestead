@@ -44,6 +44,14 @@ object FindPhone {
      *  only writer. */
     @Volatile var isRinging: Boolean = false
 
+    /** When the Stop overlay last actually composed. The ring
+     *  service compares this against ring start to prove the
+     *  full-screen/direct launch landed — startActivity() does
+     *  not throw when background-activity-launch rules silently
+     *  swallow it, and a downgraded full-screen intent posts a
+     *  shade notification without launching anything. */
+    @Volatile var stopScreenShownAtMs: Long = 0
+
     /** Always ON once paired (no toggle; a stored off from older
      *  versions is ignored). Only Force stop stops it, until
      *  Companion is opened again. */
@@ -204,6 +212,33 @@ object FindPhone {
         openNotificationSettings(ctx)
     }
 
+    /** "Display over other apps". Needed for the unlocked case:
+     *  Android only fires a full-screen intent as a full-screen
+     *  launch when the screen is off/locked; screen on and
+     *  unlocked it downgrades to heads-up/shade by design
+     *  (field report 2026-12-28: shade yes, pop-up no, grant
+     *  held). The fallback is starting the Stop activity
+     *  directly, and background-activity-launch rules silently
+     *  block that from a background service unless the app
+     *  holds this grant (one of the BAL exemptions). */
+    fun canDrawOverlays(ctx: Context): Boolean =
+        Build.VERSION.SDK_INT < 23 ||
+            android.provider.Settings.canDrawOverlays(ctx)
+
+    fun openOverlaySettings(ctx: Context) {
+        try {
+            ctx.startActivity(
+                Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: overlay settings open failed " +
+                "${e.javaClass.simpleName}: ${e.message}")
+            openNotificationSettings(ctx)
+        }
+    }
+
     fun notificationsEnabled(ctx: Context): Boolean {
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         return nm.areNotificationsEnabled()
@@ -295,6 +330,7 @@ object FindPhone {
                 "dndFilter=${nm.currentInterruptionFilter} " +
                 "policyAccess=${nm.isNotificationPolicyAccessGranted} " +
                 "canUseFullScreen=${canUseFullScreenIntent(ctx)} " +
+                "canDrawOverlays=${canDrawOverlays(ctx)} " +
                 "notificationsEnabled=${nm.areNotificationsEnabled()} " +
                 "postNotifications=${postNotificationsGranted(ctx)} " +
                 "ringChannel=$channelId " +
@@ -302,7 +338,16 @@ object FindPhone {
                 "channelBypassDnd=${ch?.canBypassDnd()} " +
                 "screenOn=${pm.isInteractive} " +
                 "keyguardLocked=${km.isKeyguardLocked} " +
-                "ringing=$isRinging")
+                // What Android will do with the FSI: full-screen
+                // launch only off/locked; on+unlocked downgrades
+                // to heads-up/shade and the direct start has to
+                // carry the Stop screen.
+                "expectedFsi=" + when {
+                    !canUseFullScreenIntent(ctx) -> "downgraded-no-grant"
+                    !pm.isInteractive || km.isKeyguardLocked ->
+                        "full-screen-launch"
+                    else -> "downgraded-unlocked"
+                } + " ringing=$isRinging")
         } catch (e: Exception) {
             DiagLog.log(ctx, "find-phone: alert-state log failed " +
                 "${e.javaClass.simpleName}: ${e.message}")
@@ -735,6 +780,7 @@ class FindPhoneService : Service() {
         if (ringing) { DiagLog.log(this, "find-phone: ring requested, already ringing"); return }
         ringing = true
         FindPhone.isRinging = true
+        val ringStartMs = System.currentTimeMillis()
         DiagLog.log(this, "find-phone: RING start version=${Updater.VERSION}")
         // Before the DND lift below, so the line shows the state
         // the alert actually had to fight through.
@@ -845,27 +891,75 @@ class FindPhoneService : Service() {
             DiagLog.log(this, "find-phone: ring notification check failed " +
                 "${e.javaClass.simpleName}: ${e.message}")
         }
-        // Fallback when the full-screen intent cannot fire
-        // (Android 14+ grant missing) or notifications are off:
-        // try starting the Stop screen directly. Background
-        // activity launch rules may silently block this; the
-        // MainActivity find_ring log line is the proof it landed.
-        if (!FindPhone.canUseFullScreenIntent(this) ||
-            !FindPhone.notificationsEnabled(this)) {
-            try {
-                startActivity(
-                    Intent(this, MainActivity::class.java)
-                        .putExtra("find_ring", true)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                )
-                DiagLog.log(this, "find-phone: direct Stop-screen start attempted " +
-                    "(full-screen intent unavailable or notifications off) — " +
-                    "watch for the MainActivity find_ring line")
-            } catch (e: Exception) {
-                DiagLog.log(this, "find-phone: direct Stop-screen start FAILED " +
-                    "${e.javaClass.simpleName}: ${e.message}")
+        // Always start the Stop screen directly, in addition to
+        // the notification's full-screen intent. The FSI alone
+        // is not enough: Android fires it as a full-screen
+        // launch only when the screen is off/locked — screen on
+        // and unlocked it downgrades to heads-up/shade by
+        // design, grant or no grant (field report 2026-12-28:
+        // shade notification, no pop-up). The direct start is
+        // what carries the unlocked case; background-activity-
+        // launch rules may silently swallow it (no exception),
+        // which is why the overlay grant matters and why the
+        // verify loop below checks the overlay actually showed.
+        launchStopScreen("direct-1")
+        thread(name = "find-phone-fsi-verify") {
+            for (attempt in 1..2) {
+                Thread.sleep(1_500)
+                if (!ringing) return@thread
+                val shown = FindPhone.stopScreenShownAtMs >= ringStartMs
+                val pm = getSystemService(POWER_SERVICE)
+                    as android.os.PowerManager
+                val km = getSystemService(KEYGUARD_SERVICE)
+                    as android.app.KeyguardManager
+                DiagLog.log(this, "find-phone: fsi-result attempt=$attempt " +
+                    "stopScreenShown=$shown " +
+                    "shownAgeMs=${if (shown) FindPhone.stopScreenShownAtMs - ringStartMs else -1} " +
+                    "screenOn=${pm.isInteractive} " +
+                    "keyguardLocked=${km.isKeyguardLocked} " +
+                    "canUseFullScreen=${FindPhone.canUseFullScreenIntent(this)} " +
+                    "canDrawOverlays=${FindPhone.canDrawOverlays(this)}" +
+                    if (shown) "" else " — Stop screen did NOT appear: " +
+                        when {
+                            pm.isInteractive && !km.isKeyguardLocked &&
+                                !FindPhone.canDrawOverlays(this) ->
+                                "FSI downgraded (unlocked) and direct " +
+                                "start blocked by background-activity-" +
+                                "launch rules; grant Display over " +
+                                "other apps in Accounts"
+                            !FindPhone.canUseFullScreenIntent(this) ->
+                                "full-screen grant missing and direct " +
+                                "start blocked"
+                            else -> "direct start blocked (BAL) or " +
+                                "activity launch suppressed"
+                        })
+                if (shown) return@thread
+                if (attempt == 1 && ringing) launchStopScreen("direct-2-retry")
             }
+        }
+    }
+
+    /** Direct Stop-screen launch. No exception does not mean
+     *  it landed — BAL blocks silently — so every attempt is
+     *  logged with the gates and the verify loop checks the
+     *  overlay timestamp. */
+    private fun launchStopScreen(source: String) {
+        try {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .putExtra("find_ring", true)
+                    .putExtra("find_ring_source", source)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            )
+            DiagLog.log(this, "find-phone: direct Stop-screen start " +
+                "attempted source=$source " +
+                "canDrawOverlays=${FindPhone.canDrawOverlays(this)} — " +
+                "watch for MainActivity find_ring + fsi-result lines")
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: direct Stop-screen start FAILED " +
+                "source=$source ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -959,6 +1053,18 @@ class FindPhoneService : Service() {
                 this, 2,
                 Intent(this, MainActivity::class.java)
                     .putExtra("find_ring", true)
+                    .putExtra("find_ring_source", "full-screen-intent")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            // Separate pending intent for the tap, so the log
+            // can tell an FSI launch from a shade tap.
+            val tap = PendingIntent.getActivity(
+                this, 3,
+                Intent(this, MainActivity::class.java)
+                    .putExtra("find_ring", true)
+                    .putExtra("find_ring_source", "notification-tap")
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
                         Intent.FLAG_ACTIVITY_CLEAR_TOP),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -968,7 +1074,7 @@ class FindPhoneService : Service() {
                 .setFullScreenIntent(full, true)
                 // Tapping the notification lands on the Stop
                 // screen too, and logs as a find_ring launch.
-                .setContentIntent(full)
+                .setContentIntent(tap)
                 .setOnlyAlertOnce(false)
                 .setAutoCancel(false)
                 .setTimeoutAfter(0)

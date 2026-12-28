@@ -107,7 +107,8 @@ class MainActivity : ComponentActivity() {
         DiagLog.installCrashHandler(this)
         if (intent?.getBooleanExtra("find_ring", false) == true) {
             DiagLog.log(this, "find-phone: MainActivity launched via find_ring " +
-                "(onCreate) ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
+                "(onCreate) source=${intent?.getStringExtra("find_ring_source")} " +
+                "ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
         }
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
@@ -162,6 +163,14 @@ class MainActivity : ComponentActivity() {
                     RingingOverlay()
                 }
             }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (FindPhone.isRinging) {
+            DiagLog.log(this, "find-phone: MainActivity resumed while ringing " +
+                "source=${intent?.getStringExtra("find_ring_source")}")
         }
     }
 
@@ -223,7 +232,8 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra("find_ring", false)) {
             DiagLog.log(this, "find-phone: MainActivity launched via find_ring " +
-                "(onNewIntent) ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
+                "(onNewIntent) source=${intent.getStringExtra("find_ring_source")} " +
+                "ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
         }
         pendingCommand = intent.getStringExtra("car_command")
         pendingTab = intent.getStringExtra("tab")
@@ -268,6 +278,7 @@ fun RingingOverlay() {
     }
     if (!ringing) return
     LaunchedEffect(ringing) {
+        FindPhone.stopScreenShownAtMs = System.currentTimeMillis()
         DiagLog.log(ctx, "find-phone: Stop overlay shown")
     }
     Column(
@@ -3568,6 +3579,23 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
         if (!fullScreenGranted) {
             ActionChip("Allow full-screen ring alert") {
                 FindPhone.openFullScreenSettings(ctx)
+            }
+        }
+        // Unlocked case: Android downgrades the full-screen
+        // intent to a shade/heads-up notification when the
+        // screen is on and unlocked, so Companion also starts
+        // the Stop screen directly — that needs this grant or
+        // background-activity-launch rules silently block it.
+        val overlayGranted = FindPhone.canDrawOverlays(ctx)
+        Text(
+            if (overlayGranted) "● Stop screen can pop up while unlocked"
+            else "○ Stop screen may only appear in the shade while " +
+                "unlocked — allow display over other apps",
+            color = if (overlayGranted) Green else Orange, fontSize = 12.sp,
+        )
+        if (!overlayGranted) {
+            ActionChip("Allow display over other apps") {
+                FindPhone.openOverlaySettings(ctx)
             }
         }
         val notificationsOn = FindPhone.notificationsEnabled(ctx) &&

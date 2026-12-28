@@ -11,6 +11,12 @@
     <!-- Find My Phone ring alert over the lock screen, so the
          Stop ringing button is reachable without unlocking. -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- Unlocked ring: Android downgrades the full-screen
+         intent to heads-up when the screen is on/unlocked, so
+         the Stop screen is also started directly; this grant
+         is the background-activity-launch exemption that lets
+         that direct start land. User-granted in Accounts. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
@@ -42,7 +48,9 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
