@@ -406,10 +406,14 @@ object Power {
         }
     }
 
-    private val wattsLogged = mutableMapOf<String, String>()
-    private val tempsLogged = mutableMapOf<String, String>()
-    private val versionLogged = mutableMapOf<String, String>()
-    private val catalogLogged = mutableMapOf<String, String>()
+    private val wattsLogged =
+        mutableMapOf<String, TransitionLogGate>()
+    private val tempsLogged =
+        mutableMapOf<String, TransitionLogGate>()
+    private val versionLogged =
+        mutableMapOf<String, TransitionLogGate>()
+    private val catalogLogged =
+        mutableMapOf<String, TransitionLogGate>()
 
     /** Which computer (if any) the Home tab shows: the awake
      *  one with the most recent input activity, auto-chosen.
@@ -1211,18 +1215,24 @@ object Power {
             Regex(" age_ms=\\d+"), "")
         val tName = pc?.name ?: o.optString("hostname", "Desktop")
         synchronized(tempsLogged) {
-            if (tempsLogged[tName] != tempsKey) {
-                tempsLogged[tName] = tempsKey
-                DiagLog.log(ctx, "temps $tName: $tempsState")
+            val gate = tempsLogged.getOrPut(tName) {
+                TransitionLogGate() }
+            gate.check(tempsKey,
+                System.currentTimeMillis())?.let { suffix ->
+                DiagLog.log(ctx,
+                    "temps $tName: $tempsState$suffix")
             }
         }
         val verKey = desktopVersionLine(
             cleanStr(o, "version"), cleanStr(o, "build_stamp"),
             desktopBuild, serviceBuild, servedBy)
         synchronized(versionLogged) {
-            if (versionLogged[tName] != verKey) {
-                versionLogged[tName] = verKey
-                DiagLog.log(ctx, "desktop-version $tName: $verKey")
+            val gate = versionLogged.getOrPut(tName) {
+                TransitionLogGate() }
+            gate.check(verKey,
+                System.currentTimeMillis())?.let { suffix ->
+                DiagLog.log(ctx,
+                    "desktop-version $tName: $verKey$suffix")
             }
         }
         val catalog = parseCatalog(o)
@@ -1241,9 +1251,12 @@ object Power {
             catalog.map { it.group }.distinct().sorted()
                 .joinToString(",")
         synchronized(catalogLogged) {
-            if (catalogLogged[tName] != catState) {
-                catalogLogged[tName] = catState
-                DiagLog.log(ctx, "catalog $tName: $catState")
+            val gate = catalogLogged.getOrPut(tName) {
+                TransitionLogGate() }
+            gate.check(catState,
+                System.currentTimeMillis())?.let { suffix ->
+                DiagLog.log(ctx,
+                    "catalog $tName: $catState$suffix")
             }
         }
         return Stats(
@@ -1349,9 +1362,11 @@ object Power {
                 if (gpu != null) "measured" else "hidden")
         }
         synchronized(wattsLogged) {
-            if (wattsLogged[name] != state) {
-                wattsLogged[name] = state
-                DiagLog.log(ctx, "wattage $name: $state")
+            val gate = wattsLogged.getOrPut(name) {
+                TransitionLogGate() }
+            gate.check(state,
+                System.currentTimeMillis())?.let { suffix ->
+                DiagLog.log(ctx, "wattage $name: $state$suffix")
             }
         }
         return Quadruple(gauge, cpu, gpu,

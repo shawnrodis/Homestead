@@ -158,8 +158,14 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
     fun refresh() {
-        if (loading) return
+        if (loading) {
+            DiagLog.log(ctx,
+                "fleet fetch: refresh tap ignored (already loading)")
+            return
+        }
         loading = true
+        DiagLog.log(ctx, "fleet fetch: refresh tapped, " +
+            "fetching ${pcs.size} computer(s)")
         Thread {
             val result = Fleet.allCatalogs(ctx, pcs)
             android.os.Handler(android.os.Looper.getMainLooper())
@@ -285,6 +291,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         pcs.forEach { pc ->
             ActionChip(pc.name, filled = pc.id == selected?.id) {
                 selectedId = pc.id
+                DiagLog.log(ctx, "fleet fetch: computer " +
+                    "chooser -> ${pc.name}")
             }
         }
     }
@@ -418,6 +426,11 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                 expandedId =
                                     if (expandedId == app.id) null
                                     else app.id
+                                DiagLog.log(ctx, "fleet tile " +
+                                    "${app.id} on ${selected.name}: " +
+                                    if (expandedId == app.id)
+                                        "expanded (actions shown)"
+                                    else "collapsed")
                             }
                         }
                     }

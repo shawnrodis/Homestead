@@ -764,6 +764,8 @@ object Fleet {
      *  named, never fatal to the others. */
     fun allCatalogs(ctx: Context, pcs: List<PairedPc>)
         : List<PcFleet> {
+        DiagLog.log(ctx, "fleet fetch: start computers=" +
+            pcs.joinToString(",") { it.name })
         val results = ConcurrentLinkedQueue<Pair<Int, PcFleet>>()
         val threads = pcs.mapIndexed { i, pc ->
             Thread {
@@ -781,9 +783,19 @@ object Fleet {
             if (wait > 0) t.join(wait)
         }
         val byIndex = results.toMap()
-        return pcs.mapIndexed { i, pc ->
+        val out = pcs.mapIndexed { i, pc ->
             byIndex[i] ?: PcFleet(pc.name, null,
                 "timed out (asleep, off, or no direct route)")
         }
+        for (f in out) {
+            if (f.catalog != null) DiagLog.log(ctx,
+                "fleet fetch: ${f.pcName} ok apps=" +
+                    "${f.catalog.apps.size} lr=" +
+                    "${versionLabel(f.catalog.lrVersion)} " +
+                    "stale=${f.catalog.lrStale}")
+            else DiagLog.log(ctx,
+                "fleet fetch: ${f.pcName} FAILED — ${f.error}")
+        }
+        return out
     }
 }

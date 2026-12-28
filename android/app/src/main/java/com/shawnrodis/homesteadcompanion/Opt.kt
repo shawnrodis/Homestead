@@ -700,3 +700,42 @@ class LanProbeTracker(
         return (target - elapsed).coerceAtLeast(0)
     }
 }
+
+/** Transition + heartbeat log gate (pure): a state line
+ *  logs on change, but flapping A-B-A inside the minimum
+ *  interval is suppressed, and an unchanged state gets
+ *  one heartbeat per heartbeat interval instead of a
+ *  line every poll (field 2026-12-28: identical temps
+ *  line every 5 s). */
+class TransitionLogGate(
+    private val minIntervalMs: Long = 30_000L,
+    private val heartbeatMs: Long = 300_000L,
+) {
+    private var lastKey: String? = null
+    private var lastLogMs: Long = 0L
+    private var suppressed: Int = 0
+
+    /** Returns the suffix to log with, or null to skip. */
+    @Synchronized
+    fun check(key: String, nowMs: Long): String? {
+        val changed = key != lastKey
+        val since = nowMs - lastLogMs
+        return when {
+            lastKey == null -> {
+                lastKey = key; lastLogMs = nowMs; ""
+            }
+            changed && since >= minIntervalMs -> {
+                val note = if (suppressed > 0)
+                    " (+$suppressed flapped states suppressed)"
+                    else ""
+                suppressed = 0
+                lastKey = key; lastLogMs = nowMs; note
+            }
+            changed -> { suppressed++; null }
+            since >= heartbeatMs -> {
+                lastLogMs = nowMs; " (heartbeat, unchanged)"
+            }
+            else -> null
+        }
+    }
+}

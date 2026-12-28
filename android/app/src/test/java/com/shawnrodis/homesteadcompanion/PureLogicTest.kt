@@ -433,8 +433,14 @@ class SendLogIssueUrlTest {
         // Unknown is never "Current".
         assertEquals("Unknown", Fleet.updateVerdict(
             app("picket", null, null)))
-        assertEquals("Current", Fleet.updateVerdict(
+        // Equal versions alone are not proof of current
+        // (a same-version patch may be owed); LR saying
+        // current is.
+        assertEquals("Unknown", Fleet.updateVerdict(
             app("picket", "1.4.0", "1.4.0")))
+        assertEquals("Current", Fleet.updateVerdict(
+            app("picket", "1.4.0", "1.4.0")
+                .copy(updateState = "current")))
         assertEquals("Update owed", Fleet.updateVerdict(
             app("picket", "1.3.0", "1.4.0")))
     }
@@ -627,5 +633,22 @@ class FleetTileTest {
         // Past reset still backs off at least a minute.
         assertEquals(now + 60_000,
             Updater.rateLimitUntilMs(null, "100", now))
+    }
+}
+
+class TransitionLogGateTest {
+    @Test fun flapSuppressedHeartbeatBounded() {
+        val g = TransitionLogGate(30_000, 300_000)
+        assertEquals("", g.check("a", 0))
+        // Identical every 5 s: nothing until heartbeat.
+        for (t in 5_000L..295_000L step 5_000)
+            assertEquals(null, g.check("a", t))
+        assertTrue(g.check("a", 300_000)!!.contains("heartbeat"))
+        // Flap inside min interval suppressed, then named.
+        val g2 = TransitionLogGate(30_000, 300_000)
+        assertEquals("", g2.check("a", 0))
+        assertEquals(null, g2.check("b", 5_000))
+        assertEquals(null, g2.check("a", 10_000))
+        assertTrue(g2.check("b", 31_000)!!.contains("suppressed"))
     }
 }
