@@ -1243,15 +1243,44 @@ pub fn start_power_server_ctx(
             std::thread::spawn(move || {
                 // Grace: a service still starting after an update
                 // gets its chance via the startup yield first.
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_secs(15));
+                let mut last_state = None;
                 loop {
-                    if matches!(crate::service::service_state(),
-                        crate::service::ServiceState::Running) {
-                        crate::hap::tstat_log(
-                            "power: SYSTEM service running but desktop owns 18781 — releasing port so service (PawnIO temps/wattage) takes over");
-                        crate::outside::stop_manager();
-                        release.store(true, Ordering::SeqCst);
-                        return;
+                    let state = crate::service::service_state();
+                    if last_state != Some(state) {
+                        crate::hap::tstat_log(&format!(
+                            "power: desktop owns 18781, SCM service state={state:?}"));
+                        last_state = Some(state);
+                    }
+                    match state {
+                        crate::service::ServiceState::Running => {
+                            crate::hap::tstat_log(
+                                "power: SYSTEM service running but desktop owns 18781 — releasing port so service (PawnIO temps/wattage) takes over");
+                            crate::outside::stop_manager();
+                            release.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        crate::service::ServiceState::Stopped => {
+                            // Nobody else will start it: GUI
+                            // serving means no PawnIO CPU
+                            // temp/watts. Users hold start
+                            // rights in the DACL; try, log,
+                            // then release once it runs.
+                            let ok =
+                                crate::service::try_start_service();
+                            crate::hap::tstat_log(&format!(
+                                "power: service installed but stopped — sc start {}",
+                                if ok { "accepted" } else { "FAILED (DACL?)" }));
+                            std::thread::sleep(
+                                Duration::from_secs(10));
+                            continue;
+                        }
+                        crate::service::ServiceState::NotInstalled => {
+                            crate::hap::tstat_log(
+                                "power: no SYSTEM service installed — desktop serves 18781 (CPU temp/watts need PawnIO access)");
+                            return;
+                        }
+                        crate::service::ServiceState::Unknown => {}
                     }
                     std::thread::sleep(Duration::from_secs(30));
                 }

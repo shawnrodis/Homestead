@@ -9409,6 +9409,21 @@ impl App {
                             crate::service::service_state(),
                             crate::service::ServiceState::NotInstalled);
                         if installed {
+                            // Stopped service: start it now
+                            // (user DACL rights) instead of
+                            // waiting 2 min then GUI-binding
+                            // without PawnIO.
+                            if matches!(
+                                crate::service::service_state(),
+                                crate::service::ServiceState::Stopped)
+                            {
+                                let ok = crate::service::
+                                    try_start_service();
+                                crate::hap::tstat_log(&format!(
+                                    "power: service stopped at GUI start — sc start {}",
+                                    if ok { "accepted" }
+                                    else { "FAILED" }));
+                            }
                             for _ in 0..24 {
                                 std::thread::sleep(
                                     Duration::from_secs(5));

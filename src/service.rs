@@ -86,6 +86,27 @@ pub fn service_state() -> ServiceState {
 #[cfg(not(target_os = "windows"))]
 pub fn service_state() -> ServiceState { ServiceState::NotInstalled }
 
+/// Start the installed service (signed-in users hold start
+/// rights in the service DACL since v2.6.0, so no UAC).
+/// Returns sc.exe exit success; caller logs. Field
+/// 2026-12-28: service stopped around an update, GUI bound
+/// 18781 and served stats without PawnIO (CPU temp/watts
+/// null) forever because the yield watchdog only released
+/// to a RUNNING service and nobody started it.
+#[cfg(target_os = "windows")]
+pub fn try_start_service() -> bool {
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args(["start", SERVICE_NAME]);
+    match crate::output_logged(
+        "service-start", "sc.exe",
+        &["start".into(), SERVICE_NAME.into()], &mut cmd) {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    }
+}
+#[cfg(not(target_os = "windows"))]
+pub fn try_start_service() -> bool { false }
+
 /// First-launch auto-install decision (pure, unit-tested):
 /// prompt once when the service is enabled, never offered, and
 /// not already running. Unknown state does not prompt — the
