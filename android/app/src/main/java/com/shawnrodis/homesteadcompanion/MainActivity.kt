@@ -73,7 +73,10 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == android.app.Activity.RESULT_OK) {
-            OpenVpn.start(this, "VPN permission granted")
+            // Auto-connect path: LAN-first gating applies, so
+            // granting permission at home doesn't start the
+            // tunnel on Wi-Fi. Accounts Connect stays manual.
+            OpenVpn.appForeground(this)
         } else {
             // Record the plain permission-needed state; Accounts
             // has the manual grant action. No repeat prompting.
@@ -3269,8 +3272,11 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
         Text(snap.detail, color = Dim, fontSize = 12.sp)
         if (snap.hasProfile) {
             DetailsText(
-                "Auto-connects when Companion opens.",
-                "Disconnects shortly after Companion leaves the " +
+                "Connects automatically when needed away from home.",
+                "On Wi-Fi it stays off while a paired computer " +
+                    "answers over the home network, and starts if " +
+                    "that stops answering. Disconnects shortly " +
+                    "after Companion leaves the " +
                     "foreground, to save battery and free Android's " +
                     "single VPN slot. Remove the profile to turn " +
                     "this off.",

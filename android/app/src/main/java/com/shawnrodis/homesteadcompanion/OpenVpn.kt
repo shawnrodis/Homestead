@@ -233,6 +233,9 @@ object OpenVpn {
     private val handler = Handler(Looper.getMainLooper())
     private var disconnectLater: Runnable? = null
     private var lanProbeLater: Runnable? = null
+    /** True while an on-Wi-Fi auto-connect is deferred waiting
+     *  for the route ladder's LAN verdict. */
+    @Volatile private var lanDeferralPending = false
 
     private fun onWifi(ctx: Context): Boolean = try {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -244,18 +247,58 @@ object OpenVpn {
         }
     } catch (e: Exception) { false }
 
-    /** LAN route just failed while a LAN-first deferral was
-     *  pending: start the tunnel NOW, exactly as the old
-     *  auto-connect would have. Called by the route ladder. */
-    fun lanProbeFailed(ctx: Context) {
-        val pending = lanProbeLater ?: return
-        handler.removeCallbacks(pending)
+    /** Underlying network kind for decision logs. No SSID:
+     *  that needs location permission and would leak into logs. */
+    private fun networkType(ctx: Context): String = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager
+        val kinds = cm.allNetworks.mapNotNull { net ->
+            val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
+        }.distinct()
+        if (kinds.isEmpty()) "none" else kinds.joinToString("+")
+    } catch (e: Exception) { "unknown" }
+
+    private fun clearLanDeferral() {
+        lanDeferralPending = false
+        lanProbeLater?.let { handler.removeCallbacks(it) }
         lanProbeLater = null
+    }
+
+    /** LAN route just failed while a LAN-first deferral was
+     *  pending: start the tunnel NOW. Called by the route
+     *  ladder. Without a pending deferral this is a no-op —
+     *  the ladder's VPN rung starts the tunnel on demand. */
+    fun lanProbeFailed(ctx: Context) {
+        if (!lanDeferralPending) return
+        clearLanDeferral()
         if (foreground) {
-            DiagLog.log(ctx, "openvpn: LAN-first probe failed; " +
+            DiagLog.log(ctx, "openvpn: LAN probe failed " +
+                "(network=${networkType(ctx)} vpn_state=${state.name}); " +
                 "starting tunnel now")
-            start(ctx, "LAN-first probe failed")
+            start(ctx, "LAN probe failed")
         }
+    }
+
+    /** A paired computer answered over LAN while deferred:
+     *  home network proven, tunnel stays off. Called by the
+     *  route ladder on every LAN success; logs once. */
+    fun lanProbeSucceeded(ctx: Context) {
+        if (!lanDeferralPending) return
+        clearLanDeferral()
+        DiagLog.log(ctx, "openvpn: LAN reachable " +
+            "(network=${networkType(ctx)} vpn_state=${state.name}); " +
+            "tunnel stays off")
+        if (state == VpnState.OFF)
+            setState(ctx, VpnState.OFF,
+                "Tunnel off — home network reachable; starts " +
+                    "automatically if needed.")
     }
 
     fun snapshot(ctx: Context): VpnSnapshot {
@@ -384,6 +427,9 @@ object OpenVpn {
      */
     @Synchronized
     fun start(ctx: Context, reason: String): String? {
+        // Any explicit start (manual Connect, ladder VPN rung,
+        // LAN-probe failure) ends a pending deferral.
+        clearLanDeferral()
         val snap = snapshot(ctx)
         if (!snap.hasProfile) return "no OpenVPN profile imported (Accounts)"
         if (snap.state == VpnState.CONNECTED) return null
@@ -453,46 +499,63 @@ object OpenVpn {
             snap.state != VpnState.CONNECTING &&
             snap.state != VpnState.AUTH_FAILED
         ) {
-            // LAN-first (conservative): defer the tunnel start
-            // ONLY when a paired computer answered over LAN in
-            // the last 10 minutes AND we are on Wi-Fi. Away from
-            // home (5G, stale/no LAN proof) this is START_NOW —
-            // byte-for-byte the old auto-connect. When deferred,
-            // the route ladder still starts the tunnel on demand
-            // if LAN fails, and the probe window expires into a
-            // normal start if nothing proves LAN either way.
+            // LAN-first: on Wi-Fi, always defer until the
+            // route ladder's LAN probe gives a verdict — LAN
+            // success keeps the tunnel off, LAN failure starts
+            // it. No freshness requirement and no expiry into
+            // a start: both raced the first poll and connected
+            // at home. Off Wi-Fi (5G) this is START_NOW, the
+            // old auto-connect.
+            val wifi = onWifi(ctx)
+            val lastLan = Routes.lastLanSuccessMs()
             val decision = LanFirst.decide(
                 hasProfile = snap.hasProfile,
                 tunnelUpOrConnecting = false,
                 authFailed = snap.state == VpnState.AUTH_FAILED,
                 permissionNeeded =
                     snap.state == VpnState.PERMISSION_NEEDED,
-                onWifi = onWifi(ctx),
-                lastLanSuccessMs = Routes.lastLanSuccessMs(),
+                onWifi = wifi,
+                lastLanSuccessMs = lastLan,
                 nowMs = System.currentTimeMillis(),
             )
+            val lanAge = if (lastLan > 0)
+                "${(System.currentTimeMillis() - lastLan) / 1000}s"
+            else "never"
+            DiagLog.log(ctx, "openvpn: auto-connect decision=" +
+                "$decision network=${networkType(ctx)} " +
+                "lan_proof_age=$lanAge vpn_state=${snap.state.name}")
             if (decision == LanFirstDecision.DEFER_LAN_PROBE) {
                 setState(ctx, VpnState.OFF,
-                    "Tunnel off — home network reachable; starts " +
-                        "automatically if needed.")
-                DiagLog.log(ctx, "openvpn: LAN-first deferral " +
-                    "(LAN proven recently, on Wi-Fi); tunnel " +
-                    "starts on demand or after " +
-                    "${LanFirst.PROBE_WINDOW_MS / 1000}s probe")
+                    "Tunnel off — on Wi-Fi; starts automatically " +
+                        "if the home network doesn't answer.")
+                lanDeferralPending = true
                 val appCtx = ctx.applicationContext
-                val probe = Runnable {
-                    lanProbeLater = null
-                    // Still foreground and LAN never re-proved
-                    // itself during the window: start as before.
-                    if (foreground &&
-                        System.currentTimeMillis() -
-                            Routes.lastLanSuccessMs() >
-                            LanFirst.PROBE_WINDOW_MS) {
-                        DiagLog.log(appCtx, "openvpn: LAN-first " +
-                            "probe window expired without LAN " +
-                            "proof; starting tunnel")
-                        start(appCtx, "LAN-first probe expired")
+                var waitedLogged = false
+                lateinit var probe: Runnable
+                probe = Runnable {
+                    if (!lanDeferralPending || !foreground)
+                        return@Runnable
+                    if (!onWifi(appCtx)) {
+                        // Left Wi-Fi while deferred (walked out
+                        // of the house with Companion open):
+                        // auto-connect as on 5G.
+                        DiagLog.log(appCtx, "openvpn: left Wi-Fi " +
+                            "while deferred " +
+                            "(network=${networkType(appCtx)}); " +
+                            "starting tunnel")
+                        start(appCtx, "left Wi-Fi while deferred")
+                        return@Runnable
                     }
+                    if (!waitedLogged) {
+                        waitedLogged = true
+                        DiagLog.log(appCtx, "openvpn: still " +
+                            "deferred on Wi-Fi, waiting for LAN " +
+                            "probe verdict (network=" +
+                            "${networkType(appCtx)} " +
+                            "vpn_state=${state.name})")
+                    }
+                    handler.postDelayed(probe,
+                        LanFirst.PROBE_WINDOW_MS)
                 }
                 lanProbeLater?.let { handler.removeCallbacks(it) }
                 lanProbeLater = probe
@@ -513,8 +576,7 @@ object OpenVpn {
 
     fun appBackground(ctx: Context) {
         foreground = false
-        lanProbeLater?.let { handler.removeCallbacks(it) }
-        lanProbeLater = null
+        clearLanDeferral()
         if (state != VpnState.CONNECTED && state != VpnState.CONNECTING)
             return
         cancelDisconnectLater()
@@ -622,7 +684,9 @@ class OpenVpnService : VpnService(), IOpenVPNService {
     companion object {
         const val ACTION_START = "com.shawnrodis.homesteadcompanion.OVPN_START"
         const val ACTION_STOP = "com.shawnrodis.homesteadcompanion.OVPN_STOP"
-        private const val CHANNEL = "openvpn"
+        private const val CHANNEL = "openvpn_min"
+        private const val OLD_CHANNEL = "openvpn"
+        private var lastLoggedImportance: Int? = null
         private const val NOTIF_ID = 18783
     }
 
@@ -1024,10 +1088,28 @@ class OpenVpnService : VpnService(), IOpenVPNService {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, "OpenVPN",
-                    NotificationManager.IMPORTANCE_LOW)
-            )
+            // Persistent VPN status as quiet as Android allows,
+            // same treatment as the Find My Phone listening
+            // notification: IMPORTANCE_MIN collapses it into the
+            // minimized/silent section. Existing channels can't
+            // be lowered by re-creating them, so this is a fresh
+            // channel id and the old IMPORTANCE_LOW one is
+            // deleted.
+            val ch = NotificationChannel(CHANNEL, "OpenVPN",
+                NotificationManager.IMPORTANCE_MIN).apply {
+                setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
+                enableLights(false)
+            }
+            nm.createNotificationChannel(ch)
+            nm.deleteNotificationChannel(OLD_CHANNEL)
+            val actual = nm.getNotificationChannel(CHANNEL)?.importance
+            if (actual != lastLoggedImportance) {
+                lastLoggedImportance = actual
+                DiagLog.log(this, "openvpn: status channel $CHANNEL " +
+                    "importance=$actual (MIN=${NotificationManager.IMPORTANCE_MIN}) badge=false")
+            }
         }
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -1038,12 +1120,16 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             Intent(this, OpenVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        @Suppress("DEPRECATION")
         return Notification.Builder(this, CHANNEL)
+            .setPriority(Notification.PRIORITY_MIN)
             .setContentTitle("Homestead Companion")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)
             .setOngoing(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(
                 android.graphics.drawable.Icon.createWithResource(
                     this, android.R.drawable.ic_dialog_info),

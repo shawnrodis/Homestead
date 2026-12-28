@@ -563,8 +563,14 @@ class UpdateInstallReceiver : BroadcastReceiver() {
 
     private fun notifyInstallReady(context: Context, confirm: Intent) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        // One-time tap-to-confirm install prompt, not persistent
+        // status: stays HIGH on purpose so a blocked system
+        // prompt isn't buried in the silent section.
         nm.createNotificationChannel(NotificationChannel(
             "updates", "App updates", NotificationManager.IMPORTANCE_HIGH))
+        DiagLog.log(context, "update: install-ready channel updates " +
+            "importance=${nm.getNotificationChannel("updates")?.importance} " +
+            "(HIGH=${NotificationManager.IMPORTANCE_HIGH})")
         val pending = PendingIntent.getActivity(
             context, 7, confirm,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)

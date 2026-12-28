@@ -203,19 +203,24 @@ class LogThrottle(private val summaryMs: Long = SUMMARY_MS) {
     companion object { const val SUMMARY_MS = 5 * 60_000L }
 }
 
-/** LAN-first OpenVPN decision (conservative). The tunnel start
- *  on app-open is deferred ONLY when a paired computer was
- *  proven reachable over LAN very recently AND we are on Wi-Fi;
- *  in every other case the tunnel starts exactly as before.
- *  Even when deferred, the route ladder's VPN rung still starts
- *  the tunnel on demand if LAN fails, and the deferral window
- *  itself expires into a normal start — so the worst case is a
- *  few seconds' delay at home, never a missing tunnel away. */
+/** LAN-first OpenVPN decision. On Wi-Fi the tunnel start on
+ *  app-open is ALWAYS deferred until the route ladder's LAN
+ *  probe actually fails — fresh LAN proof or not. The earlier
+ *  rule (defer only with LAN proof <10 min old, probe window
+ *  expiring into a start after 2.5 s) raced the first poll:
+ *  a morning open at home started the tunnel before LAN was
+ *  ever tried, while a later open deferred. Now: Wi-Fi means
+ *  wait for the LAN verdict; LAN success keeps the tunnel
+ *  off, LAN failure starts it (ladder VPN rung also starts
+ *  it on demand), and leaving Wi-Fi while deferred starts
+ *  it. Off Wi-Fi (5G) the tunnel starts exactly as before.
+ *  Manual Connect in Accounts always starts immediately. */
 enum class LanFirstDecision { START_NOW, DEFER_LAN_PROBE, ALREADY_UP, BLOCKED }
 
 object LanFirst {
-    const val LAN_PROOF_FRESH_MS = 10 * 60_000L
-    const val PROBE_WINDOW_MS = 2_500L
+    /** How often a pending deferral re-checks whether Wi-Fi
+     *  went away. Expiry never starts the tunnel by itself. */
+    const val PROBE_WINDOW_MS = 15_000L
 
     fun decide(
         hasProfile: Boolean,
@@ -223,17 +228,15 @@ object LanFirst {
         authFailed: Boolean,
         permissionNeeded: Boolean,
         onWifi: Boolean,
-        lastLanSuccessMs: Long,
-        nowMs: Long,
+        @Suppress("UNUSED_PARAMETER") lastLanSuccessMs: Long,
+        @Suppress("UNUSED_PARAMETER") nowMs: Long,
     ): LanFirstDecision = when {
         !hasProfile -> LanFirstDecision.BLOCKED
         tunnelUpOrConnecting -> LanFirstDecision.ALREADY_UP
         // Auth/permission states keep today's behaviour exactly:
         // no start attempt, no deferral bookkeeping.
         authFailed || permissionNeeded -> LanFirstDecision.BLOCKED
-        onWifi && lastLanSuccessMs > 0 &&
-            nowMs - lastLanSuccessMs in 0..LAN_PROOF_FRESH_MS ->
-            LanFirstDecision.DEFER_LAN_PROBE
+        onWifi -> LanFirstDecision.DEFER_LAN_PROBE
         else -> LanFirstDecision.START_NOW
     }
 }

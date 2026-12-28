@@ -152,15 +152,18 @@ class LanFirstTest {
     ) = LanFirst.decide(profile, up, auth, perm, wifi,
         nowMs = 1_000_000L, lastLanSuccessMs = 1_000_000L - lanAgeMs)
 
-    @Test fun defersOnlyWithFreshLanProofOnWifi() {
+    @Test fun defersOnWifiUntilLanVerdict() {
         assertEquals(LanFirstDecision.DEFER_LAN_PROBE, decide())
         // 5G (no Wi-Fi): start exactly as before.
         assertEquals(LanFirstDecision.START_NOW, decide(wifi = false))
-        // Stale LAN proof: start as before.
-        assertEquals(LanFirstDecision.START_NOW,
+        // Stale LAN proof (morning open at home): still defer —
+        // the old freshness rule raced the first LAN poll and
+        // connected on home Wi-Fi.
+        assertEquals(LanFirstDecision.DEFER_LAN_PROBE,
             decide(lanAgeMs = 11 * 60_000))
-        // Never proven: start as before.
-        assertEquals(LanFirstDecision.START_NOW,
+        // Never proven: still defer on Wi-Fi; the LAN probe
+        // failure is what starts the tunnel.
+        assertEquals(LanFirstDecision.DEFER_LAN_PROBE,
             LanFirst.decide(true, false, false, false, true, 0, 1_000_000))
     }
 

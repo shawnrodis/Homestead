@@ -1424,8 +1424,10 @@ object Routes {
     private fun noteRoute(ctx: Context, pc: PairedPc, rung: Rung) {
         val previous = lastRoute.put(pc.id, rung)
         lastRouteAt[pc.id] = System.currentTimeMillis()
-        if (rung == Rung.LAN)
+        if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
+            OpenVpn.lanProbeSucceeded(ctx)
+        }
         // Any proven route ends the asleep backoff instantly.
         ladderBackoff[pc.id]?.reset()
         if (previous != rung)
