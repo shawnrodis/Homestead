@@ -236,6 +236,15 @@ object OpenVpn {
     /** True while an on-Wi-Fi auto-connect is deferred waiting
      *  for the route ladder's LAN verdict. */
     @Volatile private var lanDeferralPending = false
+    /** Per-PC probe results for the pending deferral. */
+    @Volatile private var lanProbe: LanProbeTracker? = null
+    /** True when the current tunnel was auto-started (app
+     *  open, LAN verdict, route ladder) rather than by a
+     *  manual Accounts Connect / Test routes. An auto-started
+     *  tunnel is cancelled if LAN proves home while it is
+     *  still connecting; a manual one never is. */
+    @Volatile private var autoStarted = false
+    @Volatile private var autoStartedMs = 0L
 
     private fun onWifi(ctx: Context): Boolean = try {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
@@ -267,38 +276,93 @@ object OpenVpn {
 
     private fun clearLanDeferral() {
         lanDeferralPending = false
+        lanProbe = null
         lanProbeLater?.let { handler.removeCallbacks(it) }
         lanProbeLater = null
     }
 
-    /** LAN route just failed while a LAN-first deferral was
-     *  pending: start the tunnel NOW. Called by the route
-     *  ladder. Without a pending deferral this is a no-op —
-     *  the ladder's VPN rung starts the tunnel on demand. */
-    fun lanProbeFailed(ctx: Context) {
-        if (!lanDeferralPending) return
+    /** Failure verdict is due: every paired PC failed LAN
+     *  (or the max-wait cap hit) and the grace elapsed. */
+    private fun lanVerdictFailed(ctx: Context, why: String) {
+        val probe = lanProbe
         clearLanDeferral()
         if (foreground) {
-            DiagLog.log(ctx, "openvpn: LAN probe failed " +
-                "(network=${networkType(ctx)} vpn_state=${state.name}); " +
-                "starting tunnel now")
+            DiagLog.log(ctx, "openvpn: LAN probe verdict=failed " +
+                "($why failed=${probe?.failedCount ?: 0}/" +
+                "${probe?.expectedIds?.size ?: 0} " +
+                "network=${networkType(ctx)} " +
+                "vpn_state=${state.name}); starting tunnel now")
             start(ctx, "LAN probe failed")
         }
     }
 
-    /** A paired computer answered over LAN while deferred:
-     *  home network proven, tunnel stays off. Called by the
-     *  route ladder on every LAN success; logs once. */
-    fun lanProbeSucceeded(ctx: Context) {
-        if (!lanDeferralPending) return
-        clearLanDeferral()
-        DiagLog.log(ctx, "openvpn: LAN reachable " +
-            "(network=${networkType(ctx)} vpn_state=${state.name}); " +
-            "tunnel stays off")
-        if (state == VpnState.OFF)
-            setState(ctx, VpnState.OFF,
-                "Tunnel off — home network reachable; starts " +
-                    "automatically if needed.")
+    /** One paired PC's LAN attempt failed while a LAN-first
+     *  deferral is pending. That alone is NOT a verdict — an
+     *  asleep PC refuses in the same second the app opens
+     *  while another PC answers via LAN moments later. The
+     *  tunnel starts only when every paired PC has failed
+     *  and the grace window has elapsed (or the max-wait cap
+     *  hits). Called by the route ladder per PC. */
+    fun lanProbeFailed(ctx: Context, pcId: String, pcName: String) {
+        val probe = lanProbe
+        if (!lanDeferralPending || probe == null) return
+        val now = System.currentTimeMillis()
+        val due = probe.recordFailure(pcId, now)
+        DiagLog.log(ctx, "openvpn: lan probe $pcName failed " +
+            "after ${now - probe.startedMs}ms " +
+            "(${probe.failedCount}/${probe.expectedIds.size} " +
+            "paired PCs failed, allFailed=${probe.allFailed})")
+        if (due) {
+            lanVerdictFailed(ctx, "all paired PCs failed LAN")
+        } else if (probe.allFailed) {
+            // All refused fast; verdict falls when grace ends
+            // unless a LAN success lands first.
+            val appCtx = ctx.applicationContext
+            handler.postDelayed({
+                if (lanDeferralPending && lanProbe === probe &&
+                    probe.verdictDue(System.currentTimeMillis()))
+                    lanVerdictFailed(appCtx,
+                        "all paired PCs failed LAN, grace elapsed")
+            }, probe.msUntilVerdict(now) + 50)
+        }
+    }
+
+    /** A paired computer answered over LAN: home network
+     *  proven. While deferred, the tunnel simply stays off.
+     *  If an auto-started tunnel is already connecting (LAN
+     *  answer arrived late), cancel it — home needs no
+     *  tunnel. A manual Connect is never cancelled. Called
+     *  by the route ladder on every LAN success. */
+    fun lanProbeSucceeded(ctx: Context, pcName: String) {
+        val probe = lanProbe
+        if (lanDeferralPending && probe != null) {
+            val elapsed = System.currentTimeMillis() - probe.startedMs
+            clearLanDeferral()
+            DiagLog.log(ctx, "openvpn: lan probe $pcName " +
+                "succeeded after ${elapsed}ms " +
+                "(${probe.failedCount}/${probe.expectedIds.size} " +
+                "had failed); home proven, tunnel stays off")
+            if (state == VpnState.OFF)
+                setState(ctx, VpnState.OFF,
+                    "Tunnel off — home network reachable; starts " +
+                        "automatically if needed.")
+            return
+        }
+        if (autoStarted && foreground && onWifi(ctx) &&
+            (state == VpnState.CONNECTING ||
+                state == VpnState.CONNECTED)) {
+            val elapsed = System.currentTimeMillis() - autoStartedMs
+            DiagLog.log(ctx, "openvpn: LAN reachable via " +
+                "$pcName ${elapsed}ms after auto-start " +
+                "(vpn_state=${state.name}); cancelling tunnel, " +
+                "home proven")
+            autoStarted = false
+            stop(ctx, "LAN reachable via $pcName")
+            if (state == VpnState.OFF || state == VpnState.CONNECTING)
+                setState(ctx, VpnState.OFF,
+                    "Tunnel off — home network reachable; starts " +
+                        "automatically if needed.")
+        }
     }
 
     fun snapshot(ctx: Context): VpnSnapshot {
@@ -433,6 +497,13 @@ object OpenVpn {
         val snap = snapshot(ctx)
         if (!snap.hasProfile) return "no OpenVPN profile imported (Accounts)"
         if (snap.state == VpnState.CONNECTED) return null
+        // The route ladder's VPN rung must not bypass a
+        // pending LAN-first deferral: an asleep PC reaching
+        // its VPN rung in the same second the app opens used
+        // to start the tunnel before the awake PC's LAN
+        // answer landed. Explicit Test routes may.
+        if (lanDeferralPending && !explicitTest)
+            return "waiting for LAN probe verdict (on Wi-Fi)"
         if (snap.state == VpnState.CONNECTING) return null
         if (snap.needsAuth && !snap.hasCredentials) {
             setState(ctx, VpnState.OFF,
@@ -451,6 +522,9 @@ object OpenVpn {
                 "Android VPN permission needed — grant it in Accounts.")
             return "VPN permission needed (Accounts)"
         }
+        autoStarted = reason != "Accounts connect" &&
+            reason != "Test routes"
+        autoStartedMs = System.currentTimeMillis()
         setState(ctx, VpnState.CONNECTING, "Connecting…")
         DiagLog.log(ctx, "openvpn: start requested ($reason)")
         return try {
@@ -468,6 +542,7 @@ object OpenVpn {
 
     @Synchronized
     fun stop(ctx: Context, reason: String) {
+        autoStarted = false
         cancelDisconnectLater()
         val service = serviceRef?.get()
         if (service != null) {
@@ -529,6 +604,14 @@ object OpenVpn {
                     "Tunnel off — on Wi-Fi; starts automatically " +
                         "if the home network doesn't answer.")
                 lanDeferralPending = true
+                val paired = Pcs.list(ctx)
+                lanProbe = LanProbeTracker(
+                    paired.map { it.id }.toSet(),
+                    System.currentTimeMillis())
+                DiagLog.log(ctx, "openvpn: lan probe started " +
+                    "pcs=${paired.size} " +
+                    "grace=${LanFirst.PROBE_GRACE_MS}ms " +
+                    "maxWait=${LanFirst.PROBE_MAX_WAIT_MS}ms")
                 val appCtx = ctx.applicationContext
                 var waitedLogged = false
                 lateinit var probe: Runnable
@@ -544,6 +627,12 @@ object OpenVpn {
                             "(network=${networkType(appCtx)}); " +
                             "starting tunnel")
                         start(appCtx, "left Wi-Fi while deferred")
+                        return@Runnable
+                    }
+                    if (lanProbe?.verdictDue(
+                            System.currentTimeMillis()) == true) {
+                        lanVerdictFailed(appCtx,
+                            "max-wait cap, not every PC reported")
                         return@Runnable
                     }
                     if (!waitedLogged) {
@@ -612,6 +701,13 @@ object OpenVpn {
         val snap = snapshot(ctx)
         if (!snap.hasProfile) return "no OpenVPN profile imported (Accounts)"
         if (snap.state == VpnState.CONNECTED) return null
+        // The route ladder's VPN rung must not bypass a
+        // pending LAN-first deferral: an asleep PC reaching
+        // its VPN rung in the same second the app opens used
+        // to start the tunnel before the awake PC's LAN
+        // answer landed. Explicit Test routes may.
+        if (lanDeferralPending && !explicitTest)
+            return "waiting for LAN probe verdict (on Wi-Fi)"
         if (snap.state == VpnState.AUTH_FAILED && !explicitTest)
             return "authentication failed — check the OpenVPN username/password in Accounts"
         if (snap.state == VpnState.PERMISSION_NEEDED && !explicitTest)

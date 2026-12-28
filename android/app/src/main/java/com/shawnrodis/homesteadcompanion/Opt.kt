@@ -221,6 +221,13 @@ object LanFirst {
     /** How often a pending deferral re-checks whether Wi-Fi
      *  went away. Expiry never starts the tunnel by itself. */
     const val PROBE_WINDOW_MS = 15_000L
+    /** Minimum time a deferral waits before a failure verdict
+     *  can start the tunnel, even if every PC refuses fast. */
+    const val PROBE_GRACE_MS = 6_000L
+    /** Hard cap: if some paired PC never reports a LAN result
+     *  (backoff, not polled), the verdict falls at this point
+     *  instead of deferring forever on foreign Wi-Fi. */
+    const val PROBE_MAX_WAIT_MS = 30_000L
 
     fun decide(
         hasProfile: Boolean,
@@ -584,4 +591,49 @@ object DnsCache {
     }
     fun invalidateAll() { cache.invalidateAll() }
     fun counters(): String = cache.counters()
+}
+
+/**
+ * Per-PC LAN probe verdict for a LAN-first deferral. One
+ * asleep PC refusing instantly (ConnectException in the same
+ * second the app opens) is NOT a home-network verdict: the
+ * tunnel may only start once EVERY paired PC has failed its
+ * LAN attempt AND the grace window has elapsed — another PC
+ * answering via LAN in that window proves home. If some PC
+ * never reports, the max-wait cap still gives a verdict.
+ */
+class LanProbeTracker(
+    val expectedIds: Set<String>,
+    val startedMs: Long,
+    val graceMs: Long = LanFirst.PROBE_GRACE_MS,
+    val maxWaitMs: Long = LanFirst.PROBE_MAX_WAIT_MS,
+) {
+    private val failedAtMs = mutableMapOf<String, Long>()
+    val failedCount: Int get() = failedAtMs.size
+    val allFailed: Boolean
+        get() = expectedIds.isNotEmpty() &&
+            failedAtMs.keys.containsAll(expectedIds)
+
+    /** Record one PC's LAN failure; true when the failure
+     *  verdict is due (start the tunnel). */
+    fun recordFailure(pcId: String, nowMs: Long): Boolean {
+        if (pcId !in failedAtMs) failedAtMs[pcId] = nowMs
+        return verdictDue(nowMs)
+    }
+
+    fun verdictDue(nowMs: Long): Boolean {
+        val elapsed = nowMs - startedMs
+        if (allFailed && elapsed >= graceMs) return true
+        // Nobody reported at all (no paired PCs, or none
+        // polled): still verdict at the cap, never defer
+        // forever. A partial report also verdicts at the cap.
+        return elapsed >= maxWaitMs
+    }
+
+    /** Ms until a verdict could fall, for scheduling. */
+    fun msUntilVerdict(nowMs: Long): Long {
+        val elapsed = nowMs - startedMs
+        val target = if (allFailed) graceMs else maxWaitMs
+        return (target - elapsed).coerceAtLeast(0)
+    }
 }

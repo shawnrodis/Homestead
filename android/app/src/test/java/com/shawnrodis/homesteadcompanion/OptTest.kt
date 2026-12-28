@@ -175,6 +175,52 @@ class LanFirstTest {
     }
 }
 
+class LanProbeTrackerTest {
+    @Test fun oneAsleepPcIsNotAVerdict() {
+        // Shawn's 09:11 log: asleep PC refused in the same
+        // second the app opened, awake PC answered via LAN
+        // in that same second. One failure of three must
+        // never start the tunnel.
+        val t = LanProbeTracker(setOf("a", "b", "c"), 0)
+        assertFalse(t.recordFailure("a", 0))
+        assertFalse(t.verdictDue(1_000))
+        assertEquals(1, t.failedCount)
+        assertFalse(t.allFailed)
+    }
+
+    @Test fun allFailedWaitsForGrace() {
+        val t = LanProbeTracker(setOf("a", "b"), 0)
+        assertFalse(t.recordFailure("a", 0))
+        // Both refused instantly: still no verdict until
+        // the grace window elapses.
+        assertFalse(t.recordFailure("b", 100))
+        assertTrue(t.allFailed)
+        assertFalse(t.verdictDue(LanFirst.PROBE_GRACE_MS - 1))
+        assertTrue(t.verdictDue(LanFirst.PROBE_GRACE_MS))
+    }
+
+    @Test fun duplicateFailureCountsOnce() {
+        val t = LanProbeTracker(setOf("a", "b"), 0)
+        t.recordFailure("a", 0)
+        t.recordFailure("a", 500)
+        assertEquals(1, t.failedCount)
+        assertFalse(t.allFailed)
+    }
+
+    @Test fun maxWaitCapsPartialReport() {
+        val t = LanProbeTracker(setOf("a", "b", "c"), 0)
+        t.recordFailure("a", 0)
+        assertFalse(t.verdictDue(LanFirst.PROBE_MAX_WAIT_MS - 1))
+        assertTrue(t.verdictDue(LanFirst.PROBE_MAX_WAIT_MS))
+    }
+
+    @Test fun noPairedPcsVerdictsAtCap() {
+        val t = LanProbeTracker(emptySet(), 0)
+        assertFalse(t.verdictDue(LanFirst.PROBE_GRACE_MS))
+        assertTrue(t.verdictDue(LanFirst.PROBE_MAX_WAIT_MS))
+    }
+}
+
 class WakeBatchTest {
     @Test fun alignsToGrid() {
         assertEquals(0L, WakeBatch.initialDelayMs(3_600_000, 1_800_000))

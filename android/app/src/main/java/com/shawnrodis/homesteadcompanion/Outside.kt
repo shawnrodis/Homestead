@@ -1426,7 +1426,7 @@ object Routes {
         lastRouteAt[pc.id] = System.currentTimeMillis()
         if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
-            OpenVpn.lanProbeSucceeded(ctx)
+            OpenVpn.lanProbeSucceeded(ctx, pc.name)
         }
         // Any proven route ends the asleep backoff instantly.
         ladderBackoff[pc.id]?.reset()
@@ -1564,8 +1564,10 @@ object Routes {
     ): JSONObject {
         when (rung) {
             Rung.LAN -> {
-                if (!isPrivateHost(pc.host))
+                if (!isPrivateHost(pc.host)) {
+                    OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
                     throw RouteFailure(rung, "paired address is not a LAN address")
+                }
                 val urlHost = if (pc.host.contains(':')) "[${pc.host}]" else pc.host
                 val r = try {
                     Http.request(method, "http://$urlHost:${pc.port}$path",
@@ -1577,7 +1579,7 @@ object Routes {
                         body = body?.toString(),
                         timeoutMs = timeoutMs)
                 } catch (e: Exception) {
-                    OpenVpn.lanProbeFailed(ctx)
+                    OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
                     throw RouteFailure(rung,
                         "LAN unreachable (${e.javaClass.simpleName})")
                 }
