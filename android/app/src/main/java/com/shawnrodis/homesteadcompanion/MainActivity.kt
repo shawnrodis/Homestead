@@ -2985,7 +2985,7 @@ fun SettingsTab(
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            ActionChip("Copy diagnostics") { DiagLog.copy(ctx); run("Diagnostics log copied.") {} }
+            ActionChip("Copy diagnostics") { run(DiagLog.copy(ctx)) {} }
             ActionChip("Send log") {
                 if (DiagLog.sendLog(ctx))
                     run("GitHub issue draft opened — review it, then submit.") {}

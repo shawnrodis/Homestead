@@ -305,6 +305,30 @@ class DiagLogSanitizeTest {
     }
 }
 
+class DiagLogCopyTextTest {
+    @Test fun keepsNewestLinesWithinBudget() {
+        val body = (0 until 2000).joinToString("\n") {
+            "2026-12-27 12:00:00 event number $it with some detail text"
+        }
+        val clip = DiagLog.copyText(body, "2026-12-28 00:30:00")
+        assertTrue(clip.length <= DiagLog.MAX_COPY_CHARS + 100)
+        assertTrue(clip.startsWith(
+            "Homestead Companion diagnostics (copied 2026-12-28 00:30:00, newest "))
+        assertTrue(clip.contains("event number 1999"))
+        assertTrue(!clip.contains("event number 0 "))
+        // Whole lines only: no partial first line after the header.
+        assertTrue(clip.lines()[1].startsWith("2026-12-27"))
+    }
+
+    @Test fun smallLogCopiedWholeAndEmptyHandled() {
+        val clip = DiagLog.copyText("a\nb", "2026-12-28 00:30:00")
+        assertTrue(clip.contains("all 2 lines"))
+        assertTrue(clip.endsWith("a\nb"))
+        assertTrue(DiagLog.copyText("", "2026-12-28 00:30:00")
+            .contains("(log is empty)"))
+    }
+}
+
 class SendLogIssueUrlTest {
     @Test fun keepsNewestLinesWithinUrlBudget() {
         val log = (0 until 500).joinToString("\n") {

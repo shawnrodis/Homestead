@@ -70,9 +70,55 @@ object DiagLog {
         "Homestead Companion diagnostics\n" + sanitize(body).ifEmpty { "(log is empty)" }
     } catch (e: Exception) { "Homestead Companion diagnostics\n(could not read log: ${e.message})" }
 
-    fun copy(ctx: Context) {
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Homestead diagnostics", text(ctx)))
+    // Paste targets truncate long clips from the end, so copying
+    // the whole (up to 256 KB) log buried the newest lines past
+    // the truncation point — pastes looked hours stale. Copy the
+    // newest tail only, headed by the copy time so freshness is
+    // visible even if a paste is cut short.
+    const val MAX_COPY_CHARS = 24_000
+
+    /** Pure tail builder (unit-tested): newest lines of [body]
+     *  within [maxChars], whole lines only, sanitized. */
+    fun copyText(body: String, stamp: String,
+                 maxChars: Int = MAX_COPY_CHARS): String {
+        val lines = sanitize(body).lines().filter { it.isNotBlank() }
+        val kept = ArrayDeque<String>()
+        var used = 0
+        for (line in lines.asReversed()) {
+            if (used + line.length + 1 > maxChars) break
+            kept.addFirst(line); used += line.length + 1
+        }
+        val note = if (kept.size < lines.size)
+            "newest ${kept.size} of ${lines.size} lines"
+        else "all ${lines.size} lines"
+        return "Homestead Companion diagnostics (copied $stamp, $note)\n" +
+            if (kept.isEmpty()) "(log is empty)" else kept.joinToString("\n")
+    }
+
+    /** Copies the newest log tail; returns a status line with
+     *  time/size, verified by reading the clip back. */
+    fun copy(ctx: Context): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            .format(Date())
+        val body = try {
+            if (file(ctx).exists()) file(ctx).readText() else ""
+        } catch (_: Exception) { "" }
+        val clip = copyText(body, stamp)
+        return try {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+                as ClipboardManager
+            cm.setPrimaryClip(
+                ClipData.newPlainText("Homestead diagnostics", clip))
+            val back = cm.primaryClip?.getItemAt(0)?.text?.length ?: -1
+            val ok = back == clip.length
+            log(ctx, "diagnostics copy: chars=${clip.length} " +
+                "readback=$back ok=$ok")
+            if (ok) "Diagnostics copied $stamp (${clip.length} chars, newest lines)."
+            else "Copy may have failed (clipboard readback $back of ${clip.length} chars)."
+        } catch (e: Exception) {
+            log(ctx, "diagnostics copy failed: ${e.javaClass.simpleName}: ${e.message}")
+            "Copy failed: ${e.message}"
+        }
     }
 
     fun share(ctx: Context) {
