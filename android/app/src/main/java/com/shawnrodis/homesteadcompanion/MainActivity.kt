@@ -89,6 +89,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Find My Phone ring must be stoppable without unlocking:
+        // show over the lock screen and wake the display when the
+        // full-screen ring intent launches us.
+        if (android.os.Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        } else {
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+        }
         DiagLog.installCrashHandler(this)
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
@@ -138,7 +150,10 @@ class MainActivity : ComponentActivity() {
                         "startup: first frame in " +
                         "${System.currentTimeMillis() - launchStartedMs} ms")
                 }
-                App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
+                Box(Modifier.fillMaxSize()) {
+                    App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
+                    RingingOverlay()
+                }
             }
         }
     }
@@ -176,6 +191,20 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        // Hardware stop: either volume key silences the ring,
+        // like a real alarm clock.
+        if (FindPhone.isRinging &&
+            (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+             keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            DiagLog.log(this, "find-phone: volume key stop")
+            startService(Intent(this, FindPhoneService::class.java)
+                .setAction(FindPhoneService.ACTION_STOP_RING))
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         pendingCommand = intent.getStringExtra("car_command")
@@ -192,6 +221,52 @@ fun async(block: () -> String?, done: (String?) -> Unit) {
         val err = try { block() } catch (e: Exception) { e.message ?: "Something failed." }
         android.os.Handler(android.os.Looper.getMainLooper()).post { done(err) }
     }.start()
+}
+
+/** Full-screen Stop while Find My Phone is ringing. Polls the
+ *  service's live state so it appears no matter which tab (or
+ *  lock screen) the phone was on, and vanishes the moment the
+ *  ring stops — from here, the notification, desktop, or the
+ *  volume keys. */
+@Composable
+fun RingingOverlay() {
+    val ctx = LocalContext.current
+    var ringing by remember { mutableStateOf(FindPhone.isRinging) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            ringing = FindPhone.isRinging
+            delay(250)
+        }
+    }
+    if (!ringing) return
+    Column(
+        Modifier.fillMaxSize().background(Bg).padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("Find My Phone", fontSize = 28.sp,
+            fontWeight = FontWeight.Bold, color = Txt)
+        Spacer(Modifier.height(8.dp))
+        Text("This phone is ringing.", fontSize = 16.sp, color = Dim)
+        Spacer(Modifier.height(32.dp))
+        Button(
+            onClick = {
+                DiagLog.log(ctx, "find-phone: in-app Stop ringing tapped")
+                ctx.startService(
+                    Intent(ctx, FindPhoneService::class.java)
+                        .setAction(FindPhoneService.ACTION_STOP_RING))
+                ringing = false
+            },
+            modifier = Modifier.fillMaxWidth().height(76.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Danger),
+        ) {
+            Text("Stop ringing", fontSize = 22.sp,
+                fontWeight = FontWeight.Bold, color = Color.White)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Or press either volume key.", fontSize = 13.sp, color = Dim)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -3407,7 +3482,7 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
                             .setAction(FindPhoneService.ACTION_TEST_RING)
                     )
                 }
-                ActionChip("Stop", color = Danger) {
+                ActionChip("Stop ringing", color = Danger) {
                     ctx.startService(
                         android.content.Intent(ctx, FindPhoneService::class.java)
                             .setAction(FindPhoneService.ACTION_STOP_RING)

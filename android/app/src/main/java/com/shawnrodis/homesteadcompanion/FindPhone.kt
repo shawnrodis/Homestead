@@ -39,6 +39,11 @@ object FindPhone {
     const val PORT = 18782
     @Volatile var appContext: Context? = null
 
+    /** Live ring state, read by the in-app full-screen Stop
+     *  overlay (MainActivity polls it). The service is the
+     *  only writer. */
+    @Volatile var isRinging: Boolean = false
+
     /** Always ON once paired (no toggle; a stored off from older
      *  versions is ignored). Only Force stop stops it, until
      *  Companion is opened again. */
@@ -312,7 +317,7 @@ class FindPhoneService : Service() {
                     200 to org.json.JSONObject().put("ok", true).put("ringing", true)
                 }
                 method == "POST" && path == "/find/stop" -> {
-                    stopRinging()
+                    stopRinging("desktop-outside")
                     200 to org.json.JSONObject().put("ok", true).put("ringing", false)
                 }
                 method == "GET" && path == "/find/status" ->
@@ -363,7 +368,7 @@ class FindPhoneService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         DiagLog.log(this, "find-phone: onStartCommand action=${intent?.action} flags=$flags")
         when (intent?.action) {
-            ACTION_STOP_RING -> stopRinging()
+            ACTION_STOP_RING -> stopRinging("phone-button")
             ACTION_TEST_RING -> startRinging()
         }
         return START_STICKY
@@ -447,7 +452,7 @@ class FindPhoneService : Service() {
             val (status, body) = when {
                 !ok -> 401 to """{"error":"unauthorized"}"""
                 first.startsWith("POST /find/ring") -> { startRinging(); 200 to """{"ok":true,"ringing":true}""" }
-                first.startsWith("POST /find/stop") -> { stopRinging(); 200 to """{"ok":true,"ringing":false}""" }
+                first.startsWith("POST /find/stop") -> { stopRinging("desktop-lan"); 200 to """{"ok":true,"ringing":false}""" }
                 first.startsWith("GET /find/status") -> 200 to """{"ok":true,"ringing":$ringing}"""
                 first.startsWith("GET /find/location") -> {
                     val (loc, locError) = currentLocation()
@@ -594,6 +599,7 @@ class FindPhoneService : Service() {
     private fun startRinging() {
         if (ringing) { DiagLog.log(this, "find-phone: ring requested, already ringing"); return }
         ringing = true
+        FindPhone.isRinging = true
         DiagLog.log(this, "find-phone: RING start")
         // Bypass Do Not Disturb when the user granted policy access:
         // lift DND for the ring, restore it on stop. Without the
@@ -666,16 +672,25 @@ class FindPhoneService : Service() {
         // Safety stop after 3 minutes if nobody finds it.
         thread {
             Thread.sleep(180_000)
-            if (ringing) stopRinging()
+            if (ringing) stopRinging("safety-timeout")
         }
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, notification("Find My Phone — ringing!", stopAction = true, urgent = true))
+        // Separate id from the listening FGS notification: updating
+        // the FGS notification in place buried the Stop action in a
+        // low-importance ongoing notification nobody saw. The ring
+        // gets its own high-importance, full-screen notification.
+        nm.notify(RING_NOTIF_ID, notification("Find My Phone — ringing!", stopAction = true, urgent = true))
+        DiagLog.log(this, "find-phone: ring notification posted (full-screen, Stop action)")
     }
 
-    private fun stopRinging() {
-        if (!ringing) return
+    private fun stopRinging(source: String = "service") {
+        if (!ringing) {
+            DiagLog.log(this, "find-phone: stop requested ($source), not ringing")
+            return
+        }
         ringing = false
-        DiagLog.log(this, "find-phone: ring stopped")
+        FindPhone.isRinging = false
+        DiagLog.log(this, "find-phone: ring stopped via $source")
         try {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             savedInterruptionFilter?.let { nm.setInterruptionFilter(it) }
@@ -694,7 +709,15 @@ class FindPhoneService : Service() {
             else @Suppress("DEPRECATION") getSystemService(VIBRATOR_SERVICE) as Vibrator
             vibrator.cancel()
         } catch (e: Exception) {}
+        // Torch off now, not whenever the flash thread wakes.
+        try {
+            val camera = getSystemService(CAMERA_SERVICE) as CameraManager
+            for (id in camera.cameraIdList) {
+                try { camera.setTorchMode(id, false) } catch (e: Exception) {}
+            }
+        } catch (e: Exception) {}
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(RING_NOTIF_ID)
         nm.notify(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
     }
 
@@ -714,18 +737,39 @@ class FindPhoneService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = Notification.Builder(this, if (urgent) RING_CHANNEL else CHANNEL)
-            .setContentTitle("Homestead Companion")
+            .setContentTitle(if (urgent) "Find My Phone — ringing!" else "Homestead Companion")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)
             .setOngoing(true)
+        if (urgent) {
+            // Alarm-style alert: heads-up/full-screen over the
+            // lock screen, with the big in-app Stop overlay
+            // behind it (MainActivity polls FindPhone.isRinging).
+            val full = PendingIntent.getActivity(
+                this, 2,
+                Intent(this, MainActivity::class.java)
+                    .putExtra("find_ring", true)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.setCategory(Notification.CATEGORY_ALARM)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setFullScreenIntent(full, true)
+            @Suppress("DEPRECATION")
+            builder.setPriority(Notification.PRIORITY_MAX)
+        }
         if (stopAction) {
             val stop = PendingIntent.getService(
                 this, 1,
                 Intent(this, FindPhoneService::class.java).setAction(ACTION_STOP_RING),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            builder.addAction(Notification.Action.Builder(null, "Stop ringing", stop).build())
+            builder.addAction(Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(
+                    this, android.R.drawable.ic_media_pause),
+                "Stop ringing", stop).build())
         }
         return builder.build()
     }
@@ -734,6 +778,7 @@ class FindPhoneService : Service() {
         private const val CHANNEL = "find_phone"
         private const val RING_CHANNEL = "find_phone_ring"
         private const val NOTIF_ID = 18782
+        private const val RING_NOTIF_ID = 18784
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
         const val ACTION_TEST_RING = "com.shawnrodis.homesteadcompanion.TEST_RING"
     }

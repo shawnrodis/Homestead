@@ -130,6 +130,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-27 (Companion v0.12.0): Find My Phone ringing
+now puts a big Stop ringing button on the phone itself — a
+full-screen ring alert over the lock screen, a Stop ringing
+action on its own high-importance notification, and either
+volume key stops it too. Ring, flashlight, and vibration stop
+immediately; desktop Ring/Stop already existed in the widget.
 Patched 2026-12-27: camera decode only runs full-rate while
 someone is watching (window on screen, Picket widget polling,
 or the big player). With nobody watching, each camera pump
