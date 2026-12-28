@@ -956,7 +956,8 @@ fn hard_restart_elevated() -> Result<String, String> {
 fn fetch_sensor_for_verify(token: &str) -> Result<Value, String> {
     let addr: std::net::SocketAddr =
         format!("127.0.0.1:{}", crate::power::SENSOR_PORT)
-            .parse().map_err(|e| e.to_string())?;
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| e.to_string())?;
     let mut stream = TcpStream::connect_timeout(
         &addr, Duration::from_millis(700))
         .map_err(|e| format!("connect: {e}"))?;
