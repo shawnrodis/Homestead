@@ -128,6 +128,41 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.10.0
+
+Companion can pull a computer's desktop logs: Computers tab
+has a Desktop logs button (and one on each computer card) —
+you pick exactly which paired computer, it fetches that
+machine's sanitized diagnostics over the paired route ladder
+(same redaction as Copy diagnostics, newest 300 lines), and
+shows them in a viewer titled with the computer's name, with
+Copy and Share. The log header names the computer, version,
+GUI build, and service build. An older desktop answers with
+a plain "update Homestead" message instead of a bare error.
+
+Both ends now log a version handshake: Companion sends its
+version/code/build/platform with stats and pairing requests,
+Homestead logs which Companion it is talking to (unknown
+explicitly for older builds), and stats payloads carry the
+GUI build and service build as separate fields, so an old
+service is provable from the Companion log alone.
+
+A wedged service that refuses to stop (1052 NOT_STOPPABLE)
+now self-heals from the unelevated GUI too: when the hard
+stop fails only because the GUI cannot kill a SYSTEM process,
+Homestead asks once via UAC and the elevated helper
+hard-restarts the service onto the current exe — token
+resynced from the desktop config, binPath verified, sensor
+port verified against the new build stamp. Declining or a
+failure backs off 24 hours per service pid/build instead of
+nagging. A manual install over a still-running old service
+does the same hard restart instead of leaving the old binary
+serving. PawnIO temp/watts failures now name their Win32
+error code.
+
+Companion v0.13.0 carries the logs viewer/chooser and the
+handshake above.
+
 ## What's new in 2.9.0
 
 Patched 2026-12-28: CPU temp/watts no longer go null when the
@@ -267,7 +302,7 @@ gauge vanishing.
   cost; unasked groups never sample. Sensors come from
   Libre/OpenHardwareMonitor WMI on Windows when running, IOReport
   on Mac, hwmon on Linux — absent sources hide, never nag.
-- Companion v0.12.0 renders the stacked gauge in-app and in the
+- Companion v0.13.0 renders the stacked gauge in-app and in the
   home widget.
 
 ## What's new in 2.8.0

@@ -1583,6 +1583,7 @@ object Routes {
                         headers = mapOf(
                             "Authorization" to "Bearer $token",
                             "X-Homestead-Request-Id" to requestId,
+                            "X-Homestead-Peer" to Power.peerHeader(),
                             "Content-Type" to "application/json",
                         ),
                         body = body?.toString(),
@@ -1612,6 +1613,7 @@ object Routes {
                         headers = mapOf(
                             "Authorization" to "Bearer $token",
                             "X-Homestead-Request-Id" to requestId,
+                            "X-Homestead-Peer" to Power.peerHeader(),
                             "Content-Type" to "application/json",
                         ),
                         body = body?.toString(),

@@ -13,8 +13,14 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 20
-        versionName = "0.12.0"
+        versionCode = 21
+        versionName = "0.13.0"
+        // Build stamp (epoch-shortsha, same shape as desktop):
+        // same-version Companion patches must be tellable
+        // apart in both ends' logs (version handshake).
+        val sha = System.getenv("GITHUB_SHA")?.take(7) ?: "dev"
+        buildConfigField("String", "BUILD_STAMP",
+            "\"${System.currentTimeMillis() / 1000}-$sha\"")
         // arm64-only (patched 2026-12-24): every phone this
         // runs on is arm64; the OpenVPN3/ML Kit/CameraX native
         // libs for armeabi-v7a/x86/x86_64 were dead download

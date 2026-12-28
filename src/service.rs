@@ -156,14 +156,78 @@ pub fn restart_verdict(stopped: bool, started: bool) -> bool {
 
 #[cfg(target_os = "windows")]
 fn sc_output(context: &str, args: &[&str]) -> String {
+    sc_output_code(context, args).1
+}
+
+#[cfg(target_os = "windows")]
+fn sc_output_code(context: &str, args: &[&str]) -> (Option<i32>, String) {
     let mut cmd = std::process::Command::new("sc.exe");
     cmd.args(args);
     let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     match crate::output_logged(context, "sc.exe", &owned, &mut cmd) {
-        Ok(out) => format!("{}{}",
+        Ok(out) => (out.status.code(), format!("{}{}",
             String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)),
-        Err(e) => e.to_string(),
+            String::from_utf8_lossy(&out.stderr))),
+        Err(e) => (None, e.to_string()),
+    }
+}
+
+/// Access-denied detection for a failed hard stop (pure).
+/// Field 2026-12-28 15:29: GUI build 52c740a, old service
+/// pid 20244 NOT_STOPPABLE, unelevated `sc failure` /
+/// `failureflag` exited 5 and taskkill exited 255 — the GUI
+/// can never kill a SYSTEM pid, so that exact failure is
+/// the one case worth a single UAC elevation.
+pub fn hard_stop_access_denied(codes: &[Option<i32>], text: &str) -> bool {
+    codes.iter().any(|c| *c == Some(5))
+        || text.to_lowercase().contains("access is denied")
+        || text.contains("FAILED 5")
+}
+
+/// Persisted anti-nag record for the one-time elevated
+/// hard restart: one UAC ask per wedged service pid +
+/// GUI build, then 24 h of silence if declined/failed.
+/// A new service pid or a new GUI build may ask again;
+/// success deletes the record.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ElevateCooldown {
+    pub service_pid: u32,
+    pub build: String,
+    pub until_epoch: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ElevateDecision {
+    Elevate,
+    Blocked { until_epoch: u64, reason: String },
+}
+
+pub const ELEVATE_COOLDOWN_SECS: u64 = 24 * 60 * 60;
+
+pub fn elevate_decision(
+    now_epoch: u64, service_pid: u32, build: &str,
+    record: Option<&ElevateCooldown>,
+) -> ElevateDecision {
+    match record {
+        Some(r) if r.service_pid == service_pid
+            && r.build == build && now_epoch < r.until_epoch =>
+            ElevateDecision::Blocked {
+                until_epoch: r.until_epoch,
+                reason: r.reason.clone(),
+            },
+        _ => ElevateDecision::Elevate,
+    }
+}
+
+pub fn cooldown_record(
+    now_epoch: u64, service_pid: u32, build: &str, reason: &str,
+) -> ElevateCooldown {
+    ElevateCooldown {
+        service_pid,
+        build: build.to_string(),
+        until_epoch: now_epoch + ELEVATE_COOLDOWN_SECS,
+        reason: reason.to_string(),
     }
 }
 
@@ -174,29 +238,47 @@ fn sc_output(context: &str, args: &[&str]) -> String {
 /// access-denied honestly), wait for Stopped. Restores
 /// restart-on-failure before returning true.
 #[cfg(target_os = "windows")]
-fn hard_stop_service() -> bool {
+struct HardStop {
+    stopped: bool,
+    access_denied: bool,
+    service_pid: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+fn hard_stop_service() -> HardStop {
     let text = sc_output("service-queryex",
                          &["queryex", SERVICE_NAME]);
     let Some(pid) = parse_queryex_pid(&text) else {
         log("service: hard stop — queryex gave no pid");
-        return service_state() == ServiceState::Stopped;
+        return HardStop {
+            stopped: service_state() == ServiceState::Stopped,
+            access_denied: false,
+            service_pid: None,
+        };
     };
     log(&format!(
         "service: sc stop rejected/not-stoppable; terminating service process tree pid={pid}"));
-    let _ = sc_output("service-failure-off",
+    let (c1, t1) = sc_output_code("service-failure-off",
         &["failure", SERVICE_NAME, "reset=", "86400",
           "actions=", ""]);
-    let _ = sc_output("service-failureflag-off",
+    let (c2, t2) = sc_output_code("service-failureflag-off",
         &["failureflag", SERVICE_NAME, "0"]);
+    let mut codes = vec![c1, c2];
+    let mut texts = format!("{t1}{t2}");
     let mut cmd = std::process::Command::new("taskkill");
     cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
     match crate::output_logged("service-taskkill", "taskkill",
             &["/F".into(), "/T".into(), "/PID".into(),
               pid.to_string()], &mut cmd) {
-        Ok(out) => log(&format!(
-            "service: taskkill pid={pid} status={} {}",
-            out.status,
-            String::from_utf8_lossy(&out.stdout).trim())),
+        Ok(out) => {
+            codes.push(out.status.code());
+            texts.push_str(&String::from_utf8_lossy(&out.stdout));
+            texts.push_str(&String::from_utf8_lossy(&out.stderr));
+            log(&format!(
+                "service: taskkill pid={pid} status={} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout).trim()));
+        }
         Err(e) => log(&format!("service: taskkill spawn failed: {e}")),
     }
     let mut stopped = false;
@@ -214,8 +296,171 @@ fn hard_stop_service() -> bool {
           "actions=", "restart/5000/restart/5000/restart/30000"]);
     let _ = sc_output("service-failureflag-restore",
         &["failureflag", SERVICE_NAME, "1"]);
-    log(&format!("service: hard stop stopped={stopped}"));
-    stopped
+    let access_denied = !stopped
+        && hard_stop_access_denied(&codes, &texts);
+    log(&format!(
+        "service: hard stop stopped={stopped} access_denied={access_denied} pid={pid}"));
+    HardStop { stopped, access_denied, service_pid: Some(pid) }
+}
+
+#[cfg(target_os = "windows")]
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+fn cooldown_path() -> PathBuf {
+    crate::config_dir().join("service-elevate-cooldown.json")
+}
+
+#[cfg(target_os = "windows")]
+fn load_cooldown() -> Option<ElevateCooldown> {
+    let text = std::fs::read_to_string(cooldown_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(ElevateCooldown {
+        service_pid: v["service_pid"].as_u64()? as u32,
+        build: v["build"].as_str()?.to_string(),
+        until_epoch: v["until_epoch"].as_u64()?,
+        reason: v["reason"].as_str().unwrap_or("").to_string(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn save_cooldown(record: &ElevateCooldown) {
+    let path = cooldown_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let body = json!({
+        "service_pid": record.service_pid,
+        "build": record.build,
+        "until_epoch": record.until_epoch,
+        "reason": record.reason,
+    }).to_string();
+    if let Err(e) = std::fs::write(&path, body) {
+        log(&format!("service: could not persist elevation cooldown: {e}"));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn port_listening(port: u16) -> bool {
+    format!("127.0.0.1:{port}").parse()
+        .map(|a| TcpStream::connect_timeout(
+            &a, Duration::from_millis(500)).is_ok())
+        .unwrap_or(false)
+}
+
+/// One UAC elevation to hard-restart a NOT_STOPPABLE
+/// service the unelevated GUI cannot kill (field
+/// 2026-12-28: old service pid 20244, sc failure code 5,
+/// taskkill 255, sensor port unreachable, CPU temp null).
+/// Same exe elevated as `--hard-restart-service`; the GUI
+/// itself stays unelevated. Cooldown is persisted BEFORE
+/// the prompt so a crash/decline can never nag-loop:
+/// 24 h per service pid + build, cleared on success.
+#[cfg(target_os = "windows")]
+fn maybe_elevate_hard_restart(service_pid: u32) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.compare_exchange(
+        false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        log("service: elevated hard restart already in flight — not asking twice");
+        return false;
+    }
+    let done = elevate_hard_restart_once(service_pid);
+    IN_FLIGHT.store(false, Ordering::SeqCst);
+    done
+}
+
+#[cfg(target_os = "windows")]
+fn elevate_hard_restart_once(service_pid: u32) -> bool {
+    let build = crate::crash::BUILD_STAMP;
+    let now = now_epoch();
+    if let ElevateDecision::Blocked { until_epoch, reason } =
+        elevate_decision(now, service_pid, build, load_cooldown().as_ref()) {
+        log(&format!(
+            "service: elevation cooldown active reason={reason} pid={service_pid} until_epoch={until_epoch} — not asking again"));
+        return false;
+    }
+    save_cooldown(&cooldown_record(now, service_pid, build, "pending"));
+    log(&format!(
+        "service: elevation requested (UAC) to hard-restart NOT_STOPPABLE service pid={service_pid} onto current exe build={build}"));
+    let helper = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            log(&format!("service: elevation failed — no current exe: {e}"));
+            save_cooldown(&cooldown_record(
+                now_epoch(), service_pid, build, "elevated-failed"));
+            return false;
+        }
+    };
+    // Declined UAC throws in Start-Process; surface it as a
+    // distinct marker/exit so the log can say declined,
+    // not a generic failure.
+    let ps = format!(
+        "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '--hard-restart-service'; exit $p.ExitCode }} catch {{ Write-Output \"UAC-DECLINED $($_.Exception.Message)\"; exit 1223 }}",
+        helper.display().to_string().replace('\'', "''"));
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    let out = crate::output_logged(
+        "service-elevate-restart", "powershell",
+        &["-NoProfile".into(), "-Command".into(), ps], &mut cmd);
+    let (code, text) = match out {
+        Ok(o) => (o.status.code(), format!("{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr))),
+        Err(e) => (None, e.to_string()),
+    };
+    if code == Some(1223) || text.contains("UAC-DECLINED") {
+        log(&format!(
+            "service: elevation declined pid={service_pid} — cooldown 24h, GUI keeps serving 18781"));
+        save_cooldown(&cooldown_record(
+            now_epoch(), service_pid, build, "uac-declined"));
+        return false;
+    }
+    if code != Some(0) {
+        log(&format!(
+            "service: elevation failed pid={service_pid} helper_exit={code:?} {} — cooldown 24h",
+            text.trim()));
+        save_cooldown(&cooldown_record(
+            now_epoch(), service_pid, build, "elevated-failed"));
+        return false;
+    }
+    // Verify, don't trust the exit code: service Running
+    // under a NEW pid (the wedged one is gone) and its
+    // sensor port (18786, service-only) answering proves
+    // the new binary is up; 18781 may still be the GUI's
+    // until the watchdog releases it. The helper already
+    // verified the sensor build stamp equals this build.
+    let mut verified = false;
+    let mut new_pid = None;
+    for _ in 0..20 {
+        new_pid = parse_queryex_pid(
+            &sc_output("service-queryex", &["queryex", SERVICE_NAME]));
+        if service_state() == ServiceState::Running
+            && new_pid.is_some() && new_pid != Some(service_pid)
+            && port_listening(crate::power::SENSOR_PORT) {
+            verified = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if verified {
+        let _ = std::fs::remove_file(cooldown_path());
+        log(&format!(
+            "service: elevation succeeded — service restarted onto current exe old_pid={service_pid} new_pid={new_pid:?}, sensor port {} listening, cooldown cleared",
+            crate::power::SENSOR_PORT));
+        true
+    } else {
+        log(&format!(
+            "service: elevation failed verification pid={service_pid} new_pid={new_pid:?} state={:?} sensor_port_listening={} — cooldown 24h",
+            service_state(), port_listening(crate::power::SENSOR_PORT)));
+        save_cooldown(&cooldown_record(
+            now_epoch(), service_pid, build, "elevated-failed"));
+        false
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -234,12 +479,21 @@ pub fn try_restart_service() -> bool {
     }
     if !stopped {
         // Never leave the old binary running silently:
-        // kill the service process (elevated) and restart
-        // onto the current exe.
-        stopped = hard_stop_service();
+        // kill the service process and restart onto the
+        // current exe. Unelevated that kill is access-
+        // denied against a SYSTEM pid — self-heal once
+        // via a single UAC elevation (cooldown-bounded).
+        let hard = hard_stop_service();
+        stopped = hard.stopped;
+        if !stopped && hard.access_denied {
+            if maybe_elevate_hard_restart(
+                hard.service_pid.unwrap_or(0)) {
+                return restart_verdict(true, true);
+            }
+        }
     }
     if !stopped {
-        log("service: restart aborted — service did not stop (not-stoppable and hard stop failed; elevation needed?); old process still running");
+        log("service: restart aborted — service did not stop (not-stoppable and hard stop failed); old process still running");
         return restart_verdict(false, false);
     }
     restart_verdict(true, try_start_service())
@@ -469,6 +723,43 @@ mod tests {
         assert!(!restart_verdict(false, false));
     }
     #[test]
+    fn elevation_asks_once_then_cooldown_blocks() {
+        // Field 2026-12-28: sc failure code 5 + taskkill
+        // 255 from the unelevated GUI is access-denied.
+        assert!(hard_stop_access_denied(
+            &[Some(5), Some(5), Some(255)], ""));
+        assert!(hard_stop_access_denied(
+            &[Some(0)], "ERROR: Access is denied."));
+        assert!(!hard_stop_access_denied(
+            &[Some(0), Some(0)], "SUCCESS"));
+        // No record: ask once.
+        assert_eq!(elevate_decision(1_000, 20244, "b1", None),
+            ElevateDecision::Elevate);
+        // Declined/failed record blocks same pid+build 24h.
+        let rec = cooldown_record(1_000, 20244, "b1", "uac-declined");
+        assert_eq!(rec.until_epoch, 1_000 + 86_400);
+        assert!(matches!(
+            elevate_decision(2_000, 20244, "b1", Some(&rec)),
+            ElevateDecision::Blocked { reason, .. }
+                if reason == "uac-declined"));
+        // Expired, new service pid, or new GUI build: ask again.
+        assert_eq!(elevate_decision(
+            1_000 + 86_400, 20244, "b1", Some(&rec)),
+            ElevateDecision::Elevate);
+        assert_eq!(elevate_decision(2_000, 999, "b1", Some(&rec)),
+            ElevateDecision::Elevate);
+        assert_eq!(elevate_decision(2_000, 20244, "b2", Some(&rec)),
+            ElevateDecision::Elevate);
+        // Success clears the record: None asks again.
+        assert_eq!(elevate_decision(2_000, 20244, "b1", None),
+            ElevateDecision::Elevate);
+        // sc qc binPath parse, quoted and bare.
+        assert_eq!(parse_qc_bin_path(
+            "        BINARY_PATH_NAME   : \"C:\\Users\\x\\Homestead.exe\" --service"),
+            Some(r"C:\Users\x\Homestead.exe".to_string()));
+        assert_eq!(parse_qc_bin_path("garbage"), None);
+    }
+    #[test]
     fn config_carries_token_and_id() {
         let v = service_config_json("tok", "mid", true);
         assert_eq!(v["token"], "tok");
@@ -496,6 +787,10 @@ pub fn main_mode(args: &[String]) -> Option<i32> {
             Ok(m) => { log(&format!("service: {m}")); 0 }
             Err(e) => { log(&format!("service: uninstall FAILED: {e}")); 1 }
         }),
+        Some("--hard-restart-service") => Some(match hard_restart_elevated() {
+            Ok(m) => { log(&format!("service: {m}")); 0 }
+            Err(e) => { log(&format!("service: hard restart FAILED: {e}")); 1 }
+        }),
         _ => None,
     }
 }
@@ -513,6 +808,175 @@ fn run_as_service() -> i32 { eprintln!("--service is Windows-only."); 2 }
 fn install_elevated(_f: &str) -> Result<String, String> { Err("Windows-only".into()) }
 #[cfg(not(target_os = "windows"))]
 fn uninstall_elevated() -> Result<String, String> { Err("Windows-only".into()) }
+#[cfg(not(target_os = "windows"))]
+fn hard_restart_elevated() -> Result<String, String> { Err("Windows-only".into()) }
+
+/// Parse `sc.exe qc` BINARY_PATH_NAME (pure): the exe the
+/// SCM will actually launch, quotes/args stripped.
+pub fn parse_qc_bin_path(text: &str) -> Option<String> {
+    let line = text.lines()
+        .find(|l| l.contains("BINARY_PATH_NAME"))?;
+    let rest = line.split_once(':')?.1.trim();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next().map(|s| s.to_string())
+    } else {
+        rest.split_whitespace().next().map(|s| s.to_string())
+    }
+}
+
+/// Elevated half of the self-heal: this same exe, run as
+/// admin via one UAC ask (or by the installer/update
+/// helper). Hard-stops a NOT_STOPPABLE service, resyncs
+/// the service token from the desktop config so the GUI
+/// sensor merge can always authenticate, starts the
+/// service onto THIS exe, then proves it: SCM Running,
+/// binPath is this exe, sensor port answers with this
+/// build stamp, and CPU temp/watts presence is logged
+/// with its exact source/reason either way.
+#[cfg(target_os = "windows")]
+fn hard_restart_elevated() -> Result<String, String> {
+    std::env::set_var("HOMESTEAD_LOG_FILE", service_log_path());
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    log(&format!(
+        "service: elevated hard restart start pid={} exe={} build={}",
+        std::process::id(), exe.display(),
+        crate::crash::BUILD_STAMP));
+    if service_state() == ServiceState::NotInstalled {
+        return Err("service not installed".into());
+    }
+    // Token resync before start: GUI config token is the
+    // one the merge query presents; service.json must
+    // match or every merge 401s. Values never logged.
+    match load_service_config() {
+        Ok(mut cfg) => {
+            let desktop_token = std::fs::read_to_string(
+                crate::config_dir().join("config.json")).ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v["companion_token"].as_str()
+                    .map(|s| s.to_string()))
+                .unwrap_or_default();
+            if desktop_token.is_empty() {
+                log("service: desktop config token unreadable — keeping service token");
+            } else if cfg["token"].as_str() == Some(&desktop_token) {
+                log("service: token already matches desktop config");
+            } else {
+                cfg["token"] = json!(desktop_token);
+                save_service_config(&cfg)?;
+                log("service: token resynced from desktop config");
+            }
+        }
+        Err(e) => log(&format!(
+            "service: service config unreadable ({e}) — restart will likely fail to start")),
+    }
+    if service_state() != ServiceState::Stopped {
+        let _ = run_cmd("sc.exe", &["stop", SERVICE_NAME]);
+        if !wait_state(ServiceState::Stopped, 10) {
+            let hard = hard_stop_service();
+            if !hard.stopped {
+                return Err(format!(
+                    "hard stop failed even elevated (pid={:?} access_denied={})",
+                    hard.service_pid, hard.access_denied));
+            }
+        }
+    }
+    // binPath must point at this exe or the restart just
+    // relaunches whatever stale path SCM holds.
+    let (_, qc) = run_cmd("sc.exe", &["qc", SERVICE_NAME]);
+    match parse_qc_bin_path(&qc) {
+        Some(p) if p.eq_ignore_ascii_case(&exe.display().to_string()) =>
+            log(&format!("service: binPath verified = {p}")),
+        Some(p) => {
+            log(&format!(
+                "service: binPath {p} != current exe {} — repointing",
+                exe.display()));
+            let bin = format!("\"{}\" --service", exe.display());
+            let (ok, out) = run_cmd("sc.exe", &["config",
+                SERVICE_NAME, "binPath=", &bin]);
+            if !ok { return Err(format!("sc config binPath failed: {out}")); }
+        }
+        None => log("service: binPath unreadable from sc qc — starting anyway, sensor build check will judge"),
+    }
+    // Restore restart-on-failure (hard stop cleared it;
+    // a plain stop may not have — restoring is idempotent).
+    let _ = run_cmd("sc.exe", &["failure", SERVICE_NAME,
+        "reset=", "86400",
+        "actions=", "restart/5000/restart/5000/restart/30000"]);
+    let _ = run_cmd("sc.exe", &["failureflag", SERVICE_NAME, "1"]);
+    let (ok, out) = run_cmd("sc.exe", &["start", SERVICE_NAME]);
+    if !ok && service_state() != ServiceState::Running {
+        return Err(format!("sc start failed: {out}"));
+    }
+    if !wait_state(ServiceState::Running, 20) {
+        return Err("service did not reach RUNNING".into());
+    }
+    let new_pid = parse_queryex_pid(
+        &sc_output("service-queryex", &["queryex", SERVICE_NAME]));
+    log(&format!(
+        "service: restarted, SCM Running new_pid={new_pid:?} port18781_listening={}",
+        port_listening(crate::power::POWER_PORT)));
+    // Prove the NEW binary: sensor port must answer with
+    // this build stamp (an old service has no sensor port
+    // at all; a stale one reports its own stamp).
+    let token = load_service_config()
+        .map(|c| c["token"].as_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let mut last = String::new();
+    for _ in 0..40 {
+        match fetch_sensor_for_verify(&token) {
+            Ok(sensor) => {
+                let svc_build = sensor["build_stamp"].as_str()
+                    .unwrap_or("").to_string();
+                if svc_build != crate::crash::BUILD_STAMP {
+                    return Err(format!(
+                        "sensor port answered build={svc_build} != current {} — old service binary still serving",
+                        crate::crash::BUILD_STAMP));
+                }
+                log(&format!(
+                    "service: sensor port verified build={svc_build} service_pid={} cpu_temp_present={} cpu_temp_source={:?} cpu_watts_present={} watts_source={:?}",
+                    sensor["service_pid"],
+                    sensor["cpu_temp_c"].is_number(),
+                    sensor["cpu_temp_source"].as_str().unwrap_or("?"),
+                    sensor["watts"]["cpu"].is_number(),
+                    sensor["watts"]["source"].as_str().unwrap_or("?")));
+                return Ok(format!(
+                    "hard restart verified (new_pid={new_pid:?}, sensor build={svc_build}, cpu_temp_present={}, cpu_watts_present={})",
+                    sensor["cpu_temp_c"].is_number(),
+                    sensor["watts"]["cpu"].is_number()));
+            }
+            Err(e) => last = e,
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("sensor port never verified: {last}"))
+}
+
+/// GET the service sensor subset with the service token
+/// (elevated verify only; GUI merge has its own fetch).
+#[cfg(target_os = "windows")]
+fn fetch_sensor_for_verify(token: &str) -> Result<Value, String> {
+    let addr: std::net::SocketAddr =
+        format!("127.0.0.1:{}", crate::power::SENSOR_PORT)
+            .parse().map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(
+        &addr, Duration::from_millis(700))
+        .map_err(|e| format!("connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)
+        .map_err(|e| format!("read: {e}"))?;
+    let status: u16 = resp.split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    let body = resp.split("\r\n\r\n").nth(1)
+        .ok_or("no body")?;
+    serde_json::from_str(body).map_err(|e| e.to_string())
+}
 
 #[cfg(target_os = "windows")]
 fn load_service_config() -> Result<Value, String> {

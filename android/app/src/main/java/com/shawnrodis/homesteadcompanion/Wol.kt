@@ -280,6 +280,11 @@ object Power {
         val servedBy: String? = null,
         val version: String? = null,
         val buildStamp: String? = null,
+        // Version handshake (v0.13.0): GUI build and service
+        // build separately; null = unknown (older desktop or
+        // that process did not serve/merge this payload).
+        val desktopBuild: String? = null,
+        val serviceBuild: String? = null,
     )
 
     data class SensorEntry(
@@ -309,6 +314,99 @@ object Power {
             maxOf(50.0, Math.ceil(it * 1.5 / 50.0) * 50.0)
         }
         return t to m
+    }
+
+    /** This Companion's identity for the version handshake:
+     *  sent as `_peer` body field (every rung) and
+     *  X-Homestead-Peer header (LAN/VPN), so the desktop log
+     *  names exactly which Companion build it talked to. */
+    fun peerJson(): JSONObject = JSONObject()
+        .put("app", "HomesteadCompanion")
+        .put("version", BuildConfig.VERSION_NAME)
+        .put("code", BuildConfig.VERSION_CODE)
+        .put("build", BuildConfig.BUILD_STAMP)
+        .put("platform", "android")
+
+    fun peerHeader(): String =
+        "HomesteadCompanion/${BuildConfig.VERSION_NAME}" +
+            "+${BuildConfig.VERSION_CODE} " +
+            "(android; build=${BuildConfig.BUILD_STAMP})"
+
+    fun ownLabel(): String =
+        "companion v${BuildConfig.VERSION_NAME} " +
+            "code=${BuildConfig.VERSION_CODE} " +
+            "build=${BuildConfig.BUILD_STAMP}"
+
+    /** One log line proving both ends (pure): unknown is
+     *  explicit, never blank, for older desktops. */
+    fun desktopVersionLine(
+        version: String?, build: String?,
+        desktopBuild: String?, serviceBuild: String?,
+        servedBy: String?,
+    ): String =
+        "companion v${BuildConfig.VERSION_NAME} " +
+            "code=${BuildConfig.VERSION_CODE} " +
+            "build=${BuildConfig.BUILD_STAMP}; " +
+            "desktop v${version ?: "unknown"} " +
+            "build=${build ?: "unknown"} " +
+            "gui_build=${desktopBuild ?: "unknown"} " +
+            "service_build=${serviceBuild ?: "unknown"} " +
+            "served_by=${servedBy ?: "unknown"}"
+
+    /** Desktop-logs failure wording (pure): a 404 is an old
+     *  desktop, distinctly not "unreachable". */
+    fun logsErrorMessage(status: Int?, message: String?,
+                         pcName: String): String =
+        if (status == 404 || message?.contains("404") == true)
+            "$pcName answered but has no desktop-logs endpoint — " +
+                "its Homestead build is too old. Update Homestead " +
+                "on $pcName to v2.10.0 or newer, then try again."
+        else
+            "Could not fetch logs from $pcName: " +
+                (message ?: "unreachable")
+
+    data class DesktopLogs(
+        val computer: String, val text: String,
+        val version: String?, val desktopBuild: String?,
+        val serviceBuild: String?, val servedBy: String?,
+        val linesReturned: Int, val totalLines: Int,
+    )
+
+    /** Pull the chosen computer's sanitized desktop logs
+     *  (v0.13.0). Explicit pc always — never the
+     *  most-recently-active default, so logs from several
+     *  computers cannot get mixed up. Blocking. */
+    fun desktopLogs(ctx: Context, pc: PairedPc,
+                    lines: Int = 300): DesktopLogs {
+        val bounded = lines.coerceIn(1, 1000)
+        try {
+            val o = call(ctx, "GET",
+                "/power/logs?lines=$bounded",
+                timeoutMs = 15000, pc = pc,
+                body = JSONObject().put("_peer", peerJson()))
+            val result = DesktopLogs(
+                computer = cleanStr(o, "computer") ?: pc.name,
+                text = o.optString("log"),
+                version = cleanStr(o, "version"),
+                desktopBuild = cleanStr(o, "desktop_build"),
+                serviceBuild = cleanStr(o, "service_build"),
+                servedBy = cleanStr(o, "served_by"),
+                linesReturned = o.optInt("lines_returned"),
+                totalLines = o.optInt("total_lines"),
+            )
+            DiagLog.log(ctx, "desktop-logs ${pc.name}: fetched " +
+                "${result.linesReturned}/${result.totalLines} lines; " +
+                desktopVersionLine(result.version,
+                    cleanStr(o, "build_stamp"), result.desktopBuild,
+                    result.serviceBuild, result.servedBy))
+            return result
+        } catch (e: Exception) {
+            val msg = logsErrorMessage(
+                (e as? ApiException)?.status, e.message, pc.name)
+            DiagLog.log(ctx, "desktop-logs ${pc.name}: FAILED — $msg; " +
+                ownLabel())
+            throw ApiException(msg)
+        }
     }
 
     private val wattsLogged = mutableMapOf<String, String>()
@@ -398,7 +496,8 @@ object Power {
         val urlHost = if (host.contains(':')) "[$host]" else host
         val r = try {
             Http.request("GET", "http://$urlHost:$port/power/identity",
-                headers = mapOf("Authorization" to "Bearer $token"),
+                headers = mapOf("Authorization" to "Bearer $token",
+                    "X-Homestead-Peer" to peerHeader()),
                 timeoutMs = timeoutMs)
         } catch (e: java.net.UnknownHostException) {
             throw ApiException("hostname \"$host\" doesn't resolve (DNS)")
@@ -981,17 +1080,18 @@ object Power {
         // version change, reconnect, periodic backstop).
         val base = pc?.let { deltaBases[it.id] }
             ?.takeIf { it.fields == fields }
-        val reqBody = when {
-            base != null && urgency != RouteUrgency.MANUAL ->
-                org.json.JSONObject()
-                    .put("_delta_base_seq", base.seq)
-                    .put("_delta_version", base.version)
-                    .apply { if (fields != null)
-                        put("fields", fields) }
-            fields != null ->
-                org.json.JSONObject().put("fields", fields)
-            else -> null
-        }
+        // _peer rides every stats request (version
+        // handshake); POST always, GET fallback on 404 from
+        // a desktop too old for POST stats.
+        val reqBody = org.json.JSONObject()
+            .put("_peer", peerJson())
+            .apply {
+                if (base != null && urgency != RouteUrgency.MANUAL) {
+                    put("_delta_base_seq", base.seq)
+                    put("_delta_version", base.version)
+                }
+                if (fields != null) put("fields", fields)
+            }
         // Explicit POST when a delta body rides along:
         // HttpURLConnection silently rewrites GET+body to POST
         // on the LAN/VPN rungs, and older desktops 404 that.
@@ -999,11 +1099,11 @@ object Power {
         // base and refetch full with a plain GET, so stats
         // recover immediately instead of erroring every poll.
         var o = try {
-            call(ctx, if (reqBody != null) "POST" else "GET",
+            call(ctx, "POST",
                 "/power/stats", timeoutMs = 3000, pc = pc,
                 body = reqBody, urgency = urgency)
         } catch (e: Exception) {
-            if (reqBody == null || !isStats404(e)) throw e
+            if (!isStats404(e)) throw e
             DiagLog.log(ctx, "stats: delta POST 404 from " +
                 "${pc?.name} (older desktop) — refetching full")
             pc?.let { deltaBases.remove(it.id) }
@@ -1098,7 +1198,11 @@ object Power {
         val servedBy = cleanStr(o, "served_by") ?: "unknown"
         val via = cleanStr(o, "cpu_sensor_via") ?: "unknown"
         val missing = cleanStr(o, "cpu_temp_missing_reason")
+        val desktopBuild = cleanStr(o, "desktop_build")
+        val serviceBuild = cleanStr(o, "service_build")
         val tempsState = "served_by=$servedBy via=$via " +
+            "gui_build=${desktopBuild ?: "unknown"} " +
+            "service_build=${serviceBuild ?: "unknown"} " +
             (missing?.let { "missing=($it) " } ?: "") +
             tempState("cpu", cpuTemp, cpuTempSrc,
             o.optLong("cpu_temp_sampled_ms")) + " " +
@@ -1115,9 +1219,9 @@ object Power {
                 DiagLog.log(ctx, "temps $tName: $tempsState")
             }
         }
-        val verKey = "v${cleanStr(o, "version") ?: "?"} " +
-            "build=${cleanStr(o, "build_stamp") ?: "?"} " +
-            "served_by=$servedBy"
+        val verKey = desktopVersionLine(
+            cleanStr(o, "version"), cleanStr(o, "build_stamp"),
+            desktopBuild, serviceBuild, servedBy)
         synchronized(versionLogged) {
             if (versionLogged[tName] != verKey) {
                 versionLogged[tName] = verKey
@@ -1189,6 +1293,8 @@ object Power {
             servedBy = servedBy,
             version = cleanStr(o, "version"),
             buildStamp = cleanStr(o, "build_stamp"),
+            desktopBuild = desktopBuild,
+            serviceBuild = serviceBuild,
         )
     }
 

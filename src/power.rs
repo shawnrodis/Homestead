@@ -100,6 +100,72 @@ fn age_bucket(age_ms: Option<u64>) -> &'static str {
     }
 }
 
+/// Peer (Companion) identity label from the request body
+/// `_peer` object, or the X-Homestead-Peer header the HTTP
+/// layer folds into `_peer_header` (pure, unit-tested).
+/// Version handshake both ways (2026-12-28): each end logs
+/// what it is talking to; an older Companion that sends
+/// nothing reads explicitly unknown, never blank. Values
+/// are sanitized/capped — this lands in the log verbatim.
+pub fn peer_identity_label(body: &Value) -> String {
+    fn clean(v: Option<&str>) -> String {
+        let s: String = v.unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '-' | '_' | '+' | '/'))
+            .take(48).collect();
+        if s.is_empty() { "unknown".into() } else { s }
+    }
+    let peer = &body["_peer"];
+    if peer.is_object() {
+        return format!(
+            "companion version={} code={} build={} platform={}",
+            clean(peer["version"].as_str()),
+            peer["code"].as_u64()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| clean(peer["code"].as_str())),
+            clean(peer["build"].as_str()),
+            clean(peer["platform"].as_str()));
+    }
+    if let Some(h) = body["_peer_header"].as_str() {
+        if !h.trim().is_empty() {
+            return format!("companion header={}", clean(Some(h)));
+        }
+    }
+    "companion version=unknown code=unknown build=unknown platform=unknown (older Companion, no peer identity)".into()
+}
+
+/// Log the peer identity on transition + 10 min heartbeat
+/// (stats polls 1/s; per-poll would drown the log), with
+/// this process's own version/build/served_by beside it so
+/// one line proves both ends.
+fn log_peer_identity(body: &Value, path: &str, ctx: &PowerContext) {
+    use std::sync::Mutex;
+    static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    let label = peer_identity_label(body);
+    let key = format!("{path}|{label}");
+    let now = crate::outside::now_secs() as i64;
+    let due = match STATE.lock() {
+        Ok(mut state) => {
+            let due = match state.as_ref() {
+                None => true,
+                Some((prev, at)) => sensor_diag_due(
+                    Some(prev), &key,
+                    now.saturating_sub(*at).max(0) as u64),
+            };
+            if due { *state = Some((key, now)); }
+            due
+        }
+        Err(_) => false,
+    };
+    if due {
+        crate::hap::tstat_log(&format!(
+            "power: peer {label} via {path}; this homestead version={} build={} served_by={}",
+            env!("CARGO_PKG_VERSION"), crate::crash::BUILD_STAMP,
+            if ctx.service { "service" } else { "desktop" }));
+    }
+}
+
 /// Who is serving the endpoint and where its state lives.
 /// Desktop default: user profile, machine id from beside
 /// phone.json. Windows service: ProgramData, machine id handed
@@ -398,6 +464,11 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "os": std::env::consts::OS,
         "version": env!("CARGO_PKG_VERSION"),
         "build_stamp": crate::crash::BUILD_STAMP,
+        "served_by": if ctx.service { "service" } else { "desktop" },
+        "service_build": if ctx.service {
+            json!(crate::crash::BUILD_STAMP) } else { Value::Null },
+        "desktop_build": if ctx.service {
+            Value::Null } else { json!(crate::crash::BUILD_STAMP) },
         "service": ctx.service,
         "pre_login": ctx.service,
         "outside": outside_json(ctx),
@@ -757,6 +828,11 @@ pub fn dispatch(
             }
         }
     }
+    if matches!(path, "/power/stats" | "/power/status"
+        | "/power/identity" | "/power/register-phone")
+        || path.starts_with("/power/logs") {
+        log_peer_identity(body, path, ctx);
+    }
     let result = dispatch_inner(method, path, body, peer, via_hs1, stats, phone, ctx);
     if method == "POST" {
         if let Some(id) = request_id.filter(|id| !id.is_empty()) {
@@ -812,6 +888,12 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
     if merged {
         o.insert("served_by".into(), json!("desktop+service-sensors"));
         o.insert("cpu_sensor_via".into(), json!("service"));
+        // Which service binary supplied the reading — a
+        // stale service must be tellable from a current one
+        // in the payload, not just by inference.
+        if let Some(b) = sensor["build_stamp"].as_str() {
+            o.insert("cpu_sensor_build".into(), json!(b));
+        }
     } else if o.get("cpu_temp_c").map(|v| v.is_null()).unwrap_or(true) {
         // No silent null: name both processes' reasons.
         let gui_reason = o.get("cpu_temp_source")
@@ -890,10 +972,20 @@ pub fn start_sensor_listener(
     stats: Arc<RwLock<crate::stats::PcStats>>,
 ) {
     std::thread::spawn(move || {
+        let mut bind_attempts: u32 = 0;
         let listener = loop {
             match TcpListener::bind(("127.0.0.1", SENSOR_PORT)) {
                 Ok(l) => break l,
-                Err(_) => std::thread::sleep(Duration::from_secs(5)),
+                Err(e) => {
+                    bind_attempts += 1;
+                    // Silent retry hid a port held by a stale
+                    // service forever; name it (throttled).
+                    if bind_attempts == 1 || bind_attempts % 60 == 0 {
+                        crate::hap::tstat_log(&format!(
+                            "power: sensor listener bind 127.0.0.1:{SENSOR_PORT} failed attempt={bind_attempts} ({e}) — stale service holding it? retrying"));
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
             }
         };
         crate::hap::tstat_log(&format!(
@@ -919,6 +1011,11 @@ pub fn start_sensor_listener(
                     .map(|t| t.clone()).unwrap_or_default();
                 if !req.starts_with("GET /power/sensor-stats")
                     || !token_matches(&bearer, &expected) {
+                    log_sensor_diag(
+                        "sensor-port|401".into(),
+                        format!("served_by=service sensor-port request REJECTED 401 build={} pid={} — GUI/service token mismatch or bad path",
+                            crate::crash::BUILD_STAMP,
+                            std::process::id()));
                     reply(&mut stream, 401,
                         &json!({"error": "unauthorized"}));
                     return;
@@ -936,7 +1033,14 @@ pub fn start_sensor_listener(
                         .map(|d| d.as_millis() as u64).unwrap_or(0);
                     let at = full["cpu_temp_sampled_ms"]
                         .as_u64().unwrap_or(0);
-                    if at > 0 && now_ms.saturating_sub(at) <= 10_000 {
+                    // Watts prime on the sampler's second
+                    // energy read (~1 s): wait for cpu watts
+                    // too, or the first merge fills temp only
+                    // and CPU W lags a poll behind for no
+                    // reason. Bounded by the same 1.2 s loop.
+                    if at > 0 && now_ms.saturating_sub(at) <= 10_000
+                        && (full["watts"]["cpu"].is_number()
+                            || !full["cpu_temp_c"].is_number()) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -954,10 +1058,14 @@ pub fn start_sensor_listener(
                     let present = full["cpu_temp_c"].is_number();
                     let source = full["cpu_temp_source"].as_str()
                         .unwrap_or("no reading").to_string();
+                    let watts_present =
+                        full["watts"]["cpu"].is_number();
                     log_sensor_diag(
-                        format!("sensor-port|present={present}|{source}|{}",
+                        format!("sensor-port|present={present}|watts={watts_present}|{source}|{}",
                             age_bucket(age)),
-                        format!("served_by=service sensor-port request cpu_temp_present={present} source={source:?} sample_age_ms={}",
+                        format!("served_by=service sensor-port request build={} pid={} cpu_temp_present={present} cpu_watts_present={watts_present} source={source:?} sample_age_ms={}",
+                            crate::crash::BUILD_STAMP,
+                            std::process::id(),
                             age.map(|a| a.to_string())
                                 .unwrap_or_else(|| "none".into())));
                 }
@@ -968,10 +1076,55 @@ pub fn start_sensor_listener(
                     "watts": full["watts"],
                     "sampled_ms": full["sampled_ms"],
                     "served_by": "service",
+                    "build_stamp": crate::crash::BUILD_STAMP,
+                    "service_pid": std::process::id(),
                 }));
             });
         }
     });
+}
+
+/// Bounded line count for GET /power/logs?lines=N (pure):
+/// default newest 300, hard cap 1000, never zero/negative.
+pub fn logs_line_bound(path: &str) -> usize {
+    path.split("lines=").nth(1)
+        .and_then(|v| v.split('&').next())
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|n| n.clamp(1, 1000) as usize)
+        .unwrap_or(300)
+}
+
+/// Assemble the /power/logs text (pure): header naming the
+/// computer and both builds, then the newest `lines`
+/// sanitized lines across sections. Same sanitizer and
+/// char budget as desktop Copy diagnostics — never raw.
+pub fn build_logs_text(
+    computer: &str, served_by: &str, desktop_build: Option<&str>,
+    service_build: Option<&str>, timestamp: &str,
+    sections: &str, lines: usize,
+) -> (String, usize, usize) {
+    let clean: Vec<String> = sections.lines()
+        .map(crate::hap::sanitize_log_line).collect();
+    let total = clean.len();
+    let kept = lines.min(total);
+    let header = format!(
+        "Homestead desktop logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\nversion={} served_by={served_by} desktop_build={} service_build={}",
+        env!("CARGO_PKG_VERSION"),
+        desktop_build.unwrap_or("unknown"),
+        service_build.unwrap_or("unknown"));
+    // Char budget like Copy diagnostics: drop oldest kept
+    // lines until it fits, header always survives.
+    let mut start = total - kept;
+    loop {
+        let body = clean[start..].join("\n");
+        let text = if body.is_empty() { header.clone() }
+            else { format!("{header}\n{body}") };
+        if text.chars().count() <= crate::send_log::COPY_MAX_CHARS
+            || start >= total {
+            return (text, total - start, total);
+        }
+        start += 1;
+    }
 }
 
 fn dispatch_inner(
@@ -985,6 +1138,72 @@ fn dispatch_inner(
     ctx: &Arc<PowerContext>,
 ) -> (u16, Value, Option<String>) {
     use crate::outside::PeerClass;
+    // Desktop logs for Companion (v2.10.0): paired-only —
+    // LAN HTTP token auth / HS1 handshake already gated this
+    // dispatch; relay never allowlists it (size + privacy).
+    // Same sanitized text as Copy diagnostics, bounded.
+    // POST too: HttpURLConnection turns GET+body into POST
+    // on the LAN rung (the _peer body rides along).
+    if matches!(method, "GET" | "POST")
+        && path.starts_with("/power/logs") {
+        let lines = logs_line_bound(path);
+        let (sections, desktop_build, service_build) = if ctx.service {
+            // Service ring + GUI diagnostics.log tail: the
+            // elevation ask lives in the GUI log, the sensor
+            // proof in the service log — both, labeled.
+            let gui = crate::hap::gui_diag_tail(lines);
+            let sections = format!(
+                "--- desktop GUI log ---\n{}\n--- Companion service log ---\n{}",
+                if gui.is_empty() {
+                    "(no GUI diagnostics.log found)".to_string()
+                } else { gui },
+                crate::hap::tstat_log_text());
+            (sections, None,
+             Some(crate::crash::BUILD_STAMP.to_string()))
+        } else {
+            let svc = crate::hap::service_log_tail();
+            let sections = format!(
+                "--- Companion service log ---\n{}\n--- desktop GUI log ---\n{}",
+                if svc.is_empty() {
+                    "(no service log)".to_string()
+                } else { svc },
+                crate::hap::tstat_log_text());
+            // Service build via its sensor port when up.
+            let svc_build = ctx.token.as_ref()
+                .and_then(|t| t.read().ok().map(|t| t.clone()))
+                .and_then(|tok| fetch_sensor_stats(&tok).ok())
+                .and_then(|v| v["build_stamp"].as_str()
+                    .map(|b| b.to_string()));
+            (sections,
+             Some(crate::crash::BUILD_STAMP.to_string()), svc_build)
+        };
+        let stamp = chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S").to_string();
+        let (text, kept, total) = build_logs_text(
+            &hostname(),
+            if ctx.service { "service" } else { "desktop" },
+            desktop_build.as_deref(), service_build.as_deref(),
+            &stamp, &sections, lines);
+        crate::hap::tstat_log(&format!(
+            "power: desktop logs fetched lines={kept}/{total} served_by={} desktop_build={} service_build={} peer={}",
+            if ctx.service { "service" } else { "desktop" },
+            desktop_build.as_deref().unwrap_or("unknown"),
+            service_build.as_deref().unwrap_or("unknown"),
+            peer_identity_label(body)));
+        return (200, json!({
+            "computer": hostname(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_stamp": crate::crash::BUILD_STAMP,
+            "served_by": if ctx.service { "service" } else { "desktop" },
+            "desktop_build": desktop_build,
+            "service_build": service_build,
+            "fetched_at": stamp,
+            "lines_requested": lines,
+            "lines_returned": kept,
+            "total_lines": total,
+            "log": text,
+        }), None);
+    }
     // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
     // Same opt-in as stats — nothing sampled while stats are off.
     if method == "GET" && path.starts_with("/power/processes") {
@@ -1037,6 +1256,11 @@ fn dispatch_inner(
             "os": std::env::consts::OS,
             "version": env!("CARGO_PKG_VERSION"),
             "build_stamp": crate::crash::BUILD_STAMP,
+            "served_by": if ctx.service { "service" } else { "desktop" },
+            "service_build": if ctx.service {
+                json!(crate::crash::BUILD_STAMP) } else { Value::Null },
+            "desktop_build": if ctx.service {
+                Value::Null } else { json!(crate::crash::BUILD_STAMP) },
             "hibernate": std::env::consts::OS != "macos",
             "reboot": true,
             "service": ctx.service,
@@ -1142,6 +1366,25 @@ fn dispatch_inner(
                                 .unwrap_or_else(|| "none".into()),
                             if reason.is_empty() { String::new() }
                             else { format!(" cpu_temp_missing_reason={reason:?}") }));
+                }
+                // Version handshake: GUI build and service
+                // build as separate fields, null = unknown,
+                // so an old service is provable from the
+                // Companion log alone (2026-12-28).
+                {
+                    let svc_build = if ctx.service {
+                        Some(crate::crash::BUILD_STAMP.to_string())
+                    } else {
+                        o.get("cpu_sensor_build")
+                            .and_then(|v| v.as_str())
+                            .map(|v| v.to_string())
+                    };
+                    o.insert("service_build".into(),
+                        svc_build.map(|b| json!(b))
+                            .unwrap_or(Value::Null));
+                    o.insert("desktop_build".into(),
+                        if ctx.service { Value::Null }
+                        else { json!(crate::crash::BUILD_STAMP) });
                 }
                 if fields_mask != crate::hwinfo::BASIC_BIT {
                     o.insert("fields".into(),
@@ -1440,7 +1683,17 @@ fn handle(
     let keep_alive = !header("connection")
         .eq_ignore_ascii_case("close");
     let body_text = req.split("\r\n\r\n").nth(1).unwrap_or("");
-    let body: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
+    let mut body: Value = serde_json::from_str(body_text).unwrap_or(Value::Null);
+    // Peer identity header (LAN/VPN rungs) folds into the
+    // body so dispatch logs it the same as HS1/relay _peer.
+    let peer_header = header("x-homestead-peer");
+    if !peer_header.is_empty() {
+        if !body.is_object() { body = json!({}); }
+        if let Some(o) = body.as_object_mut() {
+            o.entry("_peer_header")
+                .or_insert_with(|| json!(peer_header));
+        }
+    }
     let expected = token.read().map(|t| t.clone()).unwrap_or_default();
     if !token_matches(&bearer, &expected) {
         crate::hap::tstat_log(&format!("power: {method} {path} REFUSED (bad token)"));
@@ -1721,6 +1974,52 @@ mod tests {
 
 
     #[test]
+    fn peer_identity_and_logs_bound_and_sanitize() {
+        // Handshake: full identity, header fallback, and
+        // explicit unknown for an older Companion.
+        let body = json!({"_peer": {"version": "0.13.0",
+            "code": 21, "build": "1798490000-abc1234",
+            "platform": "android"}});
+        assert_eq!(peer_identity_label(&body),
+            "companion version=0.13.0 code=21 build=1798490000-abc1234 platform=android");
+        assert!(peer_identity_label(&json!({}))
+            .contains("version=unknown"));
+        assert!(peer_identity_label(&json!({"_peer_header":
+            "HomesteadCompanion/0.12.0+20"}))
+            .contains("HomesteadCompanion/0.12.0+20"));
+        // Log injection through peer fields is stripped.
+        let evil = json!({"_peer": {"version": "x\nFAKE LOG",
+            "platform": "android"}});
+        assert!(!peer_identity_label(&evil).contains("\n"));
+        // Line bound: default/cap/floor/garbage.
+        assert_eq!(logs_line_bound("/power/logs"), 300);
+        assert_eq!(logs_line_bound("/power/logs?lines=50"), 50);
+        assert_eq!(logs_line_bound("/power/logs?lines=99999"), 1000);
+        assert_eq!(logs_line_bound("/power/logs?lines=0"), 1);
+        assert_eq!(logs_line_bound("/power/logs?lines=abc"), 300);
+        // Logs text: header names computer + both builds,
+        // newest lines only, secrets/IPs sanitized out.
+        let sections = (0..500).map(|i| format!(
+            "12:00:00 event {i} token=sekrit peer 192.168.1.50"))
+            .collect::<Vec<_>>().join("\n");
+        let (text, kept, total) = build_logs_text(
+            "DESKTOP-TEST", "service", None, Some("b-svc"),
+            "2026-12-28 15:40:00", &sections, 300);
+        assert_eq!((kept, total), (300, 500));
+        assert!(text.starts_with(
+            "Homestead desktop logs — DESKTOP-TEST"));
+        assert!(text.contains("desktop_build=unknown"));
+        assert!(text.contains("service_build=b-svc"));
+        assert!(text.contains("event 499"));
+        assert!(!text.contains("event 199 "));
+        assert!(!text.contains("sekrit"));
+        assert!(!text.contains("192.168.1.50"));
+        // Auth primitive the endpoint rides on.
+        assert!(token_matches("abc", "abc"));
+        assert!(!token_matches("abd", "abc"));
+        assert!(!token_matches("", "abc"));
+    }
+    #[test]
     fn sensor_diag_logs_transitions_and_heartbeat_only() {
         assert!(sensor_diag_due(None, "a", 0));
         assert!(!sensor_diag_due(Some("a"), "a", 599));
@@ -1749,12 +2048,15 @@ mod tests {
             "sampled_ms": 9_000,
             "watts": {"cpu": 55.0,
                       "source": "cpu amd package-energy msr measured (pawnio)"},
+            "build_stamp": "1798489007-52c740a",
         });
         assert!(merge_sensor_stats(full.as_object_mut().unwrap(), &sensor, 10_000));
         assert_eq!(full["cpu_temp_c"], 61.5);
         assert_eq!(full["watts"]["cpu"], 55.0);
         assert_eq!(full["watts"]["total"], 95.0);
         assert_eq!(full["served_by"], "desktop+service-sensors");
+        assert_eq!(full["cpu_sensor_via"], "service");
+        assert_eq!(full["cpu_sensor_build"], "1798489007-52c740a");
         // Stale service sample never fills.
         let mut full2 = json!({"cpu_temp_c": null,
             "cpu_temp_source": "x", "watts": {"cpu": null}});

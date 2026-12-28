@@ -28,6 +28,36 @@ class WolTest {
         assertNull(t3); assertNull(m3)
     }
 
+    @Test fun versionHandshakeAndLogsErrors() {
+        // Both ends named; older desktop reads unknown,
+        // never blank (2026-12-28 handshake).
+        val line = Power.desktopVersionLine(
+            "2.10.0", "1798490000-abc1234",
+            "1798490000-abc1234", "1798489007-52c740a",
+            "desktop+service-sensors")
+        assertTrue(line.contains("companion v"))
+        assertTrue(line.contains("desktop v2.10.0"))
+        assertTrue(line.contains("gui_build=1798490000-abc1234"))
+        assertTrue(line.contains("service_build=1798489007-52c740a"))
+        val old = Power.desktopVersionLine(null, null, null, null, null)
+        assertTrue(old.contains("desktop vunknown"))
+        assertTrue(old.contains("service_build=unknown"))
+        // Peer identity carries version/code/build/platform.
+        val peer = Power.peerJson()
+        assertEquals("android", peer.getString("platform"))
+        assertTrue(peer.getString("version").isNotEmpty())
+        assertTrue(peer.getInt("code") > 0)
+        assertTrue(peer.getString("build").isNotEmpty())
+        assertTrue(Power.peerHeader().startsWith("HomesteadCompanion/"))
+        // Logs 404 = old desktop, distinctly not unreachable.
+        val tooOld = Power.logsErrorMessage(404, "not found", "SERVER")
+        assertTrue(tooOld.contains("too old"))
+        assertTrue(tooOld.contains("SERVER"))
+        val down = Power.logsErrorMessage(null, "timed out", "SERVER")
+        assertTrue(down.contains("Could not fetch logs from SERVER"))
+        assertTrue(!down.contains("too old"))
+    }
+
     @Test fun stats404RecognizedOnEveryRung() {
         // Field 2026-12-24: over Mapped/Punch the HS1 layer
         // threw only the desktop's bare "not found", so the

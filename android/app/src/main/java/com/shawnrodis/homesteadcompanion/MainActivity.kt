@@ -1470,11 +1470,37 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     // Bumped after Test routes so every card re-polls at once
     // through whichever rung just proved itself.
     var routeTick by remember { mutableIntStateOf(0) }
+    // Desktop logs (v0.13.0): explicit computer choice,
+    // always — never silently the most-recently-active PC.
+    var logsChooser by remember { mutableStateOf(false) }
+    var logsFor by remember { mutableStateOf<PairedPc?>(null) }
+    var logsResult by remember {
+        mutableStateOf<Power.DesktopLogs?>(null) }
+    var logsError by remember { mutableStateOf<String?>(null) }
+    var logsBusy by remember { mutableStateOf(false) }
+    fun fetchLogs(pc: PairedPc) {
+        logsFor = pc; logsResult = null; logsError = null
+        logsBusy = true
+        Thread {
+            val (result, error) = try {
+                Power.desktopLogs(ctx, pc) to null
+            } catch (e: Exception) {
+                null to (e.message ?: "Could not fetch logs from ${pc.name}.")
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                logsResult = result; logsError = error
+                logsBusy = false
+            }
+        }.start()
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Computers", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
-        if (pcs.isNotEmpty())
+        if (pcs.isNotEmpty()) {
+            ActionChip("Desktop logs") { logsChooser = true }
+            Spacer(Modifier.width(8.dp))
             Text("${pcs.size} paired", color = Dim, fontSize = 12.sp)
+        }
     }
     if (pcs.isEmpty()) {
         CardBox {
@@ -1514,6 +1540,7 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     run, pc, onPower, awake = awakeByPc[pc.id],
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
+                    onLogs = { fetchLogs(pc) },
                 )
                 PcPlugRow(run, pc, goAccounts) { pcs = Pcs.list(ctx) }
                 // Route-in-use chip + per-rung test. The ladder:
@@ -1537,6 +1564,103 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
             }
         }
+    }
+    if (logsChooser) {
+        AlertDialog(
+            onDismissRequest = { logsChooser = false },
+            containerColor = Card,
+            title = { Text("Desktop logs — choose computer", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Logs are pulled from exactly the computer " +
+                        "you pick and labeled with its name.",
+                        color = Dim, fontSize = 11.sp)
+                    pcs.forEach { pc ->
+                        val awake = awakeByPc[pc.id]
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                                .clickable {
+                                    logsChooser = false
+                                    fetchLogs(pc)
+                                }
+                                .padding(vertical = 6.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(pc.name, color = Txt, fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold)
+                                Text(when (awake) {
+                                    true -> "awake"
+                                    false -> "asleep / unreachable"
+                                    null -> "state unknown"
+                                }, color = if (awake == true) Green else Dim,
+                                    fontSize = 11.sp)
+                            }
+                            Text("›", color = Dim, fontSize = 18.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { logsChooser = false },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Accent)) { Text("Cancel") }
+            },
+        )
+    }
+    logsFor?.let { pc ->
+        AlertDialog(
+            onDismissRequest = { if (!logsBusy) logsFor = null },
+            containerColor = Card,
+            title = { Text("Desktop logs — ${pc.name}", color = Txt) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when {
+                        logsBusy -> Text(
+                            "Fetching logs from ${pc.name}…",
+                            color = Dim, fontSize = 12.sp)
+                        logsError != null -> Text(logsError!!,
+                            color = Danger, fontSize = 12.sp)
+                        logsResult != null -> {
+                            val r = logsResult!!
+                            Text("${r.computer} · Homestead " +
+                                "v${r.version ?: "unknown"} · " +
+                                "gui_build=${r.desktopBuild ?: "unknown"} · " +
+                                "service_build=${r.serviceBuild ?: "unknown"} · " +
+                                "served_by=${r.servedBy ?: "unknown"} · " +
+                                "${r.linesReturned}/${r.totalLines} lines",
+                                color = Dim, fontSize = 11.sp)
+                            Box(Modifier.height(360.dp)
+                                .verticalScroll(rememberScrollState())) {
+                                Text(r.text, color = Txt, fontSize = 10.sp,
+                                    fontFamily = androidx.compose.ui.text
+                                        .font.FontFamily.Monospace)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (logsResult != null) {
+                        Button(onClick = {
+                            run(DiagLog.copyTextToClipboard(ctx,
+                                "Homestead desktop logs — ${pc.name}",
+                                logsResult!!.text)) {}
+                        }, colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent)) { Text("Copy") }
+                        Button(onClick = {
+                            DiagLog.shareText(ctx,
+                                "Homestead desktop logs — ${pc.name}",
+                                logsResult!!.text)
+                        }, colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent)) { Text("Share") }
+                    }
+                    Button(onClick = { logsFor = null },
+                        enabled = !logsBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent)) { Text("Close") }
+                }
+            },
+        )
     }
     WolManager(run)
     removePuzzleFor?.let { pc ->
@@ -1656,6 +1780,7 @@ fun PcControls(
     awake: Boolean? = null,
     onRemove: (() -> Unit)? = null,
     onFallback: (() -> Unit)? = null,
+    onLogs: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val target = Wol.targets(ctx).firstOrNull {
@@ -1725,6 +1850,7 @@ fun PcControls(
             host = pc.host, power = true, pcId = pc.id)
         ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
         ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
+        onLogs?.let { ActionChip("Desktop logs", onClick = it) }
         onFallback?.let { ActionChip("Advanced", color = Dim, onClick = it) }
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }

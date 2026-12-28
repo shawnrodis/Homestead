@@ -4,7 +4,7 @@
 ; Add/Remove Programs entry.
 
 !define APP_NAME "Homestead"
-!define APP_VERSION "2.9.0"
+!define APP_VERSION "2.10.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Homestead"
 
@@ -150,6 +150,21 @@ Section "Homestead" SecApp
   pawnio_silent_skip:
     DetailPrint "Silent install: PawnIO not installed (no admin prompt during auto-update)."
   pawnio_done:
+  ; A service still RUNNING here never stopped (1052
+  ; NOT_STOPPABLE even elevated, field 2026-12-28): sc start
+  ; would just return 1056 and the OLD binary would keep
+  ; serving forever. The freshly installed exe hard-restarts
+  ; it elevated onto itself (one UAC ask, manual installs
+  ; only — silent auto-update's helper owns elevation).
+  nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "RUNNING"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" 0 svc_start
+    IfSilent svc_start_done
+    DetailPrint "Companion service still running on the old build - restarting it onto the new build (admin prompt)..."
+    ExecShellWait "runas" "$INSTDIR\Homestead.exe" "--hard-restart-service" SW_HIDE
+    Goto svc_start_done
+  svc_start:
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1

@@ -707,6 +707,53 @@ pub fn service_log_tail() -> String {
     String::new()
 }
 
+/// Newest `lines` of a log text, re-sanitized (pure).
+pub fn log_tail_text(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].iter()
+        .map(|l| sanitize_log_line(l))
+        .collect::<Vec<_>>().join("\n")
+}
+
+/// Tail of the desktop GUI's diagnostics.log, for when the
+/// SYSTEM service serves /power/logs: the GUI log lives in
+/// the signed-in user's profile, which the service does not
+/// know — scan user profiles and take the newest file.
+/// Empty on non-Windows / no GUI log found. Sanitized.
+pub fn gui_diag_tail(lines: usize) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+        if let Ok(users) = std::fs::read_dir(r"C:\Users") {
+            for user in users.flatten() {
+                let name = user.file_name().to_string_lossy().to_lowercase();
+                if matches!(name.as_str(),
+                    "public" | "default" | "default user" | "all users") {
+                    continue;
+                }
+                let path = user.path()
+                    .join(r"AppData\Roaming\Homestead\diagnostics.log");
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let modified = meta.modified()
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().map(|(t, _)| modified > *t)
+                        .unwrap_or(true) {
+                        best = Some((modified, path));
+                    }
+                }
+            }
+        }
+        if let Some((_, path)) = best {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                return log_tail_text(&text, lines);
+            }
+        }
+    }
+    let _ = lines;
+    String::new()
+}
+
 /// Drop every entry (Settings Clear button; tests).
 pub fn tstat_log_clear() {
     if let Ok(mut g) = tstat_log_buf().lock() {

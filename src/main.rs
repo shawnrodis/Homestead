@@ -7588,7 +7588,7 @@ if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app
 $backup = "$ExePath.update-backup"
 $hadBackup = $false
 if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
-function RestartService {
+function RestartService($useExeHelper) {
   $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
   if ($s -and $s.Status -eq 'Running') {
     # Still running after the swap means the earlier stop
@@ -7597,9 +7597,21 @@ function RestartService {
     Log 'helper: service still running after install (old binary) - restarting onto new exe'
     if (-not (StopServiceHard)) {
       if (-not $isAdmin) {
-        Log 'helper: relaunching elevated once to restart NOT_STOPPABLE service onto new exe'
-$cmd = 'try { Stop-Service HomesteadService -Force -ErrorAction Stop } catch {}; Start-Sleep 2; $p=(Get-CimInstance Win32_Service -Filter "Name=''HomesteadService''").ProcessId; if ($p) { taskkill /F /T /PID $p }; Start-Sleep 2; Start-Service HomesteadService'
-        try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd; Log "helper: elevated service restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
+        if ($useExeHelper) {
+          # New exe elevated: hard stop + token resync +
+          # start + sensor-build verification in one place.
+          Log 'helper: relaunching new exe elevated once (--hard-restart-service) to restart NOT_STOPPABLE service'
+          try { $ep = Start-Process $ExePath -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '--hard-restart-service'; Log "helper: elevated hard-restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
+        } else {
+          # Rollback: exe is the previous build, which may
+          # not know --hard-restart-service (it would launch
+          # the GUI elevated). Inline hard restart instead,
+          # with restart-on-failure cleared/restored and a
+          # real wait for Stopped before starting.
+          Log 'helper: relaunching elevated once to restart NOT_STOPPABLE service onto new exe'
+$cmd = 'sc.exe failure HomesteadService reset= 86400 actions= ""; sc.exe failureflag HomesteadService 0; try { Stop-Service HomesteadService -Force -ErrorAction Stop } catch {}; Start-Sleep 2; $p=(Get-CimInstance Win32_Service -Filter "Name=''HomesteadService''").ProcessId; if ($p) { taskkill /F /T /PID $p }; foreach ($i in 1..30) { if ((Get-Service HomesteadService).Status -eq ''Stopped'') { break }; Start-Sleep -Milliseconds 500 }; sc.exe failure HomesteadService reset= 86400 actions= restart/5000/restart/5000/restart/30000; sc.exe failureflag HomesteadService 1; Start-Service HomesteadService'
+          try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd; Log "helper: elevated service restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
+        }
       }
     }
     $s.Refresh()
@@ -7617,14 +7629,15 @@ $cmd = 'try { Stop-Service HomesteadService -Force -ErrorAction Stop } catch {};
       try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1',18786); $c.Close(); $ok = $true; break }
       catch { Start-Sleep -Milliseconds 500 }
     }
-    Log "helper: service sensor port 18786 listening=$ok"
+    $svcPid = (Get-CimInstance Win32_Service -Filter "Name='HomesteadService'").ProcessId
+    Log "helper: service sensor port 18786 listening=$ok service_pid=$svcPid status=$($s.Status)"
   }
 }
 function Rollback {
   Log 'helper: rolling back to previous version'
   if ($RollbackMarker) { Set-Content -Path $RollbackMarker -Value $Fingerprint }
   if ($hadBackup) { Copy-Item $backup $ExePath -Force }
-  RestartService
+  RestartService $false
   if (Test-Path $ExePath) { $rp = Start-Process $ExePath -PassThru; Log "helper: rollback relaunched pid=$($rp.Id)" }
 }
 $args = @('/S')
@@ -7642,7 +7655,7 @@ try {
 $target = $ExePath
 if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
 if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; Log "helper: exit code=1"; exit 1 }
-RestartService
+RestartService $true
 # Crash-on-first-launch guard: the new build writes the
 # update-ok marker after ~20s of healthy UI. If it dies
 # before that (or never proves healthy in 180s), roll back
@@ -24546,7 +24559,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.9.0");
+        assert_eq!(APP_VERSION, "2.10.0");
     }
 
     #[test]
@@ -27421,7 +27434,10 @@ mod tests {
         assert!(!staged_is_this_build("", "", "stamp1", "stamp1"));
         for needle in ["StopServiceHard", "NOT_STOPPABLE",
                        "terminating service process tree",
-                       "RestoreServiceFailure", "Win32_Service"] {
+                       "RestoreServiceFailure", "Win32_Service",
+                       "--hard-restart-service",
+                       "RestartService $true",
+                       "RestartService $false"] {
             assert!(WINDOWS_UPDATE_HELPER.contains(needle),
                     "win helper missing {needle}");
         }

@@ -201,8 +201,8 @@ impl MsrEnergy {
             last_watts: None,
         };
         let (unit_msr, energy_msr) = vendor.msrs();
-        let unit = msr.read_msr(unit_msr);
-        let energy = msr.read_msr(energy_msr);
+        let (unit, unit_err) = msr.read_msr_err(unit_msr);
+        let (energy, energy_err) = msr.read_msr_err(energy_msr);
         match (unit, energy) {
             (Some(u), Some(_)) => {
                 msr.unit_joules = energy_unit_joules(u);
@@ -216,8 +216,9 @@ impl MsrEnergy {
                 Some(msr)
             }
             _ => {
-                log_open_failure("msr-unreadable",
-                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU; cpu watts hidden".into());
+                log_open_failure("msr-unreadable", format!(
+                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU (unit_msr={unit_msr:#x} ok={} win32_error={unit_err}, energy_msr={energy_msr:#x} ok={} win32_error={energy_err}); cpu watts hidden",
+                    unit.is_some(), energy.is_some()));
                 None
             }
         }
@@ -227,7 +228,18 @@ impl MsrEnergy {
         self.execute("ioctl_read_msr", index as i64)
     }
 
+    fn read_msr_err(&self, index: u32) -> (Option<u64>, u32) {
+        self.execute_err("ioctl_read_msr", index as i64)
+    }
+
     fn execute(&self, name: &str, arg: i64) -> Option<u64> {
+        self.execute_err(name, arg).0
+    }
+
+    /// Execute a signed-module function; on failure also
+    /// return the Win32 error so temp/watts reasons can
+    /// name it instead of a bare "unreadable".
+    fn execute_err(&self, name: &str, arg: i64) -> (Option<u64>, u32) {
         let mut input = [0u8; FN_NAME_LENGTH + 8];
         input[..name.len()].copy_from_slice(name.as_bytes());
         input[FN_NAME_LENGTH..].copy_from_slice(&arg.to_le_bytes());
@@ -245,7 +257,11 @@ impl MsrEnergy {
                 std::ptr::null_mut(),
             )
         };
-        (ok != 0 && returned >= 8).then(|| u64::from_le_bytes(output))
+        if ok != 0 && returned >= 8 {
+            (Some(u64::from_le_bytes(output)), 0)
+        } else {
+            (None, unsafe { GetLastError() })
+        }
     }
 
     /// CPU temperature (patched 2026-12-28): Intel package
@@ -257,10 +273,17 @@ impl MsrEnergy {
     pub fn cpu_temp(&self) -> (Option<f64>, String) {
         match self.vendor {
             Vendor::Intel => {
-                let tjmax = self.read_msr(0x1A2);
-                let therm = self.read_msr(0x1B1)
-                    .filter(|v| *v != 0)
-                    .or_else(|| self.read_msr(0x19C));
+                let (tjmax, tj_err) = self.read_msr_err(0x1A2);
+                let (pkg, pkg_err) = self.read_msr_err(0x1B1);
+                let (therm, th_err) = match pkg.filter(|v| *v != 0) {
+                    Some(v) => (Some(v), 0),
+                    None => {
+                        let (core, core_err) =
+                            self.read_msr_err(0x19C);
+                        (core, if core.is_some() { 0 }
+                         else { core_err.max(pkg_err) })
+                    }
+                };
                 match (tjmax, therm) {
                     (Some(tj), Some(th)) => {
                         match crate::stats::intel_dts_temp_c(tj, th) {
@@ -268,16 +291,17 @@ impl MsrEnergy {
                                 "intel package dts msr (pawnio)"
                                     .into()),
                             None => (None, format!(
-                                "intel dts implausible                                  (tjmax_msr={tj:#x} therm_msr={th:#x})")),
+                                "intel dts implausible (tjmax_msr={tj:#x} therm_msr={th:#x})")),
                         }
                     }
-                    _ => (None,
-                        "intel dts msr unreadable (pawnio)".into()),
+                    _ => (None, format!(
+                        "intel dts msr unreadable (pawnio tjmax_ok={} win32_error={tj_err}, therm_ok={} win32_error={th_err})",
+                        tjmax.is_some(), therm.is_some())),
                 }
             }
             Vendor::Amd => {
-                match self.execute("ioctl_read_smn", 0x0005_9800) {
-                    Some(raw) if raw != 0 => {
+                match self.execute_err("ioctl_read_smn", 0x0005_9800) {
+                    (Some(raw), _) if raw != 0 => {
                         match crate::stats::amd_tctl_c(raw) {
                             Some(t) => (Some(t),
                                 "amd zen tctl smn (pawnio)".into()),
@@ -285,8 +309,10 @@ impl MsrEnergy {
                                 "amd tctl implausible (smn={raw:#x})")),
                         }
                     }
-                    _ => (None,
-                        "amd tctl smn unreadable (pawnio)".into()),
+                    (Some(_), _) => (None,
+                        "amd tctl smn read zero (pawnio)".into()),
+                    (None, err) => (None, format!(
+                        "amd tctl smn unreadable (pawnio win32_error={err})")),
                 }
             }
         }

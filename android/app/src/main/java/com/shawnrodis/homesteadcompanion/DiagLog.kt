@@ -121,6 +121,30 @@ object DiagLog {
         }
     }
 
+    /** Copy arbitrary log text (desktop logs viewer),
+     *  verified by clipboard readback like [copy]. */
+    fun copyTextToClipboard(ctx: Context, label: String,
+                            text: String): String = try {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+            as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        val back = cm.primaryClip?.getItemAt(0)?.text?.length ?: -1
+        log(ctx, "copy '$label': chars=${text.length} readback=$back")
+        if (back == text.length) "$label copied (${text.length} chars)."
+        else "Copy may have failed (readback $back of ${text.length})."
+    } catch (e: Exception) {
+        "Copy failed: ${e.message}"
+    }
+
+    fun shareText(ctx: Context, subject: String, text: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        ctx.startActivity(Intent.createChooser(intent, subject))
+    }
+
     fun share(ctx: Context) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
