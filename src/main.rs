@@ -7301,13 +7301,21 @@ $svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 function GrantServiceControl {
   if (-not $isAdmin) { return }
-  $sd = (sc.exe sdshow HomesteadService | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
-  if ($sd -and $sd -notmatch '\(A;;[^)]*;;;AU\)') {
-    $ace = '(A;;CCLCSWRPWPLORC;;;AU)'
-    if ($sd -match 'S:') { $new = $sd -replace 'S:', "$ace`S:" } else { $new = "$sd$ace" }
-    sc.exe sdset HomesteadService $new | Out-Null
-    Log 'helper: granted signed-in users service start/stop (future updates need no admin prompt)'
-  }
+  # sc.exe is a console program and this helper runs with no
+  # console (CREATE_NO_WINDOW): calling it directly would give
+  # it a brand-new visible console window. Start-Process
+  # -WindowStyle Hidden keeps it invisible; output via file.
+  $sdFile = [IO.Path]::GetTempFileName()
+  try {
+    Start-Process sc.exe -ArgumentList 'sdshow','HomesteadService' -Wait -WindowStyle Hidden -RedirectStandardOutput $sdFile -RedirectStandardError "$sdFile.err" | Out-Null
+    $sd = (Get-Content $sdFile | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
+    if ($sd -and $sd -notmatch '\(A;;[^)]*;;;AU\)') {
+      $ace = '(A;;CCLCSWRPWPLORC;;;AU)'
+      if ($sd -match 'S:') { $new = $sd -replace 'S:', "$ace`S:" } else { $new = "$sd$ace" }
+      Start-Process sc.exe -ArgumentList 'sdset','HomesteadService',$new -Wait -WindowStyle Hidden | Out-Null
+      Log 'helper: granted signed-in users service start/stop (future updates need no admin prompt)'
+    }
+  } finally { Remove-Item $sdFile,"$sdFile.err" -Force -ErrorAction SilentlyContinue }
 }
 if ($svc -and $svc.Status -ne 'Stopped') {
   Log 'helper: stopping HomesteadService'
@@ -7344,7 +7352,7 @@ function Rollback {
   if ($RollbackMarker) { Set-Content -Path $RollbackMarker -Value $Fingerprint }
   if ($hadBackup) { Copy-Item $backup $ExePath -Force }
   RestartService
-  if (Test-Path $ExePath) { Start-Process $ExePath }
+  if (Test-Path $ExePath) { $rp = Start-Process $ExePath -PassThru; Log "helper: rollback relaunched pid=$($rp.Id)" }
 }
 $args = @('/S')
 # NSIS /D must be last and unquoted; only pass it when the path
@@ -7353,7 +7361,8 @@ $args = @('/S')
 if ($InstallDir -notmatch ' ') { $args += "/D=$InstallDir" }
 Log "helper: running installer silently args=$($args -join ' ')"
 try {
-  $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru
+  $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
+  Log "helper: installer spawned pid=$($proc.Id) window=Hidden"
   Log "helper: installer exit $($proc.ExitCode)"
   if ($proc.ExitCode -ne 0) { Rollback; exit 1 }
 } catch { Log "helper: installer failed $_"; Rollback; exit 1 }
@@ -7367,7 +7376,7 @@ RestartService
 # to the previous exe and quarantine this build.
 if ($OkMarker) { Remove-Item $OkMarker -Force -ErrorAction SilentlyContinue }
 $proc = Start-Process $target -PassThru
-Log 'helper: relaunched, waiting for healthy-first-launch marker'
+Log "helper: relaunched pid=$($proc.Id), waiting for healthy-first-launch marker"
 $deadline = (Get-Date).AddSeconds(180)
 $healthy = $false
 while ((Get-Date) -lt $deadline) {
@@ -22913,10 +22922,15 @@ impl App {
             }
         };
         match spawned {
-            Ok(_) => {
+            Ok(child) => {
                 self.update_manual_install = false;
                 note_session_end_reason("update-install");
-                crate::hap::tstat_log("self-update helper spawned; quitting to install");
+                crate::hap::tstat_log(&format!(
+                    "self-update helper spawned pid={} flags={}; quitting to install",
+                    child.id(),
+                    if cfg!(target_os = "windows") {
+                        "CREATE_NO_WINDOW+WindowStyleHidden"
+                    } else { "none" }));
                 flush_pending_config_save(true);
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -22943,10 +22957,11 @@ impl App {
                 flush_pending_config_save(true);
                 self.quitting = true;
                 match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
-                    Ok(_) => {
+                    Ok(child) => {
                         note_session_end_reason("update-install");
-                        crate::hap::tstat_log(
-                            "update: manual installer spawned; quitting to install");
+                        crate::hap::tstat_log(&format!(
+                            "update: manual installer spawned pid={} flags=CREATE_NO_WINDOW; quitting to install",
+                            child.id()));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(e) => {
@@ -23418,6 +23433,46 @@ mod tests {
             path: path.into(),
             fps_mode: default_cam_fps_mode(),
         }
+    }
+
+    #[test]
+    fn every_windows_spawn_hides_its_console() {
+        // GUI app: a console child without CREATE_NO_WINDOW
+        // gets a visible console (stray empty cmd.exe). Every
+        // named Windows Command::new must pair with
+        // hide_console / creation_flags nearby.
+        let sources = [
+            include_str!("main.rs"), include_str!("hap.rs"),
+            include_str!("pairing.rs"), include_str!("power.rs"),
+            include_str!("service.rs"), include_str!("stats.rs"),
+            include_str!("outside.rs"), include_str!("hwinfo.rs"),
+            include_str!("processes.rs"), include_str!("bridge.rs"),
+            include_str!("send_log.rs"), include_str!("crash.rs"),
+        ];
+        let names = ["cmd", "powershell", "powershell.exe", "reg",
+                     "taskkill", "sc.exe", "rundll32", "explorer",
+                     "netsh", "getmac", "icacls", "nvidia-smi",
+                     "ipconfig"];
+        for src in sources {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains("Command::new")
+                    && names.iter().any(|n| line.contains(
+                        &format!("\"{n}\"")))
+                {
+                    let window = lines[i..(i + 14).min(lines.len())]
+                        .join("\n");
+                    assert!(window.contains("hide_console")
+                            || window.contains("creation_flags"),
+                        "unhidden spawn at line {}: {line}", i + 1);
+                }
+            }
+        }
+        // The update helper itself must never call a console
+        // program directly (it runs console-less, so the child
+        // would get a fresh visible console).
+        assert!(!WINDOWS_UPDATE_HELPER.contains("\n  sc.exe")
+                && !WINDOWS_UPDATE_HELPER.contains("\n    sc.exe"));
     }
 
     #[test]
@@ -25017,7 +25072,10 @@ mod tests {
             UpdateInstall::WindowsSelfUpdate
         );
         // Windows helper: waits, backs up, silent NSIS, relaunch, rollback.
-        for needle in ["PidToWait", "'/S'", "/D=", "Rollback", "Start-Process $target", "update-backup"] {
+        for needle in ["PidToWait", "'/S'", "/D=", "Rollback", "Start-Process $target", "update-backup",
+                       // No visible console from the helper: sc.exe and
+                       // the silent installer run WindowStyle Hidden.
+                       "Start-Process sc.exe", "-WindowStyle Hidden"] {
             assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win helper missing {needle}");
         }
     }
