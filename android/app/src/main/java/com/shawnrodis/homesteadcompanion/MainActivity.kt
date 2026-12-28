@@ -1976,6 +1976,7 @@ fun PcStatsCard(
     var awake by remember(thisPc?.id) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(awake) { onAwakeChange?.invoke(awake) }
     var error by remember(thisPc?.id) { mutableStateOf<String?>(null) }
+    var lastSeenMs by remember(thisPc?.id) { mutableStateOf(0L) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var wakeOpen by remember(thisPc?.id) { mutableStateOf(false) }
     var sensorsOpen by remember(thisPc?.id) { mutableStateOf(false) }
@@ -2058,6 +2059,7 @@ fun PcStatsCard(
             if (result.first != null) {
                 stats = result.first
                 error = null
+                lastSeenMs = System.currentTimeMillis()
             } else {
                 // No stale stats once a fresh poll fails.
                 stats = null
@@ -2066,6 +2068,12 @@ fun PcStatsCard(
                 challengerStreak = 0
                 error = result.third
             }
+            if (result.second == false && awake != false)
+                Routes.logThrottled(ctx, "unreach-${thisPc?.id}",
+                    "poll: ${thisPc?.name} unreachable " +
+                    "(not proven asleep) last_seen_age_s=" +
+                    "${if (lastSeenMs > 0) (System.currentTimeMillis() - lastSeenMs) / 1000 else -1} " +
+                    "failure=${result.third?.take(120)}")
             awake = result.second
             if (result.first != null) onActivityChange?.invoke()
             // Offline/asleep computers back off instead of
@@ -2108,7 +2116,7 @@ fun PcStatsCard(
         Text(
             when (awake) {
                 true -> "\u25cf Awake"
-                false -> "\u25cb Offline / asleep"
+                false -> "\u25cb Unreachable"
                 null -> "\u2026 Checking"
             },
             color = if (awake == true) Green else Dim, fontSize = 12.sp,
@@ -2118,7 +2126,10 @@ fun PcStatsCard(
         val st = stats
         when {
             awake == false -> {
-                Text("Offline / asleep", color = Dim, fontSize = 12.sp)
+                Text("Unreachable — Homestead not responding" +
+                    if (lastSeenMs > 0) " \u00b7 last seen " +
+                        "${(System.currentTimeMillis() - lastSeenMs) / 60000} min ago"
+                    else "", color = Dim, fontSize = 12.sp)
             }
             st?.enabled == false -> {
                 Text("Stats unavailable from this computer — turn on \"Share Computer stats\" " +
@@ -2529,7 +2540,7 @@ fun TopProcessesSheet(metric: String, pc: PairedPc?, hostname: String,
                 // No stale process stats after a failed poll.
                 result = null
                 val unreachable = Power.isUnreachable(r.second)
-                error = if (unreachable) "Offline / asleep" else r.second
+                error = if (unreachable) "Unreachable" else r.second
                 if (unreachable) {
                     unreachableStreak++
                     minOf(60_000L,

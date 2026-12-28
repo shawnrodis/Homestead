@@ -441,7 +441,7 @@ object Widgets {
         // older than that window is stale by definition.
         if (Power.lastReachable(ctx, pc) != true || cached == null ||
             System.currentTimeMillis() - cached.second > 35 * 60_000L)
-            return hideStats(title, "Offline / asleep")
+            return hideStats(title, "Unreachable")
         val (stats, ms) = cached
         if (stats.enabled == false)
             return hideStats(stats.hostname, "Stats off on desktop")

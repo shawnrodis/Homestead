@@ -62,8 +62,13 @@ pub fn parse_sc_state(text: &str) -> ServiceState {
     if text.contains("1060") || text.to_lowercase().contains("does not exist") {
         return ServiceState::NotInstalled;
     }
-    if text.contains("RUNNING") { return ServiceState::Running; }
-    if text.contains("STOPPED") || text.contains("START_PENDING")
+    // START_PENDING is not stopped: sc start there returns
+    // 1056 already-running (field 2026-12-28 12:56, logged
+    // as a failed start while the service was up/wedged).
+    if text.contains("RUNNING") || text.contains("START_PENDING") {
+        return ServiceState::Running;
+    }
+    if text.contains("STOPPED")
         || text.contains("STOP_PENDING") || text.contains("PAUSED") {
         return ServiceState::Stopped;
     }
@@ -100,12 +105,33 @@ pub fn try_start_service() -> bool {
     match crate::output_logged(
         "service-start", "sc.exe",
         &["start".into(), SERVICE_NAME.into()], &mut cmd) {
-        Ok(out) => out.status.success(),
+        // 1056 = already running: success, not failure.
+        Ok(out) => out.status.success()
+            || out.status.code() == Some(1056),
         Err(_) => false,
     }
 }
 #[cfg(not(target_os = "windows"))]
 pub fn try_start_service() -> bool { false }
+
+/// Restart a wedged-but-running service (SCM says Running,
+/// listener not answering): stop, wait for Stopped, start.
+/// Users hold stop/start in the DACL. Caller logs.
+#[cfg(target_os = "windows")]
+pub fn try_restart_service() -> bool {
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args(["stop", SERVICE_NAME]);
+    let _ = crate::output_logged(
+        "service-stop", "sc.exe",
+        &["stop".into(), SERVICE_NAME.into()], &mut cmd);
+    for _ in 0..60 {
+        if service_state() == ServiceState::Stopped { break; }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    try_start_service()
+}
+#[cfg(not(target_os = "windows"))]
+pub fn try_restart_service() -> bool { false }
 
 /// First-launch auto-install decision (pure, unit-tested):
 /// prompt once when the service is enabled, never offered, and
@@ -423,7 +449,31 @@ fn start_endpoint() -> Result<(), String> {
     };
     // retry_bind: installed mid-session while desktop owns 18781,
     // wait and take over when desktop exits.
-    crate::power::start_power_server_ctx(token, stats, phone, ctx, true);
+    crate::power::start_power_server_ctx(token.clone(), stats, phone, ctx, true);
+    // Self-watchdog: SCM Running but listener wedged reads as
+    // "asleep" to Companion forever (2026-12-28). Probe our
+    // own endpoint; 3 misses -> exit so SCM restart-on-failure
+    // brings a fresh process (GUI fallback covers the gap).
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(90));
+        let mut misses = 0;
+        loop {
+            let tok = token.read().map(|t| t.clone())
+                .unwrap_or_default();
+            if crate::power::probe_service(&tok) == Some(true) {
+                misses = 0;
+            } else {
+                misses += 1;
+                log(&format!(
+                    "service: listener health probe miss {misses}/3"));
+                if misses >= 3 {
+                    log("service: listener wedged — exiting for SCM restart");
+                    std::process::exit(1);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    });
     log(&format!(
         "service: endpoint starting (SYSTEM, port {}, stats {}, on-demand sampling)",
         crate::power::POWER_PORT,

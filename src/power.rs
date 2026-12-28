@@ -1261,8 +1261,19 @@ pub fn start_power_server_ctx(
                     }
                     match state {
                         crate::service::ServiceState::Running => {
+                            // GUI owns it because service was
+                            // silent/stopped: restart service
+                            // so a fresh process bind-retries,
+                            // then release (releasing to a
+                            // wedged service = nobody serves).
                             crate::hap::tstat_log(
-                                "power: SYSTEM service running but desktop owns 18781 — releasing port so service (PawnIO temps/wattage) takes over");
+                                "power: SYSTEM service running but desktop owns 18781 — restarting service, then releasing port for takeover");
+                            let ok = crate::service::
+                                try_restart_service();
+                            crate::hap::tstat_log(&format!(
+                                "power: service restart {}",
+                                if ok { "accepted" }
+                                else { "FAILED" }));
                             crate::outside::stop_manager();
                             release.store(true, Ordering::SeqCst);
                             return;

@@ -9424,7 +9424,24 @@ impl App {
                                     if ok { "accepted" }
                                     else { "FAILED" }));
                             }
-                            for _ in 0..24 {
+                            // 15 s max, not 2 min: a wedged
+                            // service must not read as asleep
+                            // (2026-12-28 12:56-12:58). Running
+                            // but silent = restart it once.
+                            if matches!(
+                                crate::service::service_state(),
+                                crate::service::ServiceState::Running)
+                            {
+                                crate::hap::tstat_log(
+                                    "power: service Running but 18781 silent — restarting wedged service");
+                                let ok = crate::service::
+                                    try_restart_service();
+                                crate::hap::tstat_log(&format!(
+                                    "power: wedged service restart {}",
+                                    if ok { "accepted" }
+                                    else { "FAILED" }));
+                            }
+                            for _ in 0..3 {
                                 std::thread::sleep(
                                     Duration::from_secs(5));
                                 if crate::power::probe_service(
@@ -9435,7 +9452,7 @@ impl App {
                                 }
                             }
                             crate::hap::tstat_log(
-                                "power: service installed but not answering after 2 min — desktop binds 18781 as fallback");
+                                "power: service installed but not answering after 15 s — desktop binds 18781 as fallback");
                         }
                     }
                     let ctx = crate::power::PowerContext {

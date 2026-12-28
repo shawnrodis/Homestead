@@ -54,7 +54,19 @@ Section "Homestead" SecApp
     IfSilent svc_stop_done
     ExecShellWait "runas" "sc.exe" "stop HomesteadService" SW_HIDE
   svc_stop_wait:
-    Sleep 2000
+    ; Wait for STOPPED (up to 30 s): starting while still
+    ; stopping returns 1056, then the service finishes
+    ; stopping and nothing starts it (2026-12-28).
+    StrCpy $2 0
+  svc_stop_poll:
+    nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "STOPPED"'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" svc_stop_done
+    IntOp $2 $2 + 1
+    IntCmp $2 60 svc_stop_done
+    Sleep 500
+    Goto svc_stop_poll
   svc_stop_done:
   SetOutPath "$INSTDIR"
   File "Homestead.exe"
