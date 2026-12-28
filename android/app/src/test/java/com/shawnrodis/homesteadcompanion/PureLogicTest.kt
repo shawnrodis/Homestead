@@ -381,4 +381,132 @@ class SendLogIssueUrlTest {
         assertTrue(DiagLog.issueUrl("", "0.12.0")
             .contains("log%20is%20empty"))
     }
+
+    @Test fun fleetBundleBoundsAndNamesFailures() {
+        val big = (0 until 500).joinToString("\n") {
+            "line $it " + "x".repeat(80) }
+        val bundle = Fleet.assembleBundle("header", listOf(
+            Fleet.BundleSection("Picket logs — DESKTOP", big),
+            Fleet.BundleSection("PaperTrail logs — DESKTOP",
+                null, "no log found"),
+            Fleet.BundleSection("Toolbox logs — DESKTOP",
+                "(phone/web only)"),
+        ))
+        assertTrue(bundle.contains("===== Picket logs — DESKTOP ====="))
+        assertTrue(bundle.contains("[truncated: newest"))
+        assertTrue(bundle.contains("line 499"))
+        assertTrue(!bundle.contains("line 0 "))
+        assertTrue(bundle.contains(
+            "[failed: no log found]"))
+        assertTrue(bundle.contains("(phone/web only)"))
+        // Per-section char bound respected (plus header/truncation note).
+        assertTrue(bundle.length < 6000 + 2000)
+    }
+
+    @Test fun fleetHealthDriftCrashAndVerdicts() {
+        fun app(id: String, v: String?, latest: String?,
+                crash: Boolean = false) = Fleet.FleetApp(
+            id, id, "available", true, v, latest,
+            null, null, null, crash)
+        fun catalog(apps: List<Fleet.FleetApp>,
+                    stale: Boolean = false) = Fleet.Catalog(
+            "PC", "2.11.0", "b", "desktop", true, "0.2.0",
+            60, stale, null, 60, null, null, apps)
+        val health = Fleet.health(listOf(
+            Fleet.PcFleet("DESKTOP", catalog(listOf(
+                app("picket", "1.3.0", "1.4.0"),
+                app("papertrail", "0.3.0", "0.3.0",
+                    crash = true)))),
+            Fleet.PcFleet("SERVER", catalog(listOf(
+                app("picket", "1.4.0", "1.4.0")), stale = true)),
+            Fleet.PcFleet("MAC", null, "unreachable"),
+        ))
+        assertEquals(2, health.reachable)
+        assertEquals(3, health.total)
+        assertEquals(1, health.updatesOwed)
+        assertEquals(1, health.crashBadges)
+        assertEquals(1, health.drift.size)
+        assertTrue(health.drift[0].contains("DESKTOP v1.3.0"))
+        assertTrue(health.drift[0].contains("SERVER v1.4.0"))
+        assertTrue(health.staleWarnings.any {
+            it.contains("SERVER") })
+        // Unknown is never "Current".
+        assertEquals("Unknown", Fleet.updateVerdict(
+            app("picket", null, null)))
+        assertEquals("Current", Fleet.updateVerdict(
+            app("picket", "1.4.0", "1.4.0")))
+        assertEquals("Update owed", Fleet.updateVerdict(
+            app("picket", "1.3.0", "1.4.0")))
+    }
+
+    @Test fun fleetErrorWordingAndRelayExclusion() {
+        // app_log_not_found is NOT an old desktop.
+        val notFound = Fleet.logsErrorMessage(404,
+            "app_log_not_found", "no log", "DESKTOP", "Picket")
+        assertTrue(notFound.contains("not found on DESKTOP"))
+        assertTrue(!notFound.contains("too old"))
+        // Bare 404 = old desktop, named version.
+        val old = Fleet.logsErrorMessage(404, null,
+            "not found", "DESKTOP", "Picket")
+        assertTrue(old.contains("too old"))
+        assertTrue(old.contains("v2.11.0"))
+        // Relay exclusion named.
+        val relay = Fleet.logsErrorMessage(null, null,
+            "unreachable. Relay is not used for logs",
+            "DESKTOP", "Picket")
+        assertTrue(relay.contains("never ride relay"))
+        assertTrue(Routes.relayExcluded("/power/logs?app=picket"))
+        assertTrue(Routes.relayExcluded("/power/logs?catalog=1"))
+        assertTrue(Routes.relayExcluded("/power/lr-action"))
+        assertTrue(Routes.relayExcluded("/power/lr-state"))
+        assertTrue(Routes.relayExcluded("/power/lr-status?id=x"))
+        assertTrue(!Routes.relayExcluded("/power/stats"))
+        assertTrue(!Routes.relayExcluded("/power/status"))
+    }
+
+    @Test fun fleetGzipRoundtrip() {
+        val text = "log line with some detail\n".repeat(200)
+        val encoded = Fleet.gzipB64(text)
+        assertTrue(encoded.length < text.length)
+        assertEquals(text, Fleet.gunzipB64(encoded))
+        val o = org.json.JSONObject()
+            .put("log_gzip_b64", encoded)
+        assertEquals(text, Fleet.logTextOf(o))
+        val plain = org.json.JSONObject().put("log", "plain")
+        assertEquals("plain", Fleet.logTextOf(plain))
+    }
+
+    @Test fun fleetCatalogParseStaleAndRollback() {
+        val o = org.json.JSONObject("""
+            {"computer":"DESKTOP","version":"2.11.0",
+             "build_stamp":"b1","served_by":"service",
+             "lr":{"installed":true,"lr_version":"0.2.0",
+               "age_secs":7200,"stale":true,
+               "stale_reason":"rate limited",
+               "catalog":{"age_secs":7200,
+                 "rate_limit_until":123456,
+                 "next_check_at":999999}},
+             "apps":[{"id":"picket","label":"Picket",
+               "log_state":"available","installed":true,
+               "installed_version":"1.3.0",
+               "latest_version":"1.4.0","patch_at":111,
+               "last_updated_at":222,
+               "update_state":"update-owed",
+               "crash_suspected":true,
+               "crash_hint":"panic: boom",
+               "rollback_available":true,
+               "previous_version":"1.2.0"}]}
+        """)
+        val c = Fleet.parseCatalog(o, "fallback")
+        assertEquals("DESKTOP", c.computer)
+        assertTrue(c.lrInstalled)
+        assertTrue(c.lrStale)
+        assertEquals("0.2.0", c.lrVersion)
+        assertEquals(1, c.apps.size)
+        assertTrue(c.apps[0].crashSuspected)
+        assertEquals(true, c.apps[0].rollbackAvailable)
+        assertEquals("1.2.0", c.apps[0].previousVersion)
+        assertEquals("Update owed",
+            Fleet.updateVerdict(c.apps[0]))
+    }
 }

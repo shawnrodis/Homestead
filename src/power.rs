@@ -830,7 +830,8 @@ pub fn dispatch(
     }
     if matches!(path, "/power/stats" | "/power/status"
         | "/power/identity" | "/power/register-phone")
-        || path.starts_with("/power/logs") {
+        || path.starts_with("/power/logs")
+        || path.starts_with("/power/lr-") {
         log_peer_identity(body, path, ctx);
     }
     let result = dispatch_inner(method, path, body, peer, via_hs1, stats, phone, ctx);
@@ -1127,6 +1128,310 @@ pub fn build_logs_text(
     }
 }
 
+/// Fleet/LR dispatch (v2.11.0), split out of dispatch_inner.
+/// Auth already done by the caller (paired token / HS1).
+fn fleet_dispatch(
+    method: &str, path: &str, body: &Value,
+    ctx: &Arc<PowerContext>,
+) -> (u16, Value, Option<String>) {
+    use crate::fleet::*;
+    let served_by = if ctx.service { "service" } else { "desktop" };
+    let stamp = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S").to_string();
+    let now = crate::outside::now_secs();
+    let roots = profile_roots(ctx.service);
+    let base = lr_base_dir(&roots);
+    let lr = read_lr_state_cached(base.as_deref(), now);
+    let envelope = |extra: Value| -> Value {
+        let mut o = json!({
+            "computer": hostname(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "build_stamp": crate::crash::BUILD_STAMP,
+            "served_by": served_by,
+            "fetched_at": stamp,
+        });
+        if let (Some(o), Some(e)) =
+            (o.as_object_mut(), extra.as_object()) {
+            for (k, v) in e { o.insert(k.clone(), v.clone()); }
+        }
+        o
+    };
+
+    if path.starts_with("/power/lr-state") {
+        let apps = catalog_json(&roots, &lr);
+        crate::hap::tstat_log(&format!(
+            "power: lr-state fetched installed={} lr_version={} stale={} served_by={served_by} peer={}",
+            lr["installed"], lr["lr_version"].as_str()
+                .unwrap_or("unknown"), lr["stale"],
+            peer_identity_label(body)));
+        return (200, envelope(json!({
+            "lr": lr, "apps": apps,
+        })), None);
+    }
+
+    if path.starts_with("/power/lr-status") {
+        let pairs = parse_query(path);
+        let id = query_get(&pairs, "id")
+            .map(|s| s.to_string())
+            .or_else(|| body["id"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        if !valid_command_id(&id) {
+            return (400, json!({ "error": "bad_id",
+                "detail": "command id is missing or malformed" }),
+                None);
+        }
+        let status = lr_status(base.as_deref(), &id);
+        return (200, envelope(status), None);
+    }
+
+    if path.starts_with("/power/lr-action") {
+        if method != "POST" {
+            return (405, json!({ "error": "method_not_allowed" }),
+                None);
+        }
+        let action = body["action"].as_str().unwrap_or("");
+        let app = body["app"].as_str().unwrap_or("");
+        let id = body["id"].as_str().unwrap_or("");
+        let confirm = body["confirm"].as_bool().unwrap_or(false);
+        if !LR_ACTIONS.contains(&action) {
+            return (400, json!({ "error": "unknown_action",
+                "detail": "action is not on the allowlist" }), None);
+        }
+        if !valid_command_id(id) {
+            return (400, json!({ "error": "bad_id",
+                "detail": "command id is missing or malformed" }),
+                None);
+        }
+        // refresh / update-all act on the whole catalog;
+        // every other action names exactly one app.
+        let app_optional = matches!(action, "refresh" | "update-all");
+        if !app_optional && !valid_action_app(app, &lr) {
+            return (400, json!({ "error": "unknown_app",
+                "app": app,
+                "detail": "app is not a fleet app or advertised by Launching Reality" }),
+                None);
+        }
+        if app_optional && !app.is_empty()
+            && !valid_action_app(app, &lr) {
+            return (400, json!({ "error": "unknown_app",
+                "app": app }), None);
+        }
+        if lr_action_needs_confirm(action) && !confirm {
+            return (400, json!({ "error": "confirm_required",
+                "action": action, "app": app,
+                "detail": "this action needs an explicit confirmation" }),
+                None);
+        }
+        let Some(base) = base else {
+            crate::hap::tstat_log(&format!(
+                "power: lr-action refused (no Launching Reality) action={action} app={app} id={id} peer={}",
+                peer_identity_label(body)));
+            return (404, json!({ "error": "lr_not_found",
+                "detail": "Launching Reality is not installed on this computer, or has never run" }),
+                None);
+        };
+        // Audit both ends: Companion logs the press, this
+        // line (with the peer version) logs the queueing.
+        crate::hap::tstat_log(&format!(
+            "power: lr-action action={action} app={} id={id} confirm={confirm} served_by={served_by} peer={}",
+            if app.is_empty() { "(catalog)" } else { app },
+            peer_identity_label(body)));
+        return match write_lr_command(
+            &base, id, action, app, confirm, now) {
+            Ok((state, existing)) => (200, envelope(json!({
+                "id": id, "action": action, "app": app,
+                "state": state, "existing": existing,
+            })), None),
+            Err(e) if e == "id_conflict" => (409, json!({
+                "error": "id_conflict", "id": id,
+                "detail": "that command id was already used for a different action" }),
+                None),
+            Err(e) => (500, json!({ "error": "lr_write_failed",
+                "detail": e }), None),
+        };
+    }
+
+    // /power/logs?app=<slug>&lines=N | ?catalog=1
+    let pairs = parse_query(path);
+    if query_get(&pairs, "path").is_some()
+        || query_get(&pairs, "file").is_some() {
+        return (400, json!({ "error": "path_not_allowed",
+            "detail": "logs are fetched by app slug only" }), None);
+    }
+    if query_get(&pairs, "catalog") == Some("1") {
+        let apps = catalog_json(&roots, &lr);
+        crate::hap::tstat_log(&format!(
+            "power: fleet catalog fetched apps={} lr_installed={} served_by={served_by} peer={}",
+            apps.len(), lr["installed"],
+            peer_identity_label(body)));
+        return (200, envelope(json!({
+            "catalog": true, "lr": lr, "apps": apps,
+        })), None);
+    }
+    let slug = query_get(&pairs, "app").unwrap_or("homestead");
+    let Some(app) = fleet_app(slug) else {
+        return (400, json!({ "error": "unknown_app",
+            "app": slug,
+            "detail": "app is not on the fleet registry" }), None);
+    };
+    let lines = logs_line_bound(path);
+    let (installed, installed_version, latest) =
+        app_versions(slug, &lr);
+
+    if slug == "homestead" {
+        // Existing GUI+service sections, unchanged.
+        let (sections, desktop_build, service_build) =
+            if ctx.service {
+                let gui = crate::hap::gui_diag_tail(lines);
+                let sections = format!(
+                    "--- desktop GUI log ---\n{}\n--- Companion service log ---\n{}",
+                    if gui.is_empty() {
+                        "(no GUI diagnostics.log found)".to_string()
+                    } else { gui },
+                    crate::hap::tstat_log_text());
+                (sections, None,
+                 Some(crate::crash::BUILD_STAMP.to_string()))
+            } else {
+                let svc = crate::hap::service_log_tail();
+                let sections = format!(
+                    "--- Companion service log ---\n{}\n--- desktop GUI log ---\n{}",
+                    if svc.is_empty() {
+                        "(no service log)".to_string()
+                    } else { svc },
+                    crate::hap::tstat_log_text());
+                let svc_build = ctx.token.as_ref()
+                    .and_then(|t| t.read().ok().map(|t| t.clone()))
+                    .and_then(|tok| fetch_sensor_stats(&tok).ok())
+                    .and_then(|v| v["build_stamp"].as_str()
+                        .map(|b| b.to_string()));
+                (sections,
+                 Some(crate::crash::BUILD_STAMP.to_string()),
+                 svc_build)
+            };
+        let (text, kept, total) = build_logs_text(
+            &hostname(), served_by,
+            desktop_build.as_deref(), service_build.as_deref(),
+            &stamp, &sections, lines);
+        crate::hap::tstat_log(&format!(
+            "power: desktop logs fetched lines={kept}/{total} served_by={served_by} desktop_build={} service_build={} peer={}",
+            desktop_build.as_deref().unwrap_or("unknown"),
+            service_build.as_deref().unwrap_or("unknown"),
+            peer_identity_label(body)));
+        return (200, envelope(json!({
+            "app": "homestead", "label": "Homestead",
+            "desktop_build": desktop_build,
+            "service_build": service_build,
+            "installed": installed,
+            "installed_version": installed_version,
+            "latest_version": latest,
+            "catalog_age_secs": lr["catalog"]["age_secs"],
+            "catalog_stale": lr["stale"],
+            "lines_requested": lines,
+            "lines_returned": kept,
+            "total_lines": total,
+            "log": text,
+        })), None);
+    }
+
+    if app.kind == "phone_web_only" {
+        return (404, json!({
+            "error": "app_log_not_found", "app": slug,
+            "label": app.label,
+            "detail": format!(
+                "{} is phone/web only — it has no desktop log on {}",
+                app.label, hostname()),
+        }), None);
+    }
+    // Delta pull (optimization): ?offset=N returns only
+    // bytes after N plus next_offset; rotation is flagged.
+    let offset = query_get(&pairs, "offset")
+        .and_then(|v| v.parse::<u64>().ok());
+    let want_gzip = query_get(&pairs, "gzip") == Some("1")
+        || body["accept_gzip"].as_bool() == Some(true);
+    if let Some(offset) = offset {
+        if let Some(path) = find_app_log(app, &roots) {
+            if let Some((delta, next, rotated)) =
+                read_delta(&path, offset, 512 * 1024) {
+                let clean: Vec<String> = delta.lines()
+                    .map(crate::hap::sanitize_log_line).collect();
+                let text = clean.join("\n");
+                let gz = if want_gzip {
+                    gzip_b64(&text)
+                        .filter(|g| g.len() < text.len())
+                } else { None };
+                crate::hap::tstat_log(&format!(
+                    "power: fleet logs delta app={slug} offset={offset} next_offset={next} rotated={rotated} gzip={} peer={}",
+                    gz.is_some(), peer_identity_label(body)));
+                return (200, envelope(json!({
+                    "app": slug, "label": app.label,
+                    "installed_version": installed_version,
+                    "latest_version": latest,
+                    "offset": offset, "next_offset": next,
+                    "rotated": rotated,
+                    "lines_returned": clean.len(),
+                    "log": if gz.is_some() { Value::Null }
+                        else { json!(text) },
+                    "log_gzip_b64": gz,
+                })), None);
+            }
+        }
+        return (404, json!({
+            "error": "app_log_not_found", "app": slug,
+            "label": app.label,
+            "detail": "no log file to pull a delta from",
+        }), None);
+    }
+    let Some(raw) = fetch_app_log_raw(app, &roots, lines) else {
+        crate::hap::tstat_log(&format!(
+            "power: fleet logs app={slug} not found served_by={served_by} peer={}",
+            peer_identity_label(body)));
+        return (404, json!({
+            "error": "app_log_not_found", "app": slug,
+            "label": app.label,
+            "detail": format!(
+                "no {} log found on {} — the app may not be installed there, or has not written a log yet",
+                app.label, hostname()),
+        }), None);
+    };
+    let (text, kept, total) = app_log_text(
+        app, &hostname(), &stamp,
+        installed_version.as_deref(), latest.as_deref(),
+        &raw, lines);
+    let crash = crash_hint(&raw);
+    crate::hap::tstat_log(&format!(
+        "power: fleet logs fetched app={slug} lines={kept}/{total} installed_version={} latest_version={} crash_suspected={} served_by={served_by} peer={}",
+        installed_version.as_deref().unwrap_or("unknown"),
+        latest.as_deref().unwrap_or("unknown"),
+        crash.is_some(), peer_identity_label(body)));
+    let gz = if want_gzip {
+        gzip_b64(&text).filter(|g| g.len() < text.len())
+    } else { None };
+    let next_offset = find_app_log(app, &roots)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len());
+    (200, envelope(json!({
+        "app": slug, "label": app.label,
+        "desktop_build": if ctx.service { Value::Null }
+            else { json!(crate::crash::BUILD_STAMP) },
+        "service_build": if ctx.service {
+            json!(crate::crash::BUILD_STAMP) } else { Value::Null },
+        "installed": installed,
+        "installed_version": installed_version,
+        "latest_version": latest,
+        "catalog_age_secs": lr["catalog"]["age_secs"],
+        "catalog_stale": lr["stale"],
+        "crash_suspected": crash.is_some(),
+        "crash_hint": crash,
+        "lines_requested": lines,
+        "lines_returned": kept,
+        "total_lines": total,
+        "next_offset": next_offset,
+        "log": if gz.is_some() { Value::Null }
+            else { json!(text) },
+        "log_gzip_b64": gz,
+    })), None)
+}
+
 fn dispatch_inner(
     method: &str,
     path: &str,
@@ -1138,71 +1443,18 @@ fn dispatch_inner(
     ctx: &Arc<PowerContext>,
 ) -> (u16, Value, Option<String>) {
     use crate::outside::PeerClass;
-    // Desktop logs for Companion (v2.10.0): paired-only —
-    // LAN HTTP token auth / HS1 handshake already gated this
-    // dispatch; relay never allowlists it (size + privacy).
-    // Same sanitized text as Copy diagnostics, bounded.
-    // POST too: HttpURLConnection turns GET+body into POST
-    // on the LAN rung (the _peer body rides along).
+    // Fleet logs + Launching Reality broker (v2.11.0):
+    // paired-only — LAN HTTP token auth / HS1 handshake
+    // already gated this dispatch; relay never allowlists
+    // any of it (size + privacy, both ends). POST too:
+    // HttpURLConnection turns GET+body into POST on the
+    // LAN rung (the _peer body rides along).
     if matches!(method, "GET" | "POST")
-        && path.starts_with("/power/logs") {
-        let lines = logs_line_bound(path);
-        let (sections, desktop_build, service_build) = if ctx.service {
-            // Service ring + GUI diagnostics.log tail: the
-            // elevation ask lives in the GUI log, the sensor
-            // proof in the service log — both, labeled.
-            let gui = crate::hap::gui_diag_tail(lines);
-            let sections = format!(
-                "--- desktop GUI log ---\n{}\n--- Companion service log ---\n{}",
-                if gui.is_empty() {
-                    "(no GUI diagnostics.log found)".to_string()
-                } else { gui },
-                crate::hap::tstat_log_text());
-            (sections, None,
-             Some(crate::crash::BUILD_STAMP.to_string()))
-        } else {
-            let svc = crate::hap::service_log_tail();
-            let sections = format!(
-                "--- Companion service log ---\n{}\n--- desktop GUI log ---\n{}",
-                if svc.is_empty() {
-                    "(no service log)".to_string()
-                } else { svc },
-                crate::hap::tstat_log_text());
-            // Service build via its sensor port when up.
-            let svc_build = ctx.token.as_ref()
-                .and_then(|t| t.read().ok().map(|t| t.clone()))
-                .and_then(|tok| fetch_sensor_stats(&tok).ok())
-                .and_then(|v| v["build_stamp"].as_str()
-                    .map(|b| b.to_string()));
-            (sections,
-             Some(crate::crash::BUILD_STAMP.to_string()), svc_build)
-        };
-        let stamp = chrono::Local::now()
-            .format("%Y-%m-%d %H:%M:%S").to_string();
-        let (text, kept, total) = build_logs_text(
-            &hostname(),
-            if ctx.service { "service" } else { "desktop" },
-            desktop_build.as_deref(), service_build.as_deref(),
-            &stamp, &sections, lines);
-        crate::hap::tstat_log(&format!(
-            "power: desktop logs fetched lines={kept}/{total} served_by={} desktop_build={} service_build={} peer={}",
-            if ctx.service { "service" } else { "desktop" },
-            desktop_build.as_deref().unwrap_or("unknown"),
-            service_build.as_deref().unwrap_or("unknown"),
-            peer_identity_label(body)));
-        return (200, json!({
-            "computer": hostname(),
-            "version": env!("CARGO_PKG_VERSION"),
-            "build_stamp": crate::crash::BUILD_STAMP,
-            "served_by": if ctx.service { "service" } else { "desktop" },
-            "desktop_build": desktop_build,
-            "service_build": service_build,
-            "fetched_at": stamp,
-            "lines_requested": lines,
-            "lines_returned": kept,
-            "total_lines": total,
-            "log": text,
-        }), None);
+        && (path.starts_with("/power/logs")
+            || path.starts_with("/power/lr-state")
+            || path.starts_with("/power/lr-action")
+            || path.starts_with("/power/lr-status")) {
+        return fleet_dispatch(method, path, body, ctx);
     }
     // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
     // Same opt-in as stats — nothing sampled while stats are off.
@@ -1802,9 +2054,10 @@ pub fn start_power_server_ctx(
                 if bind_attempts < 12 { 5 } else { 30 }));
         };
         crate::hap::tstat_log(&format!(
-            "power: listening on {POWER_PORT} ({} listener(s), {})",
+            "power: listening on {POWER_PORT} ({} listener(s), {}) bind=0.0.0.0+[::] firewall[{}]",
             listeners.len(),
-            if ctx.service { "SYSTEM service, pre-login" } else { "desktop" }));
+            if ctx.service { "SYSTEM service, pre-login" } else { "desktop" },
+            crate::pairing::firewall_rule_status()));
         // Outside manager: mapping/presence/HS1 for the owner.
         {
             let dispatch_stats = stats.clone();
@@ -1829,7 +2082,46 @@ pub fn start_power_server_ctx(
         #[cfg(target_os = "windows")]
         if !ctx.service {
             let release = release.clone();
+            let rebind_token = token.clone();
+            let rebind_stats = stats.clone();
+            let rebind_phone = phone.clone();
+            let rebind_ctx = (*ctx).clone();
             std::thread::spawn(move || {
+                // After releasing, prove the service took
+                // over; if nobody answers, rebind — a wedged
+                // service must not leave 18781 dead while
+                // the GUI looks healthy (2026-12-28).
+                let verify_takeover = |release: &Arc<AtomicBool>| {
+                    for _ in 0..12 {
+                        std::thread::sleep(Duration::from_secs(5));
+                        let tok = rebind_token.read()
+                            .map(|t| t.clone()).unwrap_or_default();
+                        match probe_service_ex(&tok) {
+                            ProbeVerdict::Service => {
+                                crate::hap::tstat_log(
+                                    "power: service takeover verified — service answers 18781");
+                                return;
+                            }
+                            ProbeVerdict::TokenMismatch => {
+                                crate::hap::tstat_log(
+                                    "power: service took 18781 but REJECTS pairing token — healing via elevated resync");
+                                std::thread::spawn(|| {
+                                    crate::service::heal_token_mismatch();
+                                });
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    crate::hap::tstat_log(
+                        "power: service did NOT take over 18781 within 60s of release — desktop rebinding as fallback");
+                    let _ = release;
+                    start_power_server_ctx(
+                        rebind_token.clone(),
+                        rebind_stats.clone(),
+                        rebind_phone.clone(),
+                        rebind_ctx.clone(), false);
+                };
                 // Grace: a service still starting after an update
                 // gets its chance via the startup yield first.
                 std::thread::sleep(Duration::from_secs(15));
@@ -1867,6 +2159,7 @@ pub fn start_power_server_ctx(
                             }
                             crate::outside::stop_manager();
                             release.store(true, Ordering::SeqCst);
+                            verify_takeover(&release);
                             return;
                         }
                         crate::service::ServiceState::Stopped => {
@@ -1888,6 +2181,7 @@ pub fn start_power_server_ctx(
                                     Duration::from_secs(5));
                                 crate::outside::stop_manager();
                                 release.store(true, Ordering::SeqCst);
+                                verify_takeover(&release);
                                 return;
                             }
                             std::thread::sleep(
@@ -1900,6 +2194,61 @@ pub fn start_power_server_ctx(
                             return;
                         }
                         crate::service::ServiceState::Unknown => {}
+                    }
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            });
+        }
+        // Listener health self-check: loopback identity
+        // probe with our own token. Three silent misses =
+        // wedged accept loop (LAN timeouts, healthy UI):
+        // service exits for SCM restart (its watchdog),
+        // GUI rebinds fresh listeners.
+        {
+            let health_token = token.clone();
+            let health_stats = stats.clone();
+            let health_phone = phone.clone();
+            let health_ctx = (*ctx).clone();
+            let health_release = release.clone();
+            let is_service = ctx.service;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(60));
+                let mut misses = 0;
+                loop {
+                    if health_release.load(Ordering::SeqCst) {
+                        return; // released to service on purpose
+                    }
+                    let tok = health_token.read()
+                        .map(|t| t.clone()).unwrap_or_default();
+                    match probe_service_ex(&tok) {
+                        ProbeVerdict::Service
+                        | ProbeVerdict::Desktop => { misses = 0; }
+                        verdict => {
+                            misses += 1;
+                            crate::hap::tstat_log(&format!(
+                                "power: listener health probe miss {misses}/3 verdict={verdict:?} served_by={}",
+                                if is_service { "service" }
+                                else { "desktop" }));
+                            if misses >= 3 {
+                                if is_service {
+                                    crate::hap::tstat_log(
+                                        "power: service listener wedged — exiting for SCM restart");
+                                    std::process::exit(1);
+                                }
+                                crate::hap::tstat_log(
+                                    "power: desktop listener wedged — rebinding 18781");
+                                health_release.store(
+                                    true, Ordering::SeqCst);
+                                std::thread::sleep(
+                                    Duration::from_secs(1));
+                                start_power_server_ctx(
+                                    health_token.clone(),
+                                    health_stats.clone(),
+                                    health_phone.clone(),
+                                    health_ctx.clone(), false);
+                                return;
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_secs(30));
                 }
@@ -1946,18 +2295,61 @@ pub fn start_power_server_ctx(
 /// the SYSTEM service? Desktop uses this at startup to yield the
 /// port to the service instead of racing it. Token-authorized
 /// identity probe on loopback; None = nobody answered.
-pub fn probe_service(token: &str) -> Option<bool> {
-    let mut stream = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{POWER_PORT}").parse().ok()?,
-        Duration::from_millis(700)).ok()?;
+/// Who owns 18781, judged from the identity probe.
+/// TokenMismatch is its own verdict: the old probe parsed
+/// a 401 {"error":"unauthorized"} as service=false, so the
+/// GUI yielded to a service that was rejecting the pairing
+/// token and Companion read "unreachable" forever while
+/// the desktop looked healthy (field 2026-12-28 16:14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeVerdict {
+    Service, Desktop, TokenMismatch, Silent,
+}
+
+/// Pure verdict from HTTP status + body.
+pub fn probe_verdict(status: u16, body: &Value) -> ProbeVerdict {
+    match status {
+        401 | 403 => ProbeVerdict::TokenMismatch,
+        200 if body["service"].as_bool() == Some(true) =>
+            ProbeVerdict::Service,
+        200 => ProbeVerdict::Desktop,
+        _ => ProbeVerdict::Silent,
+    }
+}
+
+pub fn probe_service_ex(token: &str) -> ProbeVerdict {
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{POWER_PORT}")
+            .parse().unwrap_or_else(|_| "127.0.0.1:18781"
+                .parse().unwrap()),
+        Duration::from_millis(700)) else {
+        return ProbeVerdict::Silent;
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let req = format!(
         "GET /power/identity HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
+    if stream.write_all(req.as_bytes()).is_err() {
+        return ProbeVerdict::Silent;
+    }
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).ok()?;
-    let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
-    Some(body["service"].as_bool().unwrap_or(false))
+    if stream.read_to_string(&mut resp).is_err() {
+        return ProbeVerdict::Silent;
+    }
+    let status: u16 = resp.split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body: Value = resp.split("\r\n\r\n").nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    probe_verdict(status, &body)
+}
+
+pub fn probe_service(token: &str) -> Option<bool> {
+    match probe_service_ex(token) {
+        ProbeVerdict::Service => Some(true),
+        ProbeVerdict::Desktop => Some(false),
+        // Mismatch/silent: caller must not yield on this.
+        ProbeVerdict::TokenMismatch | ProbeVerdict::Silent => None,
+    }
 }
 
 #[cfg(test)]
@@ -2019,6 +2411,78 @@ mod tests {
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("", "abc"));
     }
+    #[test]
+    fn probe_verdict_names_token_mismatch() {
+        // Field 2026-12-28: a 401 identity reply parsed as
+        // "another Homestead owns 18781", the GUI yielded,
+        // and Companion was unreachable while the desktop
+        // looked healthy. 401 is its own verdict now.
+        assert_eq!(probe_verdict(401,
+            &json!({"error": "unauthorized"})),
+            ProbeVerdict::TokenMismatch);
+        assert_eq!(probe_verdict(200,
+            &json!({"service": true})), ProbeVerdict::Service);
+        assert_eq!(probe_verdict(200,
+            &json!({"service": false})), ProbeVerdict::Desktop);
+        assert_eq!(probe_verdict(0, &Value::Null),
+            ProbeVerdict::Silent);
+    }
+
+    #[test]
+    fn fleet_dispatch_rejects_unknown_and_unconfirmed() {
+        use crate::outside::PeerClass;
+        let (stats, phone, ctx) = test_dispatch_ctx();
+        let call = |method: &str, path: &str, body: Value| {
+            dispatch(method, path, &body,
+                PeerClass::Private, false, None,
+                &stats, &phone, &ctx)
+        };
+        // Unknown slug: 400, distinct from not-found.
+        let (status, body, _) = call("GET",
+            "/power/logs?app=../evil", json!({}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "unknown_app");
+        // No path parameter, ever.
+        let (status, body, _) = call("GET",
+            "/power/logs?app=picket&path=/etc/passwd", json!({}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "path_not_allowed");
+        // Phone/web-only app: honest 404 app_log_not_found.
+        let (status, body, _) = call("GET",
+            "/power/logs?app=toolbox", json!({}));
+        assert_eq!(status, 404);
+        assert_eq!(body["error"], "app_log_not_found");
+        // Catalog: metadata only, app field validated shape.
+        let (status, body, _) = call("GET",
+            "/power/logs?catalog=1", json!({}));
+        assert_eq!(status, 200);
+        assert!(body["apps"].as_array().unwrap().len() >= 11);
+        // LR actions: allowlist + confirm gate + id shape.
+        let (status, body, _) = call("POST", "/power/lr-action",
+            json!({"action": "shell", "app": "picket",
+                   "id": "x1"}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "unknown_action");
+        let (status, body, _) = call("POST", "/power/lr-action",
+            json!({"action": "uninstall", "app": "picket",
+                   "id": "x2"}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "confirm_required");
+        let (status, body, _) = call("POST", "/power/lr-action",
+            json!({"action": "update", "app": "../evil",
+                   "id": "x3"}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "unknown_app");
+        let (status, _, _) = call("GET",
+            "/power/lr-status?id=../evil", json!({}));
+        assert_eq!(status, 400);
+        // lr-state always answers with honest installed flag.
+        let (status, body, _) = call("GET",
+            "/power/lr-state", json!({}));
+        assert_eq!(status, 200);
+        assert!(body["lr"]["installed"].is_boolean());
+    }
+
     #[test]
     fn sensor_diag_logs_transitions_and_heartbeat_only() {
         assert!(sensor_diag_due(None, "a", 0));

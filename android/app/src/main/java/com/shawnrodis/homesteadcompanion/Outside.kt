@@ -1729,9 +1729,29 @@ object Routes {
     private fun httpResult(pc: PairedPc, r: HttpResult): JSONObject {
         if (r.status == 401)
             throw ApiException("${pc.name} refused the power token — pair with it again.")
-        if (r.status != 200)
-            throw ApiException("${pc.name} power endpoint error (HTTP ${r.status}).")
+        if (r.status != 200) {
+            // Carry status + broker error code: flattening
+            // this to a generic message made a current
+            // desktop's app_log_not_found read as an old
+            // desktop with no logs endpoint (2026-12-28).
+            val body = r.json()
+            val code = body.optString("error")
+                .takeIf { it.isNotEmpty() }
+            val detail = body.optString("detail")
+                .takeIf { it.isNotEmpty() }
+            throw ApiException(
+                detail ?: code
+                    ?: "${pc.name} power endpoint error (HTTP ${r.status}).",
+                status = r.status, errorCode = code)
+        }
         return r.json()
+    }
+
+    /** Paths that never ride the relay rung (size +
+     *  privacy), mirroring the desktop allowlist. Pure. */
+    fun relayExcluded(path: String): Boolean {
+        val base = path.substringBefore('?')
+        return base == "/power/logs" || base.startsWith("/power/lr-")
     }
 
     private fun hs1Request(
@@ -1747,9 +1767,12 @@ object Routes {
             // fallback) key off it, and the bare error text
             // ("not found") hid it over HS1 rungs.
             throw ApiException(
-                respBody.optString("error")
+                respBody.optString("detail")
+                    .ifEmpty { respBody.optString("error") }
                     .ifEmpty { "${pc.name} answered over HS1" } +
-                    " (HTTP $status)", status = status)
+                    " (HTTP $status)", status = status,
+                errorCode = respBody.optString("error")
+                    .takeIf { it.isNotEmpty() })
         return respBody
     }
 
@@ -1848,9 +1871,12 @@ object Routes {
                         "${pc.name} refused the pairing — pair with it again.")
                 if (status != 200)
                     throw ApiException(
-                        respBody.optString("error")
+                        respBody.optString("detail")
+                            .ifEmpty { respBody.optString("error") }
                             .ifEmpty { "${pc.name} answered over relay" } +
-                            " (HTTP $status)", status = status)
+                            " (HTTP $status)", status = status,
+                        errorCode = respBody.optString("error")
+                            .takeIf { it.isNotEmpty() })
                 if (path == "/power/stats")
                     relayStatsCache[pc.id] =
                         System.currentTimeMillis() to JSONObject(respBody.toString())
@@ -1949,6 +1975,11 @@ object Routes {
                 listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED,
                     Rung.PUNCH, Rung.RELAY)
             else listOf(Rung.LAN)
+            // Logs/LR never ride relay: drop the rung and
+            // say so in the failure, instead of a relay 404
+            // that reads like an old desktop.
+            val effectiveLadder = if (relayExcluded(path))
+                ladder.filter { it != Rung.RELAY } else ladder
             // The rung that last worked goes first while it is
             // fresh: away from home that skips the LAN timeout
             // every poll, and a just-proven VPN rung refreshes
@@ -1963,10 +1994,22 @@ object Routes {
                     (rung != Rung.VPN || OpenVpn.snapshot(ctx).connected)
             }
             val rungs = if (preferred != null && preferred != Rung.LAN)
-                listOf(preferred) + ladder.filter { it != preferred }
-            else ladder
+                listOf(preferred) +
+                    effectiveLadder.filter { it != preferred }
+            else effectiveLadder
             val now = System.currentTimeMillis()
-            val failures = mutableListOf<String>()
+            // Every route named in the final failure, tried
+            // or not — a generic "unreachable" hid a service
+            // token mismatch behind a healthy desktop
+            // (field 2026-12-28 16:14).
+            val outcomes = mutableMapOf<Rung, String>()
+            if (!pc.outsideEnabled) {
+                for (rung in Rung.values())
+                    if (rung != Rung.LAN) outcomes[rung] =
+                        "not tried (outside access off for this computer)"
+            }
+            if (relayExcluded(path)) outcomes[Rung.RELAY] =
+                "not used for logs/Launching Reality (size + privacy)"
             for (rung in rungs) {
                 // Cooldowns keep 1-second stats polling from
                 // paying the full ladder every tick while away:
@@ -1988,6 +2031,8 @@ object Routes {
                     (rung == lastRoute[pc.id] || rung == preferred)
                 if (!cooldownBypass &&
                     now - failedAt < cooldown && failedAt != 0L) {
+                    outcomes[rung] = "skipped (cooldown " +
+                        "${(cooldown - (now - failedAt)) / 1000}s left after earlier failure)"
                     continue
                 }
                 val budget = when (rung) {
@@ -2017,14 +2062,33 @@ object Routes {
                     if (e.message?.contains("429") == true)
                         rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
                     else rungCooldownMs.remove("${pc.id}|$rung")
-                    failures += "${rung.label}: ${e.message}"
+                    outcomes[rung] = e.message ?: "failed"
                     logThrottled(ctx, "rung-${pc.id}-${rung.label}",
                         "routes: ${pc.name} ${rung.label} failed — ${e.message}")
+                } catch (e: ApiException) {
+                    // Definitive answer from a route (401 token
+                    // refused, 404, broker error): name the
+                    // route, keep status/errorCode, stop the
+                    // ladder — other rungs share the token.
+                    outcomes[rung] = e.message ?: "refused"
+                    val detail = Rung.values().joinToString("; ") {
+                        r -> "${r.label}: " +
+                            (outcomes[r] ?: "not tried") }
+                    DiagLog.log(ctx, "routes: ${pc.name} " +
+                        "${rung.label} definitive failure " +
+                        "status=${e.status} " +
+                        "error=${e.errorCode} — ${e.message} " +
+                        "[$detail]")
+                    throw ApiException(
+                        "${e.message} [${rung.label}] " +
+                            "Routes: $detail",
+                        status = e.status, errorCode = e.errorCode)
                 }
             }
-            val message = "${pc.name} unreachable — asleep, off, or Homestead not running." +
-                if (failures.isNotEmpty())
-                    " (${failures.joinToString("; ")})" else ""
+            val routeDetail = Rung.values().joinToString("; ") {
+                r -> "${r.label}: ${outcomes[r] ?: "not tried"}" }
+            val message = "${pc.name} unreachable. " +
+                "Routes: $routeDetail"
             val delay = backoff.noteFailure(
                 System.currentTimeMillis(), urgency, message)
             if (delay > 0) {
@@ -2032,7 +2096,7 @@ object Routes {
                 // repeats inside the window never reach here.
                 DiagLog.log(ctx, "routes: ${pc.name} full ladder failed " +
                     "(${backoff.failures}x); polling backoff ${delay / 1000}s " +
-                    "(${urgency.name.lowercase()})")
+                    "(${urgency.name.lowercase()}) — $routeDetail")
             }
             throw ApiException(message)
         }

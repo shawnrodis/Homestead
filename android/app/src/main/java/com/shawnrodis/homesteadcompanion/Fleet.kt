@@ -1,0 +1,693 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+/** Fleet logs + Launching Reality client (Companion
+ *  v0.14.0). Talks to the paired computer's broker
+ *  (/power/logs, /power/lr-*) over the existing route
+ *  ladder; relay is excluded for these paths in Routes
+ *  (size + privacy), so a relay-only computer gets an
+ *  honest "direct route needed" failure, never a bare 404
+ *  misreported as an old desktop. No GitHub calls here:
+ *  fleet status comes from Launching Reality state via
+ *  the broker, or it is unknown. */
+object Fleet {
+
+    data class FleetApp(
+        val id: String, val label: String,
+        val logState: String, // available|not_found|phone_web_only|unknown
+        val installed: Boolean?,
+        val installedVersion: String?,
+        val latestVersion: String?,
+        val patchAt: String?, val lastUpdatedAt: String?,
+        val updateState: String?,
+        val crashSuspected: Boolean = false,
+        val crashHint: String? = null,
+        val rollbackAvailable: Boolean? = null,
+        val previousVersion: String? = null,
+    )
+
+    data class Catalog(
+        val computer: String,
+        val homesteadVersion: String?,
+        val buildStamp: String?,
+        val servedBy: String?,
+        val lrInstalled: Boolean,
+        val lrVersion: String?,
+        val lrAgeSecs: Long?,
+        val lrStale: Boolean,
+        val lrStaleReason: String?,
+        val catalogAgeSecs: Long?,
+        val rateLimitUntil: String?,
+        val nextCheckAt: String?,
+        val apps: List<FleetApp>,
+    )
+
+    data class AppLogs(
+        val app: String, val label: String,
+        val computer: String, val text: String,
+        val installedVersion: String?,
+        val latestVersion: String?,
+        val crashSuspected: Boolean,
+        val linesReturned: Int, val totalLines: Int,
+        val nextOffset: Long? = null,
+        val rotated: Boolean = false,
+    )
+
+    data class LrStatus(
+        val id: String, val state: String,
+        val detail: String?, val relaunch: Boolean?,
+    )
+
+    // ---- pure helpers (unit-tested) ----
+
+    private fun str(o: JSONObject?, k: String): String? {
+        if (o == null || o.isNull(k)) return null
+        return o.optString(k).takeIf { it.isNotEmpty() }
+    }
+
+    private fun boolOrNull(o: JSONObject?, k: String): Boolean? {
+        if (o == null || o.isNull(k)) return null
+        return o.optBoolean(k)
+    }
+
+    private fun longOrNull(o: JSONObject?, k: String): Long? {
+        if (o == null || o.isNull(k)) return null
+        return o.optLong(k, -1).takeIf { it >= 0 }
+    }
+
+    /** Timestamp display: epoch secs/ms -> local date-time,
+     *  ISO strings pass through, null stays unknown. */
+    fun timeLabel(raw: String?): String {
+        if (raw.isNullOrEmpty()) return "unknown"
+        val n = raw.toLongOrNull() ?: return raw
+        val ms = if (n > 1_000_000_000_000L) n else n * 1000
+        return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+            .format(Date(ms))
+    }
+
+    fun ageLabel(secs: Long?): String = when {
+        secs == null -> "unknown age"
+        secs < 90 -> "${secs}s old"
+        secs < 5400 -> "${secs / 60}m old"
+        secs < 172_800 -> "${secs / 3600}h old"
+        else -> "${secs / 86_400}d old"
+    }
+
+    /** Update owed / current / unknown. "Current" is only
+     *  claimed when both versions are known and equal (or
+     *  LR explicitly says current); missing proof is
+     *  unknown, never current. */
+    fun updateVerdict(app: FleetApp): String {
+        val state = (app.updateState ?: "").lowercase()
+        if (state.contains("owed") || state.contains("available")
+            || state.contains("update") && !state.contains("up-to-date")
+            && !state.contains("current")) return "Update owed"
+        if (app.installed == false) return "Not installed"
+        val iv = app.installedVersion
+        val lv = app.latestVersion
+        if (iv != null && lv != null) {
+            return if (iv == lv && app.patchAt == null)
+                "Current" else "Update owed"
+        }
+        if (state.contains("current")
+            || state.contains("up-to-date")) return "Current"
+        return "Unknown"
+    }
+
+    fun parseCatalog(o: JSONObject, fallbackName: String): Catalog {
+        val lr = o.optJSONObject("lr")
+        val catalog = lr?.optJSONObject("catalog")
+        val apps = mutableListOf<FleetApp>()
+        val arr = o.optJSONArray("apps")
+        if (arr != null) for (i in 0 until arr.length()) {
+            val a = arr.optJSONObject(i) ?: continue
+            val id = str(a, "id") ?: continue
+            apps += FleetApp(
+                id = id,
+                label = str(a, "label") ?: id,
+                logState = str(a, "log_state") ?: "unknown",
+                installed = boolOrNull(a, "installed"),
+                installedVersion = str(a, "installed_version"),
+                latestVersion = str(a, "latest_version"),
+                patchAt = if (a.isNull("patch_at")) null
+                    else a.opt("patch_at")?.toString(),
+                lastUpdatedAt = if (a.isNull("last_updated_at"))
+                    null else a.opt("last_updated_at")?.toString(),
+                updateState = str(a, "update_state"),
+                crashSuspected = a.optBoolean("crash_suspected"),
+                crashHint = str(a, "crash_hint"),
+                rollbackAvailable = boolOrNull(a, "rollback_available"),
+                previousVersion = str(a, "previous_version"),
+            )
+        }
+        return Catalog(
+            computer = str(o, "computer") ?: fallbackName,
+            homesteadVersion = str(o, "version"),
+            buildStamp = str(o, "build_stamp"),
+            servedBy = str(o, "served_by"),
+            lrInstalled = lr?.optBoolean("installed") ?: false,
+            lrVersion = str(lr, "lr_version"),
+            lrAgeSecs = longOrNull(lr, "age_secs"),
+            lrStale = lr?.optBoolean("stale", true) ?: true,
+            lrStaleReason = str(lr, "stale_reason"),
+            catalogAgeSecs = longOrNull(catalog, "age_secs"),
+            rateLimitUntil = if (catalog == null
+                || catalog.isNull("rate_limit_until")) null
+                else catalog.opt("rate_limit_until")?.toString(),
+            nextCheckAt = if (catalog == null
+                || catalog.isNull("next_check_at")) null
+                else catalog.opt("next_check_at")?.toString(),
+            apps = apps,
+        )
+    }
+
+    /** Fleet-log failure wording (pure). The broker's
+     *  app_log_not_found is distinct from an old desktop
+     *  (404 with no such error code), and relay exclusion
+     *  is named instead of looking like a dead computer. */
+    fun logsErrorMessage(status: Int?, errorCode: String?,
+                         message: String?, pcName: String,
+                         appLabel: String): String = when {
+        errorCode == "app_log_not_found" ->
+            "$appLabel log not found on $pcName — the app may " +
+                "not be installed there, or has not written a " +
+                "log yet. $pcName answered, so this is not an " +
+                "old-desktop problem."
+        errorCode == "unknown_app" ->
+            "$pcName does not know the app \"$appLabel\"."
+        errorCode == "lr_not_found" ->
+            "Launching Reality is not installed on $pcName, " +
+                "or has never run there."
+        message?.contains("relay is not used") == true ->
+            "Could not fetch $appLabel logs from $pcName: " +
+                "only the relay route answered, and logs / " +
+                "Launching Reality never ride relay (size + " +
+                "privacy). A direct route is needed."
+        status == 404 ->
+            "$pcName answered but has no fleet-logs endpoint — " +
+                "its Homestead build is too old. Update " +
+                "Homestead on $pcName to v2.11.0 or newer, " +
+                "then try again."
+        else -> "Could not fetch $appLabel logs from $pcName: " +
+            (message ?: "unreachable")
+    }
+
+    /** gzip transport decode (pure roundtrip-tested). */
+    fun gunzipB64(encoded: String): String {
+        val gz = Base64.getDecoder().decode(encoded)
+        return GZIPInputStream(ByteArrayInputStream(gz))
+            .readBytes().toString(Charsets.UTF_8)
+    }
+
+    fun gzipB64(text: String): String {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use {
+            it.write(text.toByteArray(Charsets.UTF_8)) }
+        return Base64.getEncoder().encodeToString(out.toByteArray())
+    }
+
+    /** Log text from a broker reply: gzip field when the
+     *  broker negotiated it, plain field otherwise. */
+    fun logTextOf(o: JSONObject): String {
+        val gz = str(o, "log_gzip_b64")
+        if (gz != null) {
+            try { return gunzipB64(gz) } catch (e: Exception) {
+                // Fall through to plain if present.
+            }
+        }
+        return o.optString("log")
+    }
+
+    // ---- bundle assembly (Copy all logs) ----
+
+    data class BundleSection(
+        val title: String, val body: String?,
+        val error: String? = null,
+    )
+
+    /** One clipboard text from many sections, each bounded
+     *  to the newest [maxLines] lines / [maxChars] chars
+     *  with truncation stated. Failures are named in place,
+     *  never silently dropped. Pure. */
+    fun assembleBundle(header: String,
+                       sections: List<BundleSection>,
+                       maxLines: Int = 120,
+                       maxChars: Int = 6000): String {
+        val sb = StringBuilder(header.trimEnd())
+        for (section in sections) {
+            sb.append("\n\n===== ").append(section.title)
+                .append(" =====\n")
+            if (section.error != null) {
+                sb.append("[failed: ").append(section.error)
+                    .append("]")
+                continue
+            }
+            val body = section.body ?: ""
+            if (body.isBlank()) {
+                sb.append("(empty)")
+                continue
+            }
+            val lines = body.lines()
+            var kept = lines.takeLast(maxLines)
+            var text = kept.joinToString("\n")
+            var charTruncated = false
+            if (text.length > maxChars) {
+                text = text.takeLast(maxChars)
+                // Whole lines only after the char cut.
+                val nl = text.indexOf('\n')
+                if (nl >= 0) text = text.substring(nl + 1)
+                kept = text.lines()
+                charTruncated = true
+            }
+            if (kept.size < lines.size || charTruncated) {
+                sb.append("[truncated: newest ${kept.size} of " +
+                    "${lines.size} lines" +
+                    (if (charTruncated)
+                        ", ${text.length} of ${body.length} chars"
+                    else "") + "]\n")
+            }
+            sb.append(text)
+        }
+        return sb.toString()
+    }
+
+    // ---- fleet health / drift (pure) ----
+
+    data class PcFleet(val pcName: String,
+                       val catalog: Catalog?,
+                       val error: String? = null)
+
+    data class Health(
+        val reachable: Int, val total: Int,
+        val updatesOwed: Int,
+        val staleWarnings: List<String>,
+        val drift: List<String>,
+        val crashBadges: Int,
+    )
+
+    /** Health header + version drift across computers.
+     *  Drift = same app, known installed version (or patch
+     *  stamp) differs between two reachable computers. */
+    fun health(pcs: List<PcFleet>): Health {
+        val reachable = pcs.count { it.catalog != null }
+        var owed = 0
+        var crashes = 0
+        val stale = mutableListOf<String>()
+        for (pc in pcs) {
+            val c = pc.catalog ?: continue
+            owed += c.apps.count { updateVerdict(it) == "Update owed" }
+            crashes += c.apps.count { it.crashSuspected }
+            if (!c.lrInstalled) {
+                stale += "${pc.pcName}: Launching Reality not " +
+                    "installed / never run — versions unknown"
+            } else if (c.lrStale) {
+                stale += "${pc.pcName}: catalog stale " +
+                    "(${ageLabel(c.catalogAgeSecs ?: c.lrAgeSecs)})" +
+                    (c.lrStaleReason?.let { " — $it" } ?: "")
+            }
+            if (c.rateLimitUntil != null) {
+                stale += "${pc.pcName}: catalog rate-limited " +
+                    "until ${timeLabel(c.rateLimitUntil)}"
+            }
+        }
+        val drift = mutableListOf<String>()
+        val byApp = mutableMapOf<String, MutableList<Pair<String, FleetApp>>>()
+        for (pc in pcs) {
+            val c = pc.catalog ?: continue
+            for (app in c.apps) {
+                if (app.installedVersion != null) {
+                    byApp.getOrPut(app.id) { mutableListOf() } +=
+                        pc.pcName to app
+                }
+            }
+        }
+        for ((_, entries) in byApp.toSortedMap()) {
+            val versions = entries.map {
+                it.second.installedVersion +
+                    (it.second.patchAt?.let { p -> " (patch $p)" } ?: "")
+            }.distinct()
+            if (entries.size > 1 && versions.size > 1) {
+                val label = entries.first().second.label
+                drift += "$label differs: " + entries.joinToString(
+                    ", ") { (pc, app) ->
+                    "$pc v${app.installedVersion}" +
+                        (app.patchAt?.let { " patch $it" } ?: "")
+                }
+            }
+        }
+        return Health(reachable, pcs.size, owed, stale, drift,
+            crashes)
+    }
+
+    // ---- broker calls (blocking) ----
+
+    private fun peerBody(): JSONObject =
+        JSONObject().put("_peer", Power.peerJson())
+
+    fun catalog(ctx: Context, pc: PairedPc): Catalog {
+        try {
+            val o = Power.call(ctx, "GET",
+                "/power/logs?catalog=1", timeoutMs = 15000,
+                pc = pc, body = peerBody())
+            val result = parseCatalog(o, pc.name)
+            DiagLog.log(ctx, "fleet catalog ${pc.name}: " +
+                "apps=${result.apps.size} " +
+                "lr_installed=${result.lrInstalled} " +
+                "lr_version=${result.lrVersion ?: "unknown"} " +
+                "stale=${result.lrStale}; ${Power.ownLabel()}")
+            return result
+        } catch (e: Exception) {
+            val msg = logsErrorMessage(
+                (e as? ApiException)?.status,
+                (e as? ApiException)?.errorCode,
+                e.message, pc.name, "fleet catalog")
+            DiagLog.log(ctx, "fleet catalog ${pc.name}: " +
+                "FAILED — $msg")
+            throw ApiException(msg,
+                status = (e as? ApiException)?.status,
+                errorCode = (e as? ApiException)?.errorCode)
+        }
+    }
+
+    fun lrState(ctx: Context, pc: PairedPc): Catalog {
+        try {
+            val o = Power.call(ctx, "GET", "/power/lr-state",
+                timeoutMs = 15000, pc = pc, body = peerBody())
+            return parseCatalog(o, pc.name)
+        } catch (e: Exception) {
+            val msg = logsErrorMessage(
+                (e as? ApiException)?.status,
+                (e as? ApiException)?.errorCode,
+                e.message, pc.name, "Launching Reality state")
+            throw ApiException(msg,
+                status = (e as? ApiException)?.status,
+                errorCode = (e as? ApiException)?.errorCode)
+        }
+    }
+
+    fun appLogs(ctx: Context, pc: PairedPc, app: FleetApp,
+                lines: Int = 300, offset: Long? = null): AppLogs {
+        val bounded = lines.coerceIn(1, 1000)
+        val path = "/power/logs?app=${app.id}&lines=$bounded" +
+            "&gzip=1" + (offset?.let { "&offset=$it" } ?: "")
+        try {
+            val o = Power.call(ctx, "GET", path,
+                timeoutMs = 20000, pc = pc, body = peerBody())
+            val returnedApp = str(o, "app")
+            if (returnedApp != null && returnedApp != app.id) {
+                throw ApiException(
+                    "${pc.name} answered with ${returnedApp} logs " +
+                        "when ${app.label} logs were asked for — " +
+                        "refusing to show the wrong app's log.")
+            }
+            val result = AppLogs(
+                app = app.id,
+                label = str(o, "label") ?: app.label,
+                computer = str(o, "computer") ?: pc.name,
+                text = logTextOf(o),
+                installedVersion = str(o, "installed_version"),
+                latestVersion = str(o, "latest_version"),
+                crashSuspected = o.optBoolean("crash_suspected"),
+                linesReturned = o.optInt("lines_returned"),
+                totalLines = o.optInt("total_lines"),
+                nextOffset = longOrNull(o, "next_offset"),
+                rotated = o.optBoolean("rotated"),
+            )
+            DiagLog.log(ctx, "fleet logs ${pc.name}/${app.id}: " +
+                "fetched ${result.linesReturned}/" +
+                "${result.totalLines} lines " +
+                "installed=${result.installedVersion ?: "unknown"} " +
+                "latest=${result.latestVersion ?: "unknown"}; " +
+                Power.ownLabel())
+            return result
+        } catch (e: Exception) {
+            if (e is ApiException
+                && e.message?.contains("wrong app") == true) throw e
+            val msg = logsErrorMessage(
+                (e as? ApiException)?.status,
+                (e as? ApiException)?.errorCode,
+                e.message, pc.name, app.label)
+            DiagLog.log(ctx, "fleet logs ${pc.name}/${app.id}: " +
+                "FAILED — $msg")
+            throw ApiException(msg,
+                status = (e as? ApiException)?.status,
+                errorCode = (e as? ApiException)?.errorCode)
+        }
+    }
+
+    /** Queue one LR action. Destructive actions must have
+     *  been confirmed in the UI; confirm rides to the
+     *  broker, which refuses without it. Audit-logged here
+     *  and on the desktop (with peer version). */
+    fun lrAction(ctx: Context, pc: PairedPc, action: String,
+                 app: String, confirm: Boolean = false,
+                 id: String = UUID.randomUUID().toString())
+        : LrStatus {
+        val body = peerBody()
+            .put("action", action).put("app", app)
+            .put("id", id).put("confirm", confirm)
+        DiagLog.log(ctx, "lr-action ${pc.name}: queue " +
+            "action=$action app=${app.ifEmpty { "(catalog)" }} " +
+            "id=$id confirm=$confirm; ${Power.ownLabel()}")
+        try {
+            val o = Power.call(ctx, "POST", "/power/lr-action",
+                timeoutMs = 20000, pc = pc, body = body)
+            val status = LrStatus(
+                id = str(o, "id") ?: id,
+                state = str(o, "state") ?: "queued",
+                detail = str(o, "detail"),
+                relaunch = boolOrNull(o, "relaunch"))
+            DiagLog.log(ctx, "lr-action ${pc.name}: $action " +
+                "$app id=$id -> ${status.state}")
+            return status
+        } catch (e: Exception) {
+            val msg = logsErrorMessage(
+                (e as? ApiException)?.status,
+                (e as? ApiException)?.errorCode,
+                e.message, pc.name, app.ifEmpty { "catalog" })
+            DiagLog.log(ctx, "lr-action ${pc.name}: $action " +
+                "$app FAILED — $msg")
+            throw ApiException(msg,
+                status = (e as? ApiException)?.status,
+                errorCode = (e as? ApiException)?.errorCode)
+        }
+    }
+
+    fun lrStatus(ctx: Context, pc: PairedPc, id: String): LrStatus {
+        val o = Power.call(ctx, "GET",
+            "/power/lr-status?id=$id", timeoutMs = 15000,
+            pc = pc, body = peerBody())
+        return LrStatus(
+            id = str(o, "id") ?: id,
+            state = str(o, "state") ?: "unknown",
+            detail = str(o, "detail"),
+            relaunch = boolOrNull(o, "relaunch"))
+    }
+
+    val terminalStates = setOf(
+        "done", "ok", "success", "succeeded", "landed",
+        "failed", "error", "uac_needed", "needs_uac",
+        "cancelled", "canceled", "unknown")
+
+    fun isTerminal(state: String): Boolean =
+        state.lowercase() in terminalStates
+
+    /** Poll one action to a terminal state (bounded).
+     *  Returns the last status seen; progress callback
+     *  fires on each poll for the UI list. */
+    fun awaitAction(ctx: Context, pc: PairedPc, id: String,
+                    timeoutMs: Long = 180_000,
+                    onProgress: (LrStatus) -> Unit = {}): LrStatus {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var last = LrStatus(id, "queued", null, null)
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                last = lrStatus(ctx, pc, id)
+                onProgress(last)
+                if (isTerminal(last.state)) return last
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "lr-status ${pc.name} id=$id " +
+                    "poll failed: ${e.message}")
+            }
+            Thread.sleep(2000)
+        }
+        return last.copy(state = "timed_out",
+            detail = "still ${last.state} after " +
+                "${timeoutMs / 1000}s — check Launching " +
+                "Reality on ${pc.name}")
+    }
+
+    // ---- Copy all logs (one press) ----
+
+    /** Sections for one computer: inventory + every fleet
+     *  app log the catalog says exists; missing/phone-only
+     *  apps named, failures named per section. */
+    private fun pcSections(ctx: Context, pc: PairedPc)
+        : List<BundleSection> {
+        val sections = mutableListOf<BundleSection>()
+        val catalog = try {
+            catalog(ctx, pc)
+        } catch (e: Exception) {
+            sections += BundleSection(
+                "${pc.name} — fleet catalog", null,
+                e.message ?: "unreachable")
+            // Old desktop fallback: Homestead logs may still
+            // answer even when the catalog endpoint does not.
+            try {
+                val logs = Power.desktopLogs(ctx, pc, lines = 120)
+                sections += BundleSection(
+                    "Homestead logs — ${pc.name}", logs.text)
+            } catch (e2: Exception) {
+                sections += BundleSection(
+                    "Homestead logs — ${pc.name}", null,
+                    e2.message ?: "unreachable")
+            }
+            return sections
+        }
+        val inventory = buildString {
+            append("computer=${catalog.computer} " +
+                "homestead=${catalog.homesteadVersion ?: "unknown"} " +
+                "build=${catalog.buildStamp ?: "unknown"} " +
+                "served_by=${catalog.servedBy ?: "unknown"}\n")
+            append("launching-reality installed=" +
+                "${catalog.lrInstalled} " +
+                "version=${catalog.lrVersion ?: "unknown"} " +
+                "state=${ageLabel(catalog.lrAgeSecs)} " +
+                "stale=${catalog.lrStale} " +
+                "catalog=${ageLabel(catalog.catalogAgeSecs)}")
+            catalog.lrStaleReason?.let { append(" ($it)") }
+            catalog.rateLimitUntil?.let {
+                append("\nrate-limited until ${timeLabel(it)}") }
+            catalog.nextCheckAt?.let {
+                append("\nnext scheduled check ${timeLabel(it)}") }
+            for (app in catalog.apps) {
+                append("\n${app.id}: installed=" +
+                    "${app.installed ?: "unknown"} " +
+                    "version=${app.installedVersion ?: "unknown"} " +
+                    "latest=${app.latestVersion ?: "unknown"} " +
+                    "verdict=${updateVerdict(app)} " +
+                    "log=${app.logState}" +
+                    if (app.crashSuspected)
+                        " CRASH-SUSPECTED" else "")
+            }
+        }
+        sections += BundleSection(
+            "${pc.name} — version inventory", inventory)
+        for (app in catalog.apps) {
+            when (app.logState) {
+                "available" -> {
+                    try {
+                        val logs = appLogs(ctx, pc, app, lines = 120)
+                        sections += BundleSection(
+                            "${app.label} logs — ${pc.name}",
+                            logs.text)
+                    } catch (e: Exception) {
+                        sections += BundleSection(
+                            "${app.label} logs — ${pc.name}", null,
+                            e.message ?: "fetch failed")
+                    }
+                }
+                "phone_web_only" -> sections += BundleSection(
+                    "${app.label} logs — ${pc.name}",
+                    "(${app.label} is phone/web only — no " +
+                        "desktop log exists)")
+                else -> sections += BundleSection(
+                    "${app.label} logs — ${pc.name}",
+                    "(no ${app.label} log found on ${pc.name})")
+            }
+        }
+        return sections
+    }
+
+    /** ONE-PRESS Copy all logs: Companion diagnostics +
+     *  every paired computer (parallel, per-computer
+     *  timeout) + every fleet app section + inventory.
+     *  Readback-verified clipboard copy. Blocking. */
+    fun copyAllLogs(ctx: Context, pcs: List<PairedPc>): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+            Locale.US).format(Date())
+        DiagLog.log(ctx, "copy-all-logs: start computers=" +
+            "${pcs.size}; ${Power.ownLabel()}")
+        val perPc = ConcurrentLinkedQueue<Pair<Int, List<BundleSection>>>()
+        val threads = pcs.mapIndexed { i, pc ->
+            Thread {
+                val sections = try {
+                    pcSections(ctx, pc)
+                } catch (e: Exception) {
+                    listOf(BundleSection(pc.name, null,
+                        e.message ?: "unreachable"))
+                }
+                perPc += i to sections
+            }.apply { isDaemon = true; start() }
+        }
+        // Bounded wait: a dead computer must not hang the
+        // bundle; its section is named as timed out.
+        val deadline = System.currentTimeMillis() + 90_000
+        for (t in threads) {
+            val wait = deadline - System.currentTimeMillis()
+            if (wait > 0) t.join(wait)
+        }
+        val sections = mutableListOf<BundleSection>()
+        sections += BundleSection(
+            "Homestead Companion diagnostics — this phone",
+            DiagLog.text(ctx))
+        val byIndex = perPc.toMap()
+        pcs.forEachIndexed { i, pc ->
+            val found = byIndex[i]
+            if (found != null) sections += found
+            else sections += BundleSection(pc.name, null,
+                "timed out after 90s (asleep, off, or no " +
+                    "direct route — relay is not used for logs)")
+        }
+        val header = "Homestead fleet logs (copied $stamp)\n" +
+            "${Power.ownLabel()}\n" +
+            "computers=${pcs.joinToString(", ") { it.name }}" +
+            "\nper-section bound: newest 120 lines / 6000 chars"
+        val bundle = assembleBundle(header, sections)
+        val result = DiagLog.copyTextToClipboard(ctx,
+            "Homestead fleet logs", bundle)
+        DiagLog.log(ctx, "copy-all-logs: done sections=" +
+            "${sections.size} chars=${bundle.length} — $result")
+        return result
+    }
+
+    /** Parallel catalog fetch for the Apps tab health
+     *  header / drift check. Blocking; per-PC failures
+     *  named, never fatal to the others. */
+    fun allCatalogs(ctx: Context, pcs: List<PairedPc>)
+        : List<PcFleet> {
+        val results = ConcurrentLinkedQueue<Pair<Int, PcFleet>>()
+        val threads = pcs.mapIndexed { i, pc ->
+            Thread {
+                results += i to try {
+                    PcFleet(pc.name, lrState(ctx, pc))
+                } catch (e: Exception) {
+                    PcFleet(pc.name, null,
+                        e.message ?: "unreachable")
+                }
+            }.apply { isDaemon = true; start() }
+        }
+        val deadline = System.currentTimeMillis() + 45_000
+        for (t in threads) {
+            val wait = deadline - System.currentTimeMillis()
+            if (wait > 0) t.join(wait)
+        }
+        val byIndex = results.toMap()
+        return pcs.mapIndexed { i, pc ->
+            byIndex[i] ?: PcFleet(pc.name, null,
+                "timed out (asleep, off, or no direct route)")
+        }
+    }
+}

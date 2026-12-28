@@ -128,6 +128,69 @@ Desktop-only features say so in the web edition instead of showing dead controls
 
 Pick the region where your Smart Life account was registered (US, EU, or CN) and the app you use (Smart Life or Tuya Smart). The wrong region is the most common cause of "login failed". China-region traffic in the web edition's Auto mode goes through a community CORS proxy, configurable in Settings → Connection.
 
+## What's new in 2.11.0
+
+Companion has an Apps tab for Launching Reality. Pick a
+computer and it shows every app Launching Reality knows
+about there: installed or not, installed and latest
+version, patch and last-updated times, and whether an
+update is owed, current, or unknown (unknown is stated,
+never dressed up as current). A fleet health header
+covers every paired computer at once: how many answered,
+how many updates are owed in total, stale-catalog and
+rate-limit warnings, version drift when the same app is
+on different versions on different computers, and a
+crash badge when an app's log tail ends in a panic or
+crash. If Launching Reality is not installed on a
+computer, the tab says so instead of erroring.
+
+From that tab I can update, force-reinstall, install,
+uninstall, open, and close apps on the chosen computer,
+refresh its catalog, update everything owed one app at a
+time with a landed confirmation per app, and roll back
+when Launching Reality says a previous installer is
+available. Uninstall, force, and rollback ask for
+confirmation naming the app first, every action is
+audit-logged on both ends, and if Windows needs an admin
+prompt (UAC) on that computer, Companion says so instead
+of pretending it worked. Actions go through a fixed
+allowlist of command files Launching Reality picks up;
+there is no arbitrary-command path.
+
+Fleet logs: Computers → Fleet logs now asks which
+computer, then which app, and shows that app's sanitized
+log titled with both names (Homestead, Picket, Launching
+Reality, Utility Closet, Mastering Reality, PaperTrail,
+File Namer AI, Leveling Reality; phone/web-only apps say
+so honestly). Copy all logs is one press: Companion's
+own diagnostics, every paired computer's version
+inventory, and every fleet app's log, in one clipboard
+text with a section per app, each bounded to its newest
+120 lines with truncation stated and failures named per
+section. Logs and Launching Reality never ride the relay
+route (size and privacy); a computer reachable only by
+relay says a direct route is needed instead of looking
+like an old desktop. A missing app log and an old
+Homestead build are also told apart in the message.
+
+Unreachable computers now name every route: LAN, VPN,
+IPv6, mapped, punch, and relay each say what happened,
+including cooldown skips. On the desktop, a service that
+owns the Companion port but rejects the pairing token is
+detected as a token mismatch (it used to read as
+"another Homestead owns the port" while Companion was
+unreachable and the desktop looked healthy) and healed
+with one admin-prompt resync; the resync reads the
+newest desktop config across user profiles. The port
+owner health-checks its own listener and rebinds if it
+wedges, releasing the port to the service is verified
+with a rebind fallback if the service never takes over,
+and firewall rules are checked for a stale program path
+at startup.
+
+Companion v0.14.0 carries the Apps tab, fleet logs, and
+Copy all logs above.
+
 ## What's new in 2.10.0
 
 Companion can pull a computer's desktop logs: Computers tab

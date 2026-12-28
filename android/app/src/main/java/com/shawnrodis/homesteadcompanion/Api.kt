@@ -16,6 +16,11 @@ class ApiException(
     /** Server-side block (WAF / rate limit): back off, don't retry. */
     val blocked: Boolean = false,
     val status: Int? = null,
+    /** Machine-readable broker error (e.g.
+     *  app_log_not_found), distinct from a bare HTTP status:
+     *  a 404 with this set is a current desktop answering,
+     *  a 404 without it is an old desktop. */
+    val errorCode: String? = null,
 ) : Exception(message)
 
 data class HttpResult(val status: Int, val body: String, val headers: Map<String, List<String>>) {

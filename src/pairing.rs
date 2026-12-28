@@ -85,9 +85,27 @@ pub fn ensure_firewall_rule() -> String {
         out.as_ref().map(|o| o.status.success()
             && String::from_utf8_lossy(&o.stdout).contains(name)).unwrap_or(false)
     };
-    if present(&show, FIREWALL_RULE) && present(&show_udp, &format!("{FIREWALL_RULE} UDP")) {
-        crate::hap::tstat_log("firewall: Homestead Companion rules present (TCP+UDP)");
+    // Present is not enough: a rule pointing at a previous
+    // exe path (moved install / swapped binary) silently
+    // drops inbound as a phone-side timeout. The show
+    // output must name THIS exe.
+    let exe_now = std::env::current_exe()
+        .map(|p| p.display().to_string()).unwrap_or_default();
+    let program_ok = |out: &std::io::Result<std::process::Output>| {
+        out.as_ref().map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .to_lowercase()
+                .contains(&exe_now.to_lowercase())
+        }).unwrap_or(false)
+    };
+    if present(&show, FIREWALL_RULE) && present(&show_udp, &format!("{FIREWALL_RULE} UDP"))
+        && program_ok(&show) && program_ok(&show_udp) {
+        crate::hap::tstat_log("firewall: Homestead Companion rules present (TCP+UDP, program path current)");
         return "Windows Firewall already allows Homestead.".to_string();
+    }
+    if present(&show, FIREWALL_RULE) {
+        crate::hap::tstat_log(
+            "firewall: rule present but program path stale/mismatched — re-adding for current exe");
     }
     let exe = match std::env::current_exe() {
         Ok(p) => p.display().to_string(),
@@ -96,7 +114,7 @@ pub fn ensure_firewall_rule() -> String {
     crate::hap::tstat_log("firewall: rule missing, requesting admin to add it");
     // Elevated netsh via PowerShell Start-Process -Verb RunAs.
     let add_args = format!(
-        "advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes & advfirewall firewall add rule name=\"{FIREWALL_RULE} UDP\" dir=in action=allow program=\"{exe}\" profile=any protocol=UDP enable=yes"
+        "advfirewall firewall delete rule name=\"{FIREWALL_RULE}\" & advfirewall firewall delete rule name=\"{FIREWALL_RULE} UDP\" & advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes & advfirewall firewall add rule name=\"{FIREWALL_RULE} UDP\" dir=in action=allow program=\"{exe}\" profile=any protocol=UDP enable=yes"
     );
     let ps = format!(
         "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add_args}'"
@@ -130,6 +148,40 @@ pub fn ensure_firewall_rule() -> String {
         }
         Err(e) => format!("Could not run the firewall helper: {e}"),
     }
+}
+
+/// Query-only firewall status for startup diagnostics:
+/// never prompts. A missing/stale rule is the classic
+/// LAN-timeout-with-healthy-desktop cause, so the log must
+/// name it at startup, not only during pairing.
+#[cfg(target_os = "windows")]
+pub fn firewall_rule_status() -> String {
+    let show = |name: &str| {
+        let mut cmd = std::process::Command::new("netsh");
+        cmd.args(["advfirewall", "firewall", "show", "rule",
+                  &format!("name={name}")]);
+        crate::hide_console(&mut cmd);
+        cmd.output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout)
+                .into_owned())
+    };
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string().to_lowercase())
+        .unwrap_or_default();
+    let check = |name: &str| match show(name) {
+        None => "missing",
+        Some(out) if out.to_lowercase().contains(&exe) => "ok",
+        Some(_) => "stale-program-path",
+    };
+    format!("tcp={} udp={} service_tcp={}",
+        check(FIREWALL_RULE),
+        check(&format!("{FIREWALL_RULE} UDP")),
+        check("Homestead Companion Service"))
+}
+#[cfg(not(target_os = "windows"))]
+pub fn firewall_rule_status() -> String {
+    "n/a (not Windows)".to_string()
 }
 
 #[cfg(not(target_os = "windows"))]

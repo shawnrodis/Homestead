@@ -374,6 +374,75 @@ fn maybe_elevate_hard_restart(service_pid: u32) -> bool {
     done
 }
 
+/// GUI detected the service rejecting the pairing token
+/// (401 on identity): Companion is unreachable on every
+/// rung while the desktop looks healthy. Heal by the same
+/// one-UAC elevated hard restart, whose resync now reads
+/// the newest desktop config across profiles. Blocking;
+/// call off the UI thread.
+#[cfg(target_os = "windows")]
+pub fn heal_token_mismatch() -> bool {
+    let pid = parse_queryex_pid(
+        &sc_output("service-queryex", &["queryex", SERVICE_NAME]))
+        .unwrap_or(0);
+    log(&format!(
+        "service: token mismatch heal requested service_pid={pid}"));
+    maybe_elevate_hard_restart(pid)
+}
+#[cfg(not(target_os = "windows"))]
+pub fn heal_token_mismatch() -> bool { false }
+
+/// Desktop companion token for resync: newest config.json
+/// across user profiles, NOT just this process's APPDATA.
+/// Elevated under a different admin account, APPDATA is
+/// that account's profile — resyncing from a stale config
+/// there poisons the service token and invalidates the
+/// phone pairing (field 2026-12-28 16:14). Values are
+/// never logged; only the profile count is.
+#[cfg(target_os = "windows")]
+fn newest_desktop_token() -> String {
+    let mut candidates: Vec<(std::time::SystemTime, String)> =
+        Vec::new();
+    let mut consider = |path: std::path::PathBuf| {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(tok) =
+                        v["companion_token"].as_str()
+                            .filter(|t| !t.is_empty()) {
+                        candidates.push((
+                            meta.modified().unwrap_or(
+                                std::time::UNIX_EPOCH),
+                            tok.to_string()));
+                    }
+                }
+            }
+        }
+    };
+    consider(crate::config_dir().join("config.json"));
+    if let Ok(users) = std::fs::read_dir(r"C:\Users") {
+        for user in users.flatten() {
+            let name = user.file_name()
+                .to_string_lossy().to_lowercase();
+            if matches!(name.as_str(),
+                "public" | "default" | "default user"
+                | "all users") {
+                continue;
+            }
+            consider(user.path().join("AppData").join("Roaming")
+                .join("Homestead").join("config.json"));
+        }
+    }
+    let distinct: std::collections::HashSet<&String> =
+        candidates.iter().map(|(_, t)| t).collect();
+    log(&format!(
+        "service: token resync scanned {} desktop config(s), {} distinct token(s); using newest",
+        candidates.len(), distinct.len()));
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next()
+        .map(|(_, t)| t).unwrap_or_default()
+}
+
 #[cfg(target_os = "windows")]
 fn elevate_hard_restart_once(service_pid: u32) -> bool {
     let build = crate::crash::BUILD_STAMP;
@@ -849,12 +918,7 @@ fn hard_restart_elevated() -> Result<String, String> {
     // match or every merge 401s. Values never logged.
     match load_service_config() {
         Ok(mut cfg) => {
-            let desktop_token = std::fs::read_to_string(
-                crate::config_dir().join("config.json")).ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v["companion_token"].as_str()
-                    .map(|s| s.to_string()))
-                .unwrap_or_default();
+            let desktop_token = newest_desktop_token();
             if desktop_token.is_empty() {
                 log("service: desktop config token unreadable — keeping service token");
             } else if cfg["token"].as_str() == Some(&desktop_token) {
@@ -895,6 +959,24 @@ fn hard_restart_elevated() -> Result<String, String> {
             if !ok { return Err(format!("sc config binPath failed: {out}")); }
         }
         None => log("service: binPath unreadable from sc qc — starting anyway, sensor build check will judge"),
+    }
+    // Firewall rules re-ensured while already elevated:
+    // a stale program path drops LAN inbound as a timeout
+    // with a healthy-looking desktop (field 2026-12-28).
+    for (rule, protocol) in [(SERVICE_FIREWALL_RULE, "TCP"),
+                             ("Homestead Companion Service UDP", "UDP")] {
+        let _ = run_cmd("netsh", &["advfirewall", "firewall",
+            "delete", "rule", &format!("name={rule}")]);
+        let (fw_ok, fw_out) = run_cmd("netsh", &[
+            "advfirewall", "firewall", "add", "rule",
+            &format!("name={rule}"),
+            "dir=in", "action=allow",
+            &format!("program={}", exe.display()),
+            "profile=any", &format!("protocol={protocol}"),
+            "enable=yes",
+        ]);
+        log(&format!(
+            "service: firewall rule {rule} re-ensured={fw_ok} {fw_out}"));
     }
     // Restore restart-on-failure (hard stop cleared it;
     // a plain stop may not have — restoring is idempotent).

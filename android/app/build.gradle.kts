@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Companion has its own version line, separate from desktop.
-        versionCode = 21
-        versionName = "0.13.0"
+        versionCode = 22
+        versionName = "0.14.0"
         // Build stamp (epoch-shortsha, same shape as desktop):
         // same-version Companion patches must be tellable
         // apart in both ends' logs (version handshake).

@@ -4033,6 +4033,12 @@ mod tests {
         for (method, path) in [
             ("GET", "/power/reboot"),
             ("GET", "/power/processes"), ("POST", "/power/register-phone"),
+            // Fleet logs / LR never ride relay (size + privacy).
+            ("GET", "/power/logs"), ("POST", "/power/logs"),
+            ("GET", "/power/logs?catalog=1"),
+            ("GET", "/power/logs?app=picket"),
+            ("GET", "/power/lr-state"), ("POST", "/power/lr-action"),
+            ("GET", "/power/lr-status"),
             ("POST", "/power/service-config"), ("POST", "/find/ring"),
             ("GET", "/find/location"), ("DELETE", "/power/status"),
         ] {

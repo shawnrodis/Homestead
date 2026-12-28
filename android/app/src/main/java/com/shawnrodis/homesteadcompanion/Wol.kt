@@ -357,13 +357,8 @@ object Power {
      *  desktop, distinctly not "unreachable". */
     fun logsErrorMessage(status: Int?, message: String?,
                          pcName: String): String =
-        if (status == 404 || message?.contains("404") == true)
-            "$pcName answered but has no desktop-logs endpoint — " +
-                "its Homestead build is too old. Update Homestead " +
-                "on $pcName to v2.10.0 or newer, then try again."
-        else
-            "Could not fetch logs from $pcName: " +
-                (message ?: "unreachable")
+        Fleet.logsErrorMessage(status, null, message, pcName,
+            "Homestead")
 
     data class DesktopLogs(
         val computer: String, val text: String,
@@ -401,8 +396,10 @@ object Power {
                     result.serviceBuild, result.servedBy))
             return result
         } catch (e: Exception) {
-            val msg = logsErrorMessage(
-                (e as? ApiException)?.status, e.message, pc.name)
+            val msg = Fleet.logsErrorMessage(
+                (e as? ApiException)?.status,
+                (e as? ApiException)?.errorCode,
+                e.message, pc.name, "Homestead")
             DiagLog.log(ctx, "desktop-logs ${pc.name}: FAILED — $msg; " +
                 ownLabel())
             throw ApiException(msg)
@@ -629,7 +626,7 @@ object Power {
      *  failed to get an answer. Definitive answers (401, HTTP
      *  errors, pairing problems) are not offline/asleep. */
     fun isUnreachable(error: String?): Boolean =
-        error?.contains(" unreachable —") == true
+        error?.contains(" unreachable") == true
 
     /** Last proven reachability for a paired computer. Recording
      *  unreachable also drops its cached stats, so no tile or

@@ -37,6 +37,7 @@ mod resideo;
 mod weather;
 mod pairing;
 mod power;
+mod fleet;
 mod processes;
 #[cfg(target_os = "windows")]
 mod pawnio;
@@ -9481,8 +9482,26 @@ impl App {
         // 18781 (it starts at boot, before sign-in), desktop
         // yields — one endpoint, same token/machine id. Without
         // the service, desktop serves it as before.
-        match crate::power::probe_service(&app.cfg.companion_token) {
-            Some(true) => {
+        match crate::power::probe_service_ex(&app.cfg.companion_token) {
+            crate::power::ProbeVerdict::TokenMismatch => {
+                // Service owns 18781 but rejects the pairing
+                // token: Companion unreachable on every rung
+                // while this desktop looks healthy (field
+                // 2026-12-28 16:14). Never yield silently —
+                // heal via one UAC resync/restart.
+                crate::hap::tstat_log("power: SERVICE TOKEN MISMATCH — service owns 18781 but rejects the pairing token (401); Companion cannot reach this computer until resync. Healing via elevated resync");
+                std::thread::spawn(|| {
+                    let ok = crate::service::heal_token_mismatch();
+                    crate::hap::tstat_log(&format!(
+                        "power: token mismatch heal {}",
+                        if ok { "succeeded — service resynced"
+                        } else { "FAILED/declined — Companion stays unreachable; use Settings -> Accounts service repair" }));
+                });
+                if let Ok(mut slot) = app.service_status.lock() {
+                    *slot = Some("Service token mismatch — Companion cannot connect until the service resyncs (approve the admin prompt).".to_string());
+                }
+            }
+            crate::power::ProbeVerdict::Service => {
                 crate::hap::tstat_log("power: SYSTEM service owns port 18781 — desktop yields (pre-login endpoint)");
                 {
                     let token = app.cfg.companion_token.clone();
@@ -9498,10 +9517,10 @@ impl App {
                     *slot = Some(crate::service::ServiceState::Running.label().to_string());
                 }
             }
-            Some(false) => {
+            crate::power::ProbeVerdict::Desktop => {
                 crate::hap::tstat_log("power: another Homestead owns port 18781 — desktop yields");
             }
-            None => {
+            crate::power::ProbeVerdict::Silent => {
                 // Race (field 2026-12-28, SERVER): GUI started
                 // while the service was stopped for an update,
                 // bound 18781 itself, and the restarted service
@@ -24559,7 +24578,7 @@ mod tests {
         assert!(!version_newer("1.1.0", "1.1.0"));
         assert!(version_newer("1.10.0", "1.9.0"));
         assert!(version_newer("v1.2.0", "1.1.0"));
-        assert_eq!(APP_VERSION, "2.10.0");
+        assert_eq!(APP_VERSION, "2.11.0");
     }
 
     #[test]
