@@ -195,9 +195,13 @@ impl MsrEnergy {
     }
 
     fn read_msr(&self, index: u32) -> Option<u64> {
+        self.execute("ioctl_read_msr", index as i64)
+    }
+
+    fn execute(&self, name: &str, arg: i64) -> Option<u64> {
         let mut input = [0u8; FN_NAME_LENGTH + 8];
-        input[..14].copy_from_slice(b"ioctl_read_msr");
-        input[FN_NAME_LENGTH..].copy_from_slice(&(index as i64).to_le_bytes());
+        input[..name.len()].copy_from_slice(name.as_bytes());
+        input[FN_NAME_LENGTH..].copy_from_slice(&arg.to_le_bytes());
         let mut output = [0u8; 8];
         let mut returned = 0u32;
         let ok = unsafe {
@@ -213,6 +217,50 @@ impl MsrEnergy {
             )
         };
         (ok != 0 && returned >= 8).then(|| u64::from_le_bytes(output))
+    }
+
+    /// CPU temperature (patched 2026-12-28): Intel package
+    /// DTS (MSR 0x1B1, core 0x19C fallback, TjMax 0x1A2);
+    /// AMD Zen Tctl via SMN THM_TCON_CUR_TMP through the
+    /// signed module's ioctl_read_smn. None + reason when
+    /// the register read or value is implausible — the
+    /// caller logs the transition, value never fabricated.
+    pub fn cpu_temp(&self) -> (Option<f64>, String) {
+        match self.vendor {
+            Vendor::Intel => {
+                let tjmax = self.read_msr(0x1A2);
+                let therm = self.read_msr(0x1B1)
+                    .filter(|v| *v != 0)
+                    .or_else(|| self.read_msr(0x19C));
+                match (tjmax, therm) {
+                    (Some(tj), Some(th)) => {
+                        match crate::stats::intel_dts_temp_c(tj, th) {
+                            Some(t) => (Some(t),
+                                "intel package dts msr (pawnio)"
+                                    .into()),
+                            None => (None, format!(
+                                "intel dts implausible                                  (tjmax_msr={tj:#x} therm_msr={th:#x})")),
+                        }
+                    }
+                    _ => (None,
+                        "intel dts msr unreadable (pawnio)".into()),
+                }
+            }
+            Vendor::Amd => {
+                match self.execute("ioctl_read_smn", 0x0005_9800) {
+                    Some(raw) if raw != 0 => {
+                        match crate::stats::amd_tctl_c(raw) {
+                            Some(t) => (Some(t),
+                                "amd zen tctl smn (pawnio)".into()),
+                            None => (None, format!(
+                                "amd tctl implausible (smn={raw:#x})")),
+                        }
+                    }
+                    _ => (None,
+                        "amd tctl smn unreadable (pawnio)".into()),
+                }
+            }
+        }
     }
 
     pub fn sample(&mut self) -> (Option<f64>, &'static str) {

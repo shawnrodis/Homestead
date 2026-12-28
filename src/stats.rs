@@ -70,6 +70,19 @@ pub struct PcStats {
     /// GPU detail group (v2.9.0): temp/fan/clocks/driver,
     /// read only while Companion asks for the gpu group.
     pub gpu_detail: Option<Value>,
+    /// CPU/GPU temperatures (patched 2026-12-28, Shawn's ask):
+    /// basic payload, next to wattage in Companion. Measured
+    /// only — CPU via PawnIO DTS/SMN (Windows), IOReport
+    /// (Mac), hwmon (Linux); GPU via NVML/nvidia-smi/IOReport.
+    /// None = no sensor, with the reason in *_temp_source.
+    /// A failed read clears the value (never stale-as-live);
+    /// *_temp_sampled_ms lets Companion judge staleness.
+    pub cpu_temp_c: Option<f64>,
+    pub gpu_temp_c: Option<f64>,
+    pub cpu_temp_source: Option<String>,
+    pub gpu_temp_source: Option<String>,
+    pub cpu_temp_sampled_ms: u64,
+    pub gpu_temp_sampled_ms: u64,
 }
 
 impl PcStats {
@@ -141,6 +154,12 @@ impl PcStats {
                 // can name the math instead of a flat guess.
                 "est_breakdown": est.as_ref().map(|e| e.breakdown_json()),
             },
+            "cpu_temp_c": self.cpu_temp_c,
+            "gpu_temp_c": self.gpu_temp_c,
+            "cpu_temp_source": self.cpu_temp_source,
+            "gpu_temp_source": self.gpu_temp_source,
+            "cpu_temp_sampled_ms": self.cpu_temp_sampled_ms,
+            "gpu_temp_sampled_ms": self.gpu_temp_sampled_ms,
             "sampled_ms": self.sampled_ms,
             "enabled": self.enabled,
             "user_idle_secs": self.user_idle_secs,
@@ -305,7 +324,30 @@ pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
 /// Parse one `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
 /// line: "name, util, mem_used_mib, mem_total_mib[, power_w,
 /// power_limit_w]". Power fields may be "[N/A]" on some cards.
-pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>)> {
+/// Plausible die temperature; anything else is a broken
+/// sensor read, reported unavailable rather than shown.
+pub fn valid_temp_c(t: f64) -> Option<f64> {
+    (t.is_finite() && (0.0..=125.0).contains(&t)).then_some(t)
+}
+
+/// Intel DTS: temp = TjMax (MSR 0x1A2 bits 23:16) minus the
+/// digital readout (package MSR 0x1B1 / core 0x19C bits 22:16).
+pub fn intel_dts_temp_c(tjmax_msr: u64, therm_msr: u64) -> Option<f64> {
+    let tjmax = ((tjmax_msr >> 16) & 0xFF) as f64;
+    let readout = ((therm_msr >> 16) & 0x7F) as f64;
+    if !(50.0..=120.0).contains(&tjmax) { return None; }
+    valid_temp_c(tjmax - readout)
+}
+
+/// AMD Zen Tctl: SMN THM_TCON_CUR_TMP (0x59800) bits 31:21
+/// in 0.125 C steps; bit 19 range-select shifts by -49 C.
+pub fn amd_tctl_c(smn: u64) -> Option<f64> {
+    let raw = ((smn >> 21) & 0x7FF) as f64 * 0.125;
+    let t = if smn & 0x8_0000 != 0 { raw - 49.0 } else { raw };
+    valid_temp_c(t)
+}
+
+pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>, Option<f64>)> {
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if parts.len() != 4 && parts.len() < 6 {
         return None;
@@ -319,6 +361,10 @@ pub fn parse_nvidia_smi(line: &str) -> Option<(String, f64, f64, f64, Option<f64
         parts[3].parse::<f64>().ok()? / 1024.0,
         watts(4),
         watts(5),
+        // temperature.gpu rides the basic query now (index 6);
+        // older 6-field lines simply have no temp.
+        parts.get(6).and_then(|v| v.parse::<f64>().ok())
+            .and_then(valid_temp_c),
     ))
 }
 
@@ -633,7 +679,7 @@ mod nvml {
         /// the same shape parse_nvidia_smi returns. Power is
         /// milliwatts in NVML.
         pub fn sample(&self)
-            -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>)>
+            -> Option<(String, f64, f64, f64, Option<f64>, Option<f64>, Option<f64>)>
         {
             unsafe {
                 let mut util = Utilization { gpu: 0, memory: 0 };
@@ -651,10 +697,15 @@ mod nvml {
                 let limit = if (self.get_limit)(self.device, &mut lim) == 0
                     && lim > 0 { Some(lim as f64 / 1000.0) } else { None };
                 let _ = self.get_name;
+                let mut temp: c_uint = 0;
+                let temp_c = self.get_temp.and_then(|f|
+                    (f(self.device, 0, &mut temp) == 0 && temp > 0)
+                        .then_some(temp as f64))
+                    .and_then(super::valid_temp_c);
                 Some((self.name.clone(), util.gpu as f64,
                     mem.used as f64 / 1_073_741_824.0,
                     mem.total as f64 / 1_073_741_824.0,
-                    watts, limit))
+                    watts, limit, temp_c))
             }
         }
 
@@ -690,6 +741,39 @@ mod nvml {
     }
 }
 
+/// Record a GPU temp read + log availability transitions
+/// (source / null reason), never values per-sample.
+fn set_gpu_temp(stats: &mut PcStats, temp_c: Option<f64>, source: &str) {
+    stats.gpu_temp_c = temp_c;
+    stats.gpu_temp_sampled_ms = now_ms();
+    stats.gpu_temp_source = Some(if temp_c.is_some() {
+        source.to_string()
+    } else {
+        format!("{source} unavailable (null reading)")
+    });
+    log_temp_state("gpu", temp_c.is_some(),
+        stats.gpu_temp_source.as_deref().unwrap_or(""));
+}
+
+fn log_temp_state(which: &str, present: bool, source: &str) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let state = format!("{which} present={present} source={source}");
+    if let Ok(mut last) = LAST.lock() {
+        // Per-sensor slot: cpu/gpu transitions both log.
+        let slot = format!("{which}:");
+        let prev = last.clone().unwrap_or_default();
+        let mut parts: Vec<String> = prev.split('|')
+            .filter(|p| !p.is_empty() && !p.starts_with(&slot))
+            .map(String::from).collect();
+        if !prev.split('|').any(|p| p == state) {
+            crate::hap::tstat_log(&format!("temps: {state}"));
+        }
+        parts.push(state);
+        *last = Some(parts.join("|"));
+    }
+}
+
 fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     // NVML first: a library call instead of a process spawn
     // every second. Probed once; unavailable (no NVIDIA, no
@@ -703,7 +787,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         });
     }
     if let Some(Some(nv)) = sampler.nvml.as_ref() {
-        if let Some((name, util, used, total, watts, limit)) = nv.sample() {
+        if let Some((name, util, used, total, watts, limit, temp_c)) = nv.sample() {
             NVML_READ_COUNT.fetch_add(1, Ordering::Relaxed);
             stats.gpu_name = Some(name);
             stats.gpu_pct = Some(util);
@@ -712,6 +796,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
             stats.gpu_watts = watts;
             stats.gpu_watts_limit = limit;
             stats.gpu_util_source = Some("nvml utilization.gpu".into());
+            set_gpu_temp(stats, temp_c, "nvml temperature.gpu");
             if crate::hwinfo::group_demanded("gpu") {
                 stats.gpu_detail = Some(nv.detail());
             }
@@ -727,7 +812,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         if detail {
             "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu,fan.speed,clocks.gr,clocks.mem,driver_version"
         } else {
-            "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit"
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu"
         },
         "--format=csv,noheader,nounits",
     ]);
@@ -735,7 +820,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     if let Ok(out) = cmd.output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((name, util, used, total, watts, limit)) =
+            if let Some((name, util, used, total, watts, limit, temp_c)) =
                 text.lines().next().and_then(parse_nvidia_smi)
             {
                 stats.gpu_name = Some(name);
@@ -745,6 +830,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
                 stats.gpu_watts = watts;
                 stats.gpu_watts_limit = limit;
                 stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
+                set_gpu_temp(stats, temp_c, "nvidia-smi temperature.gpu");
                 if detail {
                     if let Some(line) = text.lines().next() {
                         stats.gpu_detail =
@@ -764,6 +850,11 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     stats.gpu_util_source = None;
     stats.gpu_watts = None;
     stats.gpu_watts_limit = None;
+    // Integrated/AMD via counters has no temp sensor here;
+    // Mac IOReport temp arrives via the power sampler.
+    #[cfg(not(target_os = "macos"))]
+    set_gpu_temp(stats, None,
+        "no nvidia gpu (integrated/amd counters expose no temp)");
     #[cfg(target_os = "windows")]
     sampler.win.sample(stats);
     #[cfg(not(target_os = "windows"))]
@@ -1554,6 +1645,12 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_util_source = gpu.gpu_util_source;
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
+                        if gpu.gpu_temp_sampled_ms > 0 {
+                            slot.gpu_temp_c = gpu.gpu_temp_c;
+                            slot.gpu_temp_source = gpu.gpu_temp_source;
+                            slot.gpu_temp_sampled_ms =
+                                gpu.gpu_temp_sampled_ms;
+                        }
                         if gpu.gpu_detail.is_some() {
                             slot.gpu_detail = gpu.gpu_detail;
                         }
@@ -1637,6 +1734,16 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_watts = slot.gpu_watts;
                 stats.gpu_watts_limit = slot.gpu_watts_limit;
                 stats.gpu_detail = slot.gpu_detail.clone();
+                // GPU temp fresher on the 1 s thread (Mac: power
+                // sampler just wrote it into stats; keep that).
+                #[cfg(not(target_os = "macos"))]
+                if slot.gpu_temp_sampled_ms > 0 {
+                    stats.gpu_temp_c = slot.gpu_temp_c;
+                    stats.gpu_temp_source =
+                        slot.gpu_temp_source.clone();
+                    stats.gpu_temp_sampled_ms =
+                        slot.gpu_temp_sampled_ms;
+                }
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
                 stats.total_watts =
@@ -1691,7 +1798,7 @@ mod power {
         /// Some(false) = absent (never spawn PowerShell again),
         /// Some(true) = poll it (cached, it is not cheap).
         wmi_ok: Option<bool>,
-        wmi_cache: Option<(f64, Instant)>,
+        wmi_cache: Option<(f64, Option<f64>, Instant)>,
         /// macOS IOReport energy counters via macmon (MIT).
         #[cfg(target_os = "macos")]
         mac: Option<Option<macmon::Sampler>>,
@@ -1819,12 +1926,12 @@ mod power {
             if self.wmi_ok == Some(false) {
                 return (None, "cpu sensor unavailable");
             }
-            if let Some((w, at)) = self.wmi_cache {
+            if let Some((w, _, at)) = self.wmi_cache {
                 if at.elapsed() < std::time::Duration::from_secs(6) {
                     return (Some(w), "cpu libre/openhardwaremonitor wmi measured");
                 }
             }
-            let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') {                 try { $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop |                 Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'Package' } |                 Select-Object -First 1; if ($s) { [Console]::Out.Write($s.Value); exit 0 } } catch {} }";
+            let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') {                 try { $all = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop;                 $s = $all | Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'Package' } |                 Select-Object -First 1;                 $t = $all | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'Package|Tctl|CPU Core' } |                 Select-Object -First 1;                 if ($s) { [Console]::Out.Write(\"$($s.Value);$($t.Value)\"); exit 0 } } catch {} }";
             let mut cmd = std::process::Command::new("powershell");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
             crate::hide_console(&mut cmd);
@@ -1833,10 +1940,16 @@ mod power {
                 return (None, "cpu sensor unavailable");
             };
             let text = String::from_utf8_lossy(&out.stdout);
-            match text.trim().parse::<f64>() {
-                Ok(w) if w.is_finite() && w >= 0.0 => {
+            let mut fields = text.trim().split(';');
+            let watts = fields.next()
+                .and_then(|v| v.parse::<f64>().ok());
+            let temp = fields.next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .and_then(super::valid_temp_c);
+            match watts {
+                Some(w) if w.is_finite() && w >= 0.0 => {
                     self.wmi_ok = Some(true);
-                    self.wmi_cache = Some((w, Instant::now()));
+                    self.wmi_cache = Some((w, temp, Instant::now()));
                     (Some(w), "cpu libre/openhardwaremonitor wmi measured")
                 }
                 _ => {
@@ -1851,7 +1964,9 @@ mod power {
         }
 
         #[cfg(target_os = "macos")]
-        fn mac_measured(&mut self) -> (Option<f64>, Option<f64>, &'static str) {
+        fn mac_measured(&mut self)
+            -> (Option<f64>, Option<f64>, &'static str,
+                Option<f64>, Option<f64>) {
             // IOReport "Energy Model" counters, unprivileged on
             // Apple Silicon — the same data powermetrics shows,
             // without root. Intel Macs / VMs report nothing and
@@ -1868,19 +1983,29 @@ mod power {
                 });
             }
             let Some(Some(sampler)) = self.mac.as_mut() else {
-                return (None, None, "cpu+gpu sensor unavailable");
+                return (None, None, "cpu+gpu sensor unavailable",
+                    None, None);
             };
             match sampler.get_metrics_now() {
                 Ok(m) => {
                     let cpu = (m.cpu_power > 0.0).then_some(m.cpu_power as f64);
                     let gpu = (m.gpu_power > 0.0).then_some(m.gpu_power as f64);
+                    let cpu_t = m.temp.cpu_temp_avg
+                        .map(|t| t as f64)
+                        .and_then(super::valid_temp_c);
+                    let gpu_t = m.temp.gpu_temp_avg
+                        .map(|t| t as f64)
+                        .and_then(super::valid_temp_c);
                     if cpu.is_none() && gpu.is_none() {
-                        (None, None, "cpu+gpu ioreport counters idle/unavailable")
+                        (None, None, "cpu+gpu ioreport counters idle/unavailable",
+                            cpu_t, gpu_t)
                     } else {
-                        (cpu, gpu, "cpu+gpu ioreport measured")
+                        (cpu, gpu, "cpu+gpu ioreport measured",
+                            cpu_t, gpu_t)
                     }
                 }
-                Err(_) => (None, None, "cpu+gpu sensor unavailable"),
+                Err(_) => (None, None, "cpu+gpu sensor unavailable",
+                    None, None),
             }
         }
 
@@ -1889,12 +2014,89 @@ mod power {
             (None, "cpu sensor unavailable")
         }
 
+        #[cfg(target_os = "windows")]
+        fn cpu_temp(&mut self) -> (Option<f64>, String) {
+            if let Some(Some(msr)) = self.pawn.as_mut() {
+                return msr.cpu_temp();
+            }
+            // WMI fallback rides the watts probe cache: temp
+            // was queried alongside package power.
+            if let Some((_, t, at)) = self.wmi_cache {
+                if at.elapsed() < std::time::Duration::from_secs(6) {
+                    return (t, if t.is_some() {
+                        "libre/openhardwaremonitor wmi temperature"
+                            .into()
+                    } else {
+                        "wmi present but no cpu temperature sensor"
+                            .into()
+                    });
+                }
+            }
+            (None, "pawnio unavailable and no wmi temp sensor"
+                .into())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn cpu_temp(&mut self) -> (Option<f64>, String) {
+            // hwmon package sensor (coretemp/k10temp/zenpower).
+            if let Ok(dirs) = std::fs::read_dir("/sys/class/hwmon") {
+                for dir in dirs.flatten() {
+                    let name = std::fs::read_to_string(
+                        dir.path().join("name"))
+                        .unwrap_or_default();
+                    let name = name.trim();
+                    if !matches!(name,
+                        "coretemp" | "k10temp" | "zenpower") {
+                        continue;
+                    }
+                    if let Ok(v) = std::fs::read_to_string(
+                        dir.path().join("temp1_input")) {
+                        if let Ok(milli) = v.trim().parse::<f64>() {
+                            if let Some(t) =
+                                super::valid_temp_c(milli / 1000.0) {
+                                return (Some(t),
+                                    format!("hwmon {name} temp1"));
+                            }
+                        }
+                    }
+                }
+            }
+            (None, "no hwmon cpu temperature sensor".into())
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows",
+                      target_os = "macos")))]
+        fn cpu_temp(&mut self) -> (Option<f64>, String) {
+            (None, "cpu temperature unsupported on this os".into())
+        }
+
         pub fn sample(&mut self, stats: &mut super::PcStats) {
             #[cfg(target_os = "macos")]
             let (cpu, gpu, source) = {
-                let (cpu, gpu, src) = self.mac_measured();
+                let (cpu, gpu, src, cpu_t, gpu_t) =
+                    self.mac_measured();
+                stats.cpu_temp_c = cpu_t;
+                stats.cpu_temp_sampled_ms = super::now_ms();
+                stats.cpu_temp_source = Some(if cpu_t.is_some() {
+                    "ioreport cpu_temp_avg".into()
+                } else {
+                    "ioreport cpu temp unavailable (null)".into()
+                });
+                super::log_temp_state("cpu", cpu_t.is_some(),
+                    stats.cpu_temp_source.as_deref().unwrap_or(""));
+                super::set_gpu_temp(stats, gpu_t,
+                    "ioreport gpu_temp_avg");
                 (cpu, gpu, src.to_string())
             };
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (t, src) = self.cpu_temp();
+                stats.cpu_temp_c = t;
+                stats.cpu_temp_sampled_ms = super::now_ms();
+                stats.cpu_temp_source = Some(src);
+                super::log_temp_state("cpu", t.is_some(),
+                    stats.cpu_temp_source.as_deref().unwrap_or(""));
+            }
             #[cfg(not(target_os = "macos"))]
             let (cpu, gpu, source) = {
                 let (cpu, cpu_source) = self.cpu_measured();
@@ -1940,12 +2142,22 @@ mod power {
                 .map(|t| t.elapsed() >= std::time::Duration::from_secs(300))
                 .unwrap_or(false);
             if due && self.summary_samples > 1 {
+                let now = super::now_ms();
                 crate::hap::tstat_log(&format!(
-                    "wattage summary: {} samples in 5 min, last total={}",
+                    "wattage summary: {} samples in 5 min, last total={} \
+                     cpu_temp={} (age {}ms) gpu_temp={} (age {}ms)",
                     self.summary_samples,
                     self.summary_last_total
                         .map(|w| format!("{w:.0}W"))
-                        .unwrap_or_else(|| "--".into())));
+                        .unwrap_or_else(|| "--".into()),
+                    stats.cpu_temp_c
+                        .map(|t| format!("{t:.0}C"))
+                        .unwrap_or_else(|| "null".into()),
+                    now.saturating_sub(stats.cpu_temp_sampled_ms),
+                    stats.gpu_temp_c
+                        .map(|t| format!("{t:.0}C"))
+                        .unwrap_or_else(|| "null".into()),
+                    now.saturating_sub(stats.gpu_temp_sampled_ms)));
                 self.summary_samples = 0;
                 self.summary_at = Some(Instant::now());
             } else if self.summary_at.is_none() {
@@ -2185,6 +2397,22 @@ mod tests {
     }
 
     #[test]
+    fn cpu_temp_register_math() {
+        // Intel: TjMax 100, readout 42 -> 58 C.
+        assert_eq!(intel_dts_temp_c(100 << 16, 42 << 16), Some(58.0));
+        // Implausible TjMax / readout beyond TjMax -> null.
+        assert_eq!(intel_dts_temp_c(0, 42 << 16), None);
+        assert_eq!(intel_dts_temp_c(100 << 16, 127 << 16), None);
+        // AMD: 58 C = 464 steps of 0.125 at bits 31:21.
+        assert_eq!(amd_tctl_c(464 << 21), Some(58.0));
+        // Range-select bit: raw 107 C - 49 = 58 C.
+        assert_eq!(amd_tctl_c((856 << 21) | 0x8_0000), Some(58.0));
+        assert_eq!(amd_tctl_c(0), Some(0.0));
+        assert_eq!(valid_temp_c(200.0), None);
+        assert_eq!(valid_temp_c(f64::NAN), None);
+    }
+
+    #[test]
     fn estimated_total_watts_model() {
         // Desktop dGPU: (140 measured + 45) / 0.88.
         let (t, a, e) =
@@ -2284,17 +2512,18 @@ Listed by owning process:
 
     #[test]
     fn parses_nvidia_smi_line() {
-        let (name, util, used, total, watts, limit) =
-            parse_nvidia_smi("NVIDIA GeForce RTX 3080 Ti, 37, 5120, 12288, 121.5, 350").unwrap();
+        let (name, util, used, total, watts, limit, temp) =
+            parse_nvidia_smi("NVIDIA GeForce RTX 3080 Ti, 37, 5120, 12288, 121.5, 350, 61").unwrap();
         assert_eq!(name, "NVIDIA GeForce RTX 3080 Ti");
         assert_eq!(util, 37.0);
         assert_eq!(used, 5.0);
         assert_eq!(total, 12.0);
         assert_eq!(watts, Some(121.5));
         assert_eq!(limit, Some(350.0));
-        let (_, _, _, _, w2, l2) =
+        let (_, _, _, _, w2, l2, t2) =
             parse_nvidia_smi("Some GPU, 0, 0, 8192, [N/A], [N/A]").unwrap();
         assert_eq!((w2, l2), (None, None));
+        assert_eq!(temp, Some(61.0));
         assert!(parse_nvidia_smi("garbage").is_none());
     }
 

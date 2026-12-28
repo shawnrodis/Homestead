@@ -206,6 +206,12 @@ gauge vanishing.
   the payload and named in Companion's caption. Inventory is read
   once after Companion first asks for stats and cached hourly;
   nothing is read while nobody polls.
+- Companion's computer card also shows measured CPU and GPU
+  temperatures next to their load rows and in the wattage
+  caption, where a sensor exists (PawnIO DTS/SMN or
+  Libre/OpenHardwareMonitor on Windows, IOReport on Mac,
+  hwmon/NVML on Linux). No sensor means no number; stale
+  readings hide instead of posing as live.
 - HWinfo-level detail groups (CPU/GPU/memory/disk/network/system/
   sensors/battery) exist behind the stats endpoint, sampled and
   sent only for groups Companion explicitly asks for in a

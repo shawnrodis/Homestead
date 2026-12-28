@@ -2159,12 +2159,26 @@ fun PcStatsCard(
                         )
                     }
                 }
-                key("cpu", GaugeStability.displayKey(st.cpuPct, "")) {
-                    statRow("CPU", st.cpuPct, "", "cpu")
+                // Temps next to load (and in the wattage
+                // caption below); stale readings hide rather
+                // than pose as live (age vs desktop sample).
+                fun tempDetail(v: Double?, at: Long?): String {
+                    if (v == null) return ""
+                    val age = if (st.sampledMs != null && at != null)
+                        st.sampledMs - at else null
+                    if (age != null && age > 15_000) return ""
+                    return " \u00b7 %.0f\u00b0C".format(v)
+                }
+                val cpuTemp = tempDetail(st.cpuTempC,
+                    st.cpuTempSampledMs)
+                val gpuTemp = tempDetail(st.gpuTempC,
+                    st.gpuTempSampledMs)
+                key("cpu", GaugeStability.displayKey(st.cpuPct, cpuTemp)) {
+                    statRow("CPU", st.cpuPct, cpuTemp, "cpu")
                 }
                 if (st.gpuPct != null)
-                    key("gpu", GaugeStability.displayKey(st.gpuPct, "")) {
-                        statRow("GPU core", st.gpuPct, "", "gpu")
+                    key("gpu", GaugeStability.displayKey(st.gpuPct, gpuTemp)) {
+                        statRow("GPU core", st.gpuPct, gpuTemp, "gpu")
                     }
                 if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
                     val vramPct = st.gpuMemUsedGb / st.gpuMemTotalGb * 100
@@ -2275,13 +2289,23 @@ fun PcStatsCard(
                             modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
                     }
                     fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
+                    val tempsCaption = listOfNotNull(
+                        cpuTemp.takeIf { it.isNotEmpty() }
+                            ?.let { "CPU" + it.replace(" \u00b7", "") },
+                        gpuTemp.takeIf { it.isNotEmpty() }
+                            ?.let { "GPU" + it.replace(" \u00b7", "") },
+                    ).takeIf { it.isNotEmpty() }
+                        ?.joinToString(" \u00b7 ", prefix = " \u00b7 ")
+                        ?: 
                     Text(if (modeled)
                             "modeled (no sensor) \u00b7 CPU ${w(st.wattsEstCpu)}" +
                                 " \u00b7 GPU ${w(st.wattsEstGpu)}" +
-                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax)
+                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax) +
+                                tempsCaption
                         else
                             "measured \u00b7 CPU ${w(st.wattsCpu)} \u00b7 GPU ${w(st.wattsGpu)}" +
-                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax),
+                                " \u00b7 gauge to %.0f W".format(stacked.scaleMax) +
+                                tempsCaption,
                         color = Dim, fontSize = 11.sp)
                     if (st.wattsEstTotal != null) {
                         // Breakdown math, component-sum model:

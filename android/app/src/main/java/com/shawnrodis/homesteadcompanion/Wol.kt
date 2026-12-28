@@ -264,6 +264,15 @@ object Power {
         val wattsEstCpu: Double? = null,
         val wattsEstGpu: Double? = null,
         val wattsSource: String? = null,
+        // CPU/GPU temperatures (patched 2026-12-28): measured
+        // only, null hides; source names the sensor or the
+        // null reason; sampledMs judges staleness.
+        val cpuTempC: Double? = null,
+        val gpuTempC: Double? = null,
+        val cpuTempSource: String? = null,
+        val gpuTempSource: String? = null,
+        val cpuTempSampledMs: Long? = null,
+        val gpuTempSampledMs: Long? = null,
     )
 
     /** Gauge total/max from whatever components measured.
@@ -290,6 +299,7 @@ object Power {
     }
 
     private val wattsLogged = mutableMapOf<String, String>()
+    private val tempsLogged = mutableMapOf<String, String>()
 
     /** Which computer (if any) the Home tab shows: the awake
      *  one with the most recent input activity, auto-chosen.
@@ -1047,6 +1057,40 @@ object Power {
         val estClass = o.optJSONObject("watts")
             ?.optJSONObject("est_breakdown")
             ?.optString("class")?.takeIf { it.isNotEmpty() }
+        val cpuTemp = d("cpu_temp_c"); val gpuTemp = d("gpu_temp_c")
+        val cpuTempSrc = cleanStr(o, "cpu_temp_source")
+        val gpuTempSrc = cleanStr(o, "gpu_temp_source")
+        val sampled = o.optLong("sampled_ms").takeIf { it > 0 }
+        fun tempState(label: String, v: Double?, src: String?,
+                      at: Long): String {
+            val age = if (sampled != null && at > 0)
+                sampled - at else null
+            return when {
+                !o.has("${label}_temp_c") ->
+                    "$label absent (older desktop, no temp fields)"
+                v == null ->
+                    "$label null (${src ?: "no source given"})"
+                age != null && age > 15_000 ->
+                    "$label stale age_ms=$age (${src ?: "?"})"
+                else -> "$label measured (${src ?: "?"})" +
+                    (age?.let { " age_ms=$it" } ?: "")
+            }
+        }
+        val tempsState = tempState("cpu", cpuTemp, cpuTempSrc,
+            o.optLong("cpu_temp_sampled_ms")) + " " +
+            tempState("gpu", gpuTemp, gpuTempSrc,
+                o.optLong("gpu_temp_sampled_ms"))
+        // Age in the state string would log every poll; log
+        // only presence/source/stale transitions.
+        val tempsKey = tempsState.replace(
+            Regex(" age_ms=\d+"), "")
+        val tName = pc?.name ?: o.optString("hostname", "Desktop")
+        synchronized(tempsLogged) {
+            if (tempsLogged[tName] != tempsKey) {
+                tempsLogged[tName] = tempsKey
+                DiagLog.log(ctx, "temps $tName: $tempsState")
+            }
+        }
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
@@ -1081,6 +1125,12 @@ object Power {
                         b.getDouble("gpu_w") else null },
             wattsSource = o.optJSONObject("watts")
                 ?.optString("source")?.takeIf { it.isNotEmpty() },
+            cpuTempC = cpuTemp, gpuTempC = gpuTemp,
+            cpuTempSource = cpuTempSrc, gpuTempSource = gpuTempSrc,
+            cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
+                .takeIf { it > 0 },
+            gpuTempSampledMs = o.optLong("gpu_temp_sampled_ms")
+                .takeIf { it > 0 },
         )
     }
 
@@ -1200,6 +1250,12 @@ object Power {
         stats.wattsMax?.let { o.put("watts_max", it) }
         stats.wattsCpu?.let { o.put("watts_cpu", it) }
         stats.wattsGpu?.let { o.put("watts_gpu", it) }
+        stats.cpuTempC?.let { o.put("cpu_temp_c", it) }
+        stats.gpuTempC?.let { o.put("gpu_temp_c", it) }
+        stats.cpuTempSource?.let { o.put("cpu_temp_source", it) }
+        stats.gpuTempSource?.let { o.put("gpu_temp_source", it) }
+        stats.cpuTempSampledMs?.let { o.put("cpu_temp_sampled_ms", it) }
+        stats.gpuTempSampledMs?.let { o.put("gpu_temp_sampled_ms", it) }
         if (stats.diskDrives.isNotEmpty()) {
             val arr = org.json.JSONArray()
             stats.diskDrives.forEach { d -> arr.put(org.json.JSONObject()
@@ -1260,7 +1316,15 @@ object Power {
                     o.optLong("user_idle_secs") else null,
                 parseWakeAssertions(o, "wake_assertions"),
                 d("watts_total"), d("watts_max"),
-                d("watts_cpu"), d("watts_gpu")) to o.optLong("ms")
+                d("watts_cpu"), d("watts_gpu"),
+                cpuTempC = d("cpu_temp_c"),
+                gpuTempC = d("gpu_temp_c"),
+                cpuTempSource = cleanStr(o, "cpu_temp_source"),
+                gpuTempSource = cleanStr(o, "gpu_temp_source"),
+                cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
+                    .takeIf { it > 0 },
+                gpuTempSampledMs = o.optLong("gpu_temp_sampled_ms")
+                    .takeIf { it > 0 }) to o.optLong("ms")
         } catch (e: Exception) { null }
     }
 }
