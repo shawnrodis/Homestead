@@ -136,7 +136,10 @@ so the SYSTEM service now always serves its CPU readings on a
 loopback sensor port and the GUI merges them into stats it
 serves (served_by says desktop+service-sensors); the yield
 watchdog no longer releases the endpoint to a service that
-failed to restart.
+failed to restart. Diagnostics now log a transition-only
+stats summary (serving process, sensor merge hit/miss,
+sample age, missing-reason) and throttled PawnIO open
+failures with their Win32 error code.
 
 Patched 2026-12-28 (Companion v0.12.0): stopping a Find My
 Phone ring on the lock screen now returns to the lock screen

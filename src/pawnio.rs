@@ -115,12 +115,38 @@ impl Drop for MsrEnergy {
     }
 }
 
+/// Open-failure log throttle (2026-12-28): the sampler
+/// retries a failed open every 60 s; log the failure kind
+/// on transition plus a 10-minute heartbeat, not per retry.
+fn log_open_failure(kind: &str, detail: String) {
+    use std::sync::Mutex;
+    static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    let now = crate::outside::now_secs() as i64;
+    let due = match STATE.lock() {
+        Ok(mut state) => {
+            let due = match state.as_ref() {
+                None => true,
+                Some((prev, at)) => prev != kind
+                    || now.saturating_sub(*at) >= 600,
+            };
+            if due { *state = Some((kind.to_string(), now)); }
+            due
+        }
+        Err(_) => false,
+    };
+    if due { crate::hap::tstat_log(&detail); }
+}
+
 impl MsrEnergy {
     /// Open the PawnIO device, load the vendor's signed module,
     /// and read the energy unit. None (with a log line) when the
     /// driver is not installed or the CPU has no such counter.
     pub fn open() -> Option<MsrEnergy> {
-        let vendor = Vendor::detect()?;
+        let Some(vendor) = Vendor::detect() else {
+            log_open_failure("unknown-vendor",
+                "wattage: PawnIO open skipped (unknown CPU vendor); cpu temp/watts hidden in this process".into());
+            return None;
+        };
         let path: Vec<u16> = "\\\\?\\GLOBALROOT\\Device\\PawnIO\0"
             .encode_utf16()
             .collect();
@@ -137,7 +163,7 @@ impl MsrEnergy {
         };
         if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
-            crate::hap::tstat_log(&format!(
+            log_open_failure(&format!("open-{err}"), format!(
                 "wattage: PawnIO open failed (win32 error {err}{}); cpu temp/watts hidden in this process",
                 match err {
                     5 => " access denied — unelevated process; the SYSTEM service owns PawnIO",
@@ -161,9 +187,9 @@ impl MsrEnergy {
             )
         };
         if ok == 0 {
-            crate::hap::tstat_log(
-                "wattage: PawnIO signed module failed to load; cpu watts hidden",
-            );
+            let err = unsafe { GetLastError() };
+            log_open_failure(&format!("module-{err}"), format!(
+                "wattage: PawnIO signed module failed to load (win32 error {err}); cpu watts hidden"));
             unsafe { CloseHandle(handle) };
             return None;
         }
@@ -190,9 +216,8 @@ impl MsrEnergy {
                 Some(msr)
             }
             _ => {
-                crate::hap::tstat_log(
-                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU; cpu watts hidden",
-                );
+                log_open_failure("msr-unreadable",
+                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU; cpu watts hidden".into());
                 None
             }
         }

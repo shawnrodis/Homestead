@@ -59,6 +59,47 @@ fn reverse_log_due() -> bool {
     false
 }
 
+/// Sensor diagnostics (2026-12-28, Shawn asked for
+/// instrumentation): one summary line naming the serving
+/// process, merge hit/miss and sample age, logged on
+/// transition (served_by / via / temp presence /
+/// missing-reason / age bucket) plus a 10-minute heartbeat
+/// with the exact age — Companion polls 1/s, so never
+/// per-poll. Pure decision, unit-tested.
+fn sensor_diag_due(prev_key: Option<&str>, key: &str,
+                   secs_since_log: u64) -> bool {
+    prev_key != Some(key) || secs_since_log >= 600
+}
+fn log_sensor_diag(key: String, display: String) {
+    use std::sync::Mutex;
+    static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    let now = crate::outside::now_secs() as i64;
+    let due = match STATE.lock() {
+        Ok(mut state) => {
+            let due = match state.as_ref() {
+                None => true,
+                Some((prev, at)) => sensor_diag_due(
+                    Some(prev), &key,
+                    now.saturating_sub(*at).max(0) as u64),
+            };
+            if due { *state = Some((key, now)); }
+            due
+        }
+        Err(_) => false,
+    };
+    if due {
+        crate::hap::tstat_log(&format!("power: stats diag {display}"));
+    }
+}
+fn age_bucket(age_ms: Option<u64>) -> &'static str {
+    match age_ms {
+        None => "no-sample",
+        Some(a) if a <= 5_000 => "age<=5s",
+        Some(a) if a <= 20_000 => "age<=20s",
+        Some(_) => "age>20s",
+    }
+}
+
 /// Who is serving the endpoint and where its state lives.
 /// Desktop default: user profile, machine id from beside
 /// phone.json. Windows service: ProgramData, machine id handed
@@ -860,6 +901,24 @@ pub fn start_sensor_listener(
                 crate::stats::note_demand();
                 let full = stats.read().map(|s| s.to_json())
                     .unwrap_or_else(|_| json!({}));
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64).unwrap_or(0);
+                    let sampled = full["cpu_temp_sampled_ms"]
+                        .as_u64().unwrap_or(0);
+                    let age = (sampled > 0)
+                        .then(|| now_ms.saturating_sub(sampled));
+                    let present = full["cpu_temp_c"].is_number();
+                    let source = full["cpu_temp_source"].as_str()
+                        .unwrap_or("no reading").to_string();
+                    log_sensor_diag(
+                        format!("sensor-port|present={present}|{source}|{}",
+                            age_bucket(age)),
+                        format!("served_by=service sensor-port request cpu_temp_present={present} source={source:?} sample_age_ms={}",
+                            age.map(|a| a.to_string())
+                                .unwrap_or_else(|| "none".into())));
+                }
                 reply(&mut stream, 200, &json!({
                     "cpu_temp_c": full["cpu_temp_c"],
                     "cpu_temp_source": full["cpu_temp_source"],
@@ -991,11 +1050,7 @@ fn dispatch_inner(
                                         std::time::UNIX_EPOCH)
                                     .map(|d| d.as_millis() as u64)
                                     .unwrap_or(0);
-                                if merge_sensor_stats(o, &sensor, now)
-                                    && reverse_log_due() {
-                                    crate::hap::tstat_log(
-                                        "power: merged service CPU temp/watts into desktop-served stats");
-                                }
+                                merge_sensor_stats(o, &sensor, now);
                             }
                             None => {
                                 {
@@ -1012,6 +1067,39 @@ fn dispatch_inner(
                             }
                         }
                     }
+                }
+                {
+                    // Transition-only diag: who served, merge
+                    // hit/miss, exact sample age on heartbeat,
+                    // missing-reason changes (never per poll).
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64).unwrap_or(0);
+                    let sampled = o.get("cpu_temp_sampled_ms")
+                        .and_then(|v| v.as_u64()).unwrap_or(0);
+                    let age = (sampled > 0)
+                        .then(|| now_ms.saturating_sub(sampled));
+                    let served = o.get("served_by")
+                        .and_then(|v| v.as_str()).unwrap_or("?")
+                        .to_string();
+                    let via = o.get("cpu_sensor_via")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if ctx.service { "service" }
+                                  else { "desktop" }).to_string();
+                    let present = o.get("cpu_temp_c")
+                        .map(|v| v.is_number()).unwrap_or(false);
+                    let cpu_w = !o["watts"]["cpu"].is_null();
+                    let reason = o.get("cpu_temp_missing_reason")
+                        .and_then(|v| v.as_str()).unwrap_or("")
+                        .to_string();
+                    log_sensor_diag(
+                        format!("stats|{served}|via={via}|temp={present}|cpu_w={cpu_w}|{}|{reason}",
+                            age_bucket(age)),
+                        format!("served_by={served} cpu_sensor_via={via} cpu_temp_present={present} cpu_watts_present={cpu_w} sample_age_ms={}{}",
+                            age.map(|a| a.to_string())
+                                .unwrap_or_else(|| "none".into()),
+                            if reason.is_empty() { String::new() }
+                            else { format!(" cpu_temp_missing_reason={reason:?}") }));
                 }
                 if fields_mask != crate::hwinfo::BASIC_BIT {
                     o.insert("fields".into(),
@@ -1589,6 +1677,18 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn sensor_diag_logs_transitions_and_heartbeat_only() {
+        assert!(sensor_diag_due(None, "a", 0));
+        assert!(!sensor_diag_due(Some("a"), "a", 599));
+        assert!(sensor_diag_due(Some("a"), "a", 600));
+        assert!(sensor_diag_due(Some("a"), "b", 1));
+        assert_eq!(age_bucket(None), "no-sample");
+        assert_eq!(age_bucket(Some(5_000)), "age<=5s");
+        assert_eq!(age_bucket(Some(20_000)), "age<=20s");
+        assert_eq!(age_bucket(Some(20_001)), "age>20s");
+    }
 
     #[test]
     fn sensor_merge_fills_gui_nulls_from_service() {
