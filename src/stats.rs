@@ -301,9 +301,11 @@ pub fn mac_wake_assertions() -> Option<Vec<WakeAssertion>> {
         let cache: &'static Mutex<(u64, Option<Vec<WakeAssertion>>)> =
             CACHE.get().expect("cache initialized");
         std::thread::spawn(move || {
-            let fresh = std::process::Command::new("pmset")
-                .args(["-g", "assertions"])
-                .output()
+            let mut cmd = std::process::Command::new("pmset");
+            cmd.args(["-g", "assertions"]);
+            let fresh = crate::output_logged(
+                "wake-assertions", "pmset",
+                &["-g".into(), "assertions".into()], &mut cmd)
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| parse_pmset_assertions(&String::from_utf8_lossy(&o.stdout)));
@@ -845,8 +847,9 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         },
         "--format=csv,noheader,nounits",
     ]);
-    crate::hide_console(&mut cmd);
-    if let Ok(out) = cmd.output() {
+    if let Ok(out) = crate::output_logged(
+        "gpu-nvidia-smi", "nvidia-smi",
+        &["--query-gpu".into()], &mut cmd) {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some((name, util, used, total, watts, limit, temp_c)) =
@@ -1971,8 +1974,11 @@ mod power {
             let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') {                 try { $all = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop;                 $s = $all | Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'Package' } |                 Select-Object -First 1;                 $t = $all | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'Package|Tctl|CPU Core' } |                 Select-Object -First 1;                 if ($s) { [Console]::Out.Write(\"$($s.Value);$($t.Value)\"); exit 0 } } catch {} }";
             let mut cmd = std::process::Command::new("powershell");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-            crate::hide_console(&mut cmd);
-            let Ok(out) = cmd.output() else {
+            let Ok(out) = crate::output_logged(
+                "cpu-wmi-powershell", "powershell",
+                &["-NoProfile".into(), "-NonInteractive".into(),
+                  "-Command".into(), script.to_string()],
+                &mut cmd) else {
                 self.wmi_ok = Some(false);
                 return (None, "cpu sensor unavailable");
             };

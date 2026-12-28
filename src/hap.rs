@@ -271,21 +271,211 @@ fn redact_network_and_paths(line: &str) -> String {
             if search >= s.len() { break; }
         }
     }
-    // IPv6-ish tokens (contain :: and only hex/colons/brackets).
+    // Hostnames and e-mail addresses: UNC \\host\share,
+    // name.local, hostname=/host= values, this machine's own
+    // name (COMPUTERNAME/HOSTNAME), and user@domain.tld.
     {
-        let mut out = String::with_capacity(s.len());
-        for token in s.split_inclusive(|c: char| c.is_whitespace()) {
-            let core = token.trim_end();
-            let suffix = &token[core.len()..];
-            let bare = core.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ','));
-            let is_v6 = bare.contains("::")
-                && bare.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
-            if is_v6 {
-                out.push_str("[ip]");
-                out.push_str(suffix);
-            } else {
-                out.push_str(token);
+        // UNC host.
+        let mut search = 0;
+        while let Some(rel) = s[search..].find("\\\\") {
+            let host_start = search + rel + 2;
+            let host_end = s[host_start..].find('\\')
+                .map(|i| host_start + i).unwrap_or(s.len());
+            let host = &s[host_start..host_end];
+            if !host.is_empty() && host != "[host]"
+                && !host.eq_ignore_ascii_case("users") {
+                s.replace_range(host_start..host_end, "[host]");
             }
+            search = host_start + "[host]".len();
+            if search >= s.len() { break; }
+        }
+        // name.local (mDNS / Bonjour names name the machine).
+        loop {
+            let lower = s.to_ascii_lowercase();
+            let mut replaced = false;
+            let mut search = 0;
+            while let Some(rel) = lower[search..].find(".local") {
+                let dot = search + rel;
+                let after = dot + ".local".len();
+                if after < s.len()
+                    && s.as_bytes()[after].is_ascii_alphanumeric() {
+                    search = after;
+                    continue;
+                }
+                let mut start = dot;
+                while start > 0 {
+                    let c = s.as_bytes()[start - 1];
+                    if c.is_ascii_alphanumeric() || c == b'-' {
+                        start -= 1;
+                    } else { break; }
+                }
+                if start < dot {
+                    s.replace_range(start..after, "[host]");
+                    replaced = true;
+                }
+                break;
+            }
+            if !replaced { break; }
+        }
+        // hostname=/host=/machine= style values.
+        for key in ["hostname=", "host=", "machine=",
+                    "computername=", "pc_name=", "device_host="] {
+            loop {
+                let lower = s.to_ascii_lowercase();
+                let mut done = true;
+                let mut search = 0;
+                while let Some(rel) = lower[search..].find(key) {
+                    let v_start = search + rel + key.len();
+                    let v_end = s[v_start..]
+                        .find(|c: char| c.is_whitespace()
+                            || matches!(c, ',' | ';' | '"' | '\''
+                                           | ')' | ']' | '/'))
+                        .map(|i| v_start + i).unwrap_or(s.len());
+                    let val = &s[v_start..v_end];
+                    // Note: ']' is a delimiter, so an already
+                    // redacted "[host]" scans as val "[host" —
+                    // check the raw text, not val, or this
+                    // loop re-redacts forever.
+                    if !val.is_empty()
+                        && !s[v_start..].starts_with("[host]")
+                        && !s[v_start..].starts_with("[ip]")
+                        && !val.eq_ignore_ascii_case("localhost") {
+                        s.replace_range(v_start..v_end, "[host]");
+                        done = false;
+                    }
+                    search = v_start + "[host]".len();
+                    if search >= s.len() { break; }
+                }
+                if done { break; }
+            }
+        }
+        // This machine's own name, wherever a log line used it.
+        for var in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(name) = std::env::var(var) {
+                let name = name.trim().to_string();
+                if name.len() >= 4 {
+                    loop {
+                        let lower = s.to_ascii_lowercase();
+                        match lower.find(&name.to_ascii_lowercase()) {
+                            Some(at) => {
+                                s.replace_range(at..at + name.len(),
+                                                "[host]");
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        // E-mail addresses (account names ride in error text).
+        {
+            let mut out = String::with_capacity(s.len());
+            let bytes = s.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'@' {
+                    let mut start = out.len();
+                    while start > 0 {
+                        let c = out.as_bytes()[start - 1];
+                        if c.is_ascii_alphanumeric()
+                            || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-') {
+                            start -= 1;
+                        } else { break; }
+                    }
+                    let mut end = i + 1;
+                    while end < bytes.len() {
+                        let c = bytes[end];
+                        if c.is_ascii_alphanumeric()
+                            || matches!(c, b'.' | b'-') {
+                            end += 1;
+                        } else { break; }
+                    }
+                    // Sentence-ending dot is not part of it.
+                    while end > i + 1 && s.as_bytes()[end - 1] == b'.' {
+                        end -= 1;
+                    }
+                    let domain = &s[i + 1..end];
+                    let local_ok = start < out.len()
+                        && out.as_bytes()[start].is_ascii_alphanumeric();
+                    if local_ok && domain.contains('.')
+                        && !domain.starts_with('.')
+                        && !domain.ends_with('.') {
+                        out.truncate(start);
+                        out.push_str("[email]");
+                        i = end;
+                        continue;
+                    }
+                }
+                let ch_len = s[i..].chars().next()
+                    .map(|c| c.len_utf8()).unwrap_or(1);
+                out.push_str(&s[i..i + ch_len]);
+                i += ch_len;
+            }
+            s = out;
+        }
+    }
+    // IPv6 addresses: compressed (contains ::) or full form
+    // (7+ colons), wherever they sit in the line — peer=fe80::1,
+    // [fe80::1]:8080, fe80::1%eth0. Boundary checks keep Rust
+    // paths (crate::hap) and times (12:00:01) intact.
+    {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let starts = bytes[i].is_ascii_hexdigit() || bytes[i] == b':';
+            if starts && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                     || bytes[i - 1] == b'_' || bytes[i - 1] == b':'))
+            {
+                let mut j = i;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_hexdigit()
+                        || bytes[j] == b':' || bytes[j] == b'.') {
+                    j += 1;
+                }
+                // Optional zone id: fe80::1%eth0
+                let mut end = j;
+                if j < bytes.len() && bytes[j] == b'%'
+                    && s[i..j].contains("::") {
+                    let mut k = j + 1;
+                    while k < bytes.len()
+                        && (bytes[k].is_ascii_alphanumeric()
+                            || bytes[k] == b'_' || bytes[k] == b'-') {
+                        k += 1;
+                    }
+                    if k > j + 1 { end = k; }
+                }
+                let core = s[i..j].trim_end_matches('.');
+                let core_end = i + core.len();
+                let colons = core.matches(':').count();
+                let groups_ok = core.split(':').all(|g| {
+                    g.is_empty()
+                        || (g.len() <= 4
+                            && g.chars().all(|c| c.is_ascii_hexdigit()))
+                        || (g.contains('.')
+                            && g.split('.').count() == 4)
+                });
+                let after_ok = end >= bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric()
+                         || bytes[end] == b'_');
+                let is_v6 = groups_ok && after_ok
+                    && core.chars().any(|c| c.is_ascii_hexdigit())
+                    && (core.contains("::") || colons >= 7)
+                    && !core.starts_with(":::")
+                    && core.matches("::").count() <= 1;
+                if is_v6 {
+                    out.push_str("[ip]");
+                    // Keep a sentence-ending dot we trimmed.
+                    if core_end < j { out.push_str(&s[core_end..j]); }
+                    i = end.max(j);
+                    continue;
+                }
+            }
+            let ch_len = s[i..].chars().next()
+                .map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
         }
         s = out;
     }
@@ -314,7 +504,9 @@ fn redact_network_and_paths(line: &str) -> String {
                 }
                 let is_ip = parts.len() == 4
                     && parts.iter().all(|p| p.parse::<u16>().map(|v| v <= 255).unwrap_or(false))
-                    && (j >= bytes.len() || !(bytes[j].is_ascii_digit() || bytes[j] == b'.'));
+                    && (j >= bytes.len() || !bytes[j].is_ascii_digit()
+                        && !(bytes[j] == b'.' && j + 1 < bytes.len()
+                             && bytes[j + 1].is_ascii_digit()));
                 if is_ip {
                     let ip = &s[i..j];
                     if ip == "127.0.0.1" || ip == "0.0.0.0" {
@@ -378,6 +570,30 @@ pub fn set_diag_file(path: std::path::PathBuf) {
 
 pub fn tstat_log(line: &str) {
     if !DIAG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { return; }
+    // Re-entrancy guard: spawn logging inside a tstat_log
+    // call (service-log ACL grant) must not recurse into
+    // the file/Once machinery — ring only on re-entry.
+    thread_local! {
+        static IN_TSTAT: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+    if IN_TSTAT.with(|f| f.get()) {
+        let line = sanitize_log_line(line);
+        let stamp = chrono::Local::now().format("%H:%M:%S");
+        if let Ok(mut buf) = tstat_log_buf().lock() {
+            buf.push_back(format!("{stamp} {line}"));
+            while buf.len() > TSTAT_LOG_CAP { buf.pop_front(); }
+        }
+        return;
+    }
+    IN_TSTAT.with(|f| f.set(true));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_TSTAT.with(|f| f.set(false));
+        }
+    }
+    let _reset = Reset;
     let line = sanitize_log_line(line);
     let stamp = chrono::Local::now().format("%H:%M:%S");
     let mut buf = match tstat_log_buf().lock() {
@@ -398,19 +614,34 @@ pub fn tstat_log(line: &str) {
         #[cfg(target_os = "windows")]
         {
             static GRANTED: std::sync::Once = std::sync::Once::new();
+            // Spawn pids captured inside the Once and logged
+            // after it: logging from inside would re-enter
+            // tstat_log and deadlock on the Once.
+            let mut granted_pids: Vec<u32> = Vec::new();
             GRANTED.call_once(|| {
                 let mut cmd = std::process::Command::new("icacls");
                 cmd.args([path.clone(), "/grant".into(), "BUILTIN\\Users:R".into()]);
                 crate::hide_console(&mut cmd);
-                let _ = cmd.output();
+                if let Ok(mut child) = cmd.spawn() {
+                    granted_pids.push(child.id());
+                    let _ = child.wait();
+                }
                 if let Some(dir) = std::path::Path::new(&path).parent() {
                     let mut cmd = std::process::Command::new("icacls");
                     cmd.args([dir.display().to_string(), "/grant".into(),
                               "BUILTIN\\Users:X".into()]);
                     crate::hide_console(&mut cmd);
-                    let _ = cmd.output();
+                    if let Ok(mut child) = cmd.spawn() {
+                        granted_pids.push(child.id());
+                        let _ = child.wait();
+                    }
                 }
             });
+            for pid in granted_pids {
+                crate::log_spawn(
+                    "service-log-acl", "icacls",
+                    &["/grant".into()], Some(pid));
+            }
         }
         if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
             let _ = std::fs::rename(&path, format!("{path}.old"));
@@ -453,7 +684,8 @@ pub fn tstat_log_text() -> String {
 /// mapping, presence and punch run there when the service owns
 /// port 18781 — without this, GUI diagnostics show none of it).
 /// Empty when there is no service log or this process is the
-/// service itself. Lines were sanitized at write time.
+/// service itself. Lines are re-sanitized on read (older
+/// service builds wrote some before the sanitizer existed).
 pub fn service_log_tail() -> String {
     if std::env::var_os("HOMESTEAD_LOG_FILE").is_some() {
         return String::new();
@@ -464,7 +696,12 @@ pub fn service_log_tail() -> String {
         if let Ok(text) = std::fs::read_to_string(&path) {
             let lines: Vec<&str> = text.lines().collect();
             let start = lines.len().saturating_sub(300);
-            return lines[start..].join("\n");
+            // Re-sanitize on read: lines written by an older
+            // service build predate parts of the sanitizer and
+            // leaked raw IPs into copied diagnostics.
+            return lines[start..].iter()
+                .map(|l| sanitize_log_line(l))
+                .collect::<Vec<_>>().join("\n");
         }
     }
     String::new()
@@ -3071,7 +3308,7 @@ mod tests {
             "bridge on 127.0.0.1:18780, version 2.9.0");
         assert_eq!(
             sanitize_log_line("peer [fe80::1ff:fe23:4567] refused"),
-            "peer [ip] refused");
+            "peer [[ip]] refused");
         assert_eq!(
             sanitize_log_line("ffmpeg rtsp://camuser:campass@192.168.1.9/stream1 died"),
             "ffmpeg rtsp://[redacted] died");
@@ -3084,6 +3321,49 @@ mod tests {
         assert_eq!(
             sanitize_log_line("mailbox https://ntfy.sh/secret-topic-name poll"),
             "mailbox https://ntfy.sh/[redacted] poll");
+        // Sentence-ending dot must not save an address.
+        assert_eq!(
+            sanitize_log_line("gateway was 192.168.1.1."),
+            "gateway was [ip].");
+        assert_eq!(
+            sanitize_log_line("version 1.2.3.4.5 noted"),
+            "version 1.2.3.4.5 noted");
+        // Embedded IPv6 forms.
+        assert_eq!(
+            sanitize_log_line("peer=fe80::1, state=ok"),
+            "peer=[ip], state=ok");
+        assert_eq!(
+            sanitize_log_line("peer [fe80::1]:8080 refused"),
+            "peer [[ip]]:8080 refused");
+        assert_eq!(
+            sanitize_log_line("addr fe80::1%eth0 up"),
+            "addr [ip] up");
+        assert_eq!(
+            sanitize_log_line("addr 2001:0db8:0000:0000:0000:ff00:0042:8329 up"),
+            "addr [ip] up");
+        // Rust paths and times are not addresses.
+        assert_eq!(
+            sanitize_log_line("12:00:01 crate::hap ready"),
+            "12:00:01 crate::hap ready");
+        // Hostnames: UNC, .local, host= values.
+        assert_eq!(
+            sanitize_log_line(r"share \\SERVER-PC\media\file.mkv"),
+            r"share \\[host]\media\file.mkv");
+        assert_eq!(
+            sanitize_log_line("mdns DESKTOP-ABC.local answered"),
+            "mdns [host] answered");
+        assert_eq!(
+            sanitize_log_line("connect hostname=DESKTOP-ABC port=18781"),
+            "connect hostname=[host] port=18781");
+        assert_eq!(
+            sanitize_log_line("connect host=localhost port=18781"),
+            "connect host=localhost port=18781");
+        assert_eq!(
+            sanitize_log_line("login failed for someone@example.com today"),
+            "login failed for [email] today");
+        assert_eq!(
+            sanitize_log_line("login failed for someone@example.com."),
+            "login failed for [email].");
     }
 
     #[test]

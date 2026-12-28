@@ -74,8 +74,9 @@ pub fn parse_sc_state(text: &str) -> ServiceState {
 pub fn service_state() -> ServiceState {
     let mut cmd = std::process::Command::new("sc.exe");
     cmd.args(["query", SERVICE_NAME]);
-    crate::hide_console(&mut cmd);
-    match cmd.output() {
+    match crate::output_logged(
+        "service-state", "sc.exe",
+        &["query".into(), SERVICE_NAME.into()], &mut cmd) {
         Ok(out) => parse_sc_state(&format!(
             "{}{}", String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr))),
@@ -126,7 +127,6 @@ pub fn service_config_json_outside(
 /// call off the UI thread. Verifies the resulting state.
 #[cfg(target_os = "windows")]
 fn run_elevated(args: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     // Same exe, elevated: --install-service / --uninstall-service
     // are handled in main() before any GUI/single-instance work.
     let helper = std::env::current_exe()
@@ -135,10 +135,12 @@ fn run_elevated(args: &str) -> Result<(), String> {
         "Start-Process -FilePath '{}' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{}'",
         helper.display().to_string().replace('\'', "''"),
         args.replace('\'', "''"));
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
-        .creation_flags(0x0800_0000)
-        .output()
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    let out = crate::output_logged(
+        "service-elevate", "powershell",
+        &["-NoProfile".into(), "-Command".into(), ps.clone()],
+        &mut cmd)
         .map_err(|e| format!("Could not request admin: {e}"))?;
     if out.status.success() { Ok(()) } else {
         Err("Admin prompt declined or the helper failed — see the diagnostics log / service.log.".to_string())
@@ -501,8 +503,10 @@ fn run_as_service() -> i32 { scm::run() }
 fn run_cmd(program: &str, args: &[&str]) -> (bool, String) {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    crate::hide_console(&mut cmd);
-    match cmd.output() {
+    let arg_strings: Vec<String> =
+        args.iter().map(|a| a.to_string()).collect();
+    match crate::output_logged(
+        "service-cmd", program, &arg_strings, &mut cmd) {
         Ok(out) => (out.status.success(), format!(
             "{}{}", String::from_utf8_lossy(&out.stdout).trim(),
             String::from_utf8_lossy(&out.stderr).trim())),

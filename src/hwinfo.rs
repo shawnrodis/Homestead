@@ -389,8 +389,10 @@ fn flatten_group(out: &mut Vec<Value>,
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let mut c = std::process::Command::new(cmd);
     c.args(args);
-    crate::hide_console(&mut c);
-    let out = c.output().ok()?;
+    let arg_strings: Vec<String> =
+        args.iter().map(|a| a.to_string()).collect();
+    let out = crate::output_logged(
+        "hwinfo-probe", cmd, &arg_strings, &mut c).ok()?;
     if !out.status.success() {
         return None;
     }

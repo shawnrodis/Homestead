@@ -1122,11 +1122,15 @@ struct UpdateCfg {
     #[serde(default)]
     pending_notes: String,
     /// A build that crashed on first launch and was rolled
-    /// back: never auto-install this exact fingerprint again
-    /// (a newer/different build still installs; manual
-    /// Check/Reinstall bypasses the quarantine).
+    /// back: do not auto-install this exact fingerprint again
+    /// for up to 24 h (a newer/different build is never
+    /// blocked; manual Check/Reinstall bypasses; a proven
+    /// healthy install of it clears it). Expiry keeps one
+    /// false crash verdict from wedging auto-update forever.
     #[serde(default)]
     quarantined_fingerprint: String,
+    #[serde(default)]
+    quarantined_at_ms: i64,
     /// Fleet status: last check outcome, for diagnostics.
     #[serde(default)]
     last_result: String,
@@ -2290,6 +2294,122 @@ fn camera_status_text(cam: &Camera) -> String {
 /// flashing in/out next to the dashboard reads as a bug (the
 /// periodic nvidia-smi stats sample did exactly that).
 /// CREATE_NO_WINDOW on Windows; no-op elsewhere.
+/// Spawn instrumentation (stray-CMD hunt): every
+/// console-capable child logs app, context (parent call
+/// site), pid, exe basename, sanitized args, creation
+/// flags, and our pid as parent; tstat_log adds the
+/// timestamp. Periodic probes (nvidia-smi, WMI, ipconfig)
+/// would flood the ring, so an identical spawn logs at
+/// most once a minute with a suppressed-repeat count —
+/// the first occurrence and its timing are always there.
+fn spawn_log_gate(key: &str) -> Option<u64> {
+    use std::collections::HashMap;
+    static SEEN: std::sync::Mutex<
+        Option<HashMap<String, (std::time::Instant, u64)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let now = std::time::Instant::now();
+    match map.get_mut(key) {
+        Some((at, suppressed))
+            if now.duration_since(*at)
+                < std::time::Duration::from_secs(60) =>
+        {
+            *suppressed += 1;
+            None
+        }
+        Some((at, suppressed)) => {
+            let n = *suppressed;
+            *at = now;
+            *suppressed = 0;
+            Some(n)
+        }
+        None => {
+            map.insert(key.to_string(), (now, 0));
+            Some(0)
+        }
+    }
+}
+
+/// One spawn log line. Args are joined, sanitized (RTSP
+/// credentials, IPs, hostnames, paths, tokens) and capped.
+pub(crate) fn log_spawn(
+    context: &str, program: &str, args: &[String],
+    pid: Option<u32>,
+) {
+    let exe = std::path::Path::new(program).file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string());
+    let key = format!("{context}|{exe}|{}", args.join(" "));
+    let Some(suppressed) = spawn_log_gate(&key) else { return };
+    let args_clean: String = crate::hap::sanitize_log_line(
+        &args.join(" ")).chars().take(240).collect();
+    crate::hap::tstat_log(&format!(
+        "spawn: app=Homestead context={context} pid={} exe={exe} args=\"{args_clean}\" flags={} parent_pid={} parent_context={context}{}",
+        pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        if cfg!(target_os = "windows") {
+            "CREATE_NO_WINDOW"
+        } else { "none" },
+        std::process::id(),
+        if suppressed > 0 {
+            format!(" repeats_suppressed={suppressed}")
+        } else { String::new() }));
+}
+
+/// Spawn + log (pid known). Caller sets args/stdio; console
+/// hiding is applied here so it can never be forgotten.
+pub(crate) fn spawn_logged(
+    context: &str, program: &str, args: &[String],
+    cmd: &mut Command,
+) -> std::io::Result<std::process::Child> {
+    hide_console(cmd);
+    match cmd.spawn() {
+        Ok(child) => {
+            log_spawn(context, program, args, Some(child.id()));
+            Ok(child)
+        }
+        Err(e) => {
+            crate::hap::tstat_log(&format!(
+                "spawn FAILED: app=Homestead context={context} exe={} flags={} parent_pid={} error={e}",
+                std::path::Path::new(program).file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| program.to_string()),
+                if cfg!(target_os = "windows") {
+                    "CREATE_NO_WINDOW"
+                } else { "none" },
+                std::process::id()));
+            Err(e)
+        }
+    }
+}
+
+/// output() + log: spawn so the pid is known, wait, and log
+/// the exit code too. Same stdio contract as Command::output.
+pub(crate) fn output_logged(
+    context: &str, program: &str, args: &[String],
+    cmd: &mut Command,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = spawn_logged(context, program, args, cmd)?;
+    let pid = child.id();
+    let out = child.wait_with_output()?;
+    // Exit lines share the spawn gate key space via context:
+    // only worth a line when the spawn itself was logged
+    // recently is unknowable here, so exits log under the
+    // same 60 s gate with an /exit suffix.
+    if spawn_log_gate(&format!("{context}/exit|{program}"))
+        .is_some() {
+        crate::hap::tstat_log(&format!(
+            "spawn exit: app=Homestead context={context} pid={pid} exe={} code={:?}",
+            std::path::Path::new(program).file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| program.to_string()),
+            out.status.code()));
+    }
+    Ok(out)
+}
+
 pub(crate) fn hide_console(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -2327,8 +2447,12 @@ fn open_command(url: &str) -> Command {
 
 /// Open a URL in the default browser (gateway watch page / releases page).
 fn open_external(url: &str) -> Result<(), String> {
-    open_command(url)
-        .spawn()
+    let program = if cfg!(target_os = "windows") { "rundll32" }
+        else if cfg!(target_os = "macos") { "open" }
+        else { "xdg-open" };
+    let mut cmd = open_command(url);
+    spawn_logged("open-external", program,
+                 &[url.to_string()], &mut cmd)
         .map(|_| ())
         .map_err(|e| format!("{}", e))
 }
@@ -2362,6 +2486,39 @@ fn fingerprint_short(fp: &str) -> String {
     }
 }
 
+/// How long a rolled-back build stays quarantined.
+const QUARANTINE_MAX_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Is `info_fp` currently quarantined? Exact fingerprint only
+/// (a new build is never blocked), and only within 24 h of
+/// the rollback. A legacy record with no timestamp (written
+/// before expiry existed) counts as expired.
+fn quarantine_active(
+    quarantined_fp: &str, quarantined_at_ms: i64,
+    info_fp: &str, now: i64,
+) -> bool {
+    !quarantined_fp.is_empty()
+        && quarantined_fp == info_fp
+        && quarantined_at_ms > 0
+        && now - quarantined_at_ms < QUARANTINE_MAX_MS
+}
+
+/// Should a rollback marker quarantine its fingerprint? No
+/// when the build later proved healthy (update-ok marker for
+/// the same fingerprint), when it is the build already
+/// installed and running, or when the marker itself is stale
+/// (>24 h old — a leftover, not a fresh crash verdict).
+fn rollback_marker_quarantines(
+    fp: &str, ok_fp: &str, installed_fp: &str,
+    marker_age_ms: Option<i64>,
+) -> bool {
+    !fp.is_empty()
+        && fp != ok_fp
+        && fp != installed_fp
+        && marker_age_ms.map(|age| age < QUARANTINE_MAX_MS)
+            .unwrap_or(true)
+}
+
 /// OS name + version/build for the startup log line (the bare
 /// std::env::consts::OS says "windows", not which build).
 /// Cached; best-effort, "unknown" when the probe fails.
@@ -2376,8 +2533,10 @@ fn os_version_string() -> String {
                 cmd.args(["query",
                     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
                     "/v", name]);
-                hide_console(&mut cmd);
-                let out = cmd.output().ok()?;
+                let out = output_logged(
+                    "os-version-reg", "reg",
+                    &["query".into(), name.to_string()],
+                    &mut cmd).ok()?;
                 let text = String::from_utf8_lossy(&out.stdout);
                 text.lines().find_map(|l| {
                     let l = l.trim();
@@ -2402,7 +2561,10 @@ fn os_version_string() -> String {
         #[cfg(target_os = "macos")]
         {
             let read = |arg: &str| -> String {
-                Command::new("sw_vers").arg(arg).output()
+                let mut cmd = Command::new("sw_vers");
+                cmd.arg(arg);
+                output_logged("os-version", "sw_vers",
+                              &[arg.to_string()], &mut cmd)
                     .map(|o| String::from_utf8_lossy(&o.stdout)
                         .trim().to_string())
                     .unwrap_or_default()
@@ -2488,11 +2650,10 @@ fn app_paths_lookup(name: &str) -> Option<PathBuf> {
         );
         let mut cmd = Command::new("reg");
         cmd.args(["query", &key, "/ve"]);
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        if let Ok(out) = cmd.output() {
+        if let Ok(out) = output_logged(
+            "app-paths-reg", "reg",
+            &["query".into(), exe.clone(), "/ve".into()],
+            &mut cmd) {
             if out.status.success() {
                 if let Some(v) = parse_reg_default_value(&String::from_utf8_lossy(&out.stdout)) {
                     return Some(PathBuf::from(v));
@@ -4212,9 +4373,11 @@ fn launch_agent_command(plist: &str) -> Option<String> {
 #[cfg(target_os = "windows")]
 fn reg_run_value() -> Option<String> {
     let key = format!("HKCU\\{}", RUN_KEY);
-    let out = reg_command()
-        .args(["query", &key, "/v", RUN_VALUE_NAME])
-        .output()
+    let mut cmd = reg_command();
+    cmd.args(["query", &key, "/v", RUN_VALUE_NAME]);
+    let out = output_logged(
+        "autostart-reg-query", "reg",
+        &["query".into(), RUN_VALUE_NAME.into()], &mut cmd)
         .ok()?;
     if !out.status.success() {
         return None;
@@ -4239,15 +4402,22 @@ fn reg_run_value() -> Option<String> {
 #[cfg(target_os = "windows")]
 fn reg_set_run_value(cmdline: Option<&str>) -> bool {
     let key = format!("HKCU\\{}", RUN_KEY);
-    let status = match cmdline {
-        Some(c) => reg_command()
-            .args(["add", &key, "/v", RUN_VALUE_NAME, "/t", "REG_SZ", "/d", c, "/f"])
-            .status(),
-        None => reg_command()
-            .args(["delete", &key, "/v", RUN_VALUE_NAME, "/f"])
-            .status(),
+    let (verb, mut cmd) = match cmdline {
+        Some(c) => {
+            let mut cmd = reg_command();
+            cmd.args(["add", &key, "/v", RUN_VALUE_NAME, "/t",
+                      "REG_SZ", "/d", c, "/f"]);
+            ("add", cmd)
+        }
+        None => {
+            let mut cmd = reg_command();
+            cmd.args(["delete", &key, "/v", RUN_VALUE_NAME, "/f"]);
+            ("delete", cmd)
+        }
     };
-    status.map(|s| s.success()).unwrap_or(false)
+    output_logged("autostart-reg-write", "reg",
+                  &[verb.into(), RUN_VALUE_NAME.into()], &mut cmd)
+        .map(|o| o.status.success()).unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -4644,10 +4814,14 @@ fn launch_player(player_cmd: &str, url: &str) -> Result<String, String> {
             return Err(format!("{}: program not found ({})", prog, searched))
         }
     };
+    let extra: Vec<String> =
+        parts.map(|p| p.to_string()).collect();
     let mut cmd = Command::new(&spawn_path);
-    cmd.args(parts).arg(url);
-    hide_console(&mut cmd);
-    cmd.spawn()
+    cmd.args(&extra).arg(url);
+    let mut log_args = extra.clone();
+    log_args.push(url.to_string());
+    spawn_logged("launch-player", &spawn_path, &log_args,
+                 &mut cmd)
         .map(|_| prog.clone())
         .map_err(|e| format!("{}: {}", prog, e))
 }
@@ -5687,22 +5861,19 @@ fn spawn_pump(
         let ff = ffmpeg.to_path_buf();
         let url = url.to_string();
         thread::spawn(move || {
-            let mut cmd = Command::new(&ff);
-            cmd.args(if warm {
+            let ff_args = if warm {
                 ffmpeg_args_warm(&url, w, h)
             } else {
                 ffmpeg_args(&url, w, h, native_fps)
-            })
+            };
+            let mut cmd = Command::new(&ff);
+            cmd.args(&ff_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            // No console window flashing up next to the GUI app.
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            let mut child = match cmd.spawn() {
+            let mut child = match spawn_logged(
+                "ffmpeg-preview", &ff.to_string_lossy(),
+                &ff_args, &mut cmd) {
                 Ok(c) => c,
                 Err(_) => {
                     let _ = tx.send(FrameMsg::Ended(Some(
@@ -7290,6 +7461,7 @@ const WINDOWS_UPDATE_HELPER: &str = r#"
 param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile,[string]$OkMarker,[string]$RollbackMarker,[string]$Fingerprint)
 $ErrorActionPreference = 'Continue'
 function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
+Log "helper: start pid=$PID parent_context=update-helper exe=powershell.exe installer=$(Split-Path $Installer -Leaf) target=$(Split-Path $ExePath -Leaf) flags=CREATE_NO_WINDOW+WindowStyleHidden"
 # Companion service: same exe is the SYSTEM service, so it locks the
 # file being replaced — stop it, install, start it again, one
 # update path. Since v2.6.0 the service grants signed-in users
@@ -7307,12 +7479,12 @@ function GrantServiceControl {
   # -WindowStyle Hidden keeps it invisible; output via file.
   $sdFile = [IO.Path]::GetTempFileName()
   try {
-    Start-Process sc.exe -ArgumentList 'sdshow','HomesteadService' -Wait -WindowStyle Hidden -RedirectStandardOutput $sdFile -RedirectStandardError "$sdFile.err" | Out-Null
+    $scp = Start-Process sc.exe -ArgumentList 'sdshow','HomesteadService' -Wait -WindowStyle Hidden -PassThru -RedirectStandardOutput $sdFile -RedirectStandardError "$sdFile.err"; Log "helper: sc.exe sdshow pid=$($scp.Id) window=Hidden exit=$($scp.ExitCode)"
     $sd = (Get-Content $sdFile | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
     if ($sd -and $sd -notmatch '\(A;;[^)]*;;;AU\)') {
       $ace = '(A;;CCLCSWRPWPLORC;;;AU)'
       if ($sd -match 'S:') { $new = $sd -replace 'S:', "$ace`S:" } else { $new = "$sd$ace" }
-      Start-Process sc.exe -ArgumentList 'sdset','HomesteadService',$new -Wait -WindowStyle Hidden | Out-Null
+      $scp = Start-Process sc.exe -ArgumentList 'sdset','HomesteadService',$new -Wait -WindowStyle Hidden -PassThru; Log "helper: sc.exe sdset pid=$($scp.Id) window=Hidden exit=$($scp.ExitCode)"
       Log 'helper: granted signed-in users service start/stop (future updates need no admin prompt)'
     }
   } finally { Remove-Item $sdFile,"$sdFile.err" -Force -ErrorAction SilentlyContinue }
@@ -7324,8 +7496,8 @@ if ($svc -and $svc.Status -ne 'Stopped') {
     if (-not $isAdmin) {
       Log 'helper: cannot stop service unelevated (pre-v2.6.0 service), relaunching elevated once'
       $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile,$OkMarker,$RollbackMarker,$Fingerprint)
-      try { Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $a } catch { Log "helper: elevation declined $_" }
-      exit 0
+      try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList $a; Log "helper: elevated helper pid=$($ep.Id) window=Hidden exit=$($ep.ExitCode)" } catch { Log "helper: elevation declined $_" }
+      Log "helper: exit code=0"; exit 0
     }
     Log "helper: stop failed $_"
   }
@@ -7335,7 +7507,7 @@ GrantServiceControl
 Log "helper: waiting for pid $PidToWait"
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app did not quit in 60s, aborting'; exit 1 }
+if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app did not quit in 60s, aborting'; Log "helper: exit code=1"; exit 1 }
 $backup = "$ExePath.update-backup"
 $hadBackup = $false
 if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
@@ -7364,11 +7536,11 @@ try {
   $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
   Log "helper: installer spawned pid=$($proc.Id) window=Hidden"
   Log "helper: installer exit $($proc.ExitCode)"
-  if ($proc.ExitCode -ne 0) { Rollback; exit 1 }
-} catch { Log "helper: installer failed $_"; Rollback; exit 1 }
+  if ($proc.ExitCode -ne 0) { Rollback; Log "helper: exit code=1"; exit 1 }
+} catch { Log "helper: installer failed $_"; Rollback; Log "helper: exit code=1"; exit 1 }
 $target = $ExePath
 if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
-if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; exit 1 }
+if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; Log "helper: exit code=1"; exit 1 }
 RestartService
 # Crash-on-first-launch guard: the new build writes the
 # update-ok marker after ~20s of healthy UI. If it dies
@@ -7401,12 +7573,12 @@ if (-not $healthy) {
   if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
   if ($svc) { try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop } catch { Log "helper: stop for rollback failed $_" } }
   Rollback
-  exit 1
+  Log "helper: exit code=1"; exit 1
 }
 Log 'helper: update installed, relaunched and healthy'
 if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
 Remove-Item $Installer -Force -ErrorAction SilentlyContinue
-exit 0
+Log "helper: exit code=0"; exit 0
 "#;
 
 /// Verify a downloaded update asset against the release's
@@ -7478,6 +7650,8 @@ const MAC_UPDATE_HELPER: &str = r#"#!/bin/sh
 # argv: pid target_app staged_app backup_app log_file dmg_path ok_marker rollback_marker fingerprint
 PID="$1"; TARGET="$2"; STAGED="$3"; BACKUP="$4"; LOG="$5"; DMG="$6"; OKMARKER="$7"; RBMARKER="$8"; FINGERPRINT="$9"
 exec >>"$LOG" 2>&1
+echo "helper: start pid=$$ parent_pid=$PPID parent_context=update-helper exe=sh target=$(basename "$TARGET")"
+trap 'echo "helper: exit code=$?"' EXIT
 echo "helper: waiting for pid $PID"
 i=0
 while kill -0 "$PID" 2>/dev/null; do
@@ -7543,8 +7717,10 @@ exit 0
 fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
-    hide_console(&mut cmd);
-    let out = cmd.output()
+    let arg_strings: Vec<String> = args.iter()
+        .map(|a| a.to_string_lossy().into_owned()).collect();
+    let out = output_logged(
+        "update-stage-cmd", program, &arg_strings, &mut cmd)
         .map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
         Ok(())
@@ -7584,9 +7760,14 @@ fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUp
             }
             run_cmd("ditto", &[src.as_os_str(), staged_app.as_os_str()])?;
             let plist = staged_app.join("Contents/Info.plist");
-            let out = Command::new("/usr/libexec/PlistBuddy")
-                .args(["-c", "Print :CFBundleIdentifier"])
-                .arg(&plist).output().map_err(|e| e.to_string())?;
+            let mut cmd = Command::new("/usr/libexec/PlistBuddy");
+            cmd.args(["-c", "Print :CFBundleIdentifier"])
+                .arg(&plist);
+            let out = output_logged(
+                "update-plistbuddy", "PlistBuddy",
+                &["-c".into(),
+                  "Print :CFBundleIdentifier".into()],
+                &mut cmd).map_err(|e| e.to_string())?;
             let bundle_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if bundle_id != "com.shawnrodis.homestead" {
                 return Err(format!("unexpected bundle identifier {bundle_id:?}"));
@@ -9333,27 +9514,37 @@ impl App {
             let fp = fp.trim().to_string();
             // False quarantine guard (field 2026-12-28): a
             // rollback marker for a build that later proved
-            // healthy (update-ok marker, same fingerprint)
-            // is stale — the helper relaunched into an
-            // already-running instance / a quick restart and
-            // mistook the exit for a crash. Never quarantine
-            // a proven-healthy build.
-            let proven_healthy = std::fs::read_to_string(
+            // healthy (update-ok marker, same fingerprint),
+            // is the build already installed/running, or is
+            // itself stale is not a crash verdict — the helper
+            // relaunched into an already-running instance / a
+            // quick restart and mistook the exit for a crash.
+            // Never quarantine a proven-healthy build.
+            let ok_fp = std::fs::read_to_string(
                 update_marker_path("update-ok.txt"))
-                .map(|c| c.trim() == fp).unwrap_or(false);
-            if proven_healthy {
-                crate::hap::tstat_log(
-                    "update: ignoring stale rollback marker — that build proved healthy (update-ok marker)");
-            } else if !fp.is_empty() {
+                .map(|c| c.trim().to_string()).unwrap_or_default();
+            let marker_age_ms = std::fs::metadata(
+                update_marker_path("update-rollback.txt"))
+                .and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_millis() as i64);
+            if rollback_marker_quarantines(
+                &fp, &ok_fp,
+                &app.cfg.update.installed_fingerprint,
+                marker_age_ms) {
                 app.cfg.update.quarantined_fingerprint = fp;
+                app.cfg.update.quarantined_at_ms = now_ms();
                 app.cfg.update.staged_fingerprint.clear();
                 app.cfg.update.staged_at_ms = 0;
                 app.clear_pending_update();
                 crate::hap::tstat_log(
-                    "update: previous auto-update crashed on first launch and was rolled back; that build is quarantined");
+                    "update: previous auto-update crashed on first launch and was rolled back; that build is quarantined for up to 24h (manual Check overrides)");
                 app.toast(
                     "An update failed to start and was rolled back — you're on the previous version",
                     true);
+            } else if !fp.is_empty() {
+                crate::hap::tstat_log(
+                    "update: ignoring stale/false rollback marker — that build proved healthy or is already installed");
             }
             let _ = std::fs::remove_file(update_marker_path("update-rollback.txt"));
         }
@@ -9963,6 +10154,15 @@ impl App {
                     "update: install of {} confirmed after relaunch",
                     info.version));
                 self.cfg.update.installed_fingerprint = info.fingerprint();
+                // A proven-healthy install clears any
+                // quarantine of that exact build.
+                if self.cfg.update.quarantined_fingerprint
+                    == info.fingerprint() {
+                    self.cfg.update.quarantined_fingerprint.clear();
+                    self.cfg.update.quarantined_at_ms = 0;
+                    crate::hap::tstat_log(
+                        "update: quarantine cleared — build proved healthy");
+                }
                 self.cfg.update.staged_fingerprint.clear();
                 self.cfg.update.staged_at_ms = 0;
                 if self.cfg.update.changelog_toast_fingerprint
@@ -9999,12 +10199,24 @@ impl App {
     /// bypasses quarantine too — the button is the override.
     fn auto_install_gate(&mut self, info: &ReleaseInfo, manual: bool) -> bool {
         if manual { return true; }
-        if !self.cfg.update.quarantined_fingerprint.is_empty()
-            && self.cfg.update.quarantined_fingerprint == info.fingerprint() {
+        if quarantine_active(
+            &self.cfg.update.quarantined_fingerprint,
+            self.cfg.update.quarantined_at_ms,
+            &info.fingerprint(), now_ms()) {
             crate::hap::tstat_log(&format!(
-                "update: {} is quarantined (rolled back after a bad first launch) — not auto-installing; Check for updates overrides",
+                "update: {} is quarantined (rolled back after a bad first launch, expires within 24h) — not auto-installing; Check for updates overrides",
                 info.version));
             return false;
+        }
+        // Expired (or legacy timestamp-less) quarantine of
+        // this build: clear it so auto-update is not wedged.
+        if !self.cfg.update.quarantined_fingerprint.is_empty()
+            && self.cfg.update.quarantined_fingerprint
+                == info.fingerprint() {
+            self.cfg.update.quarantined_fingerprint.clear();
+            self.cfg.update.quarantined_at_ms = 0;
+            crate::hap::tstat_log(
+                "update: quarantine expired — auto-install allowed again");
         }
         true
     }
@@ -17649,7 +17861,12 @@ impl App {
         match act {
             Some("manual") => {
                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
+                    match { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() } {
+                        Ok(child) => crate::hap::tstat_log(&format!(
+                            "update: manual installer/disk image spawned pid={} exe={} flags=CREATE_NO_WINDOW", child.id(), dmg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+                        Err(e) => crate::hap::tstat_log(&format!(
+                            "update: manual installer/disk image spawn FAILED ({e})")),
+                    }
                 }
             }
             Some("releases") => {
@@ -20748,7 +20965,12 @@ impl App {
             Some("download") => self.spawn_update_download(),
             Some("manual") => {
                 if let Some(dmg) = self.update_manual_dmg.clone() {
-                    let _ = { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() };
+                    match { let mut c = if cfg!(target_os = "macos") { let mut c = Command::new("open"); c.arg(&dmg); c } else { Command::new(&dmg) }; hide_console(&mut c); c.spawn() } {
+                        Ok(child) => crate::hap::tstat_log(&format!(
+                            "update: manual installer/disk image spawned pid={} exe={} flags=CREATE_NO_WINDOW", child.id(), dmg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+                        Err(e) => crate::hap::tstat_log(&format!(
+                            "update: manual installer/disk image spawn FAILED ({e})")),
+                    }
                 }
             }
             Some("releases") => {
@@ -21641,15 +21863,29 @@ impl App {
             let mut log_text = crate::hap::tstat_log_text();
             let service_log = crate::hap::service_log_tail();
             let fleet = self.fleet_status_line();
-            let full_log = if service_log.is_empty() {
-                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-            } else {
-                format!("Homestead diagnostics\n{fleet}\n{log_text}\n\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n\n--- brands.log ---\n{}", crate::brands::log_text())
-            };
+            // Copy source is oldest-section-first so the
+            // newest lines (main log) survive the ~24,000-char
+            // copy budget; brands/service sections fill in
+            // behind. Every line is re-sanitized on copy.
+            let copy_source = format!(
+                "--- brands.log ---\n{}\n--- Companion service log (outside engine / mapping / punch) ---\n{service_log}\n{fleet}\n{log_text}",
+                crate::brands::log_text());
             ui.horizontal(|ui| {
                 if ui.add(Button::new("Copy diagnostics").small()).clicked() {
-                    ui.ctx().copy_text(full_log.clone());
-                    self.toast("Diagnostics log copied", false);
+                    let stamp = chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M:%S").to_string();
+                    let (text, kept, total) =
+                        crate::send_log::copy_diagnostics_text(
+                            &copy_source, &stamp);
+                    let chars = text.chars().count();
+                    ui.ctx().copy_text(text);
+                    // egui copy_text is fire-and-forget — no
+                    // clipboard readback API — so log the exact
+                    // payload shape instead of claiming verify.
+                    crate::hap::tstat_log(&format!(
+                        "diagnostics copied: newest {kept} of {total} lines, {chars} chars (sanitized; clipboard readback unavailable via egui)"));
+                    self.toast(format!(
+                        "Diagnostics copied — newest {kept} of {total} lines"), false);
                 }
                 if ui.add(Button::new("Send log").small()).clicked() {
                     // Newest main-log lines last so the URL tail
@@ -22728,17 +22964,15 @@ fn spawn_recording_process(
     url: &str,
     path: &Path,
 ) -> std::io::Result<(std::process::Child, Arc<Mutex<Vec<String>>>)> {
+    let rec_args = recording_args(url, path);
     let mut cmd = Command::new(ff);
-    cmd.args(recording_args(url, path))
+    cmd.args(&rec_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_logged(
+        "ffmpeg-recording", &ff.to_string_lossy(),
+        &rec_args, &mut cmd)?;
     let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = child.stderr.take() {
         let tail = stderr_tail.clone();
@@ -22923,6 +23157,12 @@ impl App {
         if !fp.is_empty() {
             let _ = std::fs::write(
                 update_marker_path("update-ok.txt"), &fp);
+            if self.cfg.update.quarantined_fingerprint == fp {
+                self.cfg.update.quarantined_fingerprint.clear();
+                self.cfg.update.quarantined_at_ms = 0;
+                crate::hap::tstat_log(
+                    "update: quarantine cleared — running build proved healthy");
+            }
         }
         crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
         // Confirm now, not at the next check: otherwise the
@@ -22996,6 +23236,14 @@ impl App {
             Ok(child) => {
                 self.update_manual_install = false;
                 note_session_end_reason("update-install");
+                log_spawn(
+                    "update-helper",
+                    if cfg!(target_os = "windows") {
+                        "powershell.exe"
+                    } else { "sh" },
+                    &["-WindowStyle".into(), "Hidden".into(),
+                      "homestead-update-helper".into()],
+                    Some(child.id()));
                 crate::hap::tstat_log(&format!(
                     "self-update helper spawned pid={} flags={}; quitting to install",
                     child.id(),
@@ -23030,6 +23278,10 @@ impl App {
                 match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
                     Ok(child) => {
                         note_session_end_reason("update-install");
+                        log_spawn(
+                            "update-manual-installer",
+                            &path.to_string_lossy(), &[],
+                            Some(child.id()));
                         crate::hap::tstat_log(&format!(
                             "update: manual installer spawned pid={} flags=CREATE_NO_WINDOW; quitting to install",
                             child.id()));
@@ -23049,7 +23301,12 @@ impl App {
                 // Manual fallback only (self-update staging
                 // normally handles macOS): open the .dmg so
                 // the user can drag the app into Applications.
-                match Command::new("open").arg(&path).spawn() {
+                let mut cmd = Command::new("open");
+                cmd.arg(&path);
+                match spawn_logged(
+                    "update-manual-dmg", "open",
+                    &[path.to_string_lossy().into_owned()],
+                    &mut cmd) {
                     Ok(_) => self.toast(
                         "Update downloaded — drag the app into Applications to replace this copy, then relaunch.",
                         false,
@@ -23509,41 +23766,102 @@ mod tests {
     #[test]
     fn every_windows_spawn_hides_its_console() {
         // GUI app: a console child without CREATE_NO_WINDOW
-        // gets a visible console (stray empty cmd.exe). Every
-        // named Windows Command::new must pair with
-        // hide_console / creation_flags nearby.
+        // gets a visible console (stray empty cmd.exe). EVERY
+        // Command::new site in the desktop sources must pair
+        // with hide_console / creation_flags nearby, except
+        // named macOS/Linux-only tools (no console to hide).
         let sources = [
             include_str!("main.rs"), include_str!("hap.rs"),
             include_str!("pairing.rs"), include_str!("power.rs"),
             include_str!("service.rs"), include_str!("stats.rs"),
             include_str!("outside.rs"), include_str!("hwinfo.rs"),
+            include_str!("hwinfo/platform.rs"),
             include_str!("processes.rs"), include_str!("bridge.rs"),
             include_str!("send_log.rs"), include_str!("crash.rs"),
+            include_str!("brands.rs"), include_str!("drone.rs"),
+            include_str!("weather.rs"), include_str!("resideo.rs"),
+            include_str!("pawnio.rs"),
         ];
-        let names = ["cmd", "powershell", "powershell.exe", "reg",
-                     "taskkill", "sc.exe", "rundll32", "explorer",
-                     "netsh", "getmac", "icacls", "nvidia-smi",
-                     "ipconfig"];
+        let unix_only = [
+            "\"open\"", "\"xdg-open\"", "\"sw_vers\"",
+            "\"/usr/libexec/PlistBuddy\"", "\"pmset\"",
+            "\"ps\"", "\"ifconfig\"", "\"scutil\"",
+            "\"hostname\"", "\"/bin/sh\"",
+        ];
         for src in sources {
             let lines: Vec<&str> = src.lines().collect();
             for (i, line) in lines.iter().enumerate() {
+                // Skip this test's own source-scanning lines.
+                if line.contains("contains(\"Command::new\")")
+                    || line.contains("contains(&format!(\"Command::new")
+                    || line.contains("Command::new must")
+                    || line.contains("named Windows Command::new") {
+                    continue;
+                }
                 if line.contains("Command::new")
-                    && names.iter().any(|n| line.contains(
-                        &format!("\"{n}\"")))
+                    && !unix_only.iter().any(|n| line.contains(n))
                 {
-                    let window = lines[i..(i + 14).min(lines.len())]
+                    let window = lines[i..(i + 16).min(lines.len())]
                         .join("\n");
                     assert!(window.contains("hide_console")
-                            || window.contains("creation_flags"),
+                            || window.contains("creation_flags")
+                            || window.contains("spawn_logged")
+                            || window.contains("output_logged"),
                         "unhidden spawn at line {}: {line}", i + 1);
                 }
             }
+            // No batch-file helpers anywhere.
+            assert!(!src.contains(".bat\"")
+                    && !src.contains(".cmd\""),
+                "batch helper spawn crept in");
         }
         // The update helper itself must never call a console
         // program directly (it runs console-less, so the child
-        // would get a fresh visible console).
+        // would get a fresh visible console): every
+        // Start-Process of a console tool is -WindowStyle
+        // Hidden; only the GUI exe relaunches are exempt.
+        for line in WINDOWS_UPDATE_HELPER.lines() {
+            if line.contains("Start-Process")
+                && !line.trim_start().starts_with('#')
+                && !line.contains("Start-Process $ExePath")
+                && !line.contains("Start-Process $target") {
+                assert!(line.contains("-WindowStyle Hidden"),
+                    "unhidden helper spawn: {line}");
+            }
+        }
         assert!(!WINDOWS_UPDATE_HELPER.contains("\n  sc.exe")
                 && !WINDOWS_UPDATE_HELPER.contains("\n    sc.exe"));
+    }
+
+    #[test]
+    fn quarantine_is_per_fingerprint_and_expires() {
+        let now = 1_000_000_000_000i64;
+        // Same fingerprint, fresh: blocked.
+        assert!(quarantine_active("fp-a", now - 1000, "fp-a", now));
+        // A new/different fingerprint is never blocked.
+        assert!(!quarantine_active("fp-a", now - 1000, "fp-b", now));
+        // Expired after 24 h; legacy timestamp-less is expired.
+        assert!(!quarantine_active(
+            "fp-a", now - QUARANTINE_MAX_MS, "fp-a", now));
+        assert!(!quarantine_active("fp-a", 0, "fp-a", now));
+        assert!(!quarantine_active("", now, "fp-a", now));
+    }
+
+    #[test]
+    fn false_rollback_markers_do_not_quarantine() {
+        // Genuine fresh crash: quarantines.
+        assert!(rollback_marker_quarantines(
+            "fp-a", "", "fp-old", Some(60_000)));
+        // Proved healthy later: never.
+        assert!(!rollback_marker_quarantines(
+            "fp-a", "fp-a", "fp-old", Some(60_000)));
+        // Already the installed/running build: never.
+        assert!(!rollback_marker_quarantines(
+            "fp-a", "", "fp-a", Some(60_000)));
+        // Stale leftover marker: never.
+        assert!(!rollback_marker_quarantines(
+            "fp-a", "", "fp-old", Some(QUARANTINE_MAX_MS + 1)));
+        assert!(!rollback_marker_quarantines("", "", "", None));
     }
 
     #[test]

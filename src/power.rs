@@ -112,8 +112,10 @@ pub fn mac_address() -> Option<String> {
         // tunnel adapters; prefer a real Ethernet/Wi-Fi NIC.
         let mut cmd = std::process::Command::new("getmac");
         cmd.args(["/v", "/fo", "csv", "/nh"]);
-        crate::hide_console(&mut cmd);
-        let out = cmd.output().ok()?;
+        let out = crate::output_logged(
+            "mac-getmac", "getmac",
+            &["/v".into(), "/fo".into(), "csv".into(), "/nh".into()],
+            &mut cmd).ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut fallback = None;
         for line in text.lines() {
@@ -141,8 +143,11 @@ pub fn mac_address() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         for iface in ["en0", "en1"] {
-            if let Ok(out) = std::process::Command::new("ifconfig")
-                .arg(iface).output() {
+            let mut cmd = std::process::Command::new("ifconfig");
+            cmd.arg(iface);
+            if let Ok(out) = crate::output_logged(
+                "mac-ifconfig", "ifconfig",
+                &[iface.to_string()], &mut cmd) {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
                     if let Some(rest) = line.trim().strip_prefix("ether ") {
@@ -188,14 +193,19 @@ pub fn hostname() -> String {
         }
         #[cfg(target_os = "macos")]
         for key in ["ComputerName", "LocalHostName"] {
-            if let Ok(out) = std::process::Command::new("scutil")
-                .args(["--get", key]).output() {
+            let mut cmd = std::process::Command::new("scutil");
+            cmd.args(["--get", key]);
+            if let Ok(out) = crate::output_logged(
+                "machine-name", "scutil",
+                &["--get".into(), key.to_string()], &mut cmd) {
                 let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if out.status.success() && !name.is_empty() { return name; }
             }
         }
         #[cfg(not(target_os = "windows"))]
-        if let Ok(out) = std::process::Command::new("hostname").output() {
+        let mut cmd = std::process::Command::new("hostname");
+        if let Ok(out) = crate::output_logged(
+            "machine-name", "hostname", &[], &mut cmd) {
             let name = String::from_utf8_lossy(&out.stdout).trim()
                 .trim_end_matches(".local").to_string();
             if out.status.success() && !name.is_empty() { return name; }
@@ -303,14 +313,14 @@ pub fn write_json_file(path: &std::path::Path, v: &Value) {
         let mut cmd = std::process::Command::new("icacls");
         cmd.args([path.display().to_string(), "/grant".into(),
                   "BUILTIN\\Users:M".into()]);
-        crate::hide_console(&mut cmd);
-        let _ = cmd.output();
+        let _ = crate::output_logged(
+            "acl-icacls", "icacls", &[], &mut cmd);
         if let Some(dir) = path.parent() {
             let mut cmd = std::process::Command::new("icacls");
             cmd.args([dir.display().to_string(), "/grant".into(),
                       "BUILTIN\\Users:X".into()]);
-            crate::hide_console(&mut cmd);
-            let _ = cmd.output();
+            let _ = crate::output_logged(
+                "acl-icacls", "icacls", &[], &mut cmd);
         }
     }
 }
@@ -415,8 +425,8 @@ fn run_power_action(action: &str) -> Result<(), String> {
         .ok_or_else(|| format!("Unknown power action: {action}"))?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(&args);
-    crate::hide_console(&mut cmd);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not run {program}: {e}"))
+    crate::spawn_logged("power-action", program, &args, &mut cmd)
+        .map(|_| ()).map_err(|e| format!("Could not run {program}: {e}"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -425,8 +435,9 @@ fn run_power_action(action: &str) -> Result<(), String> {
         .ok_or_else(|| format!("Unknown power action: {action}"))?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(&args);
-    crate::hide_console(&mut cmd);
-    cmd.spawn()
+    let arg_strings: Vec<String> =
+        args.iter().map(|a| a.to_string()).collect();
+    crate::spawn_logged("power-action", program, &arg_strings, &mut cmd)
         .map(|_| ())
         .map_err(|e| format!("Could not run {program}: {e}"))
 }
@@ -530,15 +541,15 @@ fn save_phone_at(f: &std::path::Path, host: &str, port: u16, registered_at: u64)
     {
         let mut cmd = std::process::Command::new("icacls");
         cmd.args([f.display().to_string(), "/grant".into(), "BUILTIN\\Users:R".into()]);
-        crate::hide_console(&mut cmd);
-        let _ = cmd.output();
+        let _ = crate::output_logged(
+            "acl-icacls", "icacls", &[], &mut cmd);
         // Traverse-only on the parent (no inheritance, so
         // service.json and its token stay SYSTEM+Admins only).
         if let Some(dir) = f.parent() {
             let mut cmd = std::process::Command::new("icacls");
             cmd.args([dir.display().to_string(), "/grant".into(), "BUILTIN\\Users:X".into()]);
-            crate::hide_console(&mut cmd);
-            let _ = cmd.output();
+            let _ = crate::output_logged(
+                "acl-icacls", "icacls", &[], &mut cmd);
         }
     }
 }

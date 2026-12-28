@@ -697,8 +697,10 @@ pub fn ipv6_candidates() -> Vec<String> {
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
-    crate::hide_console(&mut cmd);
-    if let Ok(output) = cmd.output() {
+    let arg_strings: Vec<String> =
+        args.iter().map(|a| a.to_string()).collect();
+    if let Ok(output) = crate::output_logged(
+        "outside-ipv6-probe", program, &arg_strings, &mut cmd) {
         for cand in parse_ipv6_candidates(&String::from_utf8_lossy(&output.stdout)) {
             if !out.contains(&cand) {
                 out.push(cand);
@@ -743,8 +745,11 @@ pub fn default_gateway() -> Option<Ipv4Addr> {
     for (program, args) in attempts {
         let mut cmd = std::process::Command::new(program);
         cmd.args(&args);
-        crate::hide_console(&mut cmd);
-        if let Ok(output) = cmd.output() {
+        let arg_strings: Vec<String> =
+            args.iter().map(|a| a.to_string()).collect();
+        if let Ok(output) = crate::output_logged(
+            "outside-gateway-probe", program, &arg_strings,
+            &mut cmd) {
             if let Some(gw) = parse_gateway(&String::from_utf8_lossy(&output.stdout)) {
                 return Some(gw);
             }

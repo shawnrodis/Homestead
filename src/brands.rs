@@ -58,7 +58,16 @@ pub fn log_path() -> Option<std::path::PathBuf> {
     Some(base.join("Homestead").join("brands.log"))
 }
 pub fn log_text() -> String {
-    log_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+    // Tail only, re-sanitized on read: older builds wrote
+    // lines before the sanitizer covered addresses/hostnames.
+    let text = log_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(300);
+    lines[start..].iter()
+        .map(|l| crate::hap::sanitize_log_line(l))
+        .collect::<Vec<_>>().join("\n")
 }
 pub fn diag(brand: &str, op: &str, result: &str) {
     if !crate::hap::DIAG_ENABLED.load(std::sync::atomic::Ordering::Relaxed) { return; }

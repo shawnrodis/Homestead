@@ -146,9 +146,12 @@ fn sample(metric: &str) -> (Vec<ProcUse>, Option<String>) {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as f64)
         .unwrap_or(1.0);
-    let out = std::process::Command::new("ps")
-        .args(["-axo", "pid=,%cpu=,rss=,comm="])
-        .output();
+    let mut cmd = std::process::Command::new("ps");
+    cmd.args(["-axo", "pid=,%cpu=,rss=,comm="]);
+    let out = crate::output_logged(
+        "process-list", "ps",
+        &["-axo".into(), "pid=,%cpu=,rss=,comm=".into()],
+        &mut cmd);
     let Ok(out) = out else {
         return (Vec::new(), Some("Could not run ps on the desktop.".into()));
     };

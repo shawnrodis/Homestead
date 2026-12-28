@@ -69,12 +69,13 @@ pub const FIREWALL_RULE: &str = "Homestead Companion";
 /// themselves already bind 0.0.0.0. Returns a plain status line.
 #[cfg(target_os = "windows")]
 pub fn ensure_firewall_rule() -> String {
-    use std::os::windows::process::CommandExt;
     let run = |args: &[&str]| {
-        std::process::Command::new("netsh")
-            .args(args)
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .output()
+        let mut cmd = std::process::Command::new("netsh");
+        cmd.args(args);
+        let arg_strings: Vec<String> =
+            args.iter().map(|a| a.to_string()).collect();
+        crate::output_logged(
+            "firewall-netsh", "netsh", &arg_strings, &mut cmd)
     };
     // TCP (LAN HTTP + HS1) and UDP (HS1 punch/mapped) rules.
     let show = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
@@ -100,10 +101,12 @@ pub fn ensure_firewall_rule() -> String {
     let ps = format!(
         "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add_args}'"
     );
-    let result = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps])
-        .creation_flags(0x0800_0000)
-        .output();
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    let result = crate::output_logged(
+        "firewall-elevate", "powershell",
+        &["-NoProfile".into(), "-Command".into(), ps.clone()],
+        &mut cmd);
     match result {
         Ok(out) if out.status.success() => {
             // Verify rather than trust the elevation exit code.

@@ -30,7 +30,7 @@ fn percent_encode(s: &str) -> String {
 fn issue_body(log_tail: &str, truncated: bool) -> String {
     let note = if truncated {
         " (newest lines only — the full log was too long for a link; \
-         Copy diagnostics in the app grabs all of it)"
+         Copy diagnostics in the app grabs the newest ~24,000 chars)"
     } else {
         ""
     };
@@ -42,6 +42,56 @@ fn issue_body(log_tail: &str, truncated: bool) -> String {
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
+}
+
+/// Copy-diagnostics budget: newest whole lines that fit in
+/// ~24,000 characters, header included. Whole-log copies blew
+/// past paste limits in chat/issue forms and buried the newest
+/// lines; the tail is what diagnoses anything.
+pub const COPY_MAX_CHARS: usize = 24_000;
+
+/// Build the Copy diagnostics payload from `log` (callers put
+/// the newest section last): every line re-sanitized (service
+/// and brands sections come from files older builds wrote),
+/// then the newest whole lines that fit COPY_MAX_CHARS under
+/// the header. Returns (text, kept_lines, total_lines). A
+/// single line longer than the whole budget keeps its tail.
+pub fn copy_diagnostics_text(
+    log: &str, timestamp: &str,
+) -> (String, usize, usize) {
+    let clean: Vec<String> = log.lines()
+        .map(crate::hap::sanitize_log_line).collect();
+    let total = clean.len();
+    let header = |kept: usize| format!(
+        "Homestead diagnostics (copied {timestamp}, newest {kept} of {total} lines)");
+    // Grow from the newest line backwards; header width moves
+    // with the kept count's digits, so recompute each step.
+    let mut kept = 0usize;
+    let mut body_chars = 0usize;
+    for line in clean.iter().rev() {
+        let trial = kept + 1;
+        let added = line.chars().count() + 1; // newline
+        if header(trial).chars().count() + 1 + body_chars + added
+            > COPY_MAX_CHARS {
+            break;
+        }
+        kept = trial;
+        body_chars += added;
+    }
+    if kept == 0 {
+        if let Some(last) = clean.last() {
+            // One over-long line: keep its tail, marked.
+            let budget = COPY_MAX_CHARS
+                .saturating_sub(header(1).chars().count() + 1);
+            let tail: String = last.chars().rev()
+                .take(budget.saturating_sub(1)).collect::<Vec<_>>()
+                .into_iter().rev().collect();
+            return (format!("{}\n\u{2026}{tail}", header(1)), 1, total);
+        }
+        return (header(0), 0, 0);
+    }
+    let body = clean[total - kept..].join("\n");
+    (format!("{}\n{body}", header(kept)), kept, total)
 }
 
 /// Prefilled new-issue URL for this repo carrying the tail of
@@ -164,5 +214,49 @@ mod tests {
     fn empty_log_still_opens_a_draft() {
         let url = issue_url("");
         assert!(url.contains("log%20is%20empty"));
+    }
+
+    #[test]
+    fn copy_keeps_newest_whole_lines_within_budget() {
+        let log: String = (0..2000)
+            .map(|i| format!("12:00:00 event number {i} with detail"))
+            .collect::<Vec<_>>().join("\n");
+        let (text, kept, total) =
+            copy_diagnostics_text(&log, "2026-12-28 11:00:00");
+        assert_eq!(total, 2000);
+        assert!(kept < total && kept > 0);
+        assert!(text.chars().count() <= COPY_MAX_CHARS,
+            "copy is {} chars", text.chars().count());
+        assert!(text.starts_with(
+            "Homestead diagnostics (copied 2026-12-28 11:00:00, newest "));
+        assert!(text.contains(&format!("newest {kept} of 2000 lines")));
+        // Newest line in, oldest out, no partial lines.
+        assert!(text.ends_with("event number 1999 with detail"));
+        assert!(!text.contains("event number 0 with"));
+        for line in text.lines().skip(1) {
+            assert!(line.starts_with("12:00:00 event number "),
+                "partial line: {line}");
+        }
+    }
+
+    #[test]
+    fn copy_short_log_keeps_everything_and_sanitizes() {
+        let (text, kept, total) = copy_diagnostics_text(
+            "peer 192.168.1.50 up\nhostname=DESKTOP-ABC ready",
+            "2026-12-28 11:00:00");
+        assert_eq!((kept, total), (2, 2));
+        assert!(text.contains("newest 2 of 2 lines"));
+        assert!(!text.contains("192.168"));
+        assert!(!text.contains("DESKTOP-ABC"));
+    }
+
+    #[test]
+    fn copy_one_huge_line_keeps_tail_within_budget() {
+        let log = format!("{}TAIL-MARKER", "x".repeat(50_000));
+        let (text, kept, total) =
+            copy_diagnostics_text(&log, "2026-12-28 11:00:00");
+        assert_eq!((kept, total), (1, 1));
+        assert!(text.chars().count() <= COPY_MAX_CHARS);
+        assert!(text.ends_with("TAIL-MARKER"));
     }
 }
