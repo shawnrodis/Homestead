@@ -1096,7 +1096,10 @@ object Power {
         // log it with every temps transition (2026-12-28 server
         // nulls were undiagnosable without it).
         val servedBy = cleanStr(o, "served_by") ?: "unknown"
-        val tempsState = "served_by=$servedBy " +
+        val via = cleanStr(o, "cpu_sensor_via") ?: "unknown"
+        val missing = cleanStr(o, "cpu_temp_missing_reason")
+        val tempsState = "served_by=$servedBy via=$via " +
+            (missing?.let { "missing=($it) " } ?: "") +
             tempState("cpu", cpuTemp, cpuTempSrc,
             o.optLong("cpu_temp_sampled_ms")) + " " +
             tempState("gpu", gpuTemp, gpuTempSrc,

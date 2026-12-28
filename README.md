@@ -139,7 +139,14 @@ watchdog no longer releases the endpoint to a service that
 failed to restart. Diagnostics now log a transition-only
 stats summary (serving process, sensor merge hit/miss,
 sample age, missing-reason) and throttled PawnIO open
-failures with their Win32 error code.
+failures with their Win32 error code. Follow-up same day:
+the merge now names exactly why it could not fill (sensor
+port unreachable/stale sample/token mismatch) in the payload
+and Companion logs, the service waits for a fresh sample
+before answering the sensor port, a service restart only
+counts when it truly stopped and started, and the update
+helper restarts a still-running old service onto the new
+binary and verifies its sensor port.
 
 Patched 2026-12-28 (Companion v0.12.0): stopping a Find My
 Phone ring on the lock screen now returns to the lock screen

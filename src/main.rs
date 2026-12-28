@@ -7520,10 +7520,28 @@ $hadBackup = $false
 if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
 function RestartService {
   $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+  if ($s -and $s.Status -eq 'Running') {
+    # Still running after the swap means the earlier stop
+    # failed and this is the OLD binary (no sensor port):
+    # restart it onto the new exe, never leave it stale.
+    Log 'helper: service still running after install (old binary) - restarting onto new exe'
+    try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop; $s.WaitForStatus('Stopped','00:00:30') }
+    catch { Log "helper: service restart stop failed $_" }
+    $s.Refresh()
+  }
   if ($s -and $s.Status -ne 'Running') {
     Log 'helper: starting HomesteadService'
     try { Start-Service -Name 'HomesteadService' -ErrorAction Stop; Log 'helper: service running' }
     catch { Log "helper: service start failed $_" }
+  }
+  if ($s) {
+    # Prove the new service answers its sensor port.
+    $ok = $false
+    foreach ($i in 1..20) {
+      try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1',18786); $c.Close(); $ok = $true; break }
+      catch { Start-Sleep -Milliseconds 500 }
+    }
+    Log "helper: service sensor port 18786 listening=$ok"
   }
 }
 function Rollback {

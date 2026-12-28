@@ -117,6 +117,16 @@ pub fn try_start_service() -> bool { false }
 /// Restart a wedged-but-running service (SCM says Running,
 /// listener not answering): stop, wait for Stopped, start.
 /// Users hold stop/start in the DACL. Caller logs.
+/// Restart verdict (pure): a restart only counts when the
+/// service actually stopped and started again. The old code
+/// fell through to sc start after a rejected stop, got 1056
+/// (already running, counted as success), and reported a
+/// restart that never happened — the stale pre-update service
+/// kept running and the GUI released 18781 to it.
+pub fn restart_verdict(stopped: bool, started: bool) -> bool {
+    stopped && started
+}
+
 #[cfg(target_os = "windows")]
 pub fn try_restart_service() -> bool {
     let mut cmd = std::process::Command::new("sc.exe");
@@ -124,11 +134,19 @@ pub fn try_restart_service() -> bool {
     let _ = crate::output_logged(
         "service-stop", "sc.exe",
         &["stop".into(), SERVICE_NAME.into()], &mut cmd);
+    let mut stopped = false;
     for _ in 0..60 {
-        if service_state() == ServiceState::Stopped { break; }
+        if service_state() == ServiceState::Stopped {
+            stopped = true;
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    try_start_service()
+    if !stopped {
+        log("service: restart aborted — service did not stop in 30 s (stop rejected/not-stoppable?); old process still running");
+        return restart_verdict(false, false);
+    }
+    restart_verdict(true, try_start_service())
 }
 #[cfg(not(target_os = "windows"))]
 pub fn try_restart_service() -> bool { false }
@@ -332,6 +350,14 @@ mod tests {
             "declined once = no nagging");
         assert!(!service_auto_install(false, false, ServiceState::NotInstalled),
             "explicit opt-out wins");
+    }
+    #[test]
+    fn restart_only_counts_when_it_stopped_and_started() {
+        assert!(restart_verdict(true, true));
+        // Rejected stop + 1056 already-running is NOT a restart.
+        assert!(!restart_verdict(false, true));
+        assert!(!restart_verdict(true, false));
+        assert!(!restart_verdict(false, false));
     }
     #[test]
     fn config_carries_token_and_id() {

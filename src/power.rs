@@ -816,8 +816,16 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
         // No silent null: name both processes' reasons.
         let gui_reason = o.get("cpu_temp_source")
             .and_then(|v| v.as_str()).unwrap_or("no reading").to_string();
-        let svc_reason = sensor["cpu_temp_source"].as_str()
-            .unwrap_or("service sensor unreachable");
+        let svc_reason = if sensor["cpu_temp_c"].as_f64().is_some() {
+            // Present but rejected: name the freshness failure
+            // instead of echoing a healthy-sounding source.
+            let at = sensor["cpu_temp_sampled_ms"].as_u64().unwrap_or(0);
+            format!("service sample stale (age {} ms, limit 20000)",
+                now_ms.saturating_sub(at))
+        } else {
+            sensor["cpu_temp_source"].as_str()
+                .unwrap_or("service sensor unreachable").to_string()
+        };
         o.insert("cpu_temp_missing_reason".into(), json!(format!(
             "desktop: {gui_reason}; service: {svc_reason}")));
         o.insert("cpu_sensor_via".into(), json!("none"));
@@ -828,9 +836,9 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
 /// Fetch the service's sensor subset (cached 2 s, 400 ms
 /// timeouts): Companion polls 1/s and the merge must never
 /// stall a stats reply behind a wedged service.
-fn fetch_sensor_stats(token: &str) -> Option<Value> {
+fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<(std::time::Instant, Option<Value>)>> =
+    static CACHE: Mutex<Option<(std::time::Instant, Result<Value, String>)>> =
         Mutex::new(None);
     if let Ok(cache) = CACHE.lock() {
         if let Some((at, v)) = &*cache {
@@ -839,17 +847,34 @@ fn fetch_sensor_stats(token: &str) -> Option<Value> {
             }
         }
     }
-    let fetched = (|| {
+    let fetched = (|| -> Result<Value, String> {
+        let addr: std::net::SocketAddr =
+            format!("127.0.0.1:{SENSOR_PORT}").parse()
+                .map_err(|e| format!("sensor port address: {e}"))?;
         let mut stream = TcpStream::connect_timeout(
-            &format!("127.0.0.1:{SENSOR_PORT}").parse().ok()?,
-            Duration::from_millis(400)).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+            &addr, Duration::from_millis(400))
+            .map_err(|e| format!(
+                "service sensor port 127.0.0.1:{SENSOR_PORT} unreachable ({e}) — service stopped, not installed, or still on a pre-sensor-port build"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
         let req = format!(
             "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).ok()?;
+        stream.write_all(req.as_bytes())
+            .map_err(|e| format!("service sensor write failed ({e})"))?;
         let mut resp = String::new();
-        stream.read_to_string(&mut resp).ok()?;
-        serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()
+        stream.read_to_string(&mut resp)
+            .map_err(|e| format!("service sensor read failed ({e})"))?;
+        let status: u16 = resp.split_whitespace().nth(1)
+            .and_then(|c| c.parse().ok()).unwrap_or(0);
+        if status == 401 {
+            return Err("service sensor port rejected the token (401) — desktop/service token mismatch, resync in Settings".into());
+        }
+        if status != 200 {
+            return Err(format!("service sensor port HTTP {status}"));
+        }
+        let body = resp.split("\r\n\r\n").nth(1)
+            .ok_or("service sensor reply had no body")?;
+        serde_json::from_str(body)
+            .map_err(|e| format!("service sensor reply unparseable ({e})"))
     })();
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Some((std::time::Instant::now(), fetched.clone()));
@@ -899,8 +924,25 @@ pub fn start_sensor_listener(
                     return;
                 }
                 crate::stats::note_demand();
-                let full = stats.read().map(|s| s.to_json())
+                // First merge after an undemanded gap would
+                // reply with the pre-demand (stale/null) sample
+                // and the GUI would reject it as stale: wait
+                // briefly for the sampler's demand wake.
+                let mut full = stats.read().map(|s| s.to_json())
                     .unwrap_or_else(|_| json!({}));
+                for _ in 0..12 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64).unwrap_or(0);
+                    let at = full["cpu_temp_sampled_ms"]
+                        .as_u64().unwrap_or(0);
+                    if at > 0 && now_ms.saturating_sub(at) <= 10_000 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    full = stats.read().map(|s| s.to_json())
+                        .unwrap_or_else(|_| json!({}));
+                }
                 {
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1044,7 +1086,7 @@ fn dispatch_inner(
                         .and_then(|t| t.read().ok()
                             .map(|t| t.clone())) {
                         match fetch_sensor_stats(&tok) {
-                            Some(sensor) => {
+                            Ok(sensor) => {
                                 let now = std::time::SystemTime::now()
                                     .duration_since(
                                         std::time::UNIX_EPOCH)
@@ -1052,18 +1094,18 @@ fn dispatch_inner(
                                     .unwrap_or(0);
                                 merge_sensor_stats(o, &sensor, now);
                             }
-                            None => {
-                                {
-                                    let reason = o
-                                        .get("cpu_temp_source")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("no reading")
-                                        .to_string();
-                                    o.insert(
-                                        "cpu_temp_missing_reason"
-                                            .into(), json!(format!(
-                                        "desktop: {reason}; service sensor port unreachable")));
-                                }
+                            Err(why) => {
+                                let reason = o
+                                    .get("cpu_temp_source")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("no reading")
+                                    .to_string();
+                                o.insert(
+                                    "cpu_temp_missing_reason"
+                                        .into(), json!(format!(
+                                    "desktop: {reason}; service: {why}")));
+                                o.insert("cpu_sensor_via".into(),
+                                    json!("none"));
                             }
                         }
                     }
@@ -1718,7 +1760,7 @@ mod tests {
             "cpu_temp_source": "x", "watts": {"cpu": null}});
         assert!(!merge_sensor_stats(full2.as_object_mut().unwrap(), &sensor, 99_000));
         assert!(full2["cpu_temp_missing_reason"].as_str()
-            .unwrap().contains("service:"));
+            .unwrap().contains("stale"));
         // GUI's own reading wins over service.
         let mut full3 = json!({"cpu_temp_c": 50.0,
             "watts": {"cpu": 30.0, "gpu": 10.0, "total": 40.0}});
