@@ -203,3 +203,46 @@ fn inventory_disk_cache_roundtrip_and_ttl() {
     bad["class"] = json!("mainframe");
     assert!(inventory_from_json(&bad, 1_000_100).is_none());
 }
+
+#[test]
+fn sensor_catalog_flattens_basic_and_detail_generically() {
+    let basic = json!({"sampled_ms": 1000, "cpu_pct": 42.0,
+        "cpu_temp_c": 58.0, "cpu_temp_source": "amd tctl",
+        "gpu_temp_c": 61.0,
+        "watts": {"cpu": 59.0, "gpu": 128.0,
+                  "source": "measured"}});
+    let detail = json!({
+        "gpu": {"sampled_ms": 900, "temp_c": 61.0,
+                "fan_pct": 40.0, "core_clock_mhz": 1800.0,
+                "future_sensor_xyz": 3.5},
+        "sensors": {"sampled_ms": 800, "sensors": [
+            {"name": "CPU Core", "type": "Voltage",
+             "value": 1.2, "hardware": "/amdcpu/0"},
+            {"name": "Fan #1", "type": "Fan",
+             "value": 900.0, "hardware": "/lpc/0"}]},
+    });
+    let cat = sensor_catalog(&basic, &detail);
+    let arr = cat.as_array().unwrap();
+    let by_id = |id: &str| arr.iter()
+        .find(|e| e["id"] == id).cloned();
+    assert_eq!(by_id("cpu_temp_c").unwrap()["unit"], "°C");
+    assert_eq!(by_id("cpu_temp_c").unwrap()["source"],
+        "amd tctl");
+    assert_eq!(by_id("watts.gpu").unwrap()["unit"], "W");
+    assert_eq!(by_id("gpu.core_clock_mhz").unwrap()["unit"],
+        "MHz");
+    // Unknown future sensor still ships, unit blank.
+    let future = by_id("gpu.future_sensor_xyz").unwrap();
+    assert_eq!(future["value"], 3.5);
+    assert_eq!(future["unit"], "");
+    // Hardware-monitor entries keep name/type unit.
+    assert!(arr.iter().any(|e| e["label"] == "CPU Core"
+        && e["unit"] == "V"));
+    assert!(arr.iter().any(|e| e["label"] == "Fan #1"
+        && e["unit"] == "RPM"));
+    // No duplicate ids.
+    let mut ids: Vec<_> = arr.iter()
+        .map(|e| e["id"].as_str().unwrap()).collect();
+    ids.sort(); ids.dedup();
+    assert_eq!(ids.len(), arr.len());
+}

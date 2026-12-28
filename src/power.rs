@@ -792,8 +792,12 @@ fn dispatch_inner(
                 if fields_mask != crate::hwinfo::BASIC_BIT {
                     o.insert("fields".into(),
                         json!(crate::hwinfo::fields_echo(fields_mask)));
-                    o.insert("detail".into(),
-                        crate::hwinfo::detail_json(fields_mask));
+                    let detail =
+                        crate::hwinfo::detail_json(fields_mask);
+                    let catalog = crate::hwinfo::sensor_catalog(
+                        &Value::Object(o.clone()), &detail);
+                    o.insert("sensors_catalog".into(), catalog);
+                    o.insert("detail".into(), detail);
                 }
             }
             (200, delta_stats_reply(full, body, fields_mask), None)

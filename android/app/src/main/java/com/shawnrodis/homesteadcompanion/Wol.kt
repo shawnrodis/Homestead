@@ -273,6 +273,16 @@ object Power {
         val gpuTempSource: String? = null,
         val cpuTempSampledMs: Long? = null,
         val gpuTempSampledMs: Long? = null,
+        // Generic sensor catalog (patched 2026-12-28): every
+        // sensor the desktop can read, rendered generically —
+        // a new desktop gauge needs no Companion update.
+        val catalog: List<SensorEntry> = emptyList(),
+    )
+
+    data class SensorEntry(
+        val id: String, val label: String, val group: String,
+        val unit: String, val value: Double,
+        val source: String, val sampledMs: Long,
     )
 
     /** Gauge total/max from whatever components measured.
@@ -300,6 +310,7 @@ object Power {
 
     private val wattsLogged = mutableMapOf<String, String>()
     private val tempsLogged = mutableMapOf<String, String>()
+    private val catalogLogged = mutableMapOf<String, String>()
 
     /** Which computer (if any) the Home tab shows: the awake
      *  one with the most recent input activity, auto-chosen.
@@ -1091,6 +1102,18 @@ object Power {
                 DiagLog.log(ctx, "temps $tName: $tempsState")
             }
         }
+        val catalog = parseCatalog(o)
+        val catState = if (!o.has("sensors_catalog"))
+            "absent (older desktop or basic poll)"
+        else "${catalog.size} sensors groups=" +
+            catalog.map { it.group }.distinct().sorted()
+                .joinToString(",")
+        synchronized(catalogLogged) {
+            if (catalogLogged[tName] != catState) {
+                catalogLogged[tName] = catState
+                DiagLog.log(ctx, "catalog $tName: $catState")
+            }
+        }
         return Stats(
             hostname = o.optString("hostname", pc?.name ?: "Desktop"),
             cpuPct = d("cpu_pct"), ramPct = d("ram_pct"),
@@ -1131,7 +1154,32 @@ object Power {
                 .takeIf { it > 0 },
             gpuTempSampledMs = o.optLong("gpu_temp_sampled_ms")
                 .takeIf { it > 0 },
+            catalog = catalog,
         )
+    }
+
+    /** Generic catalog parse: unknown ids/groups/units are
+     *  kept verbatim — rendering is label + value + unit, so
+     *  future desktop sensors just appear. */
+    private fun parseCatalog(o: org.json.JSONObject):
+        List<SensorEntry> {
+        val arr = o.optJSONArray("sensors_catalog")
+            ?: return emptyList()
+        val out = mutableListOf<SensorEntry>()
+        for (i in 0 until arr.length()) {
+            val e = arr.optJSONObject(i) ?: continue
+            if (!e.has("value") || e.isNull("value")) continue
+            out += SensorEntry(
+                id = e.optString("id", "sensor-$i"),
+                label = e.optString("label", e.optString("id")),
+                group = e.optString("group", "sensors"),
+                unit = e.optString("unit"),
+                value = e.optDouble("value"),
+                source = e.optString("source"),
+                sampledMs = e.optLong("sampled_ms"),
+            )
+        }
+        return out
     }
 
     // Parsed wattage with derivation + once-per-change log, so a

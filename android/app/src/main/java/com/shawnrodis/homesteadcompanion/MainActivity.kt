@@ -1979,6 +1979,7 @@ fun PcStatsCard(
     var error by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var wakeOpen by remember(thisPc?.id) { mutableStateOf(false) }
+    var sensorsOpen by remember(thisPc?.id) { mutableStateOf(false) }
     // Most-active drive for the Disk row, with hysteresis: another
     // drive must beat the shown one by 25% + 1 MB/s for 3 polls
     // straight before the card switches, so it doesn't flap when
@@ -2008,15 +2009,21 @@ fun PcStatsCard(
             else -> challengerStreak = 0
         }
     }
-    LaunchedEffect(endpoint.host, endpoint.port, pollRestart, pollMs) {
+    LaunchedEffect(endpoint.host, endpoint.port, pollRestart, pollMs,
+        sensorsOpen) {
         var unreachableStreak = 0
         while (true) {
             // Paused while capture-all stitches slices.
             while (Capture.frozen) delay(400)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
+                    // Pull only what's needed: cpu/gpu/sensors
+                    // catalog for the card; every group only
+                    // while the Sensors section is expanded.
                     val st = Power.stats(ctx, thisPc,
-                        ttlMs = (pollMs - 100).coerceAtLeast(400L))
+                        ttlMs = (pollMs - 100).coerceAtLeast(400L),
+                        fields = if (sensorsOpen) "all"
+                            else "cpu,gpu,sensors")
                     Power.cacheStats(ctx, st, thisPc)
                     if (thisPc != null &&
                         Pcs.noteHostname(ctx, thisPc.id, st.hostname))
@@ -2344,6 +2351,66 @@ fun PcStatsCard(
                         },
                         color = Dim, fontSize = 11.sp,
                     )
+                }
+                // Generic sensor catalog: every sensor the
+                // desktop exposes, grouped, label+value+unit.
+                // Unknown/future sensors render raw — a new
+                // desktop gauge needs no Companion update.
+                if (st.catalog.isNotEmpty()) {
+                    HorizontalDivider(color = Border)
+                    Text(
+                        (if (sensorsOpen) "\u25be " else "\u25b8 ") +
+                            "Sensors (${st.catalog.size})",
+                        color = Txt, fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clickable { sensorsOpen = !sensorsOpen }
+                            .padding(vertical = 3.dp),
+                    )
+                    if (sensorsOpen) {
+                        st.catalog.groupBy { it.group }
+                            .toSortedMap().forEach { (group, entries) ->
+                            Text(group.replaceFirstChar {
+                                    it.uppercase() },
+                                color = Accent, fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold)
+                            entries.sortedBy { it.label }
+                                .forEach { e ->
+                                val ageMs = if (st.sampledMs != null &&
+                                    e.sampledMs > 0)
+                                    st.sampledMs - e.sampledMs
+                                    else null
+                                val stale = ageMs != null &&
+                                    ageMs > 20_000
+                                Row(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .padding(vertical = 1.dp)) {
+                                    Text(e.label, color = Dim,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.weight(1f))
+                                    Text(
+                                        (if (e.value % 1.0 == 0.0)
+                                            "%.0f".format(e.value)
+                                        else "%.1f".format(e.value)) +
+                                            if (e.unit.isNotEmpty())
+                                                " ${e.unit}" else "",
+                                        color = if (stale) Dim else Txt,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold)
+                                }
+                                if (stale || e.source.isNotEmpty())
+                                    Text(
+                                        listOfNotNull(
+                                            e.source.takeIf {
+                                                it.isNotEmpty() },
+                                            if (stale)
+                                                "stale ${ageMs!! / 1000}s"
+                                                else null,
+                                        ).joinToString(" \u00b7 "),
+                                        color = Dim, fontSize = 10.sp)
+                            }
+                        }
+                    }
                 }
                 // macOS wake assertions (`pmset -g assertions`):
                 // exactly which processes are preventing sleep.

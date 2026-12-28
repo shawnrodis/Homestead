@@ -209,6 +209,183 @@ pub fn filter_empty(v: Value) -> Value {
     }
 }
 
+
+/// Generic sensor catalog (patched 2026-12-28, Shawn: desktop
+/// exposes every sensor it can read; Companion pulls only
+/// what it needs and renders generically, so a future gauge
+/// is a desktop-only change). Flattened from the basic
+/// payload + whichever detail groups were demanded: every
+/// numeric leaf becomes {id,label,group,unit,value,source,
+/// sampled_ms}. Units inferred from key suffix / sensor
+/// type; unknown leaves still ship with unit "" and
+/// Companion renders them raw — never dropped for being new.
+pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let sampled = basic["sampled_ms"].as_u64().unwrap_or(0);
+    let mut push = |out: &mut Vec<Value>, id: String,
+                    label: String, group: &str, unit: &str,
+                    value: f64, source: &str, at: u64| {
+        if !value.is_finite() || out.len() >= 400 { return; }
+        if !seen.insert(id.clone()) { return; }
+        out.push(json!({"id": id, "label": label,
+            "group": group, "unit": unit, "value": value,
+            "source": source, "sampled_ms": at}));
+    };
+    // Basic gauges, labeled.
+    let basic_defs: &[(&str, &str, &str, &str)] = &[
+        ("cpu_pct", "CPU load", "cpu", "%"),
+        ("cpu_temp_c", "CPU temperature", "cpu", "\u{b0}C"),
+        ("gpu_pct", "GPU load", "gpu", "%"),
+        ("gpu_temp_c", "GPU temperature", "gpu", "\u{b0}C"),
+        ("gpu_mem_used_gb", "GPU memory used", "gpu", "GB"),
+        ("gpu_mem_total_gb", "GPU memory total", "gpu", "GB"),
+        ("ram_pct", "RAM load", "memory", "%"),
+        ("ram_used_gb", "RAM used", "memory", "GB"),
+        ("ram_total_gb", "RAM total", "memory", "GB"),
+        ("disk_read_mbps", "Disk read", "disk", "MB/s"),
+        ("disk_write_mbps", "Disk write", "disk", "MB/s"),
+        ("disk_active_pct", "Disk active", "disk", "%"),
+    ];
+    for (key, label, group, unit) in basic_defs {
+        if let Some(v) = basic[key].as_f64() {
+            let src = match *key {
+                "cpu_temp_c" => basic["cpu_temp_source"]
+                    .as_str().unwrap_or(""),
+                "gpu_temp_c" => basic["gpu_temp_source"]
+                    .as_str().unwrap_or(""),
+                "gpu_pct" => basic["gpu_util_source"]
+                    .as_str().unwrap_or(""),
+                _ => "basic stats",
+            };
+            let at = match *key {
+                "cpu_temp_c" => basic["cpu_temp_sampled_ms"]
+                    .as_u64().unwrap_or(sampled),
+                "gpu_temp_c" => basic["gpu_temp_sampled_ms"]
+                    .as_u64().unwrap_or(sampled),
+                _ => sampled,
+            };
+            push(&mut out, key.to_string(), label.to_string(),
+                group, unit, v, src, at);
+        }
+    }
+    if let Some(w) = basic["watts"].as_object() {
+        for (key, label) in [("cpu", "CPU power"),
+            ("gpu", "GPU power"), ("gpu_limit", "GPU power limit"),
+            ("total", "CPU+GPU power"),
+            ("est_total", "Estimated total power")] {
+            if let Some(v) = w.get(key).and_then(|v| v.as_f64()) {
+                push(&mut out, format!("watts.{key}"),
+                    label.into(), "power", "W", v,
+                    w.get("source").and_then(|s| s.as_str())
+                        .unwrap_or(""), sampled);
+            }
+        }
+    }
+    // Detail groups: flatten every numeric leaf generically.
+    if let Some(groups) = detail.as_object() {
+        for (group, gv) in groups {
+            let at = gv["sampled_ms"].as_u64().unwrap_or(sampled);
+            flatten_group(&mut out, &mut seen, group, group,
+                gv, at, 0);
+        }
+    }
+    Value::Array(out)
+}
+
+fn unit_for_key(key: &str) -> &'static str {
+    let k = key.to_ascii_lowercase();
+    if k.ends_with("_c") || k.contains("temp") { "\u{b0}C" }
+    else if k.ends_with("_pct") || k.ends_with("_percent") { "%" }
+    else if k.ends_with("_mhz") { "MHz" }
+    else if k.ends_with("_ghz") { "GHz" }
+    else if k.ends_with("_rpm") { "RPM" }
+    else if k.ends_with("_gb") { "GB" }
+    else if k.ends_with("_mbps") { "MB/s" }
+    else if k.ends_with("_w") || k.contains("watt") { "W" }
+    else if k.ends_with("_v") || k.contains("voltage") { "V" }
+    else if k.ends_with("_a") { "A" }
+    else if k.ends_with("_secs") || k.ends_with("_sec") { "s" }
+    else if k.ends_with("_bytes") { "B" }
+    else { "" }
+}
+
+fn human_label(path: &str) -> String {
+    path.rsplit('.').next().unwrap_or(path)
+        .replace('_', " ")
+}
+
+fn flatten_group(out: &mut Vec<Value>,
+                 seen: &mut std::collections::HashSet<String>,
+                 group: &str, path: &str, v: &Value,
+                 at: u64, depth: usize) {
+    if depth > 4 || out.len() >= 400 { return; }
+    match v {
+        Value::Object(map) => {
+            // Hardware-monitor sensor entry shape.
+            if let (Some(name), Some(value)) = (
+                map.get("name").and_then(|n| n.as_str()),
+                map.get("value").and_then(|n| n.as_f64())) {
+                let ty = map.get("type").and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let unit = match ty {
+                    "Temperature" => "\u{b0}C",
+                    "Fan" => "RPM",
+                    "Voltage" => "V",
+                    "Power" => "W",
+                    "Clock" => "MHz",
+                    "Load" => "%",
+                    "Current" => "A",
+                    _ => "",
+                };
+                let hw = map.get("hardware")
+                    .and_then(|h| h.as_str()).unwrap_or("");
+                let id = format!("{group}.{hw}.{name}.{ty}");
+                if value.is_finite() && seen.insert(id.clone()) {
+                    out.push(json!({"id": id, "label": name,
+                        "group": group, "unit": unit,
+                        "value": value,
+                        "source": if hw.is_empty() {
+                            "hardware monitor".into()
+                        } else { hw.to_string() },
+                        "sampled_ms": at}));
+                }
+                return;
+            }
+            for (k, val) in map {
+                if k == "sampled_ms" { continue; }
+                flatten_group(out, seen, group,
+                    &format!("{path}.{k}"), val, at, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                // Named array entries keep their name in id.
+                let name = item.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| i.to_string());
+                flatten_group(out, seen, group,
+                    &format!("{path}.{name}"), item, at,
+                    depth + 1);
+            }
+        }
+        Value::Number(n) => {
+            if let Some(value) = n.as_f64() {
+                if value.is_finite() && seen.insert(path.into()) {
+                    out.push(json!({"id": path,
+                        "label": human_label(path),
+                        "group": group,
+                        "unit": unit_for_key(path),
+                        "value": value, "source": "detail group",
+                        "sampled_ms": at}));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let mut c = std::process::Command::new(cmd);
     c.args(args);

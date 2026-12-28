@@ -212,6 +212,13 @@ gauge vanishing.
   Libre/OpenHardwareMonitor on Windows, IOReport on Mac,
   hwmon/NVML on Linux). No sensor means no number; stale
   readings hide instead of posing as live.
+- The stats endpoint also carries a generic sensor catalog:
+  every reading the desktop can take (temperatures, clocks,
+  fans, voltages, power, loads) as label/unit/value/source.
+  Companion pulls only the groups it needs (all of them
+  while its Sensors section is expanded) and renders the
+  catalog generically, so a new desktop sensor appears
+  without a Companion update.
 - HWinfo-level detail groups (CPU/GPU/memory/disk/network/system/
   sensors/battery) exist behind the stats endpoint, sampled and
   sent only for groups Companion explicitly asks for in a
