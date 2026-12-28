@@ -2,9 +2,7 @@ package com.shawnrodis.homesteadcompanion
 
 import android.app.Notification
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import android.os.Build
 
 /** Persistent-status notification hygiene (2026-12-28 field issue:
@@ -23,21 +21,31 @@ import android.os.Build
  *    system raises the effective importance to LOW (status-bar icon
  *    + full shade card). No app-side setting overrides that floor;
  *    the user long-pressing > Minimize is the only further step.
- *  - What the app CAN still do: group the two status cards under
- *    one summary so the shade shows a single collapsed group, defer
- *    the FGS card, keep it local-only, and log the full truth
- *    (every channel + every active notification as the system
- *    stored it) so the next screenshot is diagnosable from the log
- *    alone instead of guesswork. */
+ *  - Grouping was tried 2026-12-28 and made it worse: Samsung
+ *    showed the summary AND the child as two expanded cards.
+ *    So: exactly one status card (the Find My Phone FGS
+ *    notification), no group, no summary. The OpenVPN card
+ *    exists only while its service runs. Defer the FGS card,
+ *    keep it local-only, and log the full truth (every channel
+ *    + every active notification as the system stored it) so
+ *    the next screenshot is diagnosable from the log alone. */
 object NotifDiag {
-    const val GROUP = "homestead_status"
-    const val SUMMARY_ID = 18785
+    // The short-lived group summary (2026-12-28) used id 18785,
+    // which is also the updater install-prompt id. Cancel a
+    // leftover summary after upgrade, but only when the active
+    // notification on that id is on a status channel — never
+    // cancel a real update prompt.
+    private const val LEGACY_SUMMARY_ID = 18785
+    // OpenVPN status card id (reserved, see OpenVpnService).
+    private const val VPN_NOTIF_ID = 18783
+    private val STATUS_CHANNELS = setOf(
+        "find_phone_listen_v2", "find_phone_listen_min",
+        "openvpn_v2", "openvpn_min", "openvpn")
 
     /** Apply every quieting knob that exists to a status builder. */
     fun quiet(builder: Notification.Builder): Notification.Builder {
         builder.setVisibility(Notification.VISIBILITY_SECRET)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setGroup(GROUP)
             .setLocalOnly(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -50,28 +58,44 @@ object NotifDiag {
         return builder
     }
 
-    /** Post/refresh the group summary on [channelId]. Without a
-     *  summary Android only auto-groups at 4+ notifications, so the
-     *  two status cards each sat expanded on their own. */
-    fun postSummary(ctx: Context, channelId: String) {
+    /** Cancel a leftover group summary from the 2026-12-28
+     *  grouping build. Id-checked against the status channels
+     *  so the updater prompt sharing the id is never touched. */
+    fun cancelLegacySummary(ctx: Context) {
         try {
             val nm = ctx.getSystemService(
                 Context.NOTIFICATION_SERVICE) as NotificationManager
-            val open = PendingIntent.getActivity(
-                ctx, 7, Intent(ctx, MainActivity::class.java),
-                PendingIntent.FLAG_UPDATE_CURRENT or
-                    PendingIntent.FLAG_IMMUTABLE)
-            val builder = Notification.Builder(ctx, channelId)
-                .setContentTitle("Homestead Companion")
-                .setContentText("Background services running")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentIntent(open)
-                .setGroupSummary(true)
-                .setOngoing(true)
-            quiet(builder)
-            nm.notify(SUMMARY_ID, builder.build())
+            val stale = nm.activeNotifications.firstOrNull {
+                it.id == LEGACY_SUMMARY_ID &&
+                    it.notification.channelId in STATUS_CHANNELS
+            }
+            if (stale != null) {
+                nm.cancel(LEGACY_SUMMARY_ID)
+                DiagLog.log(ctx, "notif: cancelled legacy group " +
+                    "summary id=$LEGACY_SUMMARY_ID " +
+                    "channel=${stale.notification.channelId}")
+            }
         } catch (e: Exception) {
-            DiagLog.log(ctx, "notif: group summary post failed " +
+            DiagLog.log(ctx, "notif: legacy summary cancel failed " +
+                "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /** The OpenVPN card exists only while the tunnel service
+     *  runs. Any state that is not connecting/connected cancels
+     *  it, so a stale card can never sit in the shade at home
+     *  with the tunnel off. */
+    fun cancelVpnCard(ctx: Context, why: String) {
+        try {
+            val nm = ctx.getSystemService(
+                Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.activeNotifications.any { it.id == VPN_NOTIF_ID }) {
+                nm.cancel(VPN_NOTIF_ID)
+                DiagLog.log(ctx, "notif: cancelled OpenVPN card " +
+                    "id=$VPN_NOTIF_ID ($why)")
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "notif: OpenVPN card cancel failed " +
                 "${e.javaClass.simpleName}: ${e.message}")
         }
     }
@@ -84,7 +108,9 @@ object NotifDiag {
         try {
             val nm = ctx.getSystemService(
                 Context.NOTIFICATION_SERVICE) as NotificationManager
+            val active = nm.activeNotifications
             DiagLog.log(ctx, "notif-dump phase=$phase " +
+                "activeCount=${active.size} " +
                 "manufacturer=${Build.MANUFACTURER} model=${Build.MODEL} " +
                 "sdk=${Build.VERSION.SDK_INT} " +
                 "notificationsEnabled=${nm.areNotificationsEnabled()} " +
@@ -103,7 +129,7 @@ object NotifDiag {
                         "vibration=${ch.shouldVibrate()}")
                 }
             }
-            for (sbn in nm.activeNotifications) {
+            for (sbn in active) {
                 val n = sbn.notification
                 DiagLog.log(ctx, "notif-dump active id=${sbn.id} " +
                     "channel=${n.channelId} visibility=${n.visibility} " +
@@ -114,7 +140,7 @@ object NotifDiag {
                     "category=${n.category} " +
                     "postTimeAgeMs=${System.currentTimeMillis() - sbn.postTime}")
             }
-            if (nm.activeNotifications.isEmpty()) {
+            if (active.isEmpty()) {
                 DiagLog.log(ctx, "notif-dump active none")
             }
         } catch (e: Exception) {

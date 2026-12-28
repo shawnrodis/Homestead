@@ -648,7 +648,7 @@ class FindPhoneService : Service() {
             DiagLog.log(this, "find-phone: startForeground FAILED ${e.javaClass.simpleName}: ${e.message}")
             throw e
         }
-        NotifDiag.postSummary(this, CHANNEL)
+        NotifDiag.cancelLegacySummary(this)
         NotifDiag.dump(this, "service-start")
         // Keep Wi-Fi reachable with screen off so the LAN ring
         // packet is not delayed by radio power-save.
@@ -1222,7 +1222,7 @@ class FindPhoneService : Service() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(RING_NOTIF_ID)
         nm.notify(NOTIF_ID, notification("Listening for desktop Homestead"))
-        NotifDiag.postSummary(this, CHANNEL)
+        NotifDiag.cancelLegacySummary(this)
         NotifDiag.dump(this, "ring-stopped")
     }
 
@@ -1297,8 +1297,8 @@ class FindPhoneService : Service() {
             .setOngoing(true)
             .setShowWhen(false)
         if (!urgent) {
-            // Every quieting knob that exists (grouped under one
-            // summary, SECRET, deferred FGS card, local-only);
+            // Every quieting knob that exists (single card, no
+            // group/summary, SECRET, deferred, local-only);
             // see NotifDiag for why channel SECRET never worked.
             NotifDiag.quiet(builder)
         }

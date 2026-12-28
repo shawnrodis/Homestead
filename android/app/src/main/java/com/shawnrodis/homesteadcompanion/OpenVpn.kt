@@ -473,6 +473,11 @@ object OpenVpn {
         detail = why
         if (next == VpnState.FAILED || next == VpnState.AUTH_FAILED)
             lastFailureCategory = why
+        // Card only while the tunnel is connecting/up; every
+        // other state (off at home, failed, revoked, no
+        // profile) cancels it so it can never linger stale.
+        if (next != VpnState.CONNECTING && next != VpnState.CONNECTED)
+            NotifDiag.cancelVpnCard(ctx, "state=${next.name}")
     }
 
     /** Import (or replace) the profile. Credentials may be null
@@ -973,6 +978,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 OpenVpn.setState(this, VpnState.CONNECTED,
                     "Connected — only Companion traffic uses this tunnel.")
                 updateNotification("Connected (Companion only)")
+                NotifDiag.dump(this, "vpn-connected")
             }
             "AUTH_FAILED" in combined || "AUTHENTICATION FAILED" in combined -> {
                 failureDetail = "Authentication failed — check the OpenVPN username/password in Accounts."
@@ -1059,6 +1065,8 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             OpenVpn.setState(this, next, why)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
+        NotifDiag.cancelVpnCard(this, "engine-finished")
+        NotifDiag.dump(this, "vpn-off")
         stopSelf()
     }
 
@@ -1078,6 +1086,8 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             if (OpenVpn.snapshot(this).hasProfile)
                 OpenVpn.setState(this, VpnState.OFF, "Tunnel is off.")
             stopForeground(STOP_FOREGROUND_REMOVE)
+            NotifDiag.cancelVpnCard(this, "shutdown")
+            NotifDiag.dump(this, "vpn-off")
             stopSelf()
         }
         // If the engine thread is alive, engineFinished() posts
@@ -1092,11 +1102,14 @@ class OpenVpnService : VpnService(), IOpenVPNService {
         OpenVpn.setState(this, VpnState.REVOKED,
             "Another VPN took over — Android allows only one at a time.")
         stopForeground(STOP_FOREGROUND_REMOVE)
+        NotifDiag.cancelVpnCard(this, "revoked")
+        NotifDiag.dump(this, "vpn-off")
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        NotifDiag.cancelVpnCard(this, "service-destroyed")
         OpenVpn.detachService(this)
         closeTun()
         super.onDestroy()
@@ -1351,7 +1364,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             // channel. VISIBILITY_SECRET keeps it off the lock
             // screen entirely; it still sits minimized in the
             // shade with its Disconnect action.
-            // Grouped/SECRET/deferred/local-only: see NotifDiag.
+            // Single card, SECRET/deferred/local-only: see NotifDiag.
             .also { NotifDiag.quiet(it) }
             // System already heads the card with the app name;
             // title names the feature, text stays one line.
@@ -1364,8 +1377,6 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 android.graphics.drawable.Icon.createWithResource(
                     this, android.R.drawable.ic_dialog_info),
                 "Disconnect", stop).build())
-        NotifDiag.postSummary(this, CHANNEL)
-        NotifDiag.dump(this, "vpn-status")
         return builder.build()
     }
 }
