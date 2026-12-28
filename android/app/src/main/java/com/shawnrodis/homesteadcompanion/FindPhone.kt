@@ -843,15 +843,61 @@ class FindPhoneService : Service() {
                 val id = camera.cameraIdList.firstOrNull {
                     camera.getCameraCharacteristics(it)
                         .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                } ?: return@thread
-                var on = false
-                while (ringing) {
-                    on = !on
-                    try { camera.setTorchMode(id, on) } catch (e: Exception) {}
-                    Thread.sleep(350)
+                } ?: run {
+                    DiagLog.log(this, "find-phone: torch mode=none (no flash camera)")
+                    return@thread
+                }
+                // Least-bouncy strobe: on/off toggling posts and
+                // removes Samsung's system flashlight notification
+                // every cycle, making the whole shade bounce
+                // (field report 2026-12-28). Instead keep the
+                // torch ON for the whole ring and pulse its
+                // strength level (Android 13+) between low and
+                // max — the system notification posts once and
+                // stays. No strength levels: steady on. Either
+                // way the torch turns off exactly once, on stop.
+                val maxStrength = if (Build.VERSION.SDK_INT >= 33) {
+                    try {
+                        camera.getCameraCharacteristics(id).get(
+                            android.hardware.camera2.CameraCharacteristics
+                                .FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+                    } catch (e: Exception) { 1 }
+                } else 1
+                if (Build.VERSION.SDK_INT >= 33 && maxStrength > 1) {
+                    DiagLog.log(this, "find-phone: torch mode=strength-pulse " +
+                        "maxStrength=$maxStrength (torch stays on, no " +
+                        "notification bounce)")
+                    var high = false
+                    while (ringing) {
+                        high = !high
+                        try {
+                            camera.turnOnTorchWithStrengthLevel(
+                                id, if (high) maxStrength else 1)
+                        } catch (e: Exception) {
+                            DiagLog.log(this, "find-phone: torch strength " +
+                                "set failed ${e.javaClass.simpleName}: " +
+                                "${e.message}; falling back to steady")
+                            try { camera.setTorchMode(id, true) } catch (_: Exception) {}
+                            break
+                        }
+                        Thread.sleep(350)
+                    }
+                    while (ringing) Thread.sleep(250)
+                } else {
+                    DiagLog.log(this, "find-phone: torch mode=steady-on " +
+                        "maxStrength=$maxStrength sdk=${Build.VERSION.SDK_INT}")
+                    try { camera.setTorchMode(id, true) } catch (e: Exception) {
+                        DiagLog.log(this, "find-phone: torch on failed " +
+                            "${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    while (ringing) Thread.sleep(250)
                 }
                 try { camera.setTorchMode(id, false) } catch (e: Exception) {}
-            } catch (e: Exception) {}
+                DiagLog.log(this, "find-phone: torch off (ring ended)")
+            } catch (e: Exception) {
+                DiagLog.log(this, "find-phone: torch thread failed " +
+                    "${e.javaClass.simpleName}: ${e.message}")
+            }
         }
         // Safety stop after 3 minutes if nobody finds it.
         thread {
