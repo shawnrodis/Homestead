@@ -430,6 +430,7 @@ fn start_endpoint() -> Result<(), String> {
         phone_file: Some(service_phone_path()),
         stats_enabled: Some(stats_enabled.clone()),
         outside: outside.clone(),
+        token: None,
         on_service_config: Some(Arc::new(move |v: &Value| {
             let new_token = v["token"].as_str().unwrap_or("");
             if new_token.is_empty() { return Err("token required".into()); }
@@ -449,6 +450,10 @@ fn start_endpoint() -> Result<(), String> {
     };
     // retry_bind: installed mid-session while desktop owns 18781,
     // wait and take over when desktop exits.
+    // Sensor port first: even while the GUI still owns
+    // 18781, it can merge this service's PawnIO CPU
+    // temp/watts instead of serving nulls.
+    crate::power::start_sensor_listener(token.clone(), stats.clone());
     crate::power::start_power_server_ctx(token.clone(), stats, phone, ctx, true);
     // Self-watchdog: SCM Running but listener wedged reads as
     // "asleep" to Companion forever (2026-12-28). Probe our

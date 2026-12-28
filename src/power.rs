@@ -36,6 +36,13 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 pub const POWER_PORT: u16 = 18781;
+/// Loopback-only sensor port owned by the SYSTEM service
+/// (2026-12-28): PawnIO opens only elevated, so when the
+/// unelevated GUI happens to own 18781 its CPU temp/watts
+/// are null while the service could read them. The service
+/// always listens here (token-authorized, 127.0.0.1 only)
+/// and the GUI merges its CPU readings into stats it serves.
+pub const SENSOR_PORT: u16 = 18786;
 
 /// Reverse-channel keepalive log throttle: true at most
 /// once per 10 minutes process-wide.
@@ -70,11 +77,14 @@ pub struct PowerContext {
     /// Outside-network access state (v2.2.0): toggle + pairing +
     /// status line, shared with the desktop UI / service config.
     pub outside: Arc<crate::outside::OutsideState>,
+    /// Pairing token, for the GUI's sensor-merge query to
+    /// the service. Set by start_power_server_ctx.
+    pub token: Option<Arc<RwLock<String>>>,
 }
 impl Default for PowerContext {
     fn default() -> Self {
         PowerContext { service: false, machine_id: None, phone_file: None,
-            on_service_config: None, stats_enabled: None,
+            on_service_config: None, stats_enabled: None, token: None,
             outside: crate::outside::OutsideState::new(crate::outside::Mode::Auto, false) }
     }
 }
@@ -716,6 +726,153 @@ pub fn dispatch(
     result
 }
 
+
+/// Merge service-sensor CPU readings into a GUI-served stats
+/// payload (pure, unit-tested). Only fills fields the GUI
+/// could not measure itself, only from a fresh service
+/// sample; labels provenance in served_by/cpu_sensor_via and
+/// names the reason when even the service has no reading.
+pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value, now_ms: u64) -> bool {
+    let fresh = |v: &Value| {
+        let at = v.as_u64().unwrap_or(0);
+        at > 0 && now_ms.saturating_sub(at) <= 20_000
+    };
+    let mut merged = false;
+    if o.get("cpu_temp_c").map(|v| v.is_null()).unwrap_or(true)
+        && sensor["cpu_temp_c"].as_f64().is_some()
+        && fresh(&sensor["cpu_temp_sampled_ms"]) {
+        o.insert("cpu_temp_c".into(), sensor["cpu_temp_c"].clone());
+        o.insert("cpu_temp_source".into(), sensor["cpu_temp_source"].clone());
+        o.insert("cpu_temp_sampled_ms".into(),
+            sensor["cpu_temp_sampled_ms"].clone());
+        merged = true;
+    }
+    let cpu_w = sensor["watts"]["cpu"].as_f64();
+    if o["watts"]["cpu"].is_null() && cpu_w.is_some()
+        && fresh(&sensor["sampled_ms"]) {
+        if let Some(w) = o.get_mut("watts").and_then(|w| w.as_object_mut()) {
+            w.insert("cpu".into(), sensor["watts"]["cpu"].clone());
+            let gpu = w.get("gpu").and_then(|v| v.as_f64());
+            if let Some(total) = crate::stats::combine_watts(cpu_w, gpu) {
+                w.insert("total".into(), json!(total));
+            }
+            if let Some(src) = sensor["watts"]["source"].as_str() {
+                let cur = w.get("source").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                if !cur.contains(src) {
+                    w.insert("source".into(), json!(
+                        if cur.is_empty() { src.to_string() }
+                        else { format!("{cur}; {src}") }));
+                }
+            }
+        }
+        merged = true;
+    }
+    if merged {
+        o.insert("served_by".into(), json!("desktop+service-sensors"));
+        o.insert("cpu_sensor_via".into(), json!("service"));
+    } else if o.get("cpu_temp_c").map(|v| v.is_null()).unwrap_or(true) {
+        // No silent null: name both processes' reasons.
+        let gui_reason = o.get("cpu_temp_source")
+            .and_then(|v| v.as_str()).unwrap_or("no reading").to_string();
+        let svc_reason = sensor["cpu_temp_source"].as_str()
+            .unwrap_or("service sensor unreachable");
+        o.insert("cpu_temp_missing_reason".into(), json!(format!(
+            "desktop: {gui_reason}; service: {svc_reason}")));
+        o.insert("cpu_sensor_via".into(), json!("none"));
+    }
+    merged
+}
+
+/// Fetch the service's sensor subset (cached 2 s, 400 ms
+/// timeouts): Companion polls 1/s and the merge must never
+/// stall a stats reply behind a wedged service.
+fn fetch_sensor_stats(token: &str) -> Option<Value> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, Option<Value>)>> =
+        Mutex::new(None);
+    if let Ok(cache) = CACHE.lock() {
+        if let Some((at, v)) = &*cache {
+            if at.elapsed() < Duration::from_secs(2) {
+                return v.clone();
+            }
+        }
+    }
+    let fetched = (|| {
+        let mut stream = TcpStream::connect_timeout(
+            &format!("127.0.0.1:{SENSOR_PORT}").parse().ok()?,
+            Duration::from_millis(400)).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let req = format!(
+            "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).ok()?;
+        serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()
+    })();
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), fetched.clone()));
+    }
+    fetched
+}
+
+/// Service side of the sensor port: loopback only,
+/// token-authorized, demand-stamping so the service sampler
+/// (and its PawnIO handle) wakes while the GUI merges.
+pub fn start_sensor_listener(
+    token: Arc<RwLock<String>>,
+    stats: Arc<RwLock<crate::stats::PcStats>>,
+) {
+    std::thread::spawn(move || {
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", SENSOR_PORT)) {
+                Ok(l) => break l,
+                Err(_) => std::thread::sleep(Duration::from_secs(5)),
+            }
+        };
+        crate::hap::tstat_log(&format!(
+            "power: sensor listener on 127.0.0.1:{SENSOR_PORT} (service PawnIO readings for GUI merge)"));
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let token = token.clone();
+            let stats = stats.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(
+                    Some(Duration::from_secs(2)));
+                let mut raw = [0u8; 2048];
+                let n = stream.read(&mut raw).unwrap_or(0);
+                let req = String::from_utf8_lossy(&raw[..n]).to_string();
+                let bearer = req.lines().find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.trim().eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim()
+                            .strip_prefix("Bearer ")
+                            .unwrap_or("").trim().to_string())
+                }).unwrap_or_default();
+                let expected = token.read()
+                    .map(|t| t.clone()).unwrap_or_default();
+                if !req.starts_with("GET /power/sensor-stats")
+                    || !token_matches(&bearer, &expected) {
+                    reply(&mut stream, 401,
+                        &json!({"error": "unauthorized"}));
+                    return;
+                }
+                crate::stats::note_demand();
+                let full = stats.read().map(|s| s.to_json())
+                    .unwrap_or_else(|_| json!({}));
+                reply(&mut stream, 200, &json!({
+                    "cpu_temp_c": full["cpu_temp_c"],
+                    "cpu_temp_source": full["cpu_temp_source"],
+                    "cpu_temp_sampled_ms": full["cpu_temp_sampled_ms"],
+                    "watts": full["watts"],
+                    "sampled_ms": full["sampled_ms"],
+                    "served_by": "service",
+                }));
+            });
+        }
+    });
+}
+
 fn dispatch_inner(
     method: &str,
     path: &str,
@@ -816,6 +973,46 @@ fn dispatch_inner(
                 // null temps must say which process answered.
                 o.insert("served_by".into(), json!(
                     if ctx.service { "service" } else { "desktop" }));
+                // GUI owns 18781 but cannot open PawnIO
+                // unelevated: merge the service's CPU
+                // temp/watts so Companion never sees a
+                // silent null while a sensor exists.
+                if !ctx.service
+                    && (o.get("cpu_temp_c")
+                            .map(|v| v.is_null()).unwrap_or(true)
+                        || o["watts"]["cpu"].is_null()) {
+                    if let Some(tok) = ctx.token.as_ref()
+                        .and_then(|t| t.read().ok()
+                            .map(|t| t.clone())) {
+                        match fetch_sensor_stats(&tok) {
+                            Some(sensor) => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(
+                                        std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                if merge_sensor_stats(o, &sensor, now)
+                                    && reverse_log_due() {
+                                    crate::hap::tstat_log(
+                                        "power: merged service CPU temp/watts into desktop-served stats");
+                                }
+                            }
+                            None => {
+                                {
+                                    let reason = o
+                                        .get("cpu_temp_source")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("no reading")
+                                        .to_string();
+                                    o.insert(
+                                        "cpu_temp_missing_reason"
+                                            .into(), json!(format!(
+                                        "desktop: {reason}; service sensor port unreachable")));
+                                }
+                            }
+                        }
+                    }
+                }
                 if fields_mask != crate::hwinfo::BASIC_BIT {
                     o.insert("fields".into(),
                         json!(crate::hwinfo::fields_echo(fields_mask)));
@@ -1183,6 +1380,8 @@ pub fn start_power_server_ctx(
     ctx: PowerContext,
     retry_bind: bool,
 ) {
+    let mut ctx = ctx;
+    ctx.token = Some(token.clone());
     let ctx = Arc::new(ctx);
     refresh_phone_registration(&phone);
     if let Some(addr) = load_phone_at(&ctx.phone_path()) {
@@ -1273,7 +1472,16 @@ pub fn start_power_server_ctx(
                             crate::hap::tstat_log(&format!(
                                 "power: service restart {}",
                                 if ok { "accepted" }
-                                else { "FAILED" }));
+                                else { "FAILED — keeping 18781 and merging service sensors; retry in 5 min" }));
+                            if !ok {
+                                // Releasing to a service that
+                                // did not restart = nobody
+                                // serves and the GUI never
+                                // rebinds. Keep serving.
+                                std::thread::sleep(
+                                    Duration::from_secs(300));
+                                continue;
+                            }
                             crate::outside::stop_manager();
                             release.store(true, Ordering::SeqCst);
                             return;
@@ -1288,9 +1496,19 @@ pub fn start_power_server_ctx(
                                 crate::service::try_start_service();
                             crate::hap::tstat_log(&format!(
                                 "power: service installed but stopped — sc start {}",
-                                if ok { "accepted" } else { "FAILED (DACL?)" }));
+                                if ok { "accepted" } else { "FAILED (DACL?) — keeping 18781, retry in 5 min" }));
+                            if ok {
+                                // Fresh service is bind-retrying;
+                                // release straight to it instead
+                                // of restarting it next pass.
+                                std::thread::sleep(
+                                    Duration::from_secs(5));
+                                crate::outside::stop_manager();
+                                release.store(true, Ordering::SeqCst);
+                                return;
+                            }
                             std::thread::sleep(
-                                Duration::from_secs(10));
+                                Duration::from_secs(300));
                             continue;
                         }
                         crate::service::ServiceState::NotInstalled => {
@@ -1370,6 +1588,43 @@ mod tests {
         (stats, phone, ctx)
     }
 
+
+
+    #[test]
+    fn sensor_merge_fills_gui_nulls_from_service() {
+        let mut full = json!({
+            "cpu_temp_c": null,
+            "cpu_temp_source": "pawnio unavailable and no wmi temp sensor",
+            "cpu_temp_sampled_ms": 0,
+            "watts": {"cpu": null, "gpu": 40.0, "total": 40.0,
+                      "source": "gpu nvidia"},
+            "served_by": "desktop",
+        });
+        let sensor = json!({
+            "cpu_temp_c": 61.5,
+            "cpu_temp_source": "amd zen tctl smn (pawnio)",
+            "cpu_temp_sampled_ms": 9_000,
+            "sampled_ms": 9_000,
+            "watts": {"cpu": 55.0,
+                      "source": "cpu amd package-energy msr measured (pawnio)"},
+        });
+        assert!(merge_sensor_stats(full.as_object_mut().unwrap(), &sensor, 10_000));
+        assert_eq!(full["cpu_temp_c"], 61.5);
+        assert_eq!(full["watts"]["cpu"], 55.0);
+        assert_eq!(full["watts"]["total"], 95.0);
+        assert_eq!(full["served_by"], "desktop+service-sensors");
+        // Stale service sample never fills.
+        let mut full2 = json!({"cpu_temp_c": null,
+            "cpu_temp_source": "x", "watts": {"cpu": null}});
+        assert!(!merge_sensor_stats(full2.as_object_mut().unwrap(), &sensor, 99_000));
+        assert!(full2["cpu_temp_missing_reason"].as_str()
+            .unwrap().contains("service:"));
+        // GUI's own reading wins over service.
+        let mut full3 = json!({"cpu_temp_c": 50.0,
+            "watts": {"cpu": 30.0, "gpu": 10.0, "total": 40.0}});
+        assert!(!merge_sensor_stats(full3.as_object_mut().unwrap(), &sensor, 10_000));
+        assert_eq!(full3["cpu_temp_c"], 50.0);
+    }
 
     #[test]
     fn plug_association_and_cycle_queue() {

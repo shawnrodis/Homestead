@@ -130,6 +130,14 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-28: CPU temp/watts no longer go null when the
+desktop GUI owns the stats endpoint. PawnIO only opens elevated,
+so the SYSTEM service now always serves its CPU readings on a
+loopback sensor port and the GUI merges them into stats it
+serves (served_by says desktop+service-sensors); the yield
+watchdog no longer releases the endpoint to a service that
+failed to restart.
+
 Patched 2026-12-28 (Companion v0.12.0): stopping a Find My
 Phone ring on the lock screen now returns to the lock screen
 instead of opening Companion, and unlocked it returns to the

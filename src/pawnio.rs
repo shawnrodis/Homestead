@@ -17,7 +17,7 @@
 //! is unavailable the gauge hides and the log says why.
 
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -136,10 +136,14 @@ impl MsrEnergy {
             )
         };
         if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            crate::hap::tstat_log(
-                "wattage: PawnIO driver not installed/openable; cpu watts hidden \
-                 (installer installs it, or it was declined/removed)",
-            );
+            let err = unsafe { GetLastError() };
+            crate::hap::tstat_log(&format!(
+                "wattage: PawnIO open failed (win32 error {err}{}); cpu temp/watts hidden in this process",
+                match err {
+                    5 => " access denied — unelevated process; the SYSTEM service owns PawnIO",
+                    2 => " device not found — driver not installed/declined",
+                    _ => "",
+                }));
             return None;
         }
         let module = vendor.module();
