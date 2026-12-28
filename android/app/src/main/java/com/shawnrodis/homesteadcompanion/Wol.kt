@@ -277,6 +277,7 @@ object Power {
         // sensor the desktop can read, rendered generically —
         // a new desktop gauge needs no Companion update.
         val catalog: List<SensorEntry> = emptyList(),
+        val servedBy: String? = null,
     )
 
     data class SensorEntry(
@@ -1109,6 +1110,15 @@ object Power {
             }
         }
         val catalog = parseCatalog(o)
+        // Catalog fallback (field 2026-12-28 desktop CPU temp/
+        // watts blank while GPU showed): if basic fields are
+        // null but the generic catalog carries cpu_temp_c /
+        // watts.cpu, render those — Companion pulls what it
+        // needs from the catalog, per design.
+        fun catVal(id: String) = catalog.firstOrNull {
+            it.id == id }?.value
+        val cpuTempEff = cpuTemp ?: catVal("cpu_temp_c")
+        val wattsCpuEff = wattsCpu ?: catVal("watts.cpu")
         val catState = if (!o.has("sensors_catalog"))
             "absent (older desktop or basic poll)"
         else "${catalog.size} sensors groups=" +
@@ -1141,7 +1151,7 @@ object Power {
             wattsEstTotal = wattsEst[0], wattsEstMax = wattsEst[1],
             wattsEstAllowance = wattsEst[2],
             wattsEstEfficiency = wattsEst[3],
-            wattsCpu = wattsCpu, wattsGpu = wattsGpu,
+            wattsCpu = wattsCpuEff, wattsGpu = wattsGpu,
             wattsEstBreakdown = estBreakdown,
             wattsEstClass = estClass,
             wattsEstCpu = o.optJSONObject("watts")
@@ -1154,13 +1164,14 @@ object Power {
                         b.getDouble("gpu_w") else null },
             wattsSource = o.optJSONObject("watts")
                 ?.optString("source")?.takeIf { it.isNotEmpty() },
-            cpuTempC = cpuTemp, gpuTempC = gpuTemp,
+            cpuTempC = cpuTempEff, gpuTempC = gpuTemp,
             cpuTempSource = cpuTempSrc, gpuTempSource = gpuTempSrc,
             cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
                 .takeIf { it > 0 },
             gpuTempSampledMs = o.optLong("gpu_temp_sampled_ms")
                 .takeIf { it > 0 },
             catalog = catalog,
+            servedBy = servedBy,
         )
     }
 

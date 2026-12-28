@@ -2177,6 +2177,26 @@ fun PcStatsCard(
                 }
                 val cpuTemp = tempDetail(st.cpuTempC,
                     st.cpuTempSampledMs)
+                // Render-state log (field 2026-12-28): what the
+                // CPU row/wattage caption actually show, and
+                // why hidden — payload null vs stale vs shown.
+                val cpuRenderState = when {
+                    cpuTemp.isNotEmpty() ->
+                        "cpu temp rendered$cpuTemp"
+                    st.cpuTempC == null ->
+                        "cpu temp hidden: payload null " +
+                            "(${st.cpuTempSource ?: "no source"}, " +
+                            "served_by=${st.servedBy ?: "?"})"
+                    else -> "cpu temp hidden: stale " +
+                        "age_ms=${(st.sampledMs ?: 0) - (st.cpuTempSampledMs ?: 0)}"
+                } + "; cpu watts " + (st.wattsCpu?.let {
+                    "rendered %.0f W".format(it) }
+                    ?: "hidden: payload null " +
+                        "(served_by=${st.servedBy ?: "?"})")
+                LaunchedEffect(st.hostname, cpuRenderState) {
+                    DiagLog.log(ctx,
+                        "render ${st.hostname}: $cpuRenderState")
+                }
                 val gpuTemp = tempDetail(st.gpuTempC,
                     st.gpuTempSampledMs)
                 key("cpu", GaugeStability.displayKey(st.cpuPct, cpuTemp)) {

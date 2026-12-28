@@ -1852,6 +1852,10 @@ mod power {
         summary_last_total: Option<f64>,
         cpu_peak: f64,
         total_peak: f64,
+        /// Last measured CPU watts + when: a transient PawnIO
+        /// failure must not blank temp+watts for one sample
+        /// (field 2026-12-28 desktop CPU -- while GPU showed).
+        last_cpu_watts: Option<(f64, Instant)>,
     }
 
     impl PowerSampler {
@@ -1875,6 +1879,7 @@ mod power {
                 summary_last_total: None,
                 cpu_peak: 0.0,
                 total_peak: 0.0,
+                last_cpu_watts: None,
             }
         }
 
@@ -2131,18 +2136,39 @@ mod power {
                     "ioreport gpu_temp_avg");
                 (cpu, gpu, src.to_string())
             };
-            #[cfg(not(target_os = "macos"))]
-            {
-                let (t, src) = self.cpu_temp();
-                stats.cpu_temp_c = t;
-                stats.cpu_temp_sampled_ms = super::now_ms();
-                stats.cpu_temp_source = Some(src);
-                super::log_temp_state("cpu", t.is_some(),
-                    stats.cpu_temp_source.as_deref().unwrap_or(""));
-            }
+            // Watts first: cpu_measured() is what opens PawnIO.
+            // Temp used to read before it, so after a handle
+            // drop/reopen cycle temp reported "pawnio
+            // unavailable" while watts measured fine.
             #[cfg(not(target_os = "macos"))]
             let (cpu, gpu, source) = {
                 let (cpu, cpu_source) = self.cpu_measured();
+                let (t, src) = self.cpu_temp();
+                match t {
+                    Some(t) => {
+                        stats.cpu_temp_c = Some(t);
+                        stats.cpu_temp_sampled_ms = super::now_ms();
+                        stats.cpu_temp_source = Some(src);
+                    }
+                    None => {
+                        // Hold last measured temp up to 15 s
+                        // (sampled_ms stays honest; Companion
+                        // hides past 15 s) instead of blanking
+                        // on one transient read failure.
+                        let held = stats.cpu_temp_c.is_some()
+                            && super::now_ms().saturating_sub(
+                                stats.cpu_temp_sampled_ms) <= 15_000;
+                        if !held {
+                            stats.cpu_temp_c = None;
+                            stats.cpu_temp_sampled_ms =
+                                super::now_ms();
+                            stats.cpu_temp_source = Some(src);
+                        }
+                    }
+                }
+                super::log_temp_state("cpu",
+                    stats.cpu_temp_c.is_some(),
+                    stats.cpu_temp_source.as_deref().unwrap_or(""));
                 let gpu = stats.gpu_watts;
                 let gpu_source = if gpu.is_some() {
                     "gpu measured"
@@ -2150,6 +2176,18 @@ mod power {
                     "gpu sensor unavailable"
                 };
                 (cpu, gpu, format!("{cpu_source}, {gpu_source}"))
+            };
+            // Hold last CPU watts up to 15 s on transient
+            // failure, same as temp; total recomputes below.
+            let cpu = match cpu {
+                Some(c) => {
+                    self.last_cpu_watts = Some((c, Instant::now()));
+                    Some(c)
+                }
+                None => self.last_cpu_watts
+                    .filter(|(_, at)| at.elapsed()
+                        <= std::time::Duration::from_secs(15))
+                    .map(|(c, _)| c),
             };
             stats.cpu_watts = cpu;
             #[cfg(target_os = "macos")]
