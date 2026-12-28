@@ -136,6 +136,12 @@ full-screen ring alert over the lock screen, a Stop ringing
 action on its own high-importance notification, and either
 volume key stops it too. Ring, flashlight, and vibration stop
 immediately; desktop Ring/Stop already existed in the widget.
+Patched again the same day: Android 14+ can silently withhold
+the full-screen alert (and DND then hides the fallback
+notification), so Accounts → Find My Phone now shows the
+full-screen and notification grants with one-tap fixes, a
+lowered ring-notification channel is replaced with a fresh
+one, and the log records the whole alert state at ring time.
 Patched 2026-12-27: camera decode only runs full-rate while
 someone is watching (window on screen, Picket widget polling,
 or the big player). With nobody watching, each camera pump

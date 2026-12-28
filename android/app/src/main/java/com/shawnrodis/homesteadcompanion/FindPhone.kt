@@ -175,6 +175,140 @@ object FindPhone {
         )
     }
 
+    /** Android 14+: USE_FULL_SCREEN_INTENT is auto-granted only
+     *  to calling/alarm apps. Everyone else needs a user grant,
+     *  without which the ring's full-screen intent silently
+     *  downgrades to a heads-up notification — which DND then
+     *  suppresses, leaving a ringing phone with no visible
+     *  Stop button anywhere (field report 2026-12-27). */
+    fun canUseFullScreenIntent(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return nm.canUseFullScreenIntent()
+    }
+
+    fun openFullScreenSettings(ctx: Context) {
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                ctx.startActivity(
+                    Intent(android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                        android.net.Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+                return
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: full-screen settings open failed " +
+                "${e.javaClass.simpleName}: ${e.message}")
+        }
+        openNotificationSettings(ctx)
+    }
+
+    fun notificationsEnabled(ctx: Context): Boolean {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return nm.areNotificationsEnabled()
+    }
+
+    fun postNotificationsGranted(ctx: Context): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    fun openNotificationSettings(ctx: Context) {
+        try {
+            ctx.startActivity(
+                Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (e: Exception) {
+            ctx.startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:${ctx.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    /** Ring channel ids, oldest first. A channel whose importance
+     *  the user (or a system restore) lowered below HIGH, or whose
+     *  DND bypass was switched off, can never be raised again by
+     *  the app — Android keeps the user's channel settings — so
+     *  the ring migrates to the next fresh id instead of staying
+     *  buried. First existing healthy channel wins; otherwise the
+     *  first id that does not exist yet. */
+    val RING_CHANNEL_IDS = listOf(
+        "find_phone_ring", "find_phone_ring_v2", "find_phone_ring_v3",
+        "find_phone_ring_v4", "find_phone_ring_v5",
+    )
+
+    private fun ringChannelHealthy(ctx: Context, ch: NotificationChannel): Boolean {
+        if (ch.importance < NotificationManager.IMPORTANCE_HIGH) return false
+        // Bypass only counts when policy access is held; without
+        // the grant Android reports canBypassDnd=false even on a
+        // fresh channel, and migrating would churn ids forever.
+        if (dndAccessGranted(ctx) && !ch.canBypassDnd()) return false
+        return true
+    }
+
+    /** The ring channel to post on, creating it (HIGH, bypass
+     *  DND) when it does not exist yet. Logs a migration. */
+    fun ensureRingChannel(ctx: Context): String {
+        if (Build.VERSION.SDK_INT < 26) return RING_CHANNEL_IDS[0]
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        for (id in RING_CHANNEL_IDS) {
+            val ch = nm.getNotificationChannel(id)
+            if (ch == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(id, "Find My Phone ring",
+                        NotificationManager.IMPORTANCE_HIGH)
+                        .apply { setBypassDnd(true) }
+                )
+                if (id != RING_CHANNEL_IDS[0]) {
+                    DiagLog.log(ctx, "find-phone: ring channel migrated to $id " +
+                        "(older channel importance lowered or DND bypass off)")
+                }
+                return id
+            }
+            if (ringChannelHealthy(ctx, ch)) return id
+        }
+        return RING_CHANNEL_IDS.last()
+    }
+
+    /** One line naming every state that can suppress the ring
+     *  alert, logged at service start and at ring start so a
+     *  Send-log after a silent ring says exactly which gate
+     *  closed (and which build rang). */
+    fun logAlertState(ctx: Context, phase: String) {
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channelId = ensureRingChannel(ctx)
+            val ch = if (Build.VERSION.SDK_INT >= 26)
+                nm.getNotificationChannel(channelId) else null
+            val pm = ctx.getSystemService(Context.POWER_SERVICE)
+                as android.os.PowerManager
+            val km = ctx.getSystemService(Context.KEYGUARD_SERVICE)
+                as android.app.KeyguardManager
+            DiagLog.log(ctx, "find-phone: alert-state phase=$phase " +
+                "version=${Updater.VERSION} code=${BuildConfig.VERSION_CODE} " +
+                "sdk=${Build.VERSION.SDK_INT} " +
+                "dndFilter=${nm.currentInterruptionFilter} " +
+                "policyAccess=${nm.isNotificationPolicyAccessGranted} " +
+                "canUseFullScreen=${canUseFullScreenIntent(ctx)} " +
+                "notificationsEnabled=${nm.areNotificationsEnabled()} " +
+                "postNotifications=${postNotificationsGranted(ctx)} " +
+                "ringChannel=$channelId " +
+                "channelImportance=${ch?.importance} " +
+                "channelBypassDnd=${ch?.canBypassDnd()} " +
+                "screenOn=${pm.isInteractive} " +
+                "keyguardLocked=${km.isKeyguardLocked} " +
+                "ringing=$isRinging")
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "find-phone: alert-state log failed " +
+                "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
     /** Address desktop should ring. Prefer the Wi-Fi IPv4: the UDP
      *  default-route trick returns the VPN address when OpenVPN is
      *  up (desktop often cannot route back to it) and the cellular
@@ -248,6 +382,7 @@ class FindPhoneService : Service() {
         super.onCreate()
         DiagLog.installCrashHandler(this)
         DiagLog.log(this, "find-phone: service created")
+        FindPhone.logAlertState(this, "service-start")
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 // specialUse for the ring listener + location so a
@@ -600,7 +735,10 @@ class FindPhoneService : Service() {
         if (ringing) { DiagLog.log(this, "find-phone: ring requested, already ringing"); return }
         ringing = true
         FindPhone.isRinging = true
-        DiagLog.log(this, "find-phone: RING start")
+        DiagLog.log(this, "find-phone: RING start version=${Updater.VERSION}")
+        // Before the DND lift below, so the line shows the state
+        // the alert actually had to fight through.
+        FindPhone.logAlertState(this, "ring-start")
         // Bypass Do Not Disturb when the user granted policy access:
         // lift DND for the ring, restore it on stop. Without the
         // grant, the alarm stream still rings through silent mode
@@ -680,7 +818,55 @@ class FindPhoneService : Service() {
         // low-importance ongoing notification nobody saw. The ring
         // gets its own high-importance, full-screen notification.
         nm.notify(RING_NOTIF_ID, notification("Find My Phone — ringing!", stopAction = true, urgent = true))
-        DiagLog.log(this, "find-phone: ring notification posted (full-screen, Stop action)")
+        // Did Android keep it, or suppress it on the spot
+        // (notifications off, channel blocked)? And with what
+        // channel state? A downgraded full-screen intent still
+        // posts, so absence here means a harder gate.
+        try {
+            val active = nm.activeNotifications
+            val mine = active.firstOrNull { it.id == RING_NOTIF_ID }
+            val ch = if (Build.VERSION.SDK_INT >= 26)
+                nm.getNotificationChannel(FindPhone.ensureRingChannel(this)) else null
+            DiagLog.log(this, "find-phone: ring notification posted " +
+                "active=${mine != null} activeCount=${active.size} " +
+                "channelImportance=${ch?.importance} " +
+                "channelBypassDnd=${ch?.canBypassDnd()} " +
+                "canUseFullScreen=${FindPhone.canUseFullScreenIntent(this)} " +
+                "notificationsEnabled=${nm.areNotificationsEnabled()}" +
+                if (mine == null) " SUPPRESSED — " + when {
+                    !nm.areNotificationsEnabled() -> "notifications disabled for the app"
+                    !FindPhone.postNotificationsGranted(this) ->
+                        "POST_NOTIFICATIONS not granted"
+                    ch != null && ch.importance == NotificationManager.IMPORTANCE_NONE ->
+                        "ring channel blocked"
+                    else -> "reason unknown, see alert-state line"
+                } else "")
+        } catch (e: Exception) {
+            DiagLog.log(this, "find-phone: ring notification check failed " +
+                "${e.javaClass.simpleName}: ${e.message}")
+        }
+        // Fallback when the full-screen intent cannot fire
+        // (Android 14+ grant missing) or notifications are off:
+        // try starting the Stop screen directly. Background
+        // activity launch rules may silently block this; the
+        // MainActivity find_ring log line is the proof it landed.
+        if (!FindPhone.canUseFullScreenIntent(this) ||
+            !FindPhone.notificationsEnabled(this)) {
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .putExtra("find_ring", true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+                DiagLog.log(this, "find-phone: direct Stop-screen start attempted " +
+                    "(full-screen intent unavailable or notifications off) — " +
+                    "watch for the MainActivity find_ring line")
+            } catch (e: Exception) {
+                DiagLog.log(this, "find-phone: direct Stop-screen start FAILED " +
+                    "${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
     }
 
     private fun stopRinging(source: String = "service") {
@@ -727,16 +913,16 @@ class FindPhoneService : Service() {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Find My Phone", NotificationManager.IMPORTANCE_LOW)
             )
-            nm.createNotificationChannel(
-                NotificationChannel(RING_CHANNEL, "Find My Phone ring", NotificationManager.IMPORTANCE_HIGH)
-                    .apply { setBypassDnd(true) }
-            )
         }
+        // Fresh channel id if the old one's importance/bypass was
+        // lowered — re-creating an existing channel cannot raise
+        // it back (see FindPhone.ensureRingChannel).
+        val ringChannel = FindPhone.ensureRingChannel(this)
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val builder = Notification.Builder(this, if (urgent) RING_CHANNEL else CHANNEL)
+        val builder = Notification.Builder(this, if (urgent) ringChannel else CHANNEL)
             .setContentTitle(if (urgent) "Find My Phone — ringing!" else "Homestead Companion")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
@@ -757,6 +943,12 @@ class FindPhoneService : Service() {
             builder.setCategory(Notification.CATEGORY_ALARM)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setFullScreenIntent(full, true)
+                // Tapping the notification lands on the Stop
+                // screen too, and logs as a find_ring launch.
+                .setContentIntent(full)
+                .setOnlyAlertOnce(false)
+                .setAutoCancel(false)
+                .setTimeoutAfter(0)
             @Suppress("DEPRECATION")
             builder.setPriority(Notification.PRIORITY_MAX)
         }
@@ -776,7 +968,6 @@ class FindPhoneService : Service() {
 
     companion object {
         private const val CHANNEL = "find_phone"
-        private const val RING_CHANNEL = "find_phone_ring"
         private const val NOTIF_ID = 18782
         private const val RING_NOTIF_ID = 18784
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"

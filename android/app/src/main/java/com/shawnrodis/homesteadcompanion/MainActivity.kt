@@ -102,6 +102,10 @@ class MainActivity : ComponentActivity() {
                 android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
         }
         DiagLog.installCrashHandler(this)
+        if (intent?.getBooleanExtra("find_ring", false) == true) {
+            DiagLog.log(this, "find-phone: MainActivity launched via find_ring " +
+                "(onCreate) ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
+        }
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
@@ -194,10 +198,16 @@ class MainActivity : ComponentActivity() {
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
         // Hardware stop: either volume key silences the ring,
         // like a real alarm clock.
+        if (FindPhone.isRinging) {
+            // Only reachable while this activity is foreground;
+            // no line during a ring means the key never reached
+            // us (locked / another app in front).
+            DiagLog.log(this, "find-phone: key event while ringing keyCode=$keyCode")
+        }
         if (FindPhone.isRinging &&
             (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
              keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
-            DiagLog.log(this, "find-phone: volume key stop")
+            DiagLog.log(this, "find-phone: volume key stop keyCode=$keyCode")
             startService(Intent(this, FindPhoneService::class.java)
                 .setAction(FindPhoneService.ACTION_STOP_RING))
             return true
@@ -207,6 +217,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("find_ring", false)) {
+            DiagLog.log(this, "find-phone: MainActivity launched via find_ring " +
+                "(onNewIntent) ringing=${FindPhone.isRinging} version=${Updater.VERSION}")
+        }
         pendingCommand = intent.getStringExtra("car_command")
         pendingTab = intent.getStringExtra("tab")
         pendingPower = intent.getStringExtra("power_target")
@@ -233,12 +248,25 @@ fun RingingOverlay() {
     val ctx = LocalContext.current
     var ringing by remember { mutableStateOf(FindPhone.isRinging) }
     LaunchedEffect(Unit) {
+        // Transitions only — a line every 250ms poll would bury
+        // the log; a missing true-transition during a ring means
+        // this activity never composed while ringing.
+        var last = ringing
+        DiagLog.log(ctx, "find-phone: overlay poll started ringing=$last")
         while (true) {
-            ringing = FindPhone.isRinging
+            val now = FindPhone.isRinging
+            if (now != last) {
+                DiagLog.log(ctx, "find-phone: overlay poll ringing $last -> $now")
+                last = now
+            }
+            ringing = now
             delay(250)
         }
     }
     if (!ringing) return
+    LaunchedEffect(ringing) {
+        DiagLog.log(ctx, "find-phone: Stop overlay shown")
+    }
     Column(
         Modifier.fillMaxSize().background(Bg).padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -3520,6 +3548,33 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
         )
         if (!dndGranted) {
             ActionChip("Grant DND access") { FindPhone.openDndSettings(ctx) }
+        }
+        // Android 14+ full-screen grant: without it the ring
+        // alert downgrades to a heads-up notification that DND
+        // hides — phone rings with no Stop button anywhere.
+        val fullScreenGranted = FindPhone.canUseFullScreenIntent(ctx)
+        Text(
+            if (fullScreenGranted) "● Full-screen ring alert allowed"
+            else "○ Full-screen ring alert not allowed — no Stop " +
+                "screen over the lock screen",
+            color = if (fullScreenGranted) Green else Orange, fontSize = 12.sp,
+        )
+        if (!fullScreenGranted) {
+            ActionChip("Allow full-screen ring alert") {
+                FindPhone.openFullScreenSettings(ctx)
+            }
+        }
+        val notificationsOn = FindPhone.notificationsEnabled(ctx) &&
+            FindPhone.postNotificationsGranted(ctx)
+        Text(
+            if (notificationsOn) "● Notifications allowed"
+            else "○ Notifications off — the ring alert cannot show",
+            color = if (notificationsOn) Green else Orange, fontSize = 12.sp,
+        )
+        if (!notificationsOn) {
+            ActionChip("Allow notifications") {
+                FindPhone.openNotificationSettings(ctx)
+            }
         }
         // Location for desktop pulls, including with the app
         // closed: while-in-use permission alone makes Android
