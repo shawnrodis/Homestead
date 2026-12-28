@@ -92,18 +92,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Find My Phone ring must be stoppable without unlocking:
-        // show over the lock screen and wake the display when the
-        // full-screen ring intent launches us.
-        if (android.os.Build.VERSION.SDK_INT >= 27) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
-        }
+        // No showWhenLocked here: the ring's Stop screen is
+        // FindPhoneStopActivity (own task, over the lock screen).
+        // MainActivity showing over the lock screen is what left
+        // the whole app open after Stop on the lock screen
+        // (2026-12-28); opening Companion while locked now asks
+        // for unlock like any other app.
         DiagLog.installCrashHandler(this)
         if (intent?.getBooleanExtra("find_ring", false) == true) {
             DiagLog.log(this, "find-phone: MainActivity launched via find_ring " +
@@ -221,7 +215,9 @@ class MainActivity : ComponentActivity() {
              keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
             DiagLog.log(this, "find-phone: volume key stop keyCode=$keyCode")
             startService(Intent(this, FindPhoneService::class.java)
-                .setAction(FindPhoneService.ACTION_STOP_RING))
+                .setAction(FindPhoneService.ACTION_STOP_RING)
+                .putExtra(FindPhoneService.EXTRA_STOP_SOURCE,
+                    "volume-key-main"))
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -251,11 +247,12 @@ fun async(block: () -> String?, done: (String?) -> Unit) {
     }.start()
 }
 
-/** Full-screen Stop while Find My Phone is ringing. Polls the
- *  service's live state so it appears no matter which tab (or
- *  lock screen) the phone was on, and vanishes the moment the
- *  ring stops — from here, the notification, desktop, or the
- *  volume keys. */
+/** Full-screen Stop overlay for when Companion is already open
+ *  while ringing. The ring itself launches
+ *  FindPhoneStopActivity (own task over the lock screen /
+ *  previous app); this overlay only covers the already-in-app
+ *  case, so stopping here correctly stays in the app the user
+ *  was already using. Vanishes the moment the ring stops. */
 @Composable
 fun RingingOverlay() {
     val ctx = LocalContext.current
@@ -296,7 +293,9 @@ fun RingingOverlay() {
                 DiagLog.log(ctx, "find-phone: in-app Stop ringing tapped")
                 ctx.startService(
                     Intent(ctx, FindPhoneService::class.java)
-                        .setAction(FindPhoneService.ACTION_STOP_RING))
+                        .setAction(FindPhoneService.ACTION_STOP_RING)
+                        .putExtra(FindPhoneService.EXTRA_STOP_SOURCE,
+                            "in-app-overlay"))
                 ringing = false
             },
             modifier = Modifier.fillMaxWidth().height(76.dp),
@@ -3692,6 +3691,8 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
                     ctx.startService(
                         android.content.Intent(ctx, FindPhoneService::class.java)
                             .setAction(FindPhoneService.ACTION_STOP_RING)
+                            .putExtra(FindPhoneService.EXTRA_STOP_SOURCE,
+                                "in-app-accounts")
                     )
                 }
             }

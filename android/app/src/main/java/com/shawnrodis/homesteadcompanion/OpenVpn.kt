@@ -876,8 +876,11 @@ class OpenVpnService : VpnService(), IOpenVPNService {
     companion object {
         const val ACTION_START = "com.shawnrodis.homesteadcompanion.OVPN_START"
         const val ACTION_STOP = "com.shawnrodis.homesteadcompanion.OVPN_STOP"
-        private const val CHANNEL = "openvpn_min"
-        private const val OLD_CHANNEL = "openvpn"
+        // v2: created with lockscreenVisibility=SECRET; the
+        // _min channel predated that setting and channels are
+        // immutable after creation, so it could never gain it.
+        private const val CHANNEL = "openvpn_v2"
+        private val OLD_CHANNELS = listOf("openvpn_min", "openvpn")
         // Reserved ids: 18782 Find My Phone listen, 18783
         // here, 18784 ring, 18785 update install prompt. The
         // updater once posted its HIGH-importance prompt on
@@ -1290,7 +1293,19 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             // minimized/silent section. Existing channels can't
             // be lowered by re-creating them, so this is a fresh
             // channel id and the old IMPORTANCE_LOW one is
-            // deleted.
+            // deleted. Same for lock-screen visibility: channel
+            // settings are immutable once created, so adding
+            // SECRET to openvpn_min by re-creating it changed
+            // nothing (still prominent 2026-12-28 10:32, same as
+            // the Find My Phone listening notification). Fresh
+            // id created with SECRET from birth; older ids
+            // deleted; old values logged to prove migration.
+            val migratedFrom = OLD_CHANNELS.firstNotNullOfOrNull { old ->
+                nm.getNotificationChannel(old)?.let {
+                    "$old(importance=${it.importance}," +
+                        "lockscreen_visibility=${it.lockscreenVisibility})"
+                }
+            }
             val ch = NotificationChannel(CHANNEL, "OpenVPN",
                 NotificationManager.IMPORTANCE_MIN).apply {
                 setShowBadge(false)
@@ -1300,7 +1315,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
-            nm.deleteNotificationChannel(OLD_CHANNEL)
+            OLD_CHANNELS.forEach { nm.deleteNotificationChannel(it) }
             // Log every post (connecting and connected are the
             // only two, same channel/id): if this ever renders
             // prominent again, the log shows the channel and
@@ -1313,7 +1328,10 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 "(MIN=${NotificationManager.IMPORTANCE_MIN}) " +
                 "channel_lockscreen_visibility=" +
                 "${actual?.lockscreenVisibility} " +
-                "visibility=secret category=service badge=false " +
+                "(SECRET=${Notification.VISIBILITY_SECRET}) " +
+                "builder_visibility=${Notification.VISIBILITY_SECRET} " +
+                "category=service badge=false " +
+                "migrated_from=${migratedFrom ?: "none"} " +
                 "text=\"$text\"")
         }
         val open = PendingIntent.getActivity(

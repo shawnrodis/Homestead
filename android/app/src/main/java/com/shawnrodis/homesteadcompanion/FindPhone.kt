@@ -725,7 +725,8 @@ class FindPhoneService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         DiagLog.log(this, "find-phone: onStartCommand action=${intent?.action} flags=$flags")
         when (intent?.action) {
-            ACTION_STOP_RING -> stopRinging("phone-button")
+            ACTION_STOP_RING -> stopRinging(
+                intent.getStringExtra(EXTRA_STOP_SOURCE) ?: "phone-button")
             ACTION_TEST_RING -> startRinging()
         }
         return START_STICKY
@@ -1162,18 +1163,20 @@ class FindPhoneService : Service() {
      *  overlay timestamp. */
     private fun launchStopScreen(source: String) {
         try {
+            // Stop activity only, never MainActivity: it lives
+            // in its own task, so finishing it returns to the
+            // lock screen / previous app instead of revealing
+            // Companion (2026-12-28).
             startActivity(
-                Intent(this, MainActivity::class.java)
+                Intent(this, FindPhoneStopActivity::class.java)
                     .putExtra("find_ring", true)
                     .putExtra("find_ring_source", source)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
             DiagLog.log(this, "find-phone: direct Stop-screen start " +
-                "attempted source=$source " +
+                "attempted source=$source target=FindPhoneStopActivity " +
                 "canDrawOverlays=${FindPhone.canDrawOverlays(this)} — " +
-                "watch for MainActivity find_ring + fsi-result lines")
+                "watch for Stop activity + fsi-result lines")
         } catch (e: Exception) {
             DiagLog.log(this, "find-phone: direct Stop-screen start FAILED " +
                 "source=$source ${e.javaClass.simpleName}: ${e.message}")
@@ -1235,6 +1238,20 @@ class FindPhoneService : Service() {
             // (2026-12-28 10:07). SECRET lock-screen visibility
             // on channel and builder keeps it off the lock
             // screen entirely; the shade keeps it minimized.
+            // Channel settings are immutable once created:
+            // re-creating find_phone_listen_min with
+            // lockscreenVisibility=SECRET changed nothing (only
+            // name/description update), and it still rendered
+            // prominent at 10:32. So this is a fresh channel id
+            // created with SECRET from birth, and both older ids
+            // are deleted. The log carries the old channel's
+            // actual visibility so the migration is provable.
+            val migratedFrom = OLD_CHANNELS.firstNotNullOfOrNull { old ->
+                nm.getNotificationChannel(old)?.let {
+                    "$old(importance=${it.importance}," +
+                        "lockscreen_visibility=${it.lockscreenVisibility})"
+                }
+            }
             val ch = NotificationChannel(CHANNEL, "Find My Phone",
                 NotificationManager.IMPORTANCE_MIN).apply {
                 setShowBadge(false)
@@ -1244,7 +1261,7 @@ class FindPhoneService : Service() {
                 lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
-            nm.deleteNotificationChannel(OLD_CHANNEL)
+            OLD_CHANNELS.forEach { nm.deleteNotificationChannel(it) }
             val actual = nm.getNotificationChannel(CHANNEL)
             DiagLog.log(this, "find-phone: listen notification posted " +
                 "id=$NOTIF_ID channel=$CHANNEL " +
@@ -1252,7 +1269,10 @@ class FindPhoneService : Service() {
                 "(MIN=${NotificationManager.IMPORTANCE_MIN}) " +
                 "channel_lockscreen_visibility=" +
                 "${actual?.lockscreenVisibility} " +
-                "visibility=secret category=service badge=false")
+                "(SECRET=${Notification.VISIBILITY_SECRET}) " +
+                "builder_visibility=${Notification.VISIBILITY_SECRET} " +
+                "category=service badge=false " +
+                "migrated_from=${migratedFrom ?: "none"}")
         }
         // Fresh channel id if the old one's importance/bypass was
         // lowered — re-creating an existing channel cannot raise
@@ -1281,26 +1301,25 @@ class FindPhoneService : Service() {
         }
         if (urgent) {
             // Alarm-style alert: heads-up/full-screen over the
-            // lock screen, with the big in-app Stop overlay
-            // behind it (MainActivity polls FindPhone.isRinging).
+            // lock screen, landing on FindPhoneStopActivity
+            // (own task; Stop returns to lock screen / previous
+            // app, never opens MainActivity).
             val full = PendingIntent.getActivity(
                 this, 2,
-                Intent(this, MainActivity::class.java)
+                Intent(this, FindPhoneStopActivity::class.java)
                     .putExtra("find_ring", true)
                     .putExtra("find_ring_source", "full-screen-intent")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             // Separate pending intent for the tap, so the log
             // can tell an FSI launch from a shade tap.
             val tap = PendingIntent.getActivity(
                 this, 3,
-                Intent(this, MainActivity::class.java)
+                Intent(this, FindPhoneStopActivity::class.java)
                     .putExtra("find_ring", true)
                     .putExtra("find_ring_source", "notification-tap")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.setCategory(Notification.CATEGORY_ALARM)
@@ -1318,7 +1337,9 @@ class FindPhoneService : Service() {
         if (stopAction) {
             val stop = PendingIntent.getService(
                 this, 1,
-                Intent(this, FindPhoneService::class.java).setAction(ACTION_STOP_RING),
+                Intent(this, FindPhoneService::class.java)
+                    .setAction(ACTION_STOP_RING)
+                    .putExtra(EXTRA_STOP_SOURCE, "notification-action"),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             builder.addAction(Notification.Action.Builder(
@@ -1330,11 +1351,15 @@ class FindPhoneService : Service() {
     }
 
     companion object {
-        private const val CHANNEL = "find_phone_listen_min"
-        private const val OLD_CHANNEL = "find_phone"
+        // v2: created with lockscreenVisibility=SECRET; the
+        // _min channel predated that setting and channels are
+        // immutable after creation, so it could never gain it.
+        private const val CHANNEL = "find_phone_listen_v2"
+        private val OLD_CHANNELS = listOf("find_phone_listen_min", "find_phone")
         private const val NOTIF_ID = 18782
         private const val RING_NOTIF_ID = 18784
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
+        const val EXTRA_STOP_SOURCE = "stop_source"
         const val ACTION_TEST_RING = "com.shawnrodis.homesteadcompanion.TEST_RING"
     }
 }

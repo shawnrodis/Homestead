@@ -130,6 +130,16 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.9.0
 
+Patched 2026-12-28 (Companion v0.12.0): stopping a Find My
+Phone ring on the lock screen now returns to the lock screen
+instead of opening Companion, and unlocked it returns to the
+app that was in front. The Stop screen is its own activity in
+its own task (excluded from Recents); Companion itself no
+longer shows over the lock screen. The listening and OpenVPN
+notifications also moved to fresh notification channels
+created with secret lock-screen visibility — channel settings
+can't be changed after creation, so the earlier change never
+took effect on the existing channels.
 Patched 2026-12-28 (Companion v0.12.0): Find My Phone ring
 sound is pickable in Companion Accounts → Find My Phone —
 a system ringtone/alarm or a custom audio file, with preview.
