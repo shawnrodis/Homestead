@@ -157,12 +157,12 @@ of pretending it worked. Actions go through a fixed
 allowlist of command files Launching Reality picks up;
 there is no arbitrary-command path.
 
-Fleet logs: Computers → Fleet logs now asks which
-computer, then which app, and shows that app's sanitized
+Fleet logs live on that same Apps tab: pick a computer,
+then an app, and shows that app's sanitized
 log titled with both names (Homestead, Picket, Launching
 Reality, Utility Closet, Mastering Reality, PaperTrail,
 File Namer AI, Leveling Reality; phone/web-only apps say
-so honestly). Copy all logs is one press: Companion's
+so honestly). Copy all logs, also on Apps, is one press: Companion's
 own diagnostics, every paired computer's version
 inventory, and every fleet app's log, in one clipboard
 text with a section per app, each bounded to its newest
@@ -190,6 +190,20 @@ at startup.
 
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
+
+Patched 2026-12-28 (Companion v0.14.0): the Apps tab was
+showing Accounts and the Accounts tab was showing Settings
+— the new tab never got wired into the tab dispatch, so
+the fleet tiles were unreachable. Each tab now shows its
+own contents, and fleet logs plus Copy all logs live only
+on Apps (they were also duplicated on Computers and in
+Settings diagnostics, which keeps Companion's own log).
+The bottom-bar "Computers" label also wrapped mid-word
+with five tabs; labels are single-line at a smaller size
+now. Tab taps, page enter/exit, any label/page mismatch,
+and chip taps (including taps on disabled chips) are
+logged, throttled and sanitized, so a routing bug like
+this shows up in Copy diagnostics next time.
 
 ## What's new in 2.10.0
 

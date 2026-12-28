@@ -40,6 +40,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -310,6 +311,61 @@ fun RingingOverlay() {
     }
 }
 
+/** Bottom-nav tabs, in order. Labels and indices live here
+ *  together so a new tab cannot shift content under the
+ *  wrong label (v0.14.0 shipped Apps rendering Accounts and
+ *  Accounts rendering Settings for exactly that reason). */
+object CompanionTabs {
+    const val HOME = 0
+    const val COMPUTERS = 1
+    const val APPS = 2
+    const val ACCOUNTS = 3
+    const val SETTINGS = 4
+    val labels = listOf("Home", "Computers", "Apps",
+        "Accounts", "Settings")
+    /** Page each tab index must render. Dispatch and the
+     *  nav instrumentation both read this, so a label/page
+     *  mismatch is loggable and unit-testable. */
+    fun pageFor(tab: Int): String = labels.getOrElse(tab) { "Settings" }
+    fun mismatch(tab: Int, page: String): Boolean =
+        pageFor(tab) != page
+}
+
+/** Throttled UI hit logging: same action inside 1 s logs
+ *  once. Labels pass DiagLog.sanitize and are truncated. */
+object UiLog {
+    private val last = mutableMapOf<String, Long>()
+    @Synchronized
+    fun tap(ctx: android.content.Context, action: String,
+            result: String) {
+        val now = System.currentTimeMillis()
+        val key = "$action|$result"
+        if (now - (last[key] ?: 0L) < 1_000) return
+        last[key] = now
+        DiagLog.log(ctx, "ui: tap " +
+            DiagLog.sanitize(action).take(60) + " -> $result")
+    }
+}
+
+/** Screen enter/exit + label-vs-page mismatch warning,
+ *  transition-only (composition of a new page). */
+@Composable
+fun LogPage(selectedTab: Int, page: String) {
+    val ctx = LocalContext.current
+    LaunchedEffect(page) {
+        val label = CompanionTabs.labels
+            .getOrElse(selectedTab) { "?" }
+        DiagLog.log(ctx, "nav: page rendered title=$page " +
+            "selected=$label index=$selectedTab")
+        if (CompanionTabs.mismatch(selectedTab, page))
+            DiagLog.log(ctx, "nav: WARNING label/page mismatch " +
+                "label=$label index=$selectedTab page=$page")
+    }
+    DisposableEffect(page) {
+        onDispose { DiagLog.log(ctx, "nav: page exit title=$page") }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, clearPending: () -> Unit, clearTab: () -> Unit, clearPower: () -> Unit) {
@@ -317,8 +373,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var tab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf<String?>(null) }
-    // Tabs the status/error banner belongs on (0 Home, 1 PCs,
-    // 2 Accounts, 3 Settings). A DroneMobile error has no business
+    // Tabs the status/error banner belongs on (see
+    // CompanionTabs). A DroneMobile error has no business
     // sitting over the Computers tab.
     var statusTabs by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var busy by remember { mutableStateOf(false) }
@@ -425,7 +481,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                         "${OpenVpn.snapshot(ctx).state} after " +
                         "${System.currentTimeMillis() - vpnStart}ms")
                 }
-                // The four real tabs, once each, as FULL-PAGE
+                // The five real tabs, once each, as FULL-PAGE
                 // tall captures: scroll through the whole tab
                 // stitching viewport slices, not just the top
                 // viewport. (An earlier version looped five tab
@@ -583,10 +639,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         if (capturing) return
         val origin = tab
         val scopeTabs = when (origin) {
-            1 -> setOf(1)
-            2 -> setOf(2)
-            4 -> setOf(4, 0, 3)
-            else -> setOf(0, 3)
+            CompanionTabs.COMPUTERS -> setOf(CompanionTabs.COMPUTERS)
+            CompanionTabs.APPS -> setOf(CompanionTabs.APPS)
+            CompanionTabs.ACCOUNTS ->
+                setOf(CompanionTabs.ACCOUNTS, CompanionTabs.HOME)
+            CompanionTabs.SETTINGS -> setOf(CompanionTabs.SETTINGS,
+                CompanionTabs.HOME, CompanionTabs.ACCOUNTS)
+            else -> setOf(CompanionTabs.HOME, CompanionTabs.ACCOUNTS)
         }
         run("Refreshing…", tabs = scopeTabs) {
             val errors = mutableListOf<String>()
@@ -654,10 +713,17 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshUnpairedWol()
                 }
+                // Apps: reachability for every paired computer;
+                // the refreshTick bump on completion remounts
+                // the tab, which refetches every fleet catalog.
+                CompanionTabs.APPS -> {
+                    Power.reconcilePcs(ctx, force = true)
+                    Pcs.list(ctx).forEach { refreshPc(it) }
+                }
                 // Accounts: both account sessions, each paired
                 // PC's stats on/off + reachability, Find My Phone
                 // registration with every desktop.
-                2 -> {
+                CompanionTabs.ACCOUNTS -> {
                     refreshAccounts()
                     Power.reconcilePcs(ctx, force = true)
                     Pcs.list(ctx).forEach { refreshPc(it) }
@@ -791,13 +857,25 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
         containerColor = Bg,
         bottomBar = {
             NavigationBar(containerColor = Card) {
-                listOf("Home" to Icons.Filled.Home, "Computers" to Icons.Filled.Computer,
-                    "Apps" to Icons.Filled.Apps,
-                    "Accounts" to Icons.Filled.Person,
-                    "Settings" to Icons.Filled.Settings).forEachIndexed { i, (label, icon) ->
+                CompanionTabs.labels.zip(listOf(Icons.Filled.Home,
+                    Icons.Filled.Computer, Icons.Filled.Apps,
+                    Icons.Filled.Person, Icons.Filled.Settings))
+                    .forEachIndexed { i, (label, icon) ->
                     NavigationBarItem(
-                        selected = tab == i, onClick = { tab = i },
-                        icon = { Icon(icon, label) }, label = { Text(label) },
+                        selected = tab == i,
+                        onClick = {
+                            if (tab != i) DiagLog.log(ctx,
+                                "nav: tab tap label=$label index=$i " +
+                                "from=${CompanionTabs.labels[tab]}")
+                            tab = i
+                        },
+                        icon = { Icon(icon, label) },
+                        // One line, smaller: "Computers" wrapped
+                        // mid-word ("Computer s") at default size
+                        // with five tabs (field 2026-12-28).
+                        label = { Text(label, fontSize = 11.sp,
+                            maxLines = 1, softWrap = false,
+                            overflow = TextOverflow.Ellipsis) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = Color.White, selectedTextColor = Txt,
                             indicatorColor = Accent, unselectedIconColor = Dim,
@@ -863,7 +941,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             }
             key(refreshTick) {
                 when (tab) {
-                    0 -> HomeTab(
+                    0 -> { LogPage(tab, "Home"); HomeTab(
                         run = { label, block -> run(label, block = block) },
                         onCommand = { cmd -> puzzleFor = cmd to commandLabel(cmd) },
                         goAccounts = { tab = 3 },
@@ -877,16 +955,20 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
                             thermoInterval = v; Store(ctx).thermoIntervalMin = v
                             Repo.schedule(ctx, replace = true)
                         },
-                    )
-                    1 -> PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 3 },
-                        onPower = { target, action -> powerPuzzleFor = target to action })
-                    2 -> AccountsTab(run = { label, block -> run(label, block = block) })
-                    else -> SettingsTab(
+                    ) }
+                    1 -> { LogPage(tab, "Computers"); PcTab(run = { label, block -> run(label, block = block) }, goAccounts = { tab = 3 },
+                        onPower = { target, action -> powerPuzzleFor = target to action }) }
+                    CompanionTabs.APPS -> { LogPage(tab, "Apps"); AppsTab(
+                        run = { label, block -> run(label, block = block) },
+                        goAccounts = { tab = CompanionTabs.ACCOUNTS }) }
+                    CompanionTabs.ACCOUNTS -> { LogPage(tab, "Accounts"); AccountsTab(
+                        run = { label, block -> run(label, block = block) }) }
+                    else -> { LogPage(tab, "Settings"); SettingsTab(
                         run = { label, block -> run(label, block = block) },
                         onCheckUpdates = { checkUpdates() },
                         updateMsg = updateMsg,
                         onCaptureAll = { captureAll() },
-                    )
+                    ) }
                 }
             }
         }
@@ -987,12 +1069,21 @@ fun DetailsText(summary: String, body: String) {
 fun ActionChip(label: String, filled: Boolean = false,
                color: Color = Txt, enabled: Boolean = true,
                onClick: () -> Unit) {
+    val ctx = LocalContext.current
     Box(
         Modifier.clip(RoundedCornerShape(50))
             .background(if (filled && enabled) Accent else Color.Transparent)
             .border(1.dp, if (filled && enabled) Accent else Border,
                 RoundedCornerShape(50))
-            .clickable(enabled = enabled, onClick = onClick)
+            // Always clickable so a disabled chip's tap is
+            // logged as ignored instead of vanishing silently.
+            .clickable {
+                if (enabled) {
+                    UiLog.tap(ctx, "chip '$label'", "dispatched")
+                    onClick()
+                } else UiLog.tap(ctx, "chip '$label'",
+                    "ignored (disabled)")
+            }
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         // One line always: a squeezed chip (e.g. Address next to
@@ -1473,42 +1564,12 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     // Bumped after Test routes so every card re-polls at once
     // through whichever rung just proved itself.
     var routeTick by remember { mutableIntStateOf(0) }
-    // Fleet logs (v0.14.0): explicit computer choice, then
-    // explicit app choice — never silently the
-    // most-recently-active PC or a guessed app.
-    var logsChooser by remember { mutableStateOf(false) }
-    var logsPc by remember { mutableStateOf<PairedPc?>(null) }
-    var logsCatalog by remember {
-        mutableStateOf<Fleet.Catalog?>(null) }
-    var logsCatalogError by remember { mutableStateOf<String?>(null) }
-    var logsCatalogBusy by remember { mutableStateOf(false) }
-    var logsApp by remember { mutableStateOf<Fleet.FleetApp?>(null) }
-    fun fetchCatalog(pc: PairedPc) {
-        logsPc = pc; logsCatalog = null
-        logsCatalogError = null; logsCatalogBusy = true
-        Thread {
-            val (result, error) = try {
-                Fleet.catalog(ctx, pc) to null
-            } catch (e: Exception) {
-                null to (e.message
-                    ?: "Could not fetch the app catalog from ${pc.name}.")
-            }
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                logsCatalog = result; logsCatalogError = error
-                logsCatalogBusy = false
-            }
-        }.start()
-    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Computers", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
-        if (pcs.isNotEmpty()) {
-            ActionChip("Fleet logs") { logsChooser = true }
-            Spacer(Modifier.width(8.dp))
+        if (pcs.isNotEmpty())
             Text("${pcs.size} paired", color = Dim, fontSize = 12.sp)
-        }
     }
-    if (pcs.isNotEmpty()) CopyAllLogsButton()
     if (pcs.isEmpty()) {
         CardBox {
             Text("No computers paired yet.",
@@ -1547,7 +1608,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                     run, pc, onPower, awake = awakeByPc[pc.id],
                     onRemove = { removePuzzleFor = pc },
                     onFallback = { showFallback = !showFallback },
-                    onLogs = { fetchCatalog(pc) },
                 )
                 PcPlugRow(run, pc, goAccounts) { pcs = Pcs.list(ctx) }
                 // Route-in-use chip + per-rung test. The ladder:
@@ -1570,150 +1630,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                 if (showFallback)
                     PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
             }
-        }
-    }
-    if (logsChooser) {
-        AlertDialog(
-            onDismissRequest = { logsChooser = false },
-            containerColor = Card,
-            title = { Text("Fleet logs — choose computer", color = Txt) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Logs are pulled from exactly the computer " +
-                        "you pick, then the app you pick, and " +
-                        "labeled with both names.",
-                        color = Dim, fontSize = 11.sp)
-                    pcs.forEach { pc ->
-                        val awake = awakeByPc[pc.id]
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth()
-                                .clickable {
-                                    logsChooser = false
-                                    fetchCatalog(pc)
-                                }
-                                .padding(vertical = 6.dp)) {
-                            Column(Modifier.weight(1f)) {
-                                Text(pc.name, color = Txt, fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold)
-                                Text(when (awake) {
-                                    true -> "awake"
-                                    false -> "asleep / unreachable"
-                                    null -> "state unknown"
-                                }, color = if (awake == true) Green else Dim,
-                                    fontSize = 11.sp)
-                            }
-                            Text("›", color = Dim, fontSize = 18.sp)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(onClick = { logsChooser = false },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Accent)) { Text("Cancel") }
-            },
-        )
-    }
-    // App chooser for the chosen computer.
-    logsPc?.let { pc ->
-        if (logsApp == null) {
-            AlertDialog(
-                onDismissRequest = {
-                    if (!logsCatalogBusy) logsPc = null },
-                containerColor = Card,
-                title = { Text("Fleet logs — ${pc.name}",
-                    color = Txt) },
-                text = {
-                    Column(
-                        Modifier.heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        when {
-                            logsCatalogBusy -> Text(
-                                "Asking ${pc.name} which app logs " +
-                                    "it has…",
-                                color = Dim, fontSize = 12.sp)
-                            logsCatalogError != null -> {
-                                Text(logsCatalogError!!,
-                                    color = Danger, fontSize = 12.sp)
-                                Text("Homestead's own logs may " +
-                                    "still answer on an older " +
-                                    "desktop:",
-                                    color = Dim, fontSize = 11.sp)
-                                ActionChip("Homestead logs") {
-                                    logsApp = Fleet.FleetApp(
-                                        "homestead", "Homestead",
-                                        "available", null, null,
-                                        null, null, null, null)
-                                }
-                            }
-                            logsCatalog != null -> {
-                                val catalog = logsCatalog!!
-                                Text("Homestead " +
-                                    "v${catalog.homesteadVersion ?: "unknown"} · " +
-                                    "Launching Reality " +
-                                    if (catalog.lrInstalled)
-                                        "v${catalog.lrVersion ?: "unknown"}"
-                                    else "not installed",
-                                    color = Dim, fontSize = 11.sp)
-                                catalog.apps.forEach { app ->
-                                    Row(
-                                        verticalAlignment =
-                                            Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                logsApp = app }
-                                            .padding(vertical = 6.dp)) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(app.label,
-                                                color = Txt,
-                                                fontSize = 14.sp,
-                                                fontWeight =
-                                                    FontWeight.Bold)
-                                            Text(
-                                                "v${app.installedVersion ?: "unknown"}" +
-                                                " · latest " +
-                                                "v${app.latestVersion ?: "unknown"}" +
-                                                " · ${when (app.logState) {
-                                                    "available" -> "log available"
-                                                    "phone_web_only" ->
-                                                        "phone/web only"
-                                                    "not_found" ->
-                                                        "no log found"
-                                                    else -> "log unknown"
-                                                }}" +
-                                                if (app.crashSuspected)
-                                                    " · crash suspected"
-                                                else "",
-                                                color = if (
-                                                    app.crashSuspected)
-                                                    Orange else Dim,
-                                                fontSize = 11.sp)
-                                        }
-                                        Text("›", color = Dim,
-                                            fontSize = 18.sp)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = { logsPc = null },
-                        enabled = !logsCatalogBusy,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Accent)) {
-                        Text("Close") }
-                },
-            )
-        }
-    }
-    val logsPcNow = logsPc
-    val logsAppNow = logsApp
-    if (logsPcNow != null && logsAppNow != null) {
-        FleetLogsViewer(logsPcNow, logsAppNow) {
-            logsApp = null; logsPc = null
         }
     }
     WolManager(run)
@@ -1834,7 +1750,6 @@ fun PcControls(
     awake: Boolean? = null,
     onRemove: (() -> Unit)? = null,
     onFallback: (() -> Unit)? = null,
-    onLogs: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val target = Wol.targets(ctx).firstOrNull {
@@ -1904,7 +1819,6 @@ fun PcControls(
             host = pc.host, power = true, pcId = pc.id)
         ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
         ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
-        onLogs?.let { ActionChip("Fleet logs", onClick = it) }
         onFallback?.let { ActionChip("Advanced", color = Dim, onClick = it) }
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
@@ -3324,7 +3238,6 @@ fun SettingsTab(
     }
     CardBox {
         Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
-        CopyAllLogsButton()
         Text("Always on — copy it if something misbehaves, or Send log " +
             "opens a prefilled GitHub issue to review and submit. " +
             "Nothing is sent automatically.", color = Dim, fontSize = 12.sp)

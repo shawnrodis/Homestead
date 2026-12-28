@@ -14,9 +14,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** One-press Copy all logs button + status line. Shared by
- *  Computers, Apps, and Settings so the bundle is one tap
- *  from wherever the problem was noticed. */
+/** One-press Copy all logs button + status line. Its one
+ *  home is the Apps tab, with the rest of the fleet logs;
+ *  Settings keeps Companion's own diagnostics log. */
 @Composable
 fun CopyAllLogsButton() {
     val ctx = LocalContext.current
@@ -145,6 +145,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var confirmFor by remember {
         mutableStateOf<Pair<String, Fleet.FleetApp>?>(null) }
     var logsFor by remember { mutableStateOf<Fleet.FleetApp?>(null) }
+    var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
     fun refresh() {
@@ -291,7 +292,15 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 "route (LAN, VPN, IPv6, mapped, or punch) — " +
                 "they never ride relay.",
                 color = Dim, fontSize = 11.sp)
+            Text("Homestead's own logs may still answer on " +
+                "an older desktop:",
+                color = Dim, fontSize = 11.sp)
+            ActionChip("Homestead logs") { fallbackLogs = true }
         }
+        if (fallbackLogs) FleetLogsViewer(selected,
+            Fleet.FleetApp("homestead", "Homestead",
+                "available", null, null, null, null, null, null)
+        ) { fallbackLogs = false }
         CopyAllLogsButton()
         return
     }

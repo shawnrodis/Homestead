@@ -524,3 +524,38 @@ class SendLogIssueUrlTest {
             Fleet.updateVerdict(c.apps[0]))
     }
 }
+
+class CompanionTabsTest {
+    @Test fun tabLabelsMatchIndices() {
+        // v0.14.0 field failure: Apps rendered Accounts and
+        // Accounts rendered Settings because the dispatch
+        // never got the new tab. Labels/indices one source.
+        assertEquals(
+            listOf("Home", "Computers", "Apps", "Accounts",
+                "Settings"),
+            CompanionTabs.labels)
+        assertEquals(0, CompanionTabs.HOME)
+        assertEquals(1, CompanionTabs.COMPUTERS)
+        assertEquals(2, CompanionTabs.APPS)
+        assertEquals(3, CompanionTabs.ACCOUNTS)
+        assertEquals(4, CompanionTabs.SETTINGS)
+        assertEquals("Apps",
+            CompanionTabs.labels[CompanionTabs.APPS])
+        assertEquals("Accounts",
+            CompanionTabs.labels[CompanionTabs.ACCOUNTS])
+        assertEquals("Settings",
+            CompanionTabs.labels[CompanionTabs.SETTINGS])
+        // Every tab renders its own page; the v0.14.0
+        // off-by-one (Apps->Accounts, Accounts->Settings)
+        // is exactly a mismatch.
+        for (i in CompanionTabs.labels.indices)
+            assertEquals(CompanionTabs.labels[i],
+                CompanionTabs.pageFor(i))
+        assertTrue(CompanionTabs.mismatch(
+            CompanionTabs.APPS, "Accounts"))
+        assertTrue(CompanionTabs.mismatch(
+            CompanionTabs.ACCOUNTS, "Settings"))
+        assertTrue(!CompanionTabs.mismatch(
+            CompanionTabs.APPS, "Apps"))
+    }
+}
