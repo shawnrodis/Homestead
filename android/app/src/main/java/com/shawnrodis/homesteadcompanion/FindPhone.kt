@@ -950,7 +950,6 @@ class FindPhoneService : Service() {
         if (!urgent) {
             @Suppress("DEPRECATION")
             builder.setPriority(Notification.PRIORITY_MIN)
-            builder.setSilent(true)
         }
         if (urgent) {
             // Alarm-style alert: heads-up/full-screen over the
