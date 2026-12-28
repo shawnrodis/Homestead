@@ -496,15 +496,14 @@ object OpenVpn {
         clearLanDeferral()
         val snap = snapshot(ctx)
         if (!snap.hasProfile) return "no OpenVPN profile imported (Accounts)"
-        if (snap.state == VpnState.CONNECTED) return null
-        // The route ladder's VPN rung must not bypass a
-        // pending LAN-first deferral: an asleep PC reaching
-        // its VPN rung in the same second the app opens used
-        // to start the tunnel before the awake PC's LAN
-        // answer landed. Explicit Test routes may.
-        if (lanDeferralPending && !explicitTest)
-            return "waiting for LAN probe verdict (on Wi-Fi)"
-        if (snap.state == VpnState.CONNECTING) return null
+        if (snap.state == VpnState.CONNECTED ||
+            snap.state == VpnState.CONNECTING) {
+            // A manual Connect on an auto-started tunnel
+            // adopts it: LAN success must not cancel it.
+            if (reason == "Accounts connect" ||
+                reason == "Test routes") autoStarted = false
+            return null
+        }
         if (snap.needsAuth && !snap.hasCredentials) {
             setState(ctx, VpnState.OFF,
                 "This profile needs a username and password (Accounts).")
