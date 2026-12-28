@@ -7381,7 +7381,19 @@ $deadline = (Get-Date).AddSeconds(180)
 $healthy = $false
 while ((Get-Date) -lt $deadline) {
   if ($OkMarker -and (Test-Path $OkMarker)) { $healthy = $true; break }
-  if ($proc.HasExited) { Log "helper: new build exited (code $($proc.ExitCode)) before healthy marker"; break }
+  if ($proc.HasExited) {
+    # Single-instance: relaunched copy may exit because an
+    # instance is already running (or user restarted it).
+    # That is not a crash — give the running instance 60s
+    # to write the healthy marker before rolling back.
+    Log "helper: relaunched pid exited (code $($proc.ExitCode)); waiting 60s for healthy marker from running instance"
+    $grace = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $grace) {
+      if ($OkMarker -and (Test-Path $OkMarker)) { $healthy = $true; break }
+      Start-Sleep -Milliseconds 500
+    }
+    break
+  }
   Start-Sleep -Milliseconds 500
 }
 if (-not $healthy) {
@@ -9195,14 +9207,50 @@ impl App {
                 crate::hap::tstat_log("power: another Homestead owns port 18781 — desktop yields");
             }
             None => {
-                let ctx = crate::power::PowerContext {
-                    outside: app.outside_state.clone(),
-                    ..Default::default()
-                };
-                crate::power::start_power_server_ctx(
-                    app.power_token.clone(),
-                    crate::stats::start_sampler(app.pc_stats_enabled.clone()),
-                    app.phone_addr.clone(), ctx, false);
+                // Race (field 2026-12-28, SERVER): GUI started
+                // while the service was stopped for an update,
+                // bound 18781 itself, and the restarted service
+                // could never take over — stats then came from
+                // the GUI, which cannot open PawnIO, so temps/
+                // wattage were null while the service read them
+                // fine. If the service is installed, give it up
+                // to 2 min to answer before binding; bind only
+                // if it never does (stopped/disabled fallback).
+                let token = app.power_token.clone();
+                let probe_token = app.cfg.companion_token.clone();
+                let stats_on = app.pc_stats_enabled.clone();
+                let phone = app.phone_addr.clone();
+                let outside = app.outside_state.clone();
+                std::thread::spawn(move || {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let installed = !matches!(
+                            crate::service::service_state(),
+                            crate::service::ServiceState::NotInstalled);
+                        if installed {
+                            for _ in 0..24 {
+                                std::thread::sleep(
+                                    Duration::from_secs(5));
+                                if crate::power::probe_service(
+                                    &probe_token).is_some() {
+                                    crate::hap::tstat_log(
+                                        "power: service answered during yield wait — desktop yields 18781");
+                                    return;
+                                }
+                            }
+                            crate::hap::tstat_log(
+                                "power: service installed but not answering after 2 min — desktop binds 18781 as fallback");
+                        }
+                    }
+                    let ctx = crate::power::PowerContext {
+                        outside,
+                        ..Default::default()
+                    };
+                    crate::power::start_power_server_ctx(
+                        token,
+                        crate::stats::start_sampler(stats_on),
+                        phone, ctx, false);
+                });
             }
         }
         // Companion service (Windows, default on): if it is not
@@ -9283,7 +9331,20 @@ impl App {
         // quarantine that exact fingerprint, log it, say so.
         if let Ok(fp) = std::fs::read_to_string(update_marker_path("update-rollback.txt")) {
             let fp = fp.trim().to_string();
-            if !fp.is_empty() {
+            // False quarantine guard (field 2026-12-28): a
+            // rollback marker for a build that later proved
+            // healthy (update-ok marker, same fingerprint)
+            // is stale — the helper relaunched into an
+            // already-running instance / a quick restart and
+            // mistook the exit for a crash. Never quarantine
+            // a proven-healthy build.
+            let proven_healthy = std::fs::read_to_string(
+                update_marker_path("update-ok.txt"))
+                .map(|c| c.trim() == fp).unwrap_or(false);
+            if proven_healthy {
+                crate::hap::tstat_log(
+                    "update: ignoring stale rollback marker — that build proved healthy (update-ok marker)");
+            } else if !fp.is_empty() {
                 app.cfg.update.quarantined_fingerprint = fp;
                 app.cfg.update.staged_fingerprint.clear();
                 app.cfg.update.staged_at_ms = 0;
@@ -22848,11 +22909,21 @@ impl App {
     // this build has proven it starts — the helper then
     // keeps it instead of rolling back.
     if !self.update_ok_written
-        && !self.cfg.update.staged_fingerprint.is_empty()
-        && self.launch_started_at.elapsed() >= Duration::from_secs(20) {
+        && self.launch_started_at.elapsed() >= Duration::from_secs(10) {
         self.update_ok_written = true;
-        let _ = std::fs::write(update_marker_path("update-ok.txt"),
-            &self.cfg.update.staged_fingerprint);
+        // Write even with no staged fingerprint (update came
+        // via Launching Reality/manual): the helper's health
+        // check and the stale-rollback guard both key off
+        // this marker. Content = staged, else installed.
+        let fp = if !self.cfg.update.staged_fingerprint.is_empty() {
+            self.cfg.update.staged_fingerprint.clone()
+        } else {
+            self.cfg.update.installed_fingerprint.clone()
+        };
+        if !fp.is_empty() {
+            let _ = std::fs::write(
+                update_marker_path("update-ok.txt"), &fp);
+        }
         crate::hap::tstat_log("update: first launch healthy (update-ok marker written)");
         // Confirm now, not at the next check: otherwise the
         // banner keeps announcing the patch this build

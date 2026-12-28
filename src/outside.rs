@@ -2114,8 +2114,29 @@ pub fn start_manager(
 /// presence on change and as a 2-hour heartbeat.
 fn manager_loop(manager: Arc<Manager>) {
     let mut was_effective = false;
-    let mut last_publish: Option<Instant> = None;
-    let mut last_published_json = String::new();
+    // Persisted presence state (patched 2026-12-28): frequent
+    // restarts reset last_publish and republished every time,
+    // burning ntfy quota to HTTP 429 (1800 s backoff). Reload
+    // the last publish time + key; unchanged presence inside
+    // the heartbeat window is not republished after restart.
+    let presence_state_path =
+        crate::config_dir().join("presence-last.json");
+    let (mut last_publish, mut last_published_json) =
+        std::fs::read_to_string(&presence_state_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| {
+                let at = v["at_secs"].as_u64()?;
+                let key = v["key"].as_str()?.to_string();
+                let age = now_secs().saturating_sub(at);
+                (age < 6 * 3600).then(|| (
+                    Some(Instant::now()
+                        - Duration::from_secs(age)), key))
+            })
+            .unwrap_or((None, String::new()));
+    if last_publish.is_some() {
+        log("outside: presence state restored from disk (no republish until change/heartbeat)");
+    }
     let mut mapping_due = Instant::now();
     let mut stun_due = Instant::now();
     // Stagger desktops sharing one public IP (ntfy limits are
@@ -2131,7 +2152,8 @@ fn manager_loop(manager: Arc<Manager>) {
             // (bind retried below while effective)
             mapping_due = Instant::now();
             stun_due = Instant::now();
-            last_publish = None;
+            // Keep persisted last_publish: toggling/restarts
+            // must not republish unchanged presence (429).
         }
         if !effective && was_effective {
             if let Some(m) = manager.mapping.lock().unwrap().take() {
@@ -2298,7 +2320,12 @@ fn manager_loop(manager: Arc<Manager>) {
                             if cand.nat.is_empty() { "?" } else { &cand.nat }
                         ));
                         last_publish = Some(Instant::now());
-                        last_published_json = presence_key;
+                        last_published_json = presence_key.clone();
+                        let _ = std::fs::write(
+                            &presence_state_path,
+                            json!({"at_secs": now_secs(),
+                                   "key": presence_key})
+                                .to_string());
                     }
                     Err(e) => {
                         // Respect the 429 backoff window when

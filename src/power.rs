@@ -789,6 +789,11 @@ fn dispatch_inner(
                 o.insert("version".into(),
                     json!(env!("CARGO_PKG_VERSION")));
                 o.insert("caps".into(), json!(["relay_z"]));
+                // Who served stats: service (SYSTEM, PawnIO
+                // readable) vs GUI (may lack driver access) —
+                // null temps must say which process answered.
+                o.insert("served_by".into(), json!(
+                    if ctx.service { "service" } else { "desktop" }));
                 if fields_mask != crate::hwinfo::BASIC_BIT {
                     o.insert("fields".into(),
                         json!(crate::hwinfo::fields_echo(fields_mask)));

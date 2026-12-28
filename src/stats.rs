@@ -532,6 +532,12 @@ pub struct GpuSampler {
     /// NVML handle, probed once: Some = library path (no
     /// process spawns), None = unavailable, use nvidia-smi.
     nvml: Option<Option<nvml::Nvml>>,
+    /// nvidia-smi failure gate (patched 2026-12-28): an
+    /// Intel-only mini spawned nvidia-smi ~3x/sample forever
+    /// (65 spawns/22 samples in field log). After 3 straight
+    /// failures, retry at most every 10 min.
+    smi_failures: u32,
+    smi_retry_at: Option<std::time::Instant>,
 }
 
 impl GpuSampler {
@@ -540,6 +546,8 @@ impl GpuSampler {
             #[cfg(target_os = "windows")]
             win: gpu_win::WinGpu::new(),
             nvml: None,
+            smi_failures: 0,
+            smi_retry_at: None,
         }
     }
 }
@@ -805,6 +813,27 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         // NVML read failed mid-run (driver reset?): fall back
         // to nvidia-smi for this sample, keep NVML for next.
     }
+    if sampler.smi_failures >= 3 {
+        if sampler.smi_retry_at
+            .map(|t| std::time::Instant::now() < t)
+            .unwrap_or(false) {
+            // No NVIDIA here; counters path below only.
+            stats.gpu_pct = None;
+            stats.gpu_mem_used_gb = None;
+            stats.gpu_mem_total_gb = None;
+            stats.gpu_name = None;
+            stats.gpu_util_source = None;
+            stats.gpu_watts = None;
+            stats.gpu_watts_limit = None;
+            #[cfg(not(target_os = "macos"))]
+            set_gpu_temp(stats, None,
+                "no nvidia gpu (nvidia-smi absent/failing, gated)");
+            #[cfg(target_os = "windows")]
+            sampler.win.sample(stats);
+            return;
+        }
+        sampler.smi_failures = 0;
+    }
     GPU_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
     let detail = crate::hwinfo::group_demanded("gpu");
     let mut cmd = std::process::Command::new("nvidia-smi");
@@ -829,6 +858,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
                 stats.gpu_mem_total_gb = Some(total);
                 stats.gpu_watts = watts;
                 stats.gpu_watts_limit = limit;
+                sampler.smi_failures = 0;
                 stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
                 set_gpu_temp(stats, temp_c, "nvidia-smi temperature.gpu");
                 if detail {
@@ -840,6 +870,13 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
                 return;
             }
         }
+    }
+    sampler.smi_failures += 1;
+    if sampler.smi_failures >= 3 {
+        sampler.smi_retry_at = Some(std::time::Instant::now()
+            + Duration::from_secs(600));
+        crate::hap::tstat_log(
+            "gpu: nvidia-smi failed 3x — gating spawns to every 10 min (no NVIDIA?)");
     }
     // No NVIDIA: clear stale fields, then Windows counters + DXGI
     // (integrated graphics / AMD). Other OSes report null GPU.
