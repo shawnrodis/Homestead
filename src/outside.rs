@@ -2032,6 +2032,21 @@ pub struct Manager {
 
 static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
 
+/// Set when the desktop hands port 18781 to the SYSTEM service
+/// mid-session: presence/mapping/HS1 must stop here or both
+/// processes publish (ntfy 429s) and answer.
+static MANAGER_STOPPED: AtomicBool = AtomicBool::new(false);
+
+pub fn stop_manager() {
+    if !MANAGER_STOPPED.swap(true, Ordering::SeqCst) {
+        log("outside: manager stopping (port handed to SYSTEM service)");
+    }
+}
+
+pub fn manager_stopped() -> bool {
+    MANAGER_STOPPED.load(Ordering::SeqCst)
+}
+
 pub fn manager() -> Option<Arc<Manager>> {
     MANAGER.get().cloned()
 }
@@ -2146,6 +2161,7 @@ fn manager_loop(manager: Arc<Manager>) {
     let mut publish_due = Instant::now() + Duration::from_secs(stagger);
     loop {
         std::thread::sleep(Duration::from_secs(3));
+        if manager_stopped() { return; }
         let effective = manager.state.effective();
         if effective && !was_effective {
             log("outside: enabled (paired + toggle on) — mapping, presence, HS1 live");
@@ -2506,6 +2522,7 @@ pub fn parse_mailbox_lines(text: &str) -> Vec<(String, u64, String)> {
 fn offer_loop(manager: Arc<Manager>) {
     let mut since = "2m".to_string();
     loop {
+        if manager_stopped() { return; }
         if !manager.state.effective() {
             std::thread::sleep(Duration::from_secs(5));
             since = "2m".into();

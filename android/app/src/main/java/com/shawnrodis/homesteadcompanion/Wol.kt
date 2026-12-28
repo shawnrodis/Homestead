@@ -1087,7 +1087,13 @@ object Power {
                     (age?.let { " age_ms=$it" } ?: "")
             }
         }
-        val tempsState = tempState("cpu", cpuTemp, cpuTempSrc,
+        // Who answered decides whether PawnIO temps can exist
+        // at all (SYSTEM service yes, desktop GUI maybe not) —
+        // log it with every temps transition (2026-12-28 server
+        // nulls were undiagnosable without it).
+        val servedBy = cleanStr(o, "served_by") ?: "unknown"
+        val tempsState = "served_by=$servedBy " +
+            tempState("cpu", cpuTemp, cpuTempSrc,
             o.optLong("cpu_temp_sampled_ms")) + " " +
             tempState("gpu", gpuTemp, gpuTempSrc,
                 o.optLong("gpu_temp_sampled_ms"))

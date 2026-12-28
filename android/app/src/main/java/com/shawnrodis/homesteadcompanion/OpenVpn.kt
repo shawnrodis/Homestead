@@ -1343,9 +1343,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             Intent(this, OpenVpnService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        @Suppress("DEPRECATION")
-        return Notification.Builder(this, CHANNEL)
-            .setPriority(Notification.PRIORITY_MIN)
+        val builder = Notification.Builder(this, CHANNEL)
             // Android promotes foreground-service notifications
             // (a MIN channel is below the FGS floor, so the
             // system renders it at LOW), which put this
@@ -1353,8 +1351,8 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             // channel. VISIBILITY_SECRET keeps it off the lock
             // screen entirely; it still sits minimized in the
             // shade with its Disconnect action.
-            .setVisibility(Notification.VISIBILITY_SECRET)
-            .setCategory(Notification.CATEGORY_SERVICE)
+            // Grouped/SECRET/deferred/local-only: see NotifDiag.
+            .also { NotifDiag.quiet(it) }
             // System already heads the card with the app name;
             // title names the feature, text stays one line.
             .setContentTitle("OpenVPN")
@@ -1362,12 +1360,12 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)
             .setOngoing(true)
-            .setShowWhen(false)
-            .setOnlyAlertOnce(true)
             .addAction(Notification.Action.Builder(
                 android.graphics.drawable.Icon.createWithResource(
                     this, android.R.drawable.ic_dialog_info),
                 "Disconnect", stop).build())
-            .build()
+        NotifDiag.postSummary(this, CHANNEL)
+        NotifDiag.dump(this, "vpn-status")
+        return builder.build()
     }
 }

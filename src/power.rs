@@ -31,7 +31,7 @@
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -1214,20 +1214,62 @@ pub fn start_power_server_ctx(
             crate::outside::start_manager(
                 token.clone(), ctx.outside.clone(), dispatch, ctx.machine_id());
         }
+        // Desktop holding the port while the SYSTEM service is
+        // running means the service is locked out retrying its
+        // bind and stats come from the GUI, which may not open
+        // PawnIO (server temps null, 2026-12-28, despite the
+        // startup yield wait — the GUI had bound as fallback or
+        // predated it). Release the port so the service takes
+        // over; it retries every 5-30 s.
+        let release = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        if !ctx.service {
+            let release = release.clone();
+            std::thread::spawn(move || {
+                // Grace: a service still starting after an update
+                // gets its chance via the startup yield first.
+                std::thread::sleep(Duration::from_secs(60));
+                loop {
+                    if matches!(crate::service::service_state(),
+                        crate::service::ServiceState::Running) {
+                        crate::hap::tstat_log(
+                            "power: SYSTEM service running but desktop owns 18781 — releasing port so service (PawnIO temps/wattage) takes over");
+                        crate::outside::stop_manager();
+                        release.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(30));
+                }
+            });
+        }
         for listener in listeners {
             let token = token.clone();
             let stats = stats.clone();
             let phone = phone.clone();
             let ctx = ctx.clone();
+            let release = release.clone();
+            let _ = listener.set_nonblocking(true);
             std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    match stream {
-                        Ok(s) => {
+                loop {
+                    if release.load(Ordering::SeqCst) {
+                        crate::hap::tstat_log(
+                            "power: desktop listener released 18781 to SYSTEM service");
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            // Accepted sockets can inherit the
+                            // listener's nonblocking mode (Windows);
+                            // the handler does blocking reads.
+                            let _ = s.set_nonblocking(false);
                             let token = token.clone();
                             let stats = stats.clone();
                             let phone = phone.clone();
                             let ctx = ctx.clone();
                             std::thread::spawn(move || handle(s, token, stats, phone, ctx));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(200));
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(100)),
                     }
