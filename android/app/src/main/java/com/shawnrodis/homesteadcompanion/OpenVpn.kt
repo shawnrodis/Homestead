@@ -915,7 +915,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 return START_NOT_STICKY
             }
             else -> {
-                startForegroundCompat("OpenVPN connecting…")
+                startForegroundCompat("Connecting…")
                 startEngine()
             }
         }
@@ -969,7 +969,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 failureDetail = null
                 OpenVpn.setState(this, VpnState.CONNECTED,
                     "Connected — only Companion traffic uses this tunnel.")
-                updateNotification("OpenVPN connected (Companion only)")
+                updateNotification("Connected (Companion only)")
             }
             "AUTH_FAILED" in combined || "AUTHENTICATION FAILED" in combined -> {
                 failureDetail = "Authentication failed — check the OpenVPN username/password in Accounts."
@@ -1297,6 +1297,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
                 setSound(null, null)
                 enableVibration(false)
                 enableLights(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
             nm.deleteNotificationChannel(OLD_CHANNEL)
@@ -1305,11 +1306,15 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             // prominent again, the log shows the channel and
             // its actual importance at post time instead of
             // leaving it to guesswork.
-            val actual = nm.getNotificationChannel(CHANNEL)?.importance
+            val actual = nm.getNotificationChannel(CHANNEL)
             DiagLog.log(this, "openvpn: status notification posted " +
-                "id=$NOTIF_ID channel=$CHANNEL importance=$actual " +
+                "id=$NOTIF_ID channel=$CHANNEL " +
+                "importance=${actual?.importance} " +
                 "(MIN=${NotificationManager.IMPORTANCE_MIN}) " +
-                "visibility=secret badge=false text=\"$text\"")
+                "channel_lockscreen_visibility=" +
+                "${actual?.lockscreenVisibility} " +
+                "visibility=secret category=service badge=false " +
+                "text=\"$text\"")
         }
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
@@ -1332,7 +1337,9 @@ class OpenVpnService : VpnService(), IOpenVPNService {
             // shade with its Disconnect action.
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setContentTitle("Homestead Companion")
+            // System already heads the card with the app name;
+            // title names the feature, text stays one line.
+            .setContentTitle("OpenVPN")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)

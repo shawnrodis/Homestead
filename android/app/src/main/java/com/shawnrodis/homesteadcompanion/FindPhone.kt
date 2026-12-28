@@ -450,13 +450,13 @@ class FindPhoneService : Service() {
                 DiagLog.log(this, "find-phone: FGS types specialUse" +
                     if (hasLocation) "+location" else " (no location permission yet)")
                 startForeground(NOTIF_ID,
-                    notification("Listening for Find My Phone from desktop Homestead"),
+                    notification("Listening for desktop Homestead"),
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
                         if (hasLocation)
                             android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                         else 0)
             } else {
-                startForeground(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+                startForeground(NOTIF_ID, notification("Listening for desktop Homestead"))
             }
         } catch (e: SecurityException) {
             // Location type refused (permission state changed
@@ -465,7 +465,7 @@ class FindPhoneService : Service() {
             DiagLog.log(this, "find-phone: startForeground with location " +
                 "type refused (${e.message}) — retrying specialUse only")
             startForeground(NOTIF_ID,
-                notification("Listening for Find My Phone from desktop Homestead"),
+                notification("Listening for desktop Homestead"),
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } catch (e: Exception) {
             DiagLog.log(this, "find-phone: startForeground FAILED ${e.javaClass.simpleName}: ${e.message}")
@@ -1044,7 +1044,7 @@ class FindPhoneService : Service() {
         } catch (e: Exception) {}
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(RING_NOTIF_ID)
-        nm.notify(NOTIF_ID, notification("Listening for Find My Phone from desktop Homestead"))
+        nm.notify(NOTIF_ID, notification("Listening for desktop Homestead"))
     }
 
     private fun notification(text: String, stopAction: Boolean = false, urgent: Boolean = false): Notification {
@@ -1056,21 +1056,31 @@ class FindPhoneService : Service() {
             // by re-creating them, so this is a fresh channel id
             // and the old IMPORTANCE_LOW one is deleted. The
             // ring alert uses its own HIGH channel, unaffected.
+            // MIN alone was not enough: Android promotes
+            // foreground-service notifications (MIN is below
+            // the FGS floor, so it renders at LOW), and this
+            // sat big on the lock screen at importance=1
+            // (2026-12-28 10:07). SECRET lock-screen visibility
+            // on channel and builder keeps it off the lock
+            // screen entirely; the shade keeps it minimized.
             val ch = NotificationChannel(CHANNEL, "Find My Phone",
                 NotificationManager.IMPORTANCE_MIN).apply {
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
                 enableLights(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
             nm.deleteNotificationChannel(OLD_CHANNEL)
-            val actual = nm.getNotificationChannel(CHANNEL)?.importance
-            if (actual != lastLoggedListenImportance) {
-                lastLoggedListenImportance = actual
-                DiagLog.log(this, "find-phone: listen channel $CHANNEL " +
-                    "importance=$actual (MIN=${NotificationManager.IMPORTANCE_MIN}) badge=false")
-            }
+            val actual = nm.getNotificationChannel(CHANNEL)
+            DiagLog.log(this, "find-phone: listen notification posted " +
+                "id=$NOTIF_ID channel=$CHANNEL " +
+                "importance=${actual?.importance} " +
+                "(MIN=${NotificationManager.IMPORTANCE_MIN}) " +
+                "channel_lockscreen_visibility=" +
+                "${actual?.lockscreenVisibility} " +
+                "visibility=secret category=service badge=false")
         }
         // Fresh channel id if the old one's importance/bypass was
         // lowered — re-creating an existing channel cannot raise
@@ -1081,7 +1091,10 @@ class FindPhoneService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = Notification.Builder(this, if (urgent) ringChannel else CHANNEL)
-            .setContentTitle(if (urgent) "Find My Phone — ringing!" else "Homestead Companion")
+            // No title duplication: the system already heads
+            // the card with the app name, so the listen title
+            // names the feature and the text stays one line.
+            .setContentTitle(if (urgent) "Find My Phone — ringing!" else "Find My Phone")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(open)
@@ -1090,6 +1103,9 @@ class FindPhoneService : Service() {
         if (!urgent) {
             @Suppress("DEPRECATION")
             builder.setPriority(Notification.PRIORITY_MIN)
+                .setVisibility(Notification.VISIBILITY_SECRET)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setOnlyAlertOnce(true)
         }
         if (urgent) {
             // Alarm-style alert: heads-up/full-screen over the
@@ -1144,7 +1160,6 @@ class FindPhoneService : Service() {
     companion object {
         private const val CHANNEL = "find_phone_listen_min"
         private const val OLD_CHANNEL = "find_phone"
-        private var lastLoggedListenImportance: Int? = null
         private const val NOTIF_ID = 18782
         private const val RING_NOTIF_ID = 18784
         const val ACTION_STOP_RING = "com.shawnrodis.homesteadcompanion.STOP_RING"
