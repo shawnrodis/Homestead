@@ -389,6 +389,41 @@ object Fleet {
             crashes)
     }
 
+    /** Where a phone/web-only app actually lives (pure).
+     *  No desktop Install is ever offered for these:
+     *  Companion directs to the Android app (open it if
+     *  installed, else the .apk) and/or the web version. */
+    data class PhoneWeb(
+        val androidPackage: String?,
+        val apkUrl: String?,
+        val webUrl: String?,
+    )
+
+    fun phoneWeb(app: FleetApp): PhoneWeb? {
+        val v = app.latestVersion
+        return when (app.id) {
+            "photocraft" -> PhoneWeb(
+                "com.shawnrodis.photocraftexpress",
+                v?.let { "https://github.com/shawnrodis/" +
+                    "PhotoCraftExpress/releases/download/" +
+                    "v$it/PhotoCraftExpress_v$it.apk" },
+                null)
+            "toolbox" -> PhoneWeb(
+                "com.shawnrodis.toolbox",
+                v?.let { "https://github.com/shawnrodis/" +
+                    "Toolbox/releases/download/" +
+                    "v$it/Toolbox_v$it.apk" },
+                "https://shawnrodis.github.io/Toolbox/")
+            "lumpiacraft" -> PhoneWeb(
+                null, null,
+                "https://shawnrodis.github.io/Lumpiacraft/")
+            "companion" -> PhoneWeb(
+                "com.shawnrodis.homesteadcompanion",
+                null, null)
+            else -> null
+        }
+    }
+
     // ---- tile icons (broker-served, phone-cached) ----
 
     private val iconMem = mutableMapOf<String, Bitmap>()

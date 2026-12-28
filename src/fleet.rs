@@ -1170,6 +1170,26 @@ mod tests {
         assert_eq!(lr_tile["installed_version"], "0.1.0");
         assert_eq!(lr_tile["latest_version"], "0.1.0");
         assert_eq!(lr_tile["patch_at"], 111);
+        // Every slug maps to its exact LR repo id.
+        let table: Vec<(&str, &str)> = FLEET_APPS.iter()
+            .map(|a| (a.slug, a.lr_id)).collect();
+        assert_eq!(table, vec![
+            ("homestead", "Homestead"),
+            ("picket", "Picket"),
+            ("launching-reality", "LaunchingReality"),
+            ("utilitycloset", "UtilityCloset"),
+            ("masteringreality", "MasteringReality"),
+            ("papertrail", "PaperTrail"),
+            ("filenamerai", "FileNamerAI"),
+            ("levelingreality", "LevelingReality"),
+            ("photocraft", "PhotoCraftExpress"),
+            ("toolbox", "Toolbox"),
+            ("lumpiacraft", "Lumpiacraft"),
+        ]);
+        for app in FLEET_APPS {
+            assert_eq!(lr_command_app(app.slug, &lr), app.lr_id,
+                "{}", app.slug);
+        }
         // Command ids translate slug -> repo id LR resolves.
         assert_eq!(lr_command_app("launching-reality", &lr),
                    "LaunchingReality");

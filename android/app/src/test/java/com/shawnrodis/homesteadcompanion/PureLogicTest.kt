@@ -652,3 +652,23 @@ class TransitionLogGateTest {
         assertTrue(g2.check("b", 31_000)!!.contains("suppressed"))
     }
 }
+
+class PhoneWebTest {
+    @Test fun phoneWebTargetsDirectNoDesktopInstall() {
+        fun app(id: String, v: String?) = Fleet.FleetApp(
+            id, id, "phone_web_only", false, null, v,
+            null, null, null)
+        val photo = Fleet.phoneWeb(app("photocraft", "0.2.11"))!!
+        assertEquals("com.shawnrodis.photocraftexpress",
+            photo.androidPackage)
+        assertTrue(photo.apkUrl!!.endsWith(".apk"))
+        assertTrue(photo.apkUrl.contains("PhotoCraftExpress"))
+        val toolbox = Fleet.phoneWeb(app("toolbox", "1.3.22"))!!
+        assertTrue(toolbox.apkUrl!!.endsWith(".apk"))
+        assertTrue(toolbox.webUrl!!.contains("github.io/Toolbox"))
+        val lumpia = Fleet.phoneWeb(app("lumpiacraft", null))!!
+        assertEquals(null, lumpia.androidPackage)
+        assertTrue(lumpia.webUrl!!.contains("Lumpiacraft"))
+        assertEquals(null, Fleet.phoneWeb(app("picket", "1.3.0")))
+    }
+}

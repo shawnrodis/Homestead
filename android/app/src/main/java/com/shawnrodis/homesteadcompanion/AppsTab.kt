@@ -413,7 +413,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         val columns = (maxWidth / 170.dp).toInt()
             .coerceIn(2, 4)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            catalog.apps.chunked(columns).forEach { rowApps ->
+            (catalog.apps + companionTile()).chunked(columns)
+                .forEach { rowApps ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()) {
                     rowApps.forEach { app ->
@@ -442,7 +443,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         }
     }
 
-    catalog.apps.firstOrNull { it.id == expandedId }?.let { app ->
+    (catalog.apps + companionTile())
+        .firstOrNull { it.id == expandedId }?.let { app ->
         val verdict = Fleet.updateVerdict(app)
         val appBusy = busyApps[app.id] == true
         val phoneOnly = app.logState == "phone_web_only"
@@ -479,10 +481,54 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             progress[app.id]?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
             if (phoneOnly) {
-                Text("${app.label} is phone/web only — " +
-                    "there is no Windows install to manage " +
-                    "on ${selected.name}.",
+                Text(if (app.id == "companion")
+                    "This phone — you're in it. Updates " +
+                        "are in Settings."
+                    else "${app.label} is phone/web only — " +
+                        "there is no Windows install to " +
+                        "manage on ${selected.name}.",
                     color = Dim, fontSize = 11.sp)
+                Fleet.phoneWeb(app)?.let { pw ->
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement =
+                            Arrangement.spacedBy(6.dp),
+                        verticalArrangement =
+                            Arrangement.spacedBy(6.dp)) {
+                        if (pw.androidPackage != null &&
+                            app.id != "companion") {
+                            val launch = ctx.packageManager
+                                .getLaunchIntentForPackage(
+                                    pw.androidPackage)
+                            if (launch != null) {
+                                ActionChip("Open on phone",
+                                    filled = true) {
+                                    DiagLog.log(ctx,
+                                        "fleet tile ${app.id}: " +
+                                            "open on phone")
+                                    ctx.startActivity(launch)
+                                }
+                            } else if (pw.apkUrl != null) {
+                                ActionChip("Get Android app",
+                                    filled = true) {
+                                    DiagLog.log(ctx,
+                                        "fleet tile ${app.id}: " +
+                                            "get Android app " +
+                                            pw.apkUrl)
+                                    openUrl(ctx, pw.apkUrl)
+                                }
+                            }
+                        }
+                        if (pw.webUrl != null) {
+                            ActionChip("Open web version") {
+                                DiagLog.log(ctx,
+                                    "fleet tile ${app.id}: " +
+                                        "open web ${pw.webUrl}")
+                                openUrl(ctx, pw.webUrl)
+                            }
+                        }
+                    }
+                }
             }
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(
@@ -688,5 +734,23 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             else "Tap for actions",
             color = Accent, fontSize = 10.sp, maxLines = 1,
             softWrap = false)
+    }
+}
+
+/** Companion itself as a phone tile in the grid. */
+fun companionTile(): Fleet.FleetApp = Fleet.FleetApp(
+    id = "companion", label = "Homestead Companion",
+    logState = "phone_web_only", installed = true,
+    installedVersion = Updater.VERSION,
+    latestVersion = null, patchAt = null,
+    lastUpdatedAt = null, updateState = null)
+
+fun openUrl(ctx: android.content.Context, url: String) {
+    try {
+        ctx.startActivity(android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse(url)))
+    } catch (e: Exception) {
+        DiagLog.log(ctx, "open url failed: ${e.message}")
     }
 }
