@@ -7179,6 +7179,22 @@ fn staged_verdict(staged_at_ms: i64, exe_mtime_ms: i64, now_ms: i64) -> StagedVe
 /// fingerprint — re-downloading there reinstalls the same
 /// patch in a loop. Only a Failed verdict (staged install
 /// provably never landed) re-offers the download.
+/// This binary IS the staged build (it staged its own
+/// fingerprint because the installed baseline was older,
+/// then installed itself): the fingerprint must baseline
+/// now. Without this, confirm required a build-stamp
+/// change that can never come, staged cleared after 60s,
+/// patch still "available" — reinstall loop (2026-12-28).
+fn staged_is_this_build(staged_fingerprint: &str,
+                        info_fingerprint: &str,
+                        staged_from_build: &str,
+                        build_stamp: &str) -> bool {
+    !staged_fingerprint.is_empty()
+        && staged_fingerprint == info_fingerprint
+        && !build_stamp.is_empty()
+        && staged_from_build == build_stamp
+}
+
 fn staged_blocks_redownload(staged_fingerprint: &str,
                             info_fingerprint: &str,
                             verdict: StagedVerdict) -> bool {
@@ -7510,7 +7526,61 @@ if ($svc -and $svc.Status -ne 'Stopped') {
   }
   try { $svc.WaitForStatus('Stopped','00:00:30') } catch { Log 'helper: service did not stop in 30s' }
 }
+$script:failureDisabled = $false
+function ScHidden($scArgs) {
+  $p = Start-Process sc.exe -ArgumentList $scArgs -Wait -WindowStyle Hidden -PassThru
+  Log "helper: sc.exe $($scArgs -join ' ') pid=$($p.Id) window=Hidden exit=$($p.ExitCode)"
+  return $p.ExitCode
+}
+function StopServiceHard {
+  # NOT_STOPPABLE (1052) even elevated: terminate the
+  # service process tree, with restart-on-failure cleared
+  # first so SCM cannot respawn the old binary mid-install.
+  $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+  if (-not $s -or $s.Status -eq 'Stopped') { return $true }
+  try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop } catch { Log "helper: Stop-Service failed $_" }
+  try { $s.WaitForStatus('Stopped','00:00:10') } catch {}
+  $s.Refresh()
+  if ($s.Status -eq 'Stopped') { return $true }
+  if (-not $isAdmin) {
+    Log 'helper: service NOT_STOPPABLE and helper unelevated - elevation required to terminate service pid'
+    return $false
+  }
+  $svcPid = (Get-CimInstance Win32_Service -Filter "Name='HomesteadService'").ProcessId
+  Log "helper: service still $($s.Status) after stop (1052 NOT_STOPPABLE) - terminating service process tree pid=$svcPid"
+  ScHidden @('failure','HomesteadService','reset=','86400','actions=','') | Out-Null
+  ScHidden @('failureflag','HomesteadService','0') | Out-Null
+  $script:failureDisabled = $true
+  if ($svcPid -and $svcPid -ne 0) {
+    $kp = Start-Process taskkill -ArgumentList '/F','/T','/PID',"$svcPid" -Wait -WindowStyle Hidden -PassThru
+    Log "helper: taskkill service pid=$svcPid window=Hidden exit=$($kp.ExitCode)"
+  }
+  try { $s.WaitForStatus('Stopped','00:00:15') } catch {}
+  $s.Refresh()
+  Log "helper: service status after hard stop: $($s.Status)"
+  return ($s.Status -eq 'Stopped')
+}
+function RestoreServiceFailure {
+  if (-not $script:failureDisabled) { return }
+  ScHidden @('failure','HomesteadService','reset=','86400','actions=','restart/5000/restart/5000/restart/30000') | Out-Null
+  ScHidden @('failureflag','HomesteadService','1') | Out-Null
+  $script:failureDisabled = $false
+  Log 'helper: restart-on-failure restored'
+}
 GrantServiceControl
+$svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne 'Stopped') {
+  Log "helper: service still $($svc.Status) before install - hard stop"
+  if (-not (StopServiceHard)) {
+    if (-not $isAdmin) {
+      Log 'helper: cannot hard-stop NOT_STOPPABLE service unelevated, relaunching elevated once'
+      $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile,$OkMarker,$RollbackMarker,$Fingerprint)
+      try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList $a; Log "helper: elevated helper pid=$($ep.Id) window=Hidden exit=$($ep.ExitCode)" } catch { Log "helper: elevation declined $_" }
+      Log "helper: exit code=0"; exit 0
+    }
+    Log 'helper: WARNING service still running; installer may fail to replace exe, RestartService will hard-restart after'
+  }
+}
 Log "helper: waiting for pid $PidToWait"
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -7525,12 +7595,18 @@ function RestartService {
     # failed and this is the OLD binary (no sensor port):
     # restart it onto the new exe, never leave it stale.
     Log 'helper: service still running after install (old binary) - restarting onto new exe'
-    try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop; $s.WaitForStatus('Stopped','00:00:30') }
-    catch { Log "helper: service restart stop failed $_" }
+    if (-not (StopServiceHard)) {
+      if (-not $isAdmin) {
+        Log 'helper: relaunching elevated once to restart NOT_STOPPABLE service onto new exe'
+$cmd = 'try { Stop-Service HomesteadService -Force -ErrorAction Stop } catch {}; Start-Sleep 2; $p=(Get-CimInstance Win32_Service -Filter "Name=''HomesteadService''").ProcessId; if ($p) { taskkill /F /T /PID $p }; Start-Sleep 2; Start-Service HomesteadService'
+        try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd; Log "helper: elevated service restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
+      }
+    }
     $s.Refresh()
   }
   if ($s -and $s.Status -ne 'Running') {
     Log 'helper: starting HomesteadService'
+    RestoreServiceFailure
     try { Start-Service -Name 'HomesteadService' -ErrorAction Stop; Log 'helper: service running' }
     catch { Log "helper: service start failed $_" }
   }
@@ -10193,8 +10269,52 @@ impl App {
     /// post-update case). Waiting = helper/marker not proven
     /// yet; Failed = staged install never landed, re-offer.
     fn confirm_staged_install(&mut self, info: &ReleaseInfo) -> StagedVerdict {
-        if self.cfg.update.staged_fingerprint.is_empty()
-            || self.cfg.update.staged_fingerprint != info.fingerprint() {
+        if self.cfg.update.staged_fingerprint.is_empty() {
+            return StagedVerdict::Failed;
+        }
+        if staged_is_this_build(
+            &self.cfg.update.staged_fingerprint,
+            &info.fingerprint(),
+            &self.cfg.update.staged_from_build,
+            crate::crash::BUILD_STAMP) {
+            // Running build is the staged build: baseline
+            // the fingerprint and clear staged, or this
+            // patch reinstalls itself forever.
+            crate::hap::tstat_log(&format!(
+                "update: running build {} is the staged build — baselining fingerprint {}",
+                crate::crash::BUILD_STAMP,
+                fingerprint_short(&info.fingerprint())));
+            self.cfg.update.installed_fingerprint = info.fingerprint();
+            self.cfg.update.staged_fingerprint.clear();
+            self.cfg.update.staged_at_ms = 0;
+            self.cfg.update.staged_from_build.clear();
+            self.clear_pending_update();
+            self.save();
+            return StagedVerdict::Confirmed;
+        }
+        if self.cfg.update.staged_fingerprint != info.fingerprint() {
+            // Asset swapped after staging. If the healthy
+            // marker proves the staged build landed and is
+            // this binary, clear staged (landed) without
+            // baselining the newer asset — that patch is
+            // genuinely still owed, once, not a loop.
+            let landed_staged = std::fs::read_to_string(
+                update_marker_path("update-ok.txt"))
+                .map(|c| c.trim().split_once('|')
+                    .map(|(fp, stamp)|
+                        fp == self.cfg.update.staged_fingerprint
+                        && stamp == crate::crash::BUILD_STAMP
+                        && stamp != self.cfg.update.staged_from_build)
+                    .unwrap_or(false))
+                .unwrap_or(false);
+            if landed_staged {
+                crate::hap::tstat_log(
+                    "update: staged build landed; release asset changed since staging — clearing staged, newer asset still owed once");
+                self.cfg.update.staged_fingerprint.clear();
+                self.cfg.update.staged_at_ms = 0;
+                self.cfg.update.staged_from_build.clear();
+                self.save();
+            }
             return StagedVerdict::Failed;
         }
         // The update-ok marker is the reliable proof (a Mac
@@ -27293,6 +27413,18 @@ mod tests {
         assert!(!staged_blocks_redownload("fp", "fp", StagedVerdict::Failed));
         assert!(!staged_blocks_redownload("", "fp", StagedVerdict::Waiting));
         assert!(!staged_blocks_redownload("fp", "other", StagedVerdict::Waiting));
+        // Build staging its own fingerprint baselines now,
+        // or it reinstalls itself forever.
+        assert!(staged_is_this_build("fp", "fp", "stamp1", "stamp1"));
+        assert!(!staged_is_this_build("fp", "fp", "stamp0", "stamp1"));
+        assert!(!staged_is_this_build("fp", "other", "stamp1", "stamp1"));
+        assert!(!staged_is_this_build("", "", "stamp1", "stamp1"));
+        for needle in ["StopServiceHard", "NOT_STOPPABLE",
+                       "terminating service process tree",
+                       "RestoreServiceFailure", "Win32_Service"] {
+            assert!(WINDOWS_UPDATE_HELPER.contains(needle),
+                    "win helper missing {needle}");
+        }
         assert_eq!(changelog_snippet("## What's new\n\n- **Automatic updates** everywhere\n"),
                    "Automatic updates everywhere");
         assert_eq!(changelog_snippet(""), "");

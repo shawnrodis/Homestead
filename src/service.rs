@@ -75,6 +75,33 @@ pub fn parse_sc_state(text: &str) -> ServiceState {
     ServiceState::Unknown
 }
 
+/// Parse `sc.exe queryex` pid (pure). Field 2026-12-28:
+/// service Running but 18781 silent and `sc stop` FAILED
+/// 1052 NOT_STOPPABLE — restarting it onto the new exe
+/// needs the service pid to terminate when elevated.
+pub fn parse_queryex_pid(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        line.trim().strip_prefix("PID")
+            .and_then(|rest| rest.trim_start_matches([' ', ':'])
+                .split_whitespace().next())
+            .and_then(|v| v.parse::<u32>().ok())
+    }).filter(|pid| *pid != 0)
+}
+
+/// Controls the service accepts per state (pure mirror of
+/// the SCM status the handler reports). STOP must be
+/// accepted during START_PENDING too: accepting it only
+/// once RUNNING is exactly how a wedged/slow start reads
+/// as NOT_STOPPABLE (1052) to every updater.
+pub fn controls_accepted(state: u32) -> u32 {
+    // SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+    const ACCEPT_STOP_SHUTDOWN: u32 = 0x1 | 0x4;
+    match state {
+        2 | 4 => ACCEPT_STOP_SHUTDOWN, // START_PENDING | RUNNING
+        _ => 0,
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn service_state() -> ServiceState {
     let mut cmd = std::process::Command::new("sc.exe");
@@ -128,14 +155,77 @@ pub fn restart_verdict(stopped: bool, started: bool) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub fn try_restart_service() -> bool {
+fn sc_output(context: &str, args: &[&str]) -> String {
     let mut cmd = std::process::Command::new("sc.exe");
-    cmd.args(["stop", SERVICE_NAME]);
-    let _ = crate::output_logged(
-        "service-stop", "sc.exe",
-        &["stop".into(), SERVICE_NAME.into()], &mut cmd);
+    cmd.args(args);
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    match crate::output_logged(context, "sc.exe", &owned, &mut cmd) {
+        Ok(out) => format!("{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Hard stop for a NOT_STOPPABLE (1052) service: queryex
+/// the pid, clear restart-on-failure so SCM cannot respawn
+/// the old binary mid-restart, terminate the process tree
+/// (needs elevation for a SYSTEM pid; unelevated this logs
+/// access-denied honestly), wait for Stopped. Restores
+/// restart-on-failure before returning true.
+#[cfg(target_os = "windows")]
+fn hard_stop_service() -> bool {
+    let text = sc_output("service-queryex",
+                         &["queryex", SERVICE_NAME]);
+    let Some(pid) = parse_queryex_pid(&text) else {
+        log("service: hard stop — queryex gave no pid");
+        return service_state() == ServiceState::Stopped;
+    };
+    log(&format!(
+        "service: sc stop rejected/not-stoppable; terminating service process tree pid={pid}"));
+    let _ = sc_output("service-failure-off",
+        &["failure", SERVICE_NAME, "reset=", "86400",
+          "actions=", ""]);
+    let _ = sc_output("service-failureflag-off",
+        &["failureflag", SERVICE_NAME, "0"]);
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+    match crate::output_logged("service-taskkill", "taskkill",
+            &["/F".into(), "/T".into(), "/PID".into(),
+              pid.to_string()], &mut cmd) {
+        Ok(out) => log(&format!(
+            "service: taskkill pid={pid} status={} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout).trim())),
+        Err(e) => log(&format!("service: taskkill spawn failed: {e}")),
+    }
     let mut stopped = false;
-    for _ in 0..60 {
+    for _ in 0..30 {
+        if service_state() == ServiceState::Stopped {
+            stopped = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // Restore restart-on-failure either way: leaving it
+    // cleared would silently downgrade the service.
+    let _ = sc_output("service-failure-restore",
+        &["failure", SERVICE_NAME, "reset=", "86400",
+          "actions=", "restart/5000/restart/5000/restart/30000"]);
+    let _ = sc_output("service-failureflag-restore",
+        &["failureflag", SERVICE_NAME, "1"]);
+    log(&format!("service: hard stop stopped={stopped}"));
+    stopped
+}
+
+#[cfg(target_os = "windows")]
+pub fn try_restart_service() -> bool {
+    let out = sc_output("service-stop", &["stop", SERVICE_NAME]);
+    if out.contains("FAILED 1052") {
+        log("service: sc stop FAILED 1052 NOT_STOPPABLE — hard stop");
+    }
+    let mut stopped = false;
+    for _ in 0..20 {
         if service_state() == ServiceState::Stopped {
             stopped = true;
             break;
@@ -143,7 +233,13 @@ pub fn try_restart_service() -> bool {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     if !stopped {
-        log("service: restart aborted — service did not stop in 30 s (stop rejected/not-stoppable?); old process still running");
+        // Never leave the old binary running silently:
+        // kill the service process (elevated) and restart
+        // onto the current exe.
+        stopped = hard_stop_service();
+    }
+    if !stopped {
+        log("service: restart aborted — service did not stop (not-stoppable and hard stop failed; elevation needed?); old process still running");
         return restart_verdict(false, false);
     }
     restart_verdict(true, try_start_service())
@@ -352,6 +448,19 @@ mod tests {
             "explicit opt-out wins");
     }
     #[test]
+    fn queryex_pid_and_stop_accepted_during_start() {
+        let text = "        STATE              : 4  RUNNING\n        PID                : 1636\n";
+        assert_eq!(parse_queryex_pid(text), Some(1636));
+        assert_eq!(parse_queryex_pid("        PID                : 0\n"), None);
+        assert_eq!(parse_queryex_pid("garbage"), None);
+        // SERVICE_ACCEPT_STOP in START_PENDING (2) and
+        // RUNNING (4); never in STOPPED (1)/STOP_PENDING (3).
+        assert_ne!(controls_accepted(2) & 0x1, 0);
+        assert_ne!(controls_accepted(4) & 0x1, 0);
+        assert_eq!(controls_accepted(1), 0);
+        assert_eq!(controls_accepted(3), 0);
+    }
+    #[test]
     fn restart_only_counts_when_it_stopped_and_started() {
         assert!(restart_verdict(true, true));
         // Rejected stop + 1056 already-running is NOT a restart.
@@ -528,9 +637,7 @@ mod scm {
         let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
-            dwControlsAccepted: if state == SERVICE_RUNNING {
-                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
-            } else { 0 },
+            dwControlsAccepted: controls_accepted(state),
             dwWin32ExitCode: 0,
             dwServiceSpecificExitCode: 0,
             dwCheckPoint: checkpoint,
@@ -544,6 +651,7 @@ mod scm {
     ) -> u32 {
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                log("service: stop control received");
                 set_status(SERVICE_STOP_PENDING, 1, 5000);
                 STOP.store(true, Ordering::SeqCst);
                 0
@@ -565,7 +673,7 @@ mod scm {
         let _ = STATUS_HANDLE.set(handle as usize);
         set_status(SERVICE_START_PENDING, 1, 10_000);
         match start_endpoint() {
-            Ok(()) => {
+            Ok(()) if !STOP.load(Ordering::SeqCst) => {
                 set_status(SERVICE_RUNNING, 0, 0);
                 log("service: running (pre-login endpoint live)");
                 while !STOP.load(Ordering::SeqCst) {
@@ -573,6 +681,7 @@ mod scm {
                 }
                 log("service: stop requested, exiting");
             }
+            Ok(()) => log("service: stop requested during start, exiting"),
             Err(e) => log(&format!("service: FAILED to start: {e}")),
         }
         set_status(SERVICE_STOPPED, 0, 0);

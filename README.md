@@ -146,7 +146,15 @@ and Companion logs, the service waits for a fresh sample
 before answering the sensor port, a service restart only
 counts when it truly stopped and started, and the update
 helper restarts a still-running old service onto the new
-binary and verifies its sensor port.
+binary and verifies its sensor port. Later same day: a
+service that refuses to stop (1052 NOT_STOPPABLE, Running
+but silent on 18781) no longer wedges updates — the
+service now accepts stop while starting, and the update
+helper/watchdog terminate the service process tree when
+elevated (restart-on-failure cleared during the swap and
+restored after) and restart it onto the new binary; a
+build that staged its own fingerprint now baselines it
+instead of reinstalling itself in a loop.
 
 Patched 2026-12-28 (Companion v0.12.0): stopping a Find My
 Phone ring on the lock screen now returns to the lock screen
