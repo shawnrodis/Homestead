@@ -346,6 +346,7 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "hostname": hostname(),
         "os": std::env::consts::OS,
         "version": env!("CARGO_PKG_VERSION"),
+        "build_stamp": crate::crash::BUILD_STAMP,
         "service": ctx.service,
         "pre_login": ctx.service,
         "outside": outside_json(ctx),
@@ -777,6 +778,7 @@ fn dispatch_inner(
             "hostname": hostname(),
             "os": std::env::consts::OS,
             "version": env!("CARGO_PKG_VERSION"),
+            "build_stamp": crate::crash::BUILD_STAMP,
             "hibernate": std::env::consts::OS != "macos",
             "reboot": true,
             "service": ctx.service,
@@ -803,6 +805,11 @@ fn dispatch_inner(
                 o.insert("plug".into(), plug_assoc_json(ctx));
                 o.insert("version".into(),
                     json!(env!("CARGO_PKG_VERSION")));
+                // Patch identity (2026-12-28): same-version
+                // patches must be tellable apart on the
+                // Companion card — build stamp is the patch id.
+                o.insert("build_stamp".into(),
+                    json!(crate::crash::BUILD_STAMP));
                 o.insert("caps".into(), json!(["relay_z"]));
                 // Who served stats: service (SYSTEM, PawnIO
                 // readable) vs GUI (may lack driver access) —

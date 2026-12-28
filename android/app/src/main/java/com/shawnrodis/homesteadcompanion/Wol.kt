@@ -278,6 +278,8 @@ object Power {
         // a new desktop gauge needs no Companion update.
         val catalog: List<SensorEntry> = emptyList(),
         val servedBy: String? = null,
+        val version: String? = null,
+        val buildStamp: String? = null,
     )
 
     data class SensorEntry(
@@ -311,6 +313,7 @@ object Power {
 
     private val wattsLogged = mutableMapOf<String, String>()
     private val tempsLogged = mutableMapOf<String, String>()
+    private val versionLogged = mutableMapOf<String, String>()
     private val catalogLogged = mutableMapOf<String, String>()
 
     /** Which computer (if any) the Home tab shows: the awake
@@ -1109,6 +1112,15 @@ object Power {
                 DiagLog.log(ctx, "temps $tName: $tempsState")
             }
         }
+        val verKey = "v${cleanStr(o, "version") ?: "?"} " +
+            "build=${cleanStr(o, "build_stamp") ?: "?"} " +
+            "served_by=$servedBy"
+        synchronized(versionLogged) {
+            if (versionLogged[tName] != verKey) {
+                versionLogged[tName] = verKey
+                DiagLog.log(ctx, "desktop-version $tName: $verKey")
+            }
+        }
         val catalog = parseCatalog(o)
         // Catalog fallback (field 2026-12-28 desktop CPU temp/
         // watts blank while GPU showed): if basic fields are
@@ -1172,6 +1184,8 @@ object Power {
                 .takeIf { it > 0 },
             catalog = catalog,
             servedBy = servedBy,
+            version = cleanStr(o, "version"),
+            buildStamp = cleanStr(o, "build_stamp"),
         )
     }
 

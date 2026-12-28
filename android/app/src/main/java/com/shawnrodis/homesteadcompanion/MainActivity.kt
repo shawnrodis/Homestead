@@ -2360,6 +2360,20 @@ fun PcStatsCard(
                             color = Dim, fontSize = 11.sp)
                     }
                 }
+                // Desktop patch identity: version + build
+                // stamp (same-version patches differ) + who
+                // served. Older desktops: version only/absent.
+                if (st.version != null || st.buildStamp != null) {
+                    val buildDate = st.buildStamp?.toLongOrNull()
+                        ?.takeIf { it > 0 }?.let {
+                            java.text.SimpleDateFormat(
+                                "MMM d HH:mm", java.util.Locale.US)
+                                .format(java.util.Date(it * 1000)) }
+                    Text("Homestead v${st.version ?: "?"}"
+                        + (buildDate?.let { " \u00b7 build $it" } ?: "")
+                        + (st.servedBy?.let { " \u00b7 $it" } ?: ""),
+                        color = Dim, fontSize = 11.sp)
+                }
                 st.userIdleSecs?.let { idle ->
                     Text(
                         "Last used " + when {

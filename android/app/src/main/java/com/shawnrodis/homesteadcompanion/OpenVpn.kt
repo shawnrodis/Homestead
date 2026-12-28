@@ -809,6 +809,28 @@ object OpenVpn {
             }
             return "waiting for LAN probe verdict (on Wi-Fi)"
         }
+        // Fresh home proof = never start, whatever PC the
+        // ladder is chasing (2026-12-28 12:44: route ladder
+        // started the tunnel at home for the sleeping Mac
+        // with lan_proof_age_s=1, cancelled 20 s later).
+        // An unreachable target at home is asleep/off, not
+        // a reason to tunnel. Explicit Test routes may.
+        if (!explicitTest && onWifi(ctx)) {
+            val source = HomeProof.freshSource(
+                Routes.lastLanSuccessMs(),
+                Routes.lastMappedSuccessMs(),
+                System.currentTimeMillis())
+            if (source != null) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastProofSuppressLogMs > 60_000) {
+                    lastProofSuppressLogMs = nowMs
+                    DiagLog.log(ctx, "openvpn: route ladder VPN " +
+                        "rung held by home proof source=$source " +
+                        "(${proofInputs(ctx)}); tunnel stays off")
+                }
+                return "home network reachable — tunnel not needed"
+            }
+        }
         if (snap.state == VpnState.AUTH_FAILED && !explicitTest)
             return "authentication failed — check the OpenVPN username/password in Accounts"
         if (snap.state == VpnState.PERMISSION_NEEDED && !explicitTest)
