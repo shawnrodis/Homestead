@@ -190,7 +190,7 @@ object Fleet {
         errorCode == "lr_not_found" ->
             "Launching Reality is not installed on $pcName, " +
                 "or has never run there."
-        message?.contains("relay is not used") == true ->
+        message?.contains("relay is not used", ignoreCase = true) == true ->
             "Could not fetch $appLabel logs from $pcName: " +
                 "only the relay route answered, and logs / " +
                 "Launching Reality never ride relay (size + " +

@@ -54,7 +54,7 @@ class WolTest {
         assertTrue(tooOld.contains("too old"))
         assertTrue(tooOld.contains("SERVER"))
         val down = Power.logsErrorMessage(null, "timed out", "SERVER")
-        assertTrue(down.contains("Could not fetch logs from SERVER"))
+        assertTrue(down.contains("Could not fetch Homestead logs from SERVER"))
         assertTrue(!down.contains("too old"))
     }
 
