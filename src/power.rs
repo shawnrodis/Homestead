@@ -203,12 +203,14 @@ pub fn hostname() -> String {
             }
         }
         #[cfg(not(target_os = "windows"))]
-        let mut cmd = std::process::Command::new("hostname");
-        if let Ok(out) = crate::output_logged(
-            "machine-name", "hostname", &[], &mut cmd) {
+        {
+            let mut cmd = std::process::Command::new("hostname");
+            if let Ok(out) = crate::output_logged(
+                "machine-name", "hostname", &[], &mut cmd) {
             let name = String::from_utf8_lossy(&out.stdout).trim()
                 .trim_end_matches(".local").to_string();
-            if out.status.success() && !name.is_empty() { return name; }
+                if out.status.success() && !name.is_empty() { return name; }
+            }
         }
         #[cfg(target_os = "linux")]
         if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
@@ -425,7 +427,9 @@ fn run_power_action(action: &str) -> Result<(), String> {
         .ok_or_else(|| format!("Unknown power action: {action}"))?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(&args);
-    crate::spawn_logged("power-action", program, &args, &mut cmd)
+    let arg_strings: Vec<String> =
+        args.iter().map(|a| a.to_string()).collect();
+    crate::spawn_logged("power-action", program, &arg_strings, &mut cmd)
         .map(|_| ()).map_err(|e| format!("Could not run {program}: {e}"))
 }
 
