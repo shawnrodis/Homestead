@@ -9818,6 +9818,8 @@ impl App {
                              quarantine; reinstall from the \
                              GitHub release if cameras/wattage \
                              misbehave"));
+                        let _ = crate::crash::export_diagnostics(
+                            "missing-bundled-exe", true);
                     }
                 }
             }
@@ -15114,6 +15116,8 @@ impl App {
                             crate::hap::tstat_log(&format!(
                                 "self-update preparation failed: {e}"
                             ));
+                            let _ = crate::crash::export_diagnostics(
+                                "update-failure", true);
                             if e.starts_with("verification failed") {
                                 // Never offer an unverified file
                                 // for manual install.
@@ -22350,6 +22354,17 @@ impl App {
                         "diagnostics copied: newest {kept} of {total} lines, {chars} chars (sanitized; clipboard readback unavailable via egui)"));
                     self.toast(format!(
                         "Diagnostics copied — newest {kept} of {total} lines"), false);
+                }
+                if ui.add(Button::new("Save log to Downloads").small()).clicked() {
+                    match crate::crash::export_diagnostics(
+                        "manual", false) {
+                        Some(name) => self.toast(format!(
+                            "Diagnostics saved to Downloads/{name}"),
+                            false),
+                        None => self.toast(
+                            "Could not save diagnostics to Downloads"
+                                .to_string(), true),
+                    }
                 }
                 if ui.add(Button::new("Send log").small()).clicked() {
                     // Newest main-log lines last so the URL tail

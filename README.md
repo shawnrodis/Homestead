@@ -209,7 +209,14 @@ and its log live in LocalAppData\\Homestead\\updates
 under real names instead of a Temp folder. The log also
 warns clearly if ffmpeg.exe or PawnIO_setup.exe goes
 missing beside the exe (what a quarantine looks like
-from inside). No feature removed; same v2.11.0, Windows
+from inside). Diagnostics also save to Downloads like
+crash reports do: a timestamped
+Homestead-diagnostics-…log copy is written automatically
+(at most once a day per cause) when a bundled exe is
+missing or an update fails, and Settings → Diagnostics
+has Save log to Downloads for a manual copy — sanitized
+and bounded either way. No feature removed; same
+v2.11.0, Windows
 installer replaced in place.
 
 Patched 2026-12-28 (desktop v2.11.0 Windows +
