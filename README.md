@@ -191,6 +191,27 @@ at startup.
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
 
+Patched 2026-12-28 (desktop v2.11.0 Windows): I
+hardened Homestead against antivirus false positives
+after Defender quarantined a sibling app. Homestead.exe
+(the same binary is the Companion service) and the
+installer now carry a proper version resource (product,
+publisher, version) instead of being anonymous unsigned
+binaries. Start with Windows is a visible Startup-folder
+shortcut now, not a registry Run-key value read and
+written through reg.exe on every launch; the old value
+is removed on first launch of this build, the shortcut
+is only rewritten when it changes, and every persistence
+outcome is logged. The OS-version and App Paths probes
+read the registry directly instead of spawning reg.exe.
+Downloaded update installers, the update helper script,
+and its log live in LocalAppData\\Homestead\\updates
+under real names instead of a Temp folder. The log also
+warns clearly if ffmpeg.exe or PawnIO_setup.exe goes
+missing beside the exe (what a quarantine looks like
+from inside). No feature removed; same v2.11.0, Windows
+installer replaced in place.
+
 Patched 2026-12-28 (desktop v2.11.0 Windows +
 Companion v0.14.0): the Apps tiles showed "vunknown"
 and unknown patch/updated times everywhere. Launching

@@ -86,6 +86,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
+] }
+# Shell-link COM (Startup-folder autostart shortcut) — the
+# windows-sys bindings do not carry IShellLinkW. Same crate
+# and features Picket uses for the same job.
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]

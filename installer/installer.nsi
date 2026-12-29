@@ -9,6 +9,16 @@
 !define APP_URL "https://github.com/shawnrodis/Homestead"
 
 Name "${APP_NAME} ${APP_VERSION}"
+; Version resource on the installer itself (patched
+; 2026-12-28): an anonymous unsigned Setup exe is exactly
+; what SmartScreen/Defender heuristics distrust most.
+VIProductVersion "2.11.0.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "Homestead Setup"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ${APP_PUBLISHER}"
 OutFile "Homestead-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Homestead"
 RequestExecutionLevel user
@@ -225,4 +235,8 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\Homestead"
 
   Delete "$DESKTOP\Homestead.lnk"
+  ; Autostart artifacts: Startup shortcut (current) and the
+  ; legacy Run-key value, whichever this install used.
+  Delete "$SMSTARTUP\Homestead.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Homestead"
 SectionEnd

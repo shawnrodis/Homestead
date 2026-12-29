@@ -2527,6 +2527,60 @@ fn rollback_marker_quarantines(
             .unwrap_or(true)
 }
 
+/// Read one registry string value via the API (no reg.exe).
+/// `hklm` picks the root; `name` "" reads the (Default) value.
+#[cfg(target_os = "windows")]
+fn reg_read_string(hklm: bool, subkey: &str, name: &str)
+    -> Option<String>
+{
+    use windows_sys::Win32::System::Registry::*;
+    let root = if hklm { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key)
+    };
+    if rc != 0 { return None; }
+    let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegQueryValueExW(key, wname.as_ptr(), std::ptr::null(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8, &mut len)
+    };
+    unsafe { RegCloseKey(key) };
+    if rc != 0 { return None; }
+    let units = (len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..units]);
+    let s = s.trim_end_matches('\0').trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Read one registry DWORD value via the API (no reg.exe).
+#[cfg(target_os = "windows")]
+fn reg_read_dword(hklm: bool, subkey: &str, name: &str)
+    -> Option<u32>
+{
+    use windows_sys::Win32::System::Registry::*;
+    let root = if hklm { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key)
+    } != 0 { return None; }
+    let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut val: u32 = 0;
+    let mut len = 4u32;
+    let rc = unsafe {
+        RegQueryValueExW(key, wname.as_ptr(), std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut val as *mut u32 as *mut u8, &mut len)
+    };
+    unsafe { RegCloseKey(key) };
+    (rc == 0).then_some(val)
+}
+
 /// OS name + version/build for the startup log line (the bare
 /// std::env::consts::OS says "windows", not which build).
 /// Cached; best-effort, "unknown" when the probe fails.
@@ -2536,32 +2590,21 @@ fn os_version_string() -> String {
     CACHE.get_or_init(|| {
         #[cfg(target_os = "windows")]
         {
+            // Registry API reads (patched 2026-12-28; was
+            // hidden reg.exe spawns on every launch — an
+            // unsigned app shelling out to reg.exe at startup
+            // is a Defender heuristic staple).
             let read = |name: &str| -> Option<String> {
-                let mut cmd = Command::new("reg");
-                cmd.args(["query",
-                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                    "/v", name]);
-                let out = output_logged(
-                    "os-version-reg", "reg",
-                    &["query".into(), name.to_string()],
-                    &mut cmd).ok()?;
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.lines().find_map(|l| {
-                    let l = l.trim();
-                    let rest = l.strip_prefix(name)?.trim_start();
-                    let rest = rest.strip_prefix("REG_SZ")
-                        .or_else(|| rest.strip_prefix("REG_DWORD"))?
-                        .trim();
-                    (!rest.is_empty()).then(|| rest.to_string())
-                })
+                reg_read_string(true,
+                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    name)
             };
             let product = read("ProductName")
                 .unwrap_or_else(|| "Windows".into());
             let build = read("CurrentBuild").unwrap_or_default();
-            let ubr_raw = read("UBR").unwrap_or_default();
-            let ubr = u32::from_str_radix(
-                ubr_raw.trim_start_matches("0x"), 16)
-                .map(|v| v.to_string()).unwrap_or(ubr_raw);
+            let ubr = reg_read_dword(true,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "UBR").map(|v| v.to_string()).unwrap_or_default();
             let display = read("DisplayVersion").unwrap_or_default();
             return format!("{product} {display} build {build}.{ubr}")
                 .split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2631,42 +2674,19 @@ fn player_candidates(
     out
 }
 
-/// Extract the (Default) value from `reg query … /ve` output: the
-/// text after REG_SZ on its line. Pure, for tests.
-fn parse_reg_default_value(output: &str) -> Option<String> {
-    for line in output.lines() {
-        if let Some(pos) = line.find("REG_SZ") {
-            let val = line[pos + "REG_SZ".len()..].trim();
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// The Windows "App Paths" registry entry for a program — where
 /// installers (VLC included) register their real location.
 /// HKLM first, then HKCU.
 #[cfg(target_os = "windows")]
 fn app_paths_lookup(name: &str) -> Option<PathBuf> {
     let exe = player_exe_name(name);
-    for root in ["HKLM", "HKCU"] {
-        let key = format!(
-            "{}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{}",
-            root, exe
-        );
-        let mut cmd = Command::new("reg");
-        cmd.args(["query", &key, "/ve"]);
-        if let Ok(out) = output_logged(
-            "app-paths-reg", "reg",
-            &["query".into(), exe.clone(), "/ve".into()],
-            &mut cmd) {
-            if out.status.success() {
-                if let Some(v) = parse_reg_default_value(&String::from_utf8_lossy(&out.stdout)) {
-                    return Some(PathBuf::from(v));
-                }
-            }
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+        exe);
+    // HKLM first, then HKCU; (Default) value, API read.
+    for hklm in [true, false] {
+        if let Some(v) = reg_read_string(hklm, &subkey, "") {
+            return Some(PathBuf::from(v));
         }
     }
     None
@@ -2818,7 +2838,7 @@ const CLOSE_TO_TRAY_LABEL: &str =
     "Closing the window always hides Homestead — quit from the tray/menu-bar icon's Quit.";
 
 #[cfg(not(target_os = "macos"))]
-const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses the current-user registry Run key — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Start minimized” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. Start minimized starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh keeps running in the background and camera previews pause while hidden unless Picket is polling them — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
+const AUTOSTART_HELP: &str = "Server mode overrides this panel while it is on: Homestead starts hidden in the tray at sign-in and closing the window hides back to the tray, with background polling paused while hidden; the tray menu can open Homestead, toggle Server mode, or quit the tray shell. Your choices here are kept underneath and restored when Server mode turns off. Otherwise, Start with Windows uses a shortcut in your Startup folder — no administrator rights needed, and OFF means no autostart entry exists at all. Homestead starts minimized to the tray by default; the “Start minimized” choice applies to every launch of the app — autostart, Start Menu, and shortcuts alike — not just the Windows-startup one; a launch that carries its own --minimized or --maximized flag (as the autostart entry does) overrides it for that launch only. Start minimized starts the app hidden: its icon sits in the notification area by the Windows clock, and clicking the icon (or “Open” on its right-click menu) brings the window back. Closing the window always hides Homestead to the tray instead of quitting — device refresh keeps running in the background and camera previews pause while hidden unless Picket is polling them — and the only way to quit is Quit on the tray icon's right-click menu. The tray icon is always present. Logging out doesn't quit the app either way. When “Maximized” is chosen, the app reopens maximized on the monitor it was last on; if that display is no longer connected, it opens maximized where Windows puts it. This panel is a Windows-app feature; the web edition has no equivalent.";
 
 #[cfg(target_os = "macos")]
 const AUTOSTART_HELP: &str = "Start at login uses a per-user LaunchAgent in ~/Library/LaunchAgents — no administrator rights needed, and OFF means no LaunchAgent file exists at all. Homestead starts minimized/hidden by default (Dock running dot and menu-bar icon, no window); the “Start minimized” choice applies to every launch of the app — login, Finder, and Dock alike — not just the login one; a launch that carries its own --minimized or --maximized flag (as the LaunchAgent entry does) overrides it for that launch only. Start minimized starts the app hidden: it stays in the Dock with its running dot (and its menu-bar icon), and clicking either brings the window back. Closing the window always hides Homestead instead of quitting — no minimized thumbnail in the Dock, just the running dot — device refresh keeps running in the background and camera previews pause while hidden unless Picket is polling them, and the only way to quit is Quit on the menu-bar icon's menu (Cmd-Q and Dock Quit just hide it too). The menu-bar icon is always present. Logging out doesn't quit the app either way. This panel is a native-app feature; the web edition has no equivalent.";
@@ -3598,24 +3618,6 @@ fn win32_window_pos_px(_hwnd: isize) -> [i32; 2] {
     [0, 0]
 }
 
-/// Parse a NAMED REG_SZ value out of `reg query` output (the App
-/// Paths parser reads the "(Default)" value; the Run key's values
-/// are named, so the name must head the line).
-fn parse_reg_named_value(output: &str, name: &str) -> Option<String> {
-    for line in output.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix(name) {
-            if let Some(pos) = rest.find("REG_SZ") {
-                let val = rest[pos + "REG_SZ".len()..].trim();
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// What a window-close request should do: quit outright, or hide
 /// to the tray (only when close-to-tray is on and the close isn't
 /// the app's own Quit).
@@ -4242,16 +4244,6 @@ fn acquire_single_instance() -> (InstanceRole, Option<FileInstanceGuard>) {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn reg_command() -> Command {
-    let mut cmd = Command::new("reg");
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd
-}
-
 // ----------------------------------------------------------------
 // macOS autostart (v1.4.0): a per-user LaunchAgent plist is the
 // native equivalent of the Windows Run key — launchd runs the
@@ -4299,8 +4291,9 @@ fn xml_unescape(s: &str) -> String {
 
 /// Split a stored autostart command ("\"<exe>\" --minimized")
 /// back into its exe path and launch mode — the inverse of
-/// autostart_command, shared by the macOS plist writer.
-#[cfg(any(target_os = "macos", test))]
+/// autostart_command, shared by the macOS plist writer and
+/// the Windows Startup-shortcut writer.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn parse_autostart_command(cmd: &str) -> Option<(String, LaunchMode)> {
     let cmd = cmd.trim();
     let exe = if let Some(rest) = cmd.strip_prefix('"') {
@@ -4375,22 +4368,120 @@ fn launch_agent_command(plist: &str) -> Option<String> {
     ))
 }
 
+/// Per-user Startup folder shortcut (the visible autostart
+/// store on Windows, patched 2026-12-28; was an HKCU Run-key
+/// value read/written through reg.exe on every launch — Run
+/// -key persistence plus reg.exe spawns are classic Defender
+/// heuristic markers, a visible shortcut is not).
+#[cfg(target_os = "windows")]
+fn startup_shortcut_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("Microsoft").join("Windows")
+        .join("Start Menu").join("Programs").join("Startup")
+        .join("Homestead.lnk"))
+}
+
+/// Read a shortcut's target + arguments via IShellLinkW.
+#[cfg(target_os = "windows")]
+fn read_shortcut(path: &Path) -> Option<(String, String)> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, IPersistFile,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None,
+            CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let w: Vec<u16> = path.to_string_lossy().encode_utf16()
+            .chain([0]).collect();
+        persist.Load(PCWSTR(w.as_ptr()), STGM(0)).ok()?;
+        let read = |get: &dyn Fn(&mut [u16])
+            -> windows::core::Result<()>| -> String {
+            let mut buf = vec![0u16; 1024];
+            if get(&mut buf).is_err() { return String::new(); }
+            let end = buf.iter().position(|&c| c == 0)
+                .unwrap_or(0);
+            String::from_utf16_lossy(&buf[..end])
+        };
+        let target = read(&|buf| link.GetPath(buf,
+            std::ptr::null_mut(), 2)); // SLGP_RAWPATH
+        if target.is_empty() { return None; }
+        let args = read(&|buf| link.GetArguments(buf));
+        Some((target, args))
+    }
+}
+
+/// Write the Startup shortcut for an autostart command.
+#[cfg(target_os = "windows")]
+fn write_shortcut(path: &Path, exe: &str, mode: LaunchMode)
+    -> bool
+{
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, IPersistFile,
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let made = (|| -> Option<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink,
+                None, CLSCTX_INPROC_SERVER).ok()?;
+            let w = |s: &str| -> Vec<u16> {
+                s.encode_utf16().chain([0]).collect()
+            };
+            let we = w(exe);
+            link.SetPath(PCWSTR(we.as_ptr())).ok()?;
+            let wa = w(mode.flag().unwrap_or(""));
+            link.SetArguments(PCWSTR(wa.as_ptr())).ok()?;
+            let wd = w("Homestead");
+            link.SetDescription(PCWSTR(wd.as_ptr())).ok()?;
+            link.SetIconLocation(PCWSTR(we.as_ptr()), 0).ok()?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).ok()?;
+            }
+            let persist: IPersistFile = link.cast().ok()?;
+            let wl = w(&path.to_string_lossy());
+            persist.Save(PCWSTR(wl.as_ptr()), true).ok()?;
+            Some(())
+        })();
+        made.is_some()
+    }
+}
+
+/// Delete the legacy Run-key value if present (migration;
+/// returns whether one was removed). API, never reg.exe.
+#[cfg(target_os = "windows")]
+fn delete_legacy_run_value() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let sub: Vec<u16> = RUN_KEY.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0,
+            KEY_SET_VALUE, &mut key)
+    } != 0 { return false; }
+    let name: Vec<u16> = RUN_VALUE_NAME.encode_utf16()
+        .chain([0]).collect();
+    let rc = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+    unsafe { RegCloseKey(key) };
+    rc == 0
+}
+
 /// The current autostart entry for this app, if one exists —
-/// the Run-key value on Windows, the LaunchAgent's command on
-/// macOS. Same reported shape on both (see the notes above).
+/// the Startup shortcut's command on Windows (a legacy
+/// Run-key value is still reported so reconcile migrates it
+/// on first launch), the LaunchAgent's command on macOS.
+/// Same reported shape on both (see the notes above).
 #[cfg(target_os = "windows")]
 fn reg_run_value() -> Option<String> {
-    let key = format!("HKCU\\{}", RUN_KEY);
-    let mut cmd = reg_command();
-    cmd.args(["query", &key, "/v", RUN_VALUE_NAME]);
-    let out = output_logged(
-        "autostart-reg-query", "reg",
-        &["query".into(), RUN_VALUE_NAME.into()], &mut cmd)
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    if let Some(path) = startup_shortcut_path() {
+        if let Some((target, args)) = read_shortcut(&path) {
+            let mode = launch_mode_from_command(&args);
+            return Some(autostart_command(
+                Path::new(&target), mode));
+        }
     }
-    parse_reg_named_value(&String::from_utf8_lossy(&out.stdout), RUN_VALUE_NAME)
+    reg_read_string(false, RUN_KEY, RUN_VALUE_NAME)
 }
 
 #[cfg(target_os = "macos")]
@@ -4406,26 +4497,49 @@ fn reg_run_value() -> Option<String> {
 }
 
 /// Write (Some) or remove (None) the autostart entry — the
-/// Run-key value on Windows, the LaunchAgent plist on macOS.
+/// Startup shortcut on Windows, the LaunchAgent plist on
+/// macOS. Writes only on change; every outcome is logged
+/// (persistence state changes are Defender-relevant events).
 #[cfg(target_os = "windows")]
 fn reg_set_run_value(cmdline: Option<&str>) -> bool {
-    let key = format!("HKCU\\{}", RUN_KEY);
-    let (verb, mut cmd) = match cmdline {
-        Some(c) => {
-            let mut cmd = reg_command();
-            cmd.args(["add", &key, "/v", RUN_VALUE_NAME, "/t",
-                      "REG_SZ", "/d", c, "/f"]);
-            ("add", cmd)
+    let Some(path) = startup_shortcut_path() else {
+        crate::hap::tstat_log(
+            "persistence: autostart FAILED no Startup folder");
+        return false;
+    };
+    match cmdline {
+        Some(cmd) => {
+            if reg_run_value().as_deref() == Some(cmd)
+                && path.exists() {
+                // Already exactly this shortcut; still clear
+                // any legacy Run value beside it.
+                let legacy = delete_legacy_run_value();
+                crate::hap::tstat_log(&format!(
+                    "persistence: autostart shortcut=current \
+                     legacy_run_removed={legacy}"));
+                return true;
+            }
+            let Some((exe, mode)) = parse_autostart_command(cmd)
+            else { return false };
+            let ok = write_shortcut(&path, &exe, mode);
+            let legacy = delete_legacy_run_value();
+            crate::hap::tstat_log(&format!(
+                "persistence: autostart shortcut_written={ok} \
+                 legacy_run_removed={legacy}"));
+            ok
         }
         None => {
-            let mut cmd = reg_command();
-            cmd.args(["delete", &key, "/v", RUN_VALUE_NAME, "/f"]);
-            ("delete", cmd)
+            let existed = path.exists();
+            let ok = !existed
+                || std::fs::remove_file(&path).is_ok();
+            let legacy = delete_legacy_run_value();
+            crate::hap::tstat_log(&format!(
+                "persistence: autostart off \
+                 shortcut_existed={existed} removed={ok} \
+                 legacy_run_removed={legacy}"));
+            ok
         }
-    };
-    output_logged("autostart-reg-write", "reg",
-                  &[verb.into(), RUN_VALUE_NAME.into()], &mut cmd)
-        .map(|o| o.status.success()).unwrap_or(false)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -7738,15 +7852,33 @@ fn verify_downloaded_asset(path: &std::path::Path, info: &ReleaseInfo) -> Result
     Ok(())
 }
 
+/// Where downloaded installers and the update helper live
+/// on Windows: %LOCALAPPDATA%\Homestead\updates.
+fn update_cache_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| config_dir())
+        .join("Homestead").join("updates")
+}
+
 /// Verify a downloaded Windows installer and write the helper script.
 fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
     verify_downloaded_asset(installer, info)?;
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path.parent().map(|p| p.to_path_buf())
         .ok_or_else(|| "executable has no parent directory".to_string())?;
-    let staging = std::env::temp_dir().join(format!("homestead-update-{}", std::process::id()));
+    // Helper + its log live beside the cached installer in
+    // LocalAppData\Homestead\updates under real names
+    // (patched 2026-12-28; was a Temp\\homestead-update-<pid>
+    // folder). The script itself is unchanged.
+    let staging = update_cache_dir();
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let helper_script = staging.join("homestead-update-helper.ps1");
+    crate::hap::tstat_log(&format!(
+        "update installer cache dir=LocalAppData\\Homestead\\updates \
+         file={} helper=HomesteadUpdateHelper.ps1",
+        installer.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()));
+    let helper_script = staging.join("HomesteadUpdateHelper.ps1");
     std::fs::write(&helper_script, WINDOWS_UPDATE_HELPER).map_err(|e| e.to_string())?;
     Ok(WindowsUpdatePlan {
         installer: installer.to_path_buf(),
@@ -9671,6 +9803,25 @@ impl App {
         app.arg_launch_mode =
             launch_mode_from_args(&std::env::args().collect::<Vec<String>>());
         reconcile_autostart(&mut app.cfg);
+        // Defender-relevant state (2026-12-28): bundled files
+        // missing beside the exe is what an antivirus
+        // quarantine looks like from inside the app — name it
+        // in the log instead of failing obscurely later.
+        #[cfg(target_os = "windows")]
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for name in ["ffmpeg.exe", "PawnIO_setup.exe"] {
+                    if !dir.join(name).exists() {
+                        crate::hap::tstat_log(&format!(
+                            "WARNING {name} missing beside \
+                             Homestead.exe — possible antivirus \
+                             quarantine; reinstall from the \
+                             GitHub release if cameras/wattage \
+                             misbehave"));
+                    }
+                }
+            }
+        }
         // Effective launch mode (v1.2.4): the argv flag if one was
         // given, else the saved launch mode — which the reconcile
         // above just re-derived from the Run entry when one
@@ -10544,7 +10695,19 @@ impl App {
                     return Err(format!("download failed (HTTP {})", resp.status().as_u16()));
                 }
                 let total = resp.content_length().unwrap_or(0);
-                let path = std::env::temp_dir().join(&name);
+                // Installer cache (patched 2026-12-28): on
+                // Windows the verified installer lives in
+                // LocalAppData under its real release name,
+                // not Temp — download-and-exec from Temp is a
+                // Defender heuristic staple. macOS keeps Temp
+                // for the .dmg staging flow.
+                let path = if cfg!(target_os = "windows") {
+                    let dir = update_cache_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    dir.join(&name)
+                } else {
+                    std::env::temp_dir().join(&name)
+                };
                 let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
                 let mut got: u64 = 0;
                 let mut buf = [0u8; 65536];
@@ -24688,17 +24851,6 @@ mod tests {
     }
 
     #[test]
-    fn reg_value_parsing() {
-        let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\vlc.exe\r\n    (Default)    REG_SZ    C:\\Program Files\\VideoLAN\\VLC\\vlc.exe\r\n\r\n";
-        assert_eq!(
-            parse_reg_default_value(out).as_deref(),
-            Some("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe")
-        );
-        assert_eq!(parse_reg_default_value("ERROR: not found"), None);
-        assert_eq!(parse_reg_default_value(""), None);
-    }
-
-    #[test]
     fn rate_limit_classification() {
         // Tuya's burst answer, in its exact spelling and variants.
         assert!(is_rate_limit_code("FrequentlyInvoke"));
@@ -29495,22 +29647,6 @@ mod tests {
             !text.contains(concat!("window_", "geom")),
             "removed key must not be written back: {text}"
         );
-    }
-
-    #[test]
-    fn reg_named_value_parsing() {
-        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Homestead    REG_SZ    \"C:\\Users\\Shawn\\app.exe\" --minimized\r\n    OtherApp    REG_SZ    C:\\other.exe\r\n\r\n";
-        assert_eq!(
-            parse_reg_named_value(out, "Homestead").as_deref(),
-            Some("\"C:\\Users\\Shawn\\app.exe\" --minimized")
-        );
-        assert_eq!(
-            parse_reg_named_value(out, "OtherApp").as_deref(),
-            Some("C:\\other.exe")
-        );
-        assert_eq!(parse_reg_named_value(out, "Missing"), None);
-        assert_eq!(parse_reg_named_value("ERROR: not found", "Homestead"), None);
-        assert_eq!(parse_reg_named_value("", "Homestead"), None);
     }
 
     // ---------------- v1.4.0: macOS port ----------------

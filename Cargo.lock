@@ -2162,6 +2162,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tray-icon",
+ "windows",
  "windows-sys 0.59.0",
  "x25519-dalek",
 ]
