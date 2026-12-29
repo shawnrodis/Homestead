@@ -1067,6 +1067,15 @@ object Power {
      *  throw only the desktop's bare "not found" error text,
      *  which slipped past the fallback and left gauges blank
      *  over Mapped/Punch (field 2026-12-24). */
+    /** Pure sensor age relative to payload sampled_ms. The GPU
+     *  thread updates faster (1 s) than the main sampler (3 s),
+     *  so a fresher GPU reading yields a negative raw delta —
+     *  clamp to 0 instead of logging misleading negative ages. */
+    fun tempAgeMs(sampledMs: Long?, sensorAtMs: Long): Long? =
+        if (sampledMs != null && sensorAtMs > 0)
+            (sampledMs - sensorAtMs).coerceAtLeast(0)
+        else null
+
     fun isStats404(e: Exception): Boolean =
         (e as? ApiException)?.status == 404 ||
             e.message?.contains("404") == true ||
@@ -1179,8 +1188,7 @@ object Power {
         val sampled = o.optLong("sampled_ms").takeIf { it > 0 }
         fun tempState(label: String, v: Double?, src: String?,
                       at: Long): String {
-            val age = if (sampled != null && at > 0)
-                sampled - at else null
+            val age = tempAgeMs(sampled, at)
             return when {
                 !o.has("${label}_temp_c") ->
                     "$label absent (older desktop, no temp fields)"

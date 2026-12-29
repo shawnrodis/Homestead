@@ -91,13 +91,13 @@ const DEMAND_WINDOW_MS: u64 = 20_000;
 /// static inventory hourly (see DetailSampler::statics).
 /// Unasked groups sample never — GROUP_SAMPLES proves it.
 pub const GROUP_CADENCE_MS: [u64; 8] = [
-    2000, // cpu
-    1000, // gpu (rides the existing 1 s GPU thread)
-    5000, // memory
-    5000, // disk
-    2000, // network
-    5000, // system
-    5000, // sensors (WMI spawn on Windows)
+    15000, // cpu (PowerShell Get-Counter takes ~4 s on Windows)
+    1000,  // gpu (rides the existing 1 s GPU thread)
+    5000,  // memory
+    5000,  // disk
+    2000,  // network
+    5000,  // system
+    15000, // sensors (WMI spawn on Windows; absent backs off 5 min)
     10000, // battery
 ];
 static GROUP_DEMAND_MS: [AtomicU64; 8] =

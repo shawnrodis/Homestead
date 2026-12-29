@@ -1942,10 +1942,6 @@ mod power {
                 if matches!(self.pawn, Some(None)) {
                     self.sensor_retry_at = Some(Instant::now()
                         + std::time::Duration::from_secs(60));
-                    // WMI fallback gets a fresh chance too.
-                    if self.wmi_ok == Some(false) {
-                        self.wmi_ok = None;
-                    }
                 }
             }
             if let Some(Some(msr)) = self.pawn.as_mut() {

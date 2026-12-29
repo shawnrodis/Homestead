@@ -49,6 +49,11 @@ class WolTest {
         assertTrue(peer.getInt("code") > 0)
         assertTrue(peer.getString("build").isNotEmpty())
         assertTrue(Power.peerHeader().startsWith("HomesteadCompanion/"))
+        // Fresher 1 s GPU temp vs 3 s sampled_ms clamps to 0 instead of negative age.
+        assertEquals(0L, Power.tempAgeMs(10_000L, 12_582L))
+        assertEquals(250L, Power.tempAgeMs(10_250L, 10_000L))
+        assertNull(Power.tempAgeMs(null, 10_000L))
+        assertNull(Power.tempAgeMs(10_000L, 0L))
         // Logs 404 = old desktop, distinctly not unreachable.
         val tooOld = Power.logsErrorMessage(404, "not found", "SERVER")
         assertTrue(tooOld.contains("too old"))

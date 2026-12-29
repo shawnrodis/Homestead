@@ -1137,6 +1137,7 @@ fn start_endpoint() -> Result<(), String> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(90));
         let mut misses = 0;
+        let mut sensor_misses = 0;
         loop {
             let tok = token.read().map(|t| t.clone())
                 .unwrap_or_default();
@@ -1157,6 +1158,24 @@ fn start_endpoint() -> Result<(), String> {
                     "service: listener health probe miss {misses}/3"));
                 if misses >= 3 {
                     log("service: listener wedged — exiting for SCM restart");
+                    std::process::exit(1);
+                }
+            }
+            // Probe our own sensor listener (18786) too: when the
+            // desktop owns 18781, a wedged 18786 used to go
+            // unnoticed forever. TokenMismatch still proves the
+            // listener is alive (GUI handles token resync).
+            if matches!(crate::power::probe_sensor_port(&tok),
+                crate::power::ProbeVerdict::Service
+                | crate::power::ProbeVerdict::TokenMismatch) {
+                sensor_misses = 0;
+            } else {
+                sensor_misses += 1;
+                log(&format!(
+                    "service: sensor port {} health probe miss {sensor_misses}/3",
+                    crate::power::SENSOR_PORT));
+                if sensor_misses >= 3 {
+                    log("service: sensor listener wedged — exiting for SCM restart");
                     std::process::exit(1);
                 }
             }

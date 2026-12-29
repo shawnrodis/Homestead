@@ -70,21 +70,35 @@ fn sensor_diag_due(prev_key: Option<&str>, key: &str,
                    secs_since_log: u64) -> bool {
     prev_key != Some(key) || secs_since_log >= 600
 }
+/// Per-channel transition + 10-minute heartbeat gate so two
+/// alternating sources (e.g. sensor-fetch vs stats, or
+/// /power/status vs /power/stats) do not defeat each other's
+/// throttle and flood the diagnostics ring.
+fn channel_log_due(
+    state: &mut std::collections::HashMap<String, (String, i64)>,
+    channel: &str,
+    key: String,
+    now: i64,
+) -> bool {
+    let due = match state.get(channel) {
+        None => true,
+        Some((prev, at)) => sensor_diag_due(
+            Some(prev), &key, now.saturating_sub(*at).max(0) as u64),
+    };
+    if due {
+        if state.len() > 64 { state.clear(); }
+        state.insert(channel.to_string(), (key, now));
+    }
+    due
+}
 fn log_sensor_diag(key: String, display: String) {
-    use std::sync::Mutex;
-    static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<std::collections::HashMap<String, (String, i64)>>> =
+        OnceLock::new();
+    let channel = key.split('|').next().unwrap_or("").to_string();
     let now = crate::outside::now_secs() as i64;
-    let due = match STATE.lock() {
-        Ok(mut state) => {
-            let due = match state.as_ref() {
-                None => true,
-                Some((prev, at)) => sensor_diag_due(
-                    Some(prev), &key,
-                    now.saturating_sub(*at).max(0) as u64),
-            };
-            if due { *state = Some((key, now)); }
-            due
-        }
+    let due = match STATE.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock() {
+        Ok(mut state) => channel_log_due(&mut state, &channel, key, now),
         Err(_) => false,
     };
     if due {
@@ -152,22 +166,14 @@ pub fn peer_identity_label_from(body: &Value, loopback: bool) -> String {
 /// one line proves both ends.
 fn log_peer_identity(body: &Value, path: &str, ctx: &PowerContext,
                      loopback: bool) {
-    use std::sync::Mutex;
-    static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<std::collections::HashMap<String, (String, i64)>>> =
+        OnceLock::new();
     let label = peer_identity_label_from(body, loopback);
-    let key = format!("{path}|{label}");
+    let channel = format!("{path}|{}", if loopback { "loopback" } else { "peer" });
     let now = crate::outside::now_secs() as i64;
-    let due = match STATE.lock() {
-        Ok(mut state) => {
-            let due = match state.as_ref() {
-                None => true,
-                Some((prev, at)) => sensor_diag_due(
-                    Some(prev), &key,
-                    now.saturating_sub(*at).max(0) as u64),
-            };
-            if due { *state = Some((key, now)); }
-            due
-        }
+    let due = match STATE.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock() {
+        Ok(mut state) => channel_log_due(&mut state, &channel, label.clone(), now),
         Err(_) => false,
     };
     if due {
@@ -929,73 +935,159 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
     merged
 }
 
-/// Fetch the service's sensor subset (cached 2 s, 400 ms
-/// timeouts): Companion polls 1/s and the merge must never
-/// stall a stats reply behind a wedged service.
-fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(std::time::Instant, Result<Value, String>)>> =
-        Mutex::new(None);
-    if let Ok(cache) = CACHE.lock() {
-        if let Some((at, v)) = &*cache {
-            // Errors cache briefly so a recovering service is
-            // re-asked within a poll or two; successes keep
-            // the 2 s merge cache.
-            let ttl = if v.is_ok() { 2000 } else { 500 };
-            if at.elapsed() < Duration::from_millis(ttl) {
-                return v.clone();
+/// Read an HTTP/1.1 response, stopping as soon as Content-Length
+/// bytes of body arrive instead of blocking for socket EOF.
+fn read_http_response(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    if let Some(want) = text[..head_end].lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        name.trim().eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    }) {
+                        if raw.len() >= head_end + 4 + want {
+                            break;
+                        }
+                    }
+                }
+                if raw.len() > 65_536 {
+                    break;
+                }
             }
+            Err(e) => return Err(e),
         }
     }
-    let fetched = (|| -> Result<Value, String> {
-        let addr: std::net::SocketAddr =
-            format!("127.0.0.1:{SENSOR_PORT}").parse()
-                .map_err(|e| format!("sensor port address: {e}"))?;
-        let mut stream = TcpStream::connect_timeout(
-            &addr, Duration::from_millis(400))
-            .map_err(|e| format!(
-                "service sensor port 127.0.0.1:{SENSOR_PORT} unreachable ({e}) — service stopped, not installed, or still on a pre-sensor-port build"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-        let req = format!(
-            "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes())
-            .map_err(|e| format!("service sensor write failed ({e})"))?;
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp)
-            .map_err(|e| format!("service sensor read failed ({e})"))?;
-        let status: u16 = resp.split_whitespace().nth(1)
-            .and_then(|c| c.parse().ok()).unwrap_or(0);
-        if status == 401 {
-            return Err("service sensor port rejected the token (401) — desktop/service token mismatch, resync in Settings".into());
-        }
-        if status != 200 {
-            return Err(format!("service sensor port HTTP {status}"));
-        }
-        let body = resp.split("\r\n\r\n").nth(1)
-            .ok_or("service sensor reply had no body")?;
-        serde_json::from_str(body)
-            .map_err(|e| format!("service sensor reply unparseable ({e})"))
-    })();
-    // Probe outcome timeline (transition + heartbeat):
-    // ok with service build, or the exact error (incl.
-    // os error code) — a silent timeout hid which link
-    // failed (field 2026-12-28 10060).
-    match &fetched {
-        Ok(sensor) => log_sensor_diag(
-            format!("sensor-fetch|ok|{}", sensor["build_stamp"]
-                .as_str().unwrap_or("unknown")),
-            format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={}",
-                sensor["build_stamp"].as_str().unwrap_or("unknown"),
-                sensor["cpu_temp_c"].is_number(),
-                sensor["watts"]["cpu"].is_number())),
-        Err(why) => log_sensor_diag(
-            format!("sensor-fetch|err|{why}"),
-            format!("power: sensor probe FAILED {why}")),
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Retry interval (ms) for background sensor-port probes:
+/// 2 s when healthy, exponential backoff up to 30 s on errors.
+pub fn sensor_error_backoff_ms(consecutive_errors: u32) -> u64 {
+    match consecutive_errors {
+        0 => 2_000,
+        1 => 2_000,
+        2 => 5_000,
+        3 => 10_000,
+        4 => 20_000,
+        _ => 30_000,
     }
-    if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((std::time::Instant::now(), fetched.clone()));
+}
+
+fn probe_sensor_stats_once(token: &str) -> Result<Value, String> {
+    let addr: std::net::SocketAddr =
+        format!("127.0.0.1:{SENSOR_PORT}").parse()
+            .map_err(|e| format!("sensor port address: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(
+        &addr, Duration::from_millis(400))
+        .map_err(|e| format!(
+            "service sensor port 127.0.0.1:{SENSOR_PORT} unreachable ({e}) — service stopped, not installed, or still on a pre-sensor-port build"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())
+        .map_err(|e| format!("service sensor write failed ({e})"))?;
+    let resp = read_http_response(&mut stream)
+        .map_err(|e| format!("service sensor read failed ({e})"))?;
+    let status: u16 = resp.split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    if status == 401 {
+        return Err("service sensor port rejected the token (401) — desktop/service token mismatch, resync in Settings".into());
     }
-    fetched
+    if status != 200 {
+        return Err(format!("service sensor port HTTP {status}"));
+    }
+    let body = resp.split("\r\n\r\n").nth(1)
+        .ok_or("service sensor reply had no body")?;
+    serde_json::from_str(body)
+        .map_err(|e| format!("service sensor reply unparseable ({e})"))
+}
+
+struct SensorCache {
+    last_result: Option<Result<Value, String>>,
+    last_attempt_at: Option<std::time::Instant>,
+    consecutive_errors: u32,
+    in_flight: bool,
+}
+
+/// Non-blocking service sensor fetch: always returns the cached
+/// outcome immediately and refreshes on a single background
+/// thread (2 s healthy cadence, exponential error backoff up to
+/// 30 s). A wedged service must never stall /power/stats past
+/// Companion's 1.5 s LAN budget and force UDP punch loops.
+fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<SensorCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(SensorCache {
+        last_result: None,
+        last_attempt_at: None,
+        consecutive_errors: 0,
+        in_flight: false,
+    }));
+    let (cached, should_spawn) = {
+        let Ok(mut state) = cache.lock() else {
+            return Err("service sensor cache lock poisoned".into());
+        };
+        let ttl_ms = sensor_error_backoff_ms(state.consecutive_errors);
+        let stale = state.last_attempt_at
+            .map(|at| at.elapsed() >= Duration::from_millis(ttl_ms))
+            .unwrap_or(true);
+        let spawn = stale && !state.in_flight;
+        if spawn {
+            state.in_flight = true;
+            state.last_attempt_at = Some(std::time::Instant::now());
+        }
+        (state.last_result.clone(), spawn)
+    };
+    if should_spawn {
+        let tok = token.to_string();
+        std::thread::spawn(move || {
+            struct ClearInFlight(&'static Mutex<SensorCache>);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    if let Ok(mut state) = self.0.lock() {
+                        state.in_flight = false;
+                    }
+                }
+            }
+            let _guard = ClearInFlight(cache);
+            let fetched = probe_sensor_stats_once(&tok);
+            // Probe outcome timeline (transition + heartbeat):
+            // ok with service build, or the exact error (incl.
+            // os error code) — a silent timeout hid which link
+            // failed (field 2026-12-28 10060).
+            match &fetched {
+                Ok(sensor) => log_sensor_diag(
+                    format!("sensor-fetch|ok|{}", sensor["build_stamp"]
+                        .as_str().unwrap_or("unknown")),
+                    format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={}",
+                        sensor["build_stamp"].as_str().unwrap_or("unknown"),
+                        sensor["cpu_temp_c"].is_number(),
+                        sensor["watts"]["cpu"].is_number())),
+                Err(why) => log_sensor_diag(
+                    format!("sensor-fetch|err|{why}"),
+                    format!("power: sensor probe FAILED {why}")),
+            }
+            if let Ok(mut state) = cache.lock() {
+                if fetched.is_ok() {
+                    state.consecutive_errors = 0;
+                } else {
+                    state.consecutive_errors =
+                        state.consecutive_errors.saturating_add(1);
+                }
+                state.last_attempt_at = Some(std::time::Instant::now());
+                state.last_result = Some(fetched);
+            }
+        });
+    }
+    cached.unwrap_or_else(|| Err("service sensor probe pending".into()))
 }
 
 /// Service side of the sensor port: loopback only,
@@ -1627,6 +1719,7 @@ fn dispatch_inner(
                 // payload must name via + service_build
                 // instead of unknown/unknown (field
                 // 2026-12-28 17:24, 62C/48W measured).
+                #[cfg(target_os = "windows")]
                 if !ctx.service {
                     if let Some(tok) = ctx.token.as_ref()
                         .and_then(|t| t.read().ok()
@@ -2517,6 +2610,44 @@ pub fn probe_service_ex(token: &str) -> ProbeVerdict {
     probe_verdict(status, &body)
 }
 
+/// Pure verdict for the service sensor port (127.0.0.1:18786).
+pub fn sensor_probe_verdict(status: u16, body: &Value) -> ProbeVerdict {
+    match status {
+        401 | 403 => ProbeVerdict::TokenMismatch,
+        200 if body["served_by"].as_str() == Some("service") =>
+            ProbeVerdict::Service,
+        _ => ProbeVerdict::Silent,
+    }
+}
+
+/// Self-watchdog probe for the service sensor listener so a
+/// wedged 18786 restarts the service even while the GUI owns 18781.
+pub fn probe_sensor_port(token: &str) -> ProbeVerdict {
+    let Ok(addr) = format!("127.0.0.1:{SENSOR_PORT}")
+        .parse::<std::net::SocketAddr>() else {
+        return ProbeVerdict::Silent;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(
+        &addr, Duration::from_millis(700)) else {
+        return ProbeVerdict::Silent;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return ProbeVerdict::Silent;
+    }
+    let Ok(resp) = read_http_response(&mut stream) else {
+        return ProbeVerdict::Silent;
+    };
+    let status: u16 = resp.split_whitespace().nth(1)
+        .and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body: Value = resp.split("\r\n\r\n").nth(1)
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    sensor_probe_verdict(status, &body)
+}
+
 pub fn probe_service(token: &str) -> Option<bool> {
     match probe_service_ex(token) {
         ProbeVerdict::Service => Some(true),
@@ -2683,6 +2814,31 @@ mod tests {
         assert_eq!(age_bucket(Some(5_000)), "age<=5s");
         assert_eq!(age_bucket(Some(20_000)), "age<=20s");
         assert_eq!(age_bucket(Some(20_001)), "age>20s");
+        // Independent channels must not reset each other's throttle.
+        let mut state = std::collections::HashMap::new();
+        assert!(channel_log_due(&mut state, "sensor-fetch", "err1".into(), 100));
+        assert!(channel_log_due(&mut state, "stats", "desk".into(), 101));
+        assert!(!channel_log_due(&mut state, "sensor-fetch", "err1".into(), 102));
+        assert!(!channel_log_due(&mut state, "stats", "desk".into(), 103));
+        assert!(channel_log_due(&mut state, "sensor-fetch", "ok1".into(), 104));
+        assert!(channel_log_due(&mut state, "stats", "desk".into(), 701));
+        // Error backoff doubles and caps at 30 s.
+        assert_eq!(sensor_error_backoff_ms(0), 2_000);
+        assert_eq!(sensor_error_backoff_ms(1), 2_000);
+        assert_eq!(sensor_error_backoff_ms(2), 5_000);
+        assert_eq!(sensor_error_backoff_ms(3), 10_000);
+        assert_eq!(sensor_error_backoff_ms(4), 20_000);
+        assert_eq!(sensor_error_backoff_ms(5), 30_000);
+        assert_eq!(sensor_error_backoff_ms(99), 30_000);
+        // Sensor port verdict checks served_by="service".
+        assert_eq!(sensor_probe_verdict(401, &json!({})),
+            ProbeVerdict::TokenMismatch);
+        assert_eq!(sensor_probe_verdict(200, &json!({"served_by": "service"})),
+            ProbeVerdict::Service);
+        assert_eq!(sensor_probe_verdict(200, &json!({})),
+            ProbeVerdict::Silent);
+        assert_eq!(sensor_probe_verdict(0, &Value::Null),
+            ProbeVerdict::Silent);
     }
 
     #[test]
