@@ -219,7 +219,18 @@ and Settings → Diagnostics has Save log to Downloads
 for a manual copy — sanitized and bounded either way.
 Companion has the same Save to Downloads action in
 Settings diagnostics (its crash reports already landed
-in Downloads). No feature removed; same
+in Downloads). Later the same evening the desktop exe
+vanished with no Defender history entry for it: the
+installer renamed the exe aside, extracted, then deleted
+the renamed copy unconditionally, so a blocked/failed
+extraction deleted the only copy. The installer now
+stages Homestead.exe.new, proves it landed, swaps by
+rename, verifies, and restores the old exe on any
+failure — it can no longer delete the only copy.
+Elevation (service install/restart, firewall rules) and
+opening URLs also no longer shell out to PowerShell or
+rundll32; they use ShellExecute runas/open directly.
+No feature removed; same
 v2.11.0, Windows
 installer replaced in place.
 

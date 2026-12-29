@@ -79,15 +79,40 @@ Section "Homestead" SecApp
     Goto svc_stop_poll
   svc_stop_done:
   SetOutPath "$INSTDIR"
-  ; A second GUI instance (or the service) locks the exe and
-  ; silent File then fails WITHOUT replacing it — the update
-  ; "succeeded" into the old build (field 2026-12-28 13:14).
-  ; Windows allows renaming a running exe: move it aside first,
-  ; extract fresh, delete the old copy (a still-running old
-  ; instance keeps its renamed image; next launch is new).
+  ; Stage-then-swap, never delete the only copy: extract to
+  ; Homestead.exe.new FIRST and prove it landed before the
+  ; installed exe is touched. The old order (rename exe to
+  ; .old, extract, delete .old unconditionally) deleted the
+  ; only copy when extraction was blocked/failed — exe gone
+  ; with no Defender history entry for it (field
+  ; 2026-12-28 23:02; the block that evening was on the
+  ; downloaded .part, not the installed exe). A second GUI
+  ; instance (or the service) locks the exe, but Windows
+  ; allows renaming a running exe, so the swap itself is
+  ; rename .exe->.old, rename .new->.exe, verify, and only
+  ; then delete .old; any failure restores .old.
+  Delete "$INSTDIR\Homestead.exe.new"
+  ClearErrors
+  File /oname=Homestead.exe.new "Homestead.exe"
+  IfErrors exe_stage_failed
+  IfFileExists "$INSTDIR\Homestead.exe.new" exe_staged exe_stage_failed
+  exe_stage_failed:
+    DetailPrint "Could not extract the new Homestead.exe — keeping the installed copy."
+    Delete "$INSTDIR\Homestead.exe.new"
+    Abort "Homestead update aborted: new exe could not be written. The installed copy was left untouched."
+  exe_staged:
   Delete "$INSTDIR\Homestead.exe.old"
   Rename "$INSTDIR\Homestead.exe" "$INSTDIR\Homestead.exe.old"
-  File "Homestead.exe"
+  ClearErrors
+  Rename "$INSTDIR\Homestead.exe.new" "$INSTDIR\Homestead.exe"
+  IfErrors exe_swap_failed
+  IfFileExists "$INSTDIR\Homestead.exe" exe_swapped exe_swap_failed
+  exe_swap_failed:
+    DetailPrint "Swap failed — restoring the previous Homestead.exe."
+    Delete "$INSTDIR\Homestead.exe.new"
+    Rename "$INSTDIR\Homestead.exe.old" "$INSTDIR\Homestead.exe"
+    Abort "Homestead update aborted during swap. The previous exe was restored."
+  exe_swapped:
   Delete "$INSTDIR\Homestead.exe.old"
   ; Icon file beside the exe: shortcuts and DisplayIcon point at
   ; this newly-named .ico instead of the exe, so Windows drops

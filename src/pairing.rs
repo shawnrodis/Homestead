@@ -112,21 +112,15 @@ pub fn ensure_firewall_rule() -> String {
         Err(e) => return format!("Could not find Homestead.exe to allow through the firewall: {e}"),
     };
     crate::hap::tstat_log("firewall: rule missing, requesting admin to add it");
-    // Elevated netsh via PowerShell Start-Process -Verb RunAs.
-    let add_args = format!(
-        "advfirewall firewall delete rule name=\"{FIREWALL_RULE}\" & advfirewall firewall delete rule name=\"{FIREWALL_RULE} UDP\" & advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=any protocol=TCP enable=yes & advfirewall firewall add rule name=\"{FIREWALL_RULE} UDP\" dir=in action=allow program=\"{exe}\" profile=any protocol=UDP enable=yes"
-    );
-    let ps = format!(
-        "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{add_args}'"
-    );
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", &ps]);
-    let result = crate::output_logged(
-        "firewall-elevate", "powershell",
-        &["-NoProfile".into(), "-Command".into(), ps.clone()],
-        &mut cmd);
+    // Elevated self-helper via ShellExecute runas — no
+    // PowerShell wrapper (Defender LOLBin trigger, field
+    // 2026-12-28). The helper runs netsh directly.
+    crate::hap::tstat_log(
+        "spawn firewall-elevate: ShellExecute runas Homestead.exe --add-firewall-rules");
+    let result = crate::shell_execute_wait(
+        "runas", &exe, "--add-firewall-rules");
     match result {
-        Ok(out) if out.status.success() => {
+        Ok(0) => {
             // Verify rather than trust the elevation exit code.
             let verify = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
             let verify_udp = run(&["advfirewall", "firewall", "show", "rule",
@@ -141,16 +135,50 @@ pub fn ensure_firewall_rule() -> String {
                 "Firewall rule still not present — the admin prompt may have been declined. Use “Allow through Windows Firewall” and approve it.".to_string()
             }
         }
-        Ok(out) => {
+        Ok(code) => {
             crate::hap::tstat_log(&format!(
-                "firewall: elevation failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+                "firewall: elevation helper exited {code}"));
             "Could not add the firewall rule (admin prompt declined?). Pairing will time out until Homestead is allowed inbound.".to_string()
         }
         Err(e) => format!("Could not run the firewall helper: {e}"),
     }
 }
+
+/// Elevated half (`--add-firewall-rules`, run as admin via
+/// ShellExecute runas): delete + re-add the TCP/UDP rules
+/// for this exe with netsh directly. Exit 0 only when both
+/// adds succeed.
+#[cfg(target_os = "windows")]
+pub fn add_firewall_rules_elevated() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.display().to_string(),
+        Err(_) => return 1,
+    };
+    let run = |args: &[String]| -> bool {
+        let mut cmd = std::process::Command::new("netsh");
+        cmd.args(args);
+        crate::hide_console(&mut cmd);
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    };
+    let s = |v: &str| v.to_string();
+    for name in [FIREWALL_RULE, &format!("{FIREWALL_RULE} UDP")] {
+        let _ = run(&[s("advfirewall"), s("firewall"),
+            s("delete"), s("rule"), format!("name={name}")]);
+    }
+    let mut ok = true;
+    for (name, proto) in [(FIREWALL_RULE.to_string(), "TCP"),
+        (format!("{FIREWALL_RULE} UDP"), "UDP")] {
+        ok &= run(&[s("advfirewall"), s("firewall"), s("add"),
+            s("rule"), format!("name={name}"), s("dir=in"),
+            s("action=allow"), format!("program={exe}"),
+            s("profile=any"), format!("protocol={proto}"),
+            s("enable=yes")]);
+    }
+    if ok { 0 } else { 1 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn add_firewall_rules_elevated() -> i32 { 2 }
 
 /// Query-only firewall status for startup diagnostics:
 /// never prompts. A missing/stale rule is the classic

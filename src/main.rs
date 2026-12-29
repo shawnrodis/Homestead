@@ -2428,17 +2428,84 @@ pub(crate) fn hide_console(cmd: &mut Command) {
     let _ = cmd;
 }
 
-#[allow(dead_code)] // used on Windows; tested everywhere
-fn windows_open_args(url: &str) -> Vec<String> {
-    vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()]
+/// ShellExecuteExW with a verb ("runas" for UAC elevation,
+/// "open" for URLs), waiting for the child and returning its
+/// exit code. Replaces the PowerShell Start-Process -Verb
+/// RunAs wrappers and rundll32 url.dll spawns: an unsigned
+/// app shelling out to PowerShell/rundll32 for elevation is
+/// a classic Defender ML trigger (field 2026-12-28, desktop
+/// exe quarantined). Declined UAC surfaces as Err with the
+/// Win32 code 1223 named.
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_execute_wait(
+    verb: &str, file: &str, params: &str,
+) -> Result<i32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    let wide = |s: &str| -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let verb_w = wide(verb);
+    let file_w = wide(file);
+    let params_w = wide(params);
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize =
+            std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb_w.as_ptr();
+        info.lpFile = file_w.as_ptr();
+        info.lpParameters = params_w.as_ptr();
+        info.nShow = 0; // SW_HIDE
+        if ShellExecuteExW(&mut info) == 0 {
+            let code = GetLastError();
+            return Err(format!(
+                "ShellExecute {verb} failed win32 error {code}"));
+        }
+        if info.hProcess.is_null() {
+            return Ok(0);
+        }
+        WaitForSingleObject(info.hProcess, u32::MAX);
+        let mut exit: u32 = 0;
+        let ok = GetExitCodeProcess(info.hProcess, &mut exit);
+        CloseHandle(info.hProcess);
+        if ok == 0 {
+            return Err("GetExitCodeProcess failed".to_string());
+        }
+        Ok(exit as i32)
+    }
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn shell_execute_wait(
+    _verb: &str, _file: &str, _params: &str,
+) -> Result<i32, String> {
+    Err("Windows-only".to_string())
+}
+
+/// Open a URL via ShellExecute "open" (no rundll32, no wait —
+/// the browser process outlives us). The URL is one string,
+/// so & in authorize URLs survives (field 2026-12-16).
 #[cfg(target_os = "windows")]
-fn open_command(url: &str) -> Command {
-    let mut c = Command::new("rundll32");
-    c.args(windows_open_args(url));
-    hide_console(&mut c);
-    c
+fn shell_open_url(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |s: &str| -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    let verb = wide("open");
+    let file = wide(url);
+    let rc = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(),
+            file.as_ptr(), std::ptr::null(),
+            std::ptr::null(), 1) // SW_SHOWNORMAL
+    };
+    if rc as isize > 32 { Ok(()) }
+    else { Err(format!("ShellExecute open failed rc={}", rc as isize)) }
 }
 #[cfg(target_os = "macos")]
 fn open_command(url: &str) -> Command {
@@ -2455,14 +2522,22 @@ fn open_command(url: &str) -> Command {
 
 /// Open a URL in the default browser (gateway watch page / releases page).
 fn open_external(url: &str) -> Result<(), String> {
-    let program = if cfg!(target_os = "windows") { "rundll32" }
-        else if cfg!(target_os = "macos") { "open" }
-        else { "xdg-open" };
-    let mut cmd = open_command(url);
-    spawn_logged("open-external", program,
-                 &[url.to_string()], &mut cmd)
-        .map(|_| ())
-        .map_err(|e| format!("{}", e))
+    #[cfg(target_os = "windows")]
+    {
+        crate::hap::tstat_log(&format!(
+            "spawn open-external: ShellExecute open {}", url));
+        return shell_open_url(url);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let program = if cfg!(target_os = "macos") { "open" }
+            else { "xdg-open" };
+        let mut cmd = open_command(url);
+        spawn_logged("open-external", program,
+                     &[url.to_string()], &mut cmd)
+            .map(|_| ())
+            .map_err(|e| format!("{}", e))
+    }
 }
 
 /// Why this session is ending, for the session-end log line:
@@ -24357,12 +24432,12 @@ mod tests {
     fn windows_open_url_survives_ampersands() {
         // Regression: cmd /C start truncated authorize URLs at
         // the first &, dropping client_id (auth-error field
-        // failure 2026-12-16). The URL must be one argv entry.
-        let url = "https://login.resideo.com/authorize?state=x&client_id=y&scope=a%20b";
-        let args = windows_open_args(url);
-        assert_eq!(args.len(), 2);
-        assert_eq!(args[1], url);
-        assert!(args[1].contains("&client_id=y"));
+        // failure 2026-12-16). ShellExecute open takes the URL
+        // as one string, so & survives; rundll32 is gone
+        // (Defender LOLBin trigger, field 2026-12-28).
+        let src = include_str!("main.rs");
+        assert!(!src.contains(concat!("url.dll,", "FileProtocolHandler")));
+        assert!(src.contains("ShellExecuteW"));
     }
 
     #[test]

@@ -465,24 +465,18 @@ fn elevate_hard_restart_once(service_pid: u32) -> bool {
             return false;
         }
     };
-    // Declined UAC throws in Start-Process; surface it as a
-    // distinct marker/exit so the log can say declined,
-    // not a generic failure.
-    let ps = format!(
-        "try {{ $p = Start-Process -FilePath '{}' -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '--hard-restart-service'; exit $p.ExitCode }} catch {{ Write-Output \"UAC-DECLINED $($_.Exception.Message)\"; exit 1223 }}",
-        helper.display().to_string().replace('\'', "''"));
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", &ps]);
-    let out = crate::output_logged(
-        "service-elevate-restart", "powershell",
-        &["-NoProfile".into(), "-Command".into(), ps], &mut cmd);
-    let (code, text) = match out {
-        Ok(o) => (o.status.code(), format!("{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr))),
-        Err(e) => (None, e.to_string()),
+    // ShellExecute runas directly — no PowerShell wrapper
+    // (Defender LOLBin trigger, field 2026-12-28). Declined
+    // UAC comes back as win32 error 1223 in the message.
+    log("spawn service-elevate-restart: ShellExecute runas \
+         Homestead.exe --hard-restart-service");
+    let (code, text) = match crate::shell_execute_wait(
+        "runas", &helper.display().to_string(),
+        "--hard-restart-service") {
+        Ok(c) => (Some(c), String::new()),
+        Err(e) => (None, e),
     };
-    if code == Some(1223) || text.contains("UAC-DECLINED") {
+    if text.contains("1223") {
         log(&format!(
             "service: elevation declined pid={service_pid} — cooldown 24h, GUI keeps serving 18781"));
         save_cooldown(&cooldown_record(
@@ -606,28 +600,25 @@ pub fn service_config_json_outside(
 }
 
 /// Run the bundled helper elevated (`--install-service <cfg>` /
-/// `--uninstall-service`) via PowerShell Start-Process -Verb
-/// RunAs, the same UAC path as the firewall rule. Blocking;
-/// call off the UI thread. Verifies the resulting state.
+/// `--uninstall-service`) via ShellExecute runas — no
+/// PowerShell wrapper (Defender LOLBin trigger, field
+/// 2026-12-28). Blocking; call off the UI thread.
 #[cfg(target_os = "windows")]
 fn run_elevated(args: &str) -> Result<(), String> {
     // Same exe, elevated: --install-service / --uninstall-service
     // are handled in main() before any GUI/single-instance work.
     let helper = std::env::current_exe()
         .map_err(|e| format!("Could not find Homestead.exe: {e}"))?;
-    let ps = format!(
-        "Start-Process -FilePath '{}' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '{}'",
-        helper.display().to_string().replace('\'', "''"),
-        args.replace('\'', "''"));
-    let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", &ps]);
-    let out = crate::output_logged(
-        "service-elevate", "powershell",
-        &["-NoProfile".into(), "-Command".into(), ps.clone()],
-        &mut cmd)
-        .map_err(|e| format!("Could not request admin: {e}"))?;
-    if out.status.success() { Ok(()) } else {
-        Err("Admin prompt declined or the helper failed — see the diagnostics log / service.log.".to_string())
+    log(&format!(
+        "spawn service-elevate: ShellExecute runas Homestead.exe {args}"));
+    match crate::shell_execute_wait(
+        "runas", &helper.display().to_string(), args) {
+        Ok(0) => Ok(()),
+        Ok(c) => Err(format!(
+            "Admin helper exited {c} — see the diagnostics log / service.log.")),
+        Err(e) if e.contains("1223") => Err(
+            "Admin prompt declined.".to_string()),
+        Err(e) => Err(format!("Could not request admin: {e}")),
     }
 }
 
@@ -860,6 +851,8 @@ pub fn main_mode(args: &[String]) -> Option<i32> {
             Ok(m) => { log(&format!("service: {m}")); 0 }
             Err(e) => { log(&format!("service: hard restart FAILED: {e}")); 1 }
         }),
+        Some("--add-firewall-rules") =>
+            Some(crate::pairing::add_firewall_rules_elevated()),
         _ => None,
     }
 }
