@@ -601,6 +601,15 @@ pub fn tstat_log(line: &str) {
         Err(p) => p.into_inner(),
     };
     buf.push_back(format!("{stamp} {line}"));
+    while buf.len() > TSTAT_LOG_CAP {
+        buf.pop_front();
+    }
+    // Release the ring mutex before any file I/O or subprocess
+    // logging: log_spawn() re-enters tstat_log() via the ring-only
+    // branch, which deadlocked the entire Windows service on its
+    // very first log line when granted_pids logged after
+    // GRANTED.call_once() (os error 10060 on 18786, wedged 18781).
+    drop(buf);
     // Service mode (--service, SYSTEM, no UI to read the buffer):
     // also append to the file named by the environment.
     if let Ok(path) = std::env::var("HOMESTEAD_LOG_FILE") {
@@ -650,10 +659,6 @@ pub fn tstat_log(line: &str) {
             let _ = writeln!(f, "{stamp} {line}");
         }
     }
-    while buf.len() > TSTAT_LOG_CAP {
-        buf.pop_front();
-    }
-    drop(buf);
     // Mirror to the persistent GUI log (dated lines, 1 MB
     // rotation, already sanitized above).
     let path = diag_file().lock().ok().and_then(|g| g.clone());

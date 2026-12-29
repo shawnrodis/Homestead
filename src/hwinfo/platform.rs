@@ -160,15 +160,36 @@ use serde_json::json;
                 Measure-Object -Sum).Sum}}|ConvertTo-Json -Compress"),
             // Libre/OpenHardwareMonitor WMI when the user runs
             // one: every temperature/fan/voltage/power sensor.
-            // Absent = empty group, no nagging, and the cadence
-            // throttle bounds the spawn cost while demanded.
-            "sensors" => format!("{PRE}$out=@();\
-                foreach($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor'){{\
-                try{{$s=Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop|\
-                Where-Object{{$_.SensorType -in 'Temperature','Fan','Voltage','Power','Clock','Load'}};\
-                if($s){{$out=@($s|ForEach-Object{{@{{name=$_.Name;type=$_.SensorType;\
-                value=[math]::Round($_.Value,2);hardware=$_.Parent}}}});break}}}}catch{{}}}};\
-                @{{sensors=$out}}|ConvertTo-Json -Compress -Depth 4"),
+            // When absent or failing, back off 5 minutes so we
+            // don't churn PowerShell spawns on machines without
+            // LHM/OHM installed.
+            "sensors" => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static ABSENT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if now_ms < ABSENT_UNTIL_MS.load(Ordering::Relaxed) {
+                    return json!({});
+                }
+                let script = format!("{PRE}$out=@();\
+                    foreach($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor'){{\
+                    try{{$s=Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop|\
+                    Where-Object{{$_.SensorType -in 'Temperature','Fan','Voltage','Power','Clock','Load'}};\
+                    if($s){{$out=@($s|ForEach-Object{{@{{name=$_.Name;type=$_.SensorType;\
+                    value=[math]::Round($_.Value,2);hardware=$_.Parent}}}});break}}}}catch{{}}}};\
+                    @{{sensors=$out}}|ConvertTo-Json -Compress -Depth 4");
+                let v = powershell_json(&script).unwrap_or_else(|| json!({}));
+                let has_sensors = v["sensors"].as_array()
+                    .map(|a| !a.is_empty()).unwrap_or(false);
+                if has_sensors {
+                    ABSENT_UNTIL_MS.store(0, Ordering::Relaxed);
+                } else {
+                    ABSENT_UNTIL_MS.store(now_ms.saturating_add(300_000), Ordering::Relaxed);
+                }
+                return v;
+            }
             "battery" => format!("{PRE}$b=Get-CimInstance Win32_Battery|Select-Object -First 1;\
                 if(-not $b){{'{{}}';exit}};\
                 $cyc=(Get-CimInstance -Namespace root\\wmi -ClassName BatteryCycleCount|\

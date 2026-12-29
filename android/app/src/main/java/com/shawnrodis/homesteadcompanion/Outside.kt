@@ -1758,8 +1758,11 @@ object Routes {
         pc: PairedPc, session: Hs1Session, method: String, path: String,
         body: JSONObject?, requestId: String, timeoutMs: Int,
     ): JSONObject {
+        val payload = if (body != null && body.has("_peer")) body
+            else (if (body != null) JSONObject(body.toString()) else JSONObject())
+                .put("_peer", Power.peerJson())
         val (status, respBody) = session.request(
-            requestId, method, path, body, timeoutMs.toLong().coerceAtLeast(3000))
+            requestId, method, path, payload, timeoutMs.toLong().coerceAtLeast(3000))
         if (status == 401)
             throw ApiException("${pc.name} refused the pairing — pair with it again.")
         if (status != 200)
@@ -1988,9 +1991,14 @@ object Routes {
             // actually up, so coming home never pays a tunnel
             // connect wait before LAN. Relay never leads, even
             // when it was the rung that last worked.
+            // Prefer non-LAN routes for 2 min (not 15 min) so a
+            // momentary Wi-Fi blip does not pin traffic to MAPPED/
+            // PUNCH long after LAN recovers.
             val preferred = lastRoute[pc.id]?.takeIf { rung ->
+                val maxAgeMs = if (rung == Rung.LAN) 15 * 60_000L
+                    else 2 * 60_000L
                 rung in ladder && rung != Rung.RELAY &&
-                    System.currentTimeMillis() - (lastRouteAt[pc.id] ?: 0) < 15 * 60_000 &&
+                    System.currentTimeMillis() - (lastRouteAt[pc.id] ?: 0) < maxAgeMs &&
                     (rung != Rung.VPN || OpenVpn.snapshot(ctx).connected)
             }
             val rungs = if (preferred != null && preferred != Rung.LAN)
@@ -2021,7 +2029,8 @@ object Routes {
                 // was the last route that worked.
                 val failedAt = rungFailedAt["${pc.id}|$rung"] ?: 0
                 val cooldown = rungCooldownMs["${pc.id}|$rung"] ?: when (rung) {
-                    Rung.LAN, Rung.PUNCH, Rung.RELAY -> 60_000L
+                    Rung.LAN -> 15_000L
+                    Rung.PUNCH, Rung.RELAY -> 60_000L
                     // A failed tunnel must not make 1-second stats
                     // polling pay a connect wait every tick.
                     Rung.VPN -> 60_000L
@@ -2038,7 +2047,7 @@ object Routes {
                     continue
                 }
                 val budget = when (rung) {
-                    Rung.LAN -> minOf(timeoutMs, 1500)
+                    Rung.LAN -> minOf(timeoutMs, 2500)
                     // Room for a tunnel that is already connecting
                     // (auto-connect on open) to finish.
                     Rung.VPN -> maxOf(timeoutMs, 10_000)
@@ -2582,7 +2591,10 @@ object ReverseChannel {
                     val (_, respBody) = session.request(
                         UUID.randomUUID().toString(),
                         "GET", "/power/status",
-                        JSONObject().put("reverse_channel", true), 10_000)
+                        JSONObject()
+                            .put("reverse_channel", true)
+                            .put("_peer", Power.peerJson()),
+                        10_000)
                     Routes.cacheCandidates(ctx, pc, respBody)
                     sleepQuiet(45_000)
                 }
