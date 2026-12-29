@@ -7935,9 +7935,32 @@ fn update_cache_dir() -> PathBuf {
         .join("Homestead").join("updates")
 }
 
+/// Verify a downloaded update asset (size + SHA-256), then
+/// rename `<name>.download` to its real name. Nothing with an
+/// executable name exists on disk before verification passes.
+fn finalize_downloaded_asset(path: &std::path::Path,
+    info: &ReleaseInfo) -> Result<std::path::PathBuf, String>
+{
+    verify_downloaded_asset(path, info)?;
+    let name = path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(real) = name.strip_suffix(".download") else {
+        return Ok(path.to_path_buf());
+    };
+    let dest = path.with_file_name(real);
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(path, &dest)
+        .map_err(|e| format!("verified download rename: {e}"))?;
+    crate::hap::tstat_log(&format!(
+        "update: verified download renamed {name} -> {real}"));
+    Ok(dest)
+}
+
 /// Verify a downloaded Windows installer and write the helper script.
 fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
-    verify_downloaded_asset(installer, info)?;
+    let installer_owned = finalize_downloaded_asset(installer, info)?;
+    let installer = &installer_owned;
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path.parent().map(|p| p.to_path_buf())
         .ok_or_else(|| "executable has no parent directory".to_string())?;
@@ -8077,7 +8100,8 @@ fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// quarantine, write the helper script. Runs on a worker
 /// thread; the swap itself happens after quit via the helper.
 fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUpdatePlan, String> {
-    verify_downloaded_asset(dmg, info)?;
+    let dmg_owned = finalize_downloaded_asset(dmg, info)?;
+    let dmg = &dmg_owned;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target_app = mac_bundle_from_exe(&exe)
         .ok_or_else(|| "not running from an .app bundle".to_string())?;
@@ -10778,12 +10802,22 @@ impl App {
                 // not Temp — download-and-exec from Temp is a
                 // Defender heuristic staple. macOS keeps Temp
                 // for the .dmg staging flow.
+                // In-flight downloads carry a .download
+                // suffix, never the real .exe/.dmg name
+                // (2026-12-28: Defender blocked a
+                // Homestead-Setup-….exe.part in Temp as a
+                // Trojan; a partial executable under any
+                // exe-like name is the trigger). The real
+                // name appears only after size+SHA-256
+                // verification, via rename in
+                // finalize_downloaded_asset.
                 let path = if cfg!(target_os = "windows") {
                     let dir = update_cache_dir();
                     let _ = std::fs::create_dir_all(&dir);
-                    dir.join(&name)
+                    dir.join(format!("{name}.download"))
                 } else {
-                    std::env::temp_dir().join(&name)
+                    std::env::temp_dir()
+                        .join(format!("{name}.download"))
                 };
                 let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
                 let mut got: u64 = 0;
@@ -15113,7 +15147,8 @@ impl App {
                             crate::hap::tstat_log(&format!(
                                 "update: download complete file={actual} bytes={}",
                                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)));
-                            if !expected.is_empty() && actual == expected {
+                            if !expected.is_empty()
+                                && actual == format!("{expected}.download") {
                                 // The fingerprint is NOT promoted
                                 // here: download-complete is before
                                 // size/digest verification and
@@ -15201,7 +15236,14 @@ impl App {
                                     "Automatic update failed ({e}). The downloaded file was not used — try again, or use the releases page."
                                 ));
                             } else {
-                                self.update_manual_dmg = Some(dmg);
+                                // Verified downloads were renamed
+                                // off .download during prepare;
+                                // offer the real file if it is
+                                // there.
+                                let real = dmg.with_extension("");
+                                self.update_manual_dmg = Some(
+                                    if real.exists() { real }
+                                    else { dmg });
                                 self.update_error = Some(format!(
                                     "Automatic update failed ({e}). Retrying automatically; the manual install button below also works."
                                 ));
