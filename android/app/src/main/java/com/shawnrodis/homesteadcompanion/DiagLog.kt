@@ -276,24 +276,76 @@ object DiagLog {
     private fun writeCrashReport(ctx: Context, thread: Thread, error: Throwable) {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
         val body = crashReportBody(ctx, thread.name, error)
-        var name: String? = null
-        if (Build.VERSION.SDK_INT >= 29) {
-            name = writeViaMediaStore(ctx, stamp, body)
-        }
-        if (name == null) {
-            name = writeToAppDownloads(ctx, stamp, body)
-        }
+        val name = writeToDownloads(
+            ctx, "Homestead-Companion-crash-$stamp", body)
         if (name != null) {
             log(ctx, "crash: uncaught ${error.javaClass.simpleName} on " +
                 "thread ${thread.name} — report written to Downloads/$name")
         }
     }
 
-    private fun writeViaMediaStore(ctx: Context, stamp: String, body: String): String? {
+    /** Pure export body (unit-tested): header + newest 500
+     *  lines, sanitized, truncation stated. */
+    fun exportBody(body: String, reason: String, stamp: String,
+                   version: String): String {
+        val lines = sanitize(body).lines().filter { it.isNotBlank() }
+        val kept = lines.takeLast(500)
+        return buildString {
+            appendLine("Homestead Companion diagnostics export")
+            appendLine("time: $stamp")
+            appendLine("version: $version")
+            appendLine("reason: $reason")
+            appendLine("log: newest ${kept.size} of ${lines.size} lines (sanitized)")
+            appendLine()
+            if (kept.isEmpty()) appendLine("(log is empty)")
+            else kept.forEach { appendLine(it) }
+        }
+    }
+
+    /** Diagnostics to Downloads like a crash report:
+     *  timestamped, sanitized, bounded, never overwriting.
+     *  Automatic exports throttle to one per reason per day;
+     *  manual always writes. Returns a status line. */
+    fun exportToDownloads(ctx: Context, reason: String,
+                          automatic: Boolean): String {
+        if (automatic) {
+            val prefs = ctx.getSharedPreferences(
+                "diag-export", Context.MODE_PRIVATE)
+            val last = prefs.getLong(reason, 0L)
+            val now = System.currentTimeMillis()
+            if (now - last < 24 * 3600 * 1000L) {
+                return "Diagnostics export skipped (already saved today)."
+            }
+            prefs.edit().putLong(reason, now).apply()
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US)
+            .format(Date())
+        val human = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US)
+            .format(Date())
+        val raw = try {
+            if (file(ctx).exists()) file(ctx).readText() else ""
+        } catch (_: Exception) { "" }
+        val body = exportBody(raw, reason, human, BuildConfig.VERSION_NAME)
+        val name = writeToDownloads(
+            ctx, "Homestead-Companion-diagnostics-$stamp-$reason", body)
+        log(ctx, "diagnostics export reason=$reason automatic=$automatic " +
+            "file=${name ?: "FAILED"}")
+        return if (name != null) "Diagnostics saved to Downloads/$name"
+        else "Could not save diagnostics to Downloads."
+    }
+
+    private fun writeToDownloads(ctx: Context, base: String,
+                                 body: String): String? {
+        if (Build.VERSION.SDK_INT >= 29) {
+            writeViaMediaStore(ctx, base, body)?.let { return it }
+        }
+        return writeToAppDownloads(ctx, base, body)
+    }
+
+    private fun writeViaMediaStore(ctx: Context, base: String, body: String): String? {
         val resolver = ctx.contentResolver
         for (n in 0 until 100) {
-            val name = if (n == 0) "Homestead-Companion-crash-$stamp.log"
-                else "Homestead-Companion-crash-$stamp-$n.log"
+            val name = if (n == 0) "$base.log" else "$base-$n.log"
             // Never overwrite: skip names already in Downloads.
             val exists = resolver.query(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
@@ -316,13 +368,12 @@ object DiagLog {
         return null
     }
 
-    private fun writeToAppDownloads(ctx: Context, stamp: String, body: String): String? {
+    private fun writeToAppDownloads(ctx: Context, base: String, body: String): String? {
         val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: File(ctx.filesDir, "Downloads")
         dir.mkdirs()
         for (n in 0 until 100) {
-            val name = if (n == 0) "Homestead-Companion-crash-$stamp.log"
-                else "Homestead-Companion-crash-$stamp-$n.log"
+            val name = if (n == 0) "$base.log" else "$base-$n.log"
             val f = File(dir, name)
             if (f.exists()) continue
             f.writeText(body)

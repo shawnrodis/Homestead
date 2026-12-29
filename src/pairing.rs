@@ -204,11 +204,19 @@ pub fn heal_firewall_at_startup() {
     match std::env::current_exe() {
         Ok(exe) if exe.exists() => crate::hap::tstat_log(
             &format!("startup: exe present {}", exe.display())),
-        Ok(exe) => crate::hap::tstat_log(&format!(
-            "startup: EXE MISSING {} — quarantine/removal suspected, check Windows Security Protection history",
-            exe.display())),
-        Err(e) => crate::hap::tstat_log(&format!(
-            "startup: current exe unknown ({e}) — quarantine/removal suspected")),
+        Ok(exe) => {
+            crate::hap::tstat_log(&format!(
+                "startup: EXE MISSING {} — quarantine/removal suspected, check Windows Security Protection history",
+                exe.display()));
+            let _ = crate::crash::export_diagnostics(
+                "exe-missing", true);
+        }
+        Err(e) => {
+            crate::hap::tstat_log(&format!(
+                "startup: current exe unknown ({e}) — quarantine/removal suspected"));
+            let _ = crate::crash::export_diagnostics(
+                "exe-missing", true);
+        }
     }
     let status = firewall_rule_status();
     crate::hap::tstat_log(&format!("firewall: startup status {status}"));

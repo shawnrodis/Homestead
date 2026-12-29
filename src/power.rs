@@ -2270,6 +2270,12 @@ pub fn start_power_server_ctx(
                     crate::hap::tstat_log(
                         "power: service did NOT take over 18781 within 150s of release — desktop rebinding as fallback, takeover backed off");
                     note_takeover_failure();
+                    // Crash-report treatment: a takeover
+                    // failure drops a diagnostics copy in
+                    // Downloads for upload (throttled to
+                    // once a day inside the exporter).
+                    let _ = crate::crash::export_diagnostics(
+                        "service-takeover-failure", true);
                     let _ = release;
                     start_power_server_ctx(
                         rebind_token.clone(),

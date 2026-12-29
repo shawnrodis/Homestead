@@ -213,9 +213,13 @@ from inside). Diagnostics also save to Downloads like
 crash reports do: a timestamped
 Homestead-diagnostics-…log copy is written automatically
 (at most once a day per cause) when a bundled exe is
-missing or an update fails, and Settings → Diagnostics
-has Save log to Downloads for a manual copy — sanitized
-and bounded either way. No feature removed; same
+missing, the main exe is missing/quarantine-suspected at
+startup, a service takeover fails, or an update fails,
+and Settings → Diagnostics has Save log to Downloads
+for a manual copy — sanitized and bounded either way.
+Companion has the same Save to Downloads action in
+Settings diagnostics (its crash reports already landed
+in Downloads). No feature removed; same
 v2.11.0, Windows
 installer replaced in place.
 

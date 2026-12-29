@@ -3249,6 +3249,9 @@ fun SettingsTab(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ActionChip("Copy diagnostics") { run(DiagLog.copy(ctx)) {} }
+            ActionChip("Save to Downloads") {
+                run(DiagLog.exportToDownloads(ctx, "manual", false)) {}
+            }
             ActionChip("Send log") {
                 if (DiagLog.sendLog(ctx))
                     run("GitHub issue draft opened — review it, then submit.") {}

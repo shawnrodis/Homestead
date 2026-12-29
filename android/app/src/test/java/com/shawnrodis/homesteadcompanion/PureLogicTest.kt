@@ -359,6 +359,21 @@ class DiagLogCopyTextTest {
     }
 }
 
+class DiagLogExportBodyTest {
+    @Test fun boundedSanitizedWithReason() {
+        val body = (0 until 900).joinToString("\n") {
+            "event $it from 192.168.1.50"
+        }
+        val out = DiagLog.exportBody(body, "manual",
+            "2026-12-28 23:00:00.000 -0500", "0.14.0")
+        assertTrue(out.contains("reason: manual"))
+        assertTrue(out.contains("newest 500 of 900 lines"))
+        assertTrue(out.contains("event 899"))
+        assertTrue(!out.contains("event 0 "))
+        assertTrue(!out.contains("192.168.1.50"))
+    }
+}
+
 class SendLogIssueUrlTest {
     @Test fun keepsNewestLinesWithinUrlBudget() {
         val log = (0 until 500).joinToString("\n") {
