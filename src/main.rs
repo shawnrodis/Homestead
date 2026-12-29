@@ -5759,6 +5759,12 @@ struct Pump {
     /// a flush boundary.
     started_at: Instant,
     stat_window_start: Instant,
+    /// Worker-side arrival count (every frame read from
+    /// ffmpeg, incl. widget-only/warm frames that never
+    /// enter the UI channel). Without it the 10 s summary
+    /// read "0 arrived" while hidden even as keyframes
+    /// flowed to Picket (field 2026-12-28).
+    arrived_total: Arc<std::sync::atomic::AtomicU64>,
     stat_received: u64,
     stat_shown: u64,
     stat_cap_dropped: u64,
@@ -5860,10 +5866,12 @@ fn spawn_pump(
     let (pts_tx, pts_rx) = channel::<(u64, f64)>();
     let stop = Arc::new(AtomicBool::new(false));
     let ui_wants_frames = Arc::new(AtomicBool::new(true));
+    let arrived_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     {
         let stop = stop.clone();
         let ui_wants_frames = ui_wants_frames.clone();
+        let arrived_total = arrived_total.clone();
         let child_slot = child_slot.clone();
         let ctx = ctx.clone();
         let ff = ffmpeg.to_path_buf();
@@ -5941,6 +5949,7 @@ fn spawn_pump(
                     }
                     match out.read_exact(&mut buf) {
                         Ok(()) => {
+                            arrived_total.fetch_add(1, Ordering::Relaxed);
                             if let Some((cam_id, shared)) = &widget_sink {
                                 if let Ok(mut g) = shared.lock() {
                                     let seq = g
@@ -6034,6 +6043,7 @@ fn spawn_pump(
         arrivals: VecDeque::new(),
         started_at: Instant::now(),
         stat_window_start: Instant::now(),
+        arrived_total,
         stat_received: 0,
         stat_shown: 0,
         stat_cap_dropped: 0,
@@ -9490,6 +9500,7 @@ impl App {
         // 18781 (it starts at boot, before sign-in), desktop
         // yields — one endpoint, same token/machine id. Without
         // the service, desktop serves it as before.
+        crate::pairing::heal_firewall_at_startup();
         match crate::power::probe_service_ex(&app.cfg.companion_token) {
             crate::power::ProbeVerdict::TokenMismatch => {
                 // Service owns 18781 but rejects the pairing
@@ -10198,8 +10209,12 @@ impl App {
         let tx = self.tx.clone();
         // Manual/reinstall: unconditional. Periodic: conditional
         // only within an hour of the last unconditional fetch.
+        // 10 min, not an hour: a same-version asset swap may
+        // not change the releases ETag, and an hour of 304s
+        // hid patches while the other computers updated
+        // (desktop build lag, field 2026-12-28).
         let etag_fresh = now_ms() - self.cfg.update.etag_at_ms
-            < 3_600_000;
+            < 600_000;
         let etag = if manual || reinstall || !etag_fresh {
             if !self.cfg.update.etag.is_empty() {
                 crate::hap::tstat_log(
@@ -11157,7 +11172,6 @@ impl App {
                     }
                     p.arrivals.push_back(now);
                 }
-                p.stat_received += arrived_n as u64;
                 if p.queue.len() > p.stat_max_queue {
                     p.stat_max_queue = p.queue.len();
                 }
@@ -11332,9 +11346,22 @@ impl App {
             // to releases, drops, or arrival gaps.
             if p.paced && Instant::now() >= p.stat_window_start + Duration::from_secs(10) {
                 let name = names.get(k).map(|s| s.as_str()).unwrap_or(k.as_str());
+                // Worker arrivals this window (stat_received
+                // holds the previous window's total as the
+                // baseline; UI-channel arrivals alone read 0
+                // while hidden/widget-only).
+                let arrived_now = p.arrived_total
+                    .load(Ordering::Relaxed);
+                let arrived_window =
+                    arrived_now.saturating_sub(p.stat_received);
+                p.stat_received = arrived_now;
                 crate::hap::tstat_log(&format!(
-                    "camera {name}: 10 s — {} arrived, {} shown, {} cap-dropped, {} late-dropped, max release gap {} ms, max arrival gap {} ms, max queue {}, passes {}, held {}, empty {}, max due-in {} ms, interval {} ms, delay {} ms, pts {}, interp {}, resync {}",
-                    p.stat_received,
+                    "camera {name}: 10 s mode={} — {} arrived, {} shown, {} cap-dropped, {} late-dropped, max release gap {} ms, max arrival gap {} ms, max queue {}, passes {}, held {}, empty {}, max due-in {} ms, interval {} ms, delay {} ms, pts {}, interp {}, resync {}",
+                    if p.warm { "warm" }
+                    else if p.ui_wants_frames
+                        .load(Ordering::Relaxed) { "watched" }
+                    else { "widget-only" },
+                    arrived_window,
                     p.stat_shown,
                     p.stat_cap_dropped,
                     p.stat_late_dropped,
@@ -11356,7 +11383,6 @@ impl App {
                     p.stat_pts_resync,
                 ));
                 p.stat_window_start = Instant::now();
-                p.stat_received = 0;
                 p.stat_shown = 0;
                 p.stat_cap_dropped = 0;
                 p.stat_late_dropped = 0;
@@ -25071,6 +25097,7 @@ mod tests {
             arrivals: VecDeque::new(),
             started_at: Instant::now(),
         stat_window_start: Instant::now(),
+            arrived_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stat_received: 0,
             stat_shown: 0,
             stat_cap_dropped: 0,

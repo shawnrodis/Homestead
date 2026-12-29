@@ -1147,7 +1147,16 @@ fn start_endpoint() -> Result<(), String> {
         loop {
             let tok = token.read().map(|t| t.clone())
                 .unwrap_or_default();
-            if crate::power::probe_service(&tok) == Some(true) {
+            // GUI owning 18781 is healthy coexistence, not a
+            // wedge: probe_service()==Some(false) means the
+            // desktop answered. Only silence/token rejection
+            // counts — requiring Some(true) made the service
+            // exit every ~3 min whenever the GUI held the
+            // port, feeding the takeover restart loop
+            // (field 2026-12-28 22:29-22:32).
+            if matches!(crate::power::probe_service_ex(&tok),
+                crate::power::ProbeVerdict::Service
+                | crate::power::ProbeVerdict::Desktop) {
                 misses = 0;
             } else {
                 misses += 1;

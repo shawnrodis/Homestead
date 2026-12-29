@@ -233,6 +233,26 @@ and chip taps (including taps on disabled chips) are
 logged, throttled and sanitized, so a routing bug like
 this shows up in Copy diagnostics next time.
 
+Patched 2026-12-28 (desktop v2.11.0, later): the service
+takeover loop is fixed. The service's own watchdog exited
+it whenever the desktop GUI owned the stats port, the
+takeover verify window was shorter than the port's
+TIME_WAIT plus bind retry, and every rebind restarted the
+service again with no backoff — desktop CPU temp/watts
+went null while it looped. Takeover failures now back off
+5 minutes doubling to an hour, the verify window is
+150 s, and the sensor merge no longer waits so long for
+watts that its reply times out (os error 10060). A stale
+or missing Windows Firewall rule (old program path) is
+detected and re-added at startup, once a day at most.
+Loopback self-probes log as self-probes, not as an older
+Companion. Camera frame counts include hidden/widget-only
+arrivals instead of reading 0. Same-version patch checks
+no longer trust a releases ETag for a full hour. Logs now
+carry the takeover timeline, sensor probe outcomes with
+error codes, firewall rule program paths, and an
+exe-missing/quarantine-suspected line at startup.
+
 ## What's new in 2.10.0
 
 Companion can pull a computer's desktop logs: Computers tab

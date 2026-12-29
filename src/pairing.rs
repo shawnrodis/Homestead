@@ -129,9 +129,11 @@ pub fn ensure_firewall_rule() -> String {
         Ok(out) if out.status.success() => {
             // Verify rather than trust the elevation exit code.
             let verify = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
-            let ok = verify
-                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(FIREWALL_RULE))
-                .unwrap_or(false);
+            let verify_udp = run(&["advfirewall", "firewall", "show", "rule",
+                &format!("name={FIREWALL_RULE} UDP")]);
+            let ok = present(&verify, FIREWALL_RULE)
+                && present(&verify_udp, &format!("{FIREWALL_RULE} UDP"))
+                && program_ok(&verify) && program_ok(&verify_udp);
             crate::hap::tstat_log(&format!("firewall: add rule verified={ok}"));
             if ok {
                 "Windows Firewall now allows Homestead — pairing should reach this computer.".to_string()
@@ -169,16 +171,71 @@ pub fn firewall_rule_status() -> String {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string().to_lowercase())
         .unwrap_or_default();
+    let program_of = |out: &str| out.lines()
+        .find_map(|l| l.split_once(':')
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("Program"))
+            .map(|(_, v)| v.trim().to_string()))
+        .unwrap_or_else(|| "none".into());
     let check = |name: &str| match show(name) {
-        None => "missing",
-        Some(out) if out.to_lowercase().contains(&exe) => "ok",
-        Some(_) => "stale-program-path",
+        None => "missing".to_string(),
+        Some(out) if out.to_lowercase().contains(&exe) =>
+            format!("ok(program={})", program_of(&out)),
+        Some(out) => format!(
+            "stale-program-path(program={})", program_of(&out)),
     };
-    format!("tcp={} udp={} service_tcp={}",
+    format!("tcp={} udp={} service_tcp={} exe={}",
         check(FIREWALL_RULE),
         check(&format!("{FIREWALL_RULE} UDP")),
-        check("Homestead Companion Service"))
+        check("Homestead Companion Service"),
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "unknown".into()))
 }
+/// Startup heal: a stale/missing rule silently drops LAN
+/// inbound (phone timeout, desktop healthy — field
+/// 2026-12-28 22:29 tcp=stale-program-path udp=missing).
+/// Detect at startup and re-add once; a persisted 24 h
+/// cooldown keeps a declined UAC from nagging every launch.
+#[cfg(target_os = "windows")]
+pub fn heal_firewall_at_startup() {
+    // Exe-missing/quarantine-suspected: Defender removing
+    // the exe or shortcut reads as "app uninstalled
+    // itself" (Launching Reality, field 2026-12-28).
+    match std::env::current_exe() {
+        Ok(exe) if exe.exists() => crate::hap::tstat_log(
+            &format!("startup: exe present {}", exe.display())),
+        Ok(exe) => crate::hap::tstat_log(&format!(
+            "startup: EXE MISSING {} — quarantine/removal suspected, check Windows Security Protection history",
+            exe.display())),
+        Err(e) => crate::hap::tstat_log(&format!(
+            "startup: current exe unknown ({e}) — quarantine/removal suspected")),
+    }
+    let status = firewall_rule_status();
+    crate::hap::tstat_log(&format!("firewall: startup status {status}"));
+    if !status.contains("stale") && !status.contains("missing") {
+        return;
+    }
+    let marker = crate::config_dir().join("firewall-heal-attempt.txt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let last: u64 = std::fs::read_to_string(&marker).ok()
+        .and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    if now.saturating_sub(last) < 86_400 {
+        crate::hap::tstat_log(
+            "firewall: stale/missing but heal attempted within 24h — not prompting again");
+        return;
+    }
+    let _ = std::fs::create_dir_all(crate::config_dir());
+    let _ = std::fs::write(&marker, now.to_string());
+    std::thread::spawn(|| {
+        let msg = ensure_firewall_rule();
+        crate::hap::tstat_log(&format!("firewall: startup heal: {msg}"));
+    });
+}
+#[cfg(not(target_os = "windows"))]
+pub fn heal_firewall_at_startup() {}
+
 #[cfg(not(target_os = "windows"))]
 pub fn firewall_rule_status() -> String {
     "n/a (not Windows)".to_string()

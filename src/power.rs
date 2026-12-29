@@ -108,6 +108,14 @@ fn age_bucket(age_ms: Option<u64>) -> &'static str {
 /// nothing reads explicitly unknown, never blank. Values
 /// are sanitized/capped — this lands in the log verbatim.
 pub fn peer_identity_label(body: &Value) -> String {
+    peer_identity_label_from(body, false)
+}
+
+/// Loopback requests with no peer identity are this
+/// Homestead probing itself (identity/status health
+/// checks), not an older Companion — label them so
+/// (field 2026-12-28 BOSS MAC log).
+pub fn peer_identity_label_from(body: &Value, loopback: bool) -> String {
     fn clean(v: Option<&str>) -> String {
         let s: String = v.unwrap_or("")
             .chars()
@@ -132,6 +140,9 @@ pub fn peer_identity_label(body: &Value) -> String {
             return format!("companion header={}", clean(Some(h)));
         }
     }
+    if loopback {
+        return "loopback self-probe (this Homestead, no peer identity)".into();
+    }
     "companion version=unknown code=unknown build=unknown platform=unknown (older Companion, no peer identity)".into()
 }
 
@@ -139,10 +150,11 @@ pub fn peer_identity_label(body: &Value) -> String {
 /// (stats polls 1/s; per-poll would drown the log), with
 /// this process's own version/build/served_by beside it so
 /// one line proves both ends.
-fn log_peer_identity(body: &Value, path: &str, ctx: &PowerContext) {
+fn log_peer_identity(body: &Value, path: &str, ctx: &PowerContext,
+                     loopback: bool) {
     use std::sync::Mutex;
     static STATE: Mutex<Option<(String, i64)>> = Mutex::new(None);
-    let label = peer_identity_label(body);
+    let label = peer_identity_label_from(body, loopback);
     let key = format!("{path}|{label}");
     let now = crate::outside::now_secs() as i64;
     let due = match STATE.lock() {
@@ -832,7 +844,8 @@ pub fn dispatch(
         | "/power/identity" | "/power/register-phone")
         || path.starts_with("/power/logs")
         || path.starts_with("/power/lr-") {
-        log_peer_identity(body, path, ctx);
+        log_peer_identity(body, path, ctx,
+            peer == PeerClass::Loopback && !via_hs1);
     }
     let result = dispatch_inner(method, path, body, peer, via_hs1, stats, phone, ctx);
     if method == "POST" {
@@ -925,7 +938,11 @@ fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
         Mutex::new(None);
     if let Ok(cache) = CACHE.lock() {
         if let Some((at, v)) = &*cache {
-            if at.elapsed() < Duration::from_secs(2) {
+            // Errors cache briefly so a recovering service is
+            // re-asked within a poll or two; successes keep
+            // the 2 s merge cache.
+            let ttl = if v.is_ok() { 2000 } else { 500 };
+            if at.elapsed() < Duration::from_millis(ttl) {
                 return v.clone();
             }
         }
@@ -938,7 +955,7 @@ fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
             &addr, Duration::from_millis(400))
             .map_err(|e| format!(
                 "service sensor port 127.0.0.1:{SENSOR_PORT} unreachable ({e}) — service stopped, not installed, or still on a pre-sensor-port build"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
         let req = format!(
             "GET /power/sensor-stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes())
@@ -959,6 +976,22 @@ fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
         serde_json::from_str(body)
             .map_err(|e| format!("service sensor reply unparseable ({e})"))
     })();
+    // Probe outcome timeline (transition + heartbeat):
+    // ok with service build, or the exact error (incl.
+    // os error code) — a silent timeout hid which link
+    // failed (field 2026-12-28 10060).
+    match &fetched {
+        Ok(sensor) => log_sensor_diag(
+            format!("sensor-fetch|ok|{}", sensor["build_stamp"]
+                .as_str().unwrap_or("unknown")),
+            format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={}",
+                sensor["build_stamp"].as_str().unwrap_or("unknown"),
+                sensor["cpu_temp_c"].is_number(),
+                sensor["watts"]["cpu"].is_number())),
+        Err(why) => log_sensor_diag(
+            format!("sensor-fetch|err|{why}"),
+            format!("power: sensor probe FAILED {why}")),
+    }
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Some((std::time::Instant::now(), fetched.clone()));
     }
@@ -1028,7 +1061,7 @@ pub fn start_sensor_listener(
                 // briefly for the sampler's demand wake.
                 let mut full = stats.read().map(|s| s.to_json())
                     .unwrap_or_else(|_| json!({}));
-                for _ in 0..12 {
+                for _ in 0..6 {
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -1038,7 +1071,10 @@ pub fn start_sensor_listener(
                     // energy read (~1 s): wait for cpu watts
                     // too, or the first merge fills temp only
                     // and CPU W lags a poll behind for no
-                    // reason. Bounded by the same 1.2 s loop.
+                    // reason. Bounded by the same 0.6 s loop: waiting
+                    // the full 1.2 s when watts never prime pushed
+                    // replies past the GUI read timeout
+                    // (os error 10060, field 2026-12-28).
                     if at > 0 && now_ms.saturating_sub(at) <= 10_000
                         && (full["watts"]["cpu"].is_number()
                             || !full["cpu_temp_c"].is_number()) {
@@ -2064,6 +2100,43 @@ fn handle(
     } // keep-alive loop
 }
 
+/// Takeover-failure backoff shared across rebinds: each
+/// rebind spawns a fresh watchdog, so a per-thread retry
+/// loop restarted the service every ~2 min forever when
+/// takeover kept failing (field 2026-12-28 22:29-22:32).
+/// Failures double the wait 5 min -> 60 min cap; a verified
+/// takeover clears it.
+static TAKEOVER_NEXT_TRY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TAKEOVER_FAILURES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+pub fn takeover_backoff_secs(failures: u32) -> u64 {
+    if failures == 0 { return 0; }
+    (300u64 << (failures - 1).min(4)).min(3600)
+}
+
+fn note_takeover_failure() {
+    use std::sync::atomic::Ordering;
+    let n = TAKEOVER_FAILURES.fetch_add(1, Ordering::SeqCst) + 1;
+    let wait = takeover_backoff_secs(n);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0);
+    TAKEOVER_NEXT_TRY_MS.store(now + wait * 1000, Ordering::SeqCst);
+    crate::hap::tstat_log(&format!(
+        "power: takeover failure #{n} — next service restart attempt in {wait}s"));
+}
+
+fn takeover_backoff_remaining_secs() -> u64 {
+    use std::sync::atomic::Ordering;
+    let next = TAKEOVER_NEXT_TRY_MS.load(Ordering::SeqCst);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64).unwrap_or(0);
+    next.saturating_sub(now) / 1000
+}
+
 /// Start the LAN power server. `token` is shared so Settings can
 /// reset it live. A bind failure only disables phone power control.
 pub fn start_power_server(token: Arc<RwLock<String>>, stats: Arc<RwLock<crate::stats::PcStats>>, phone: PhoneAddr) {
@@ -2122,8 +2195,11 @@ pub fn start_power_server_ctx(
             }
             if !retry_bind { return; }
             // Fast takeover at first, then back off.
-            std::thread::sleep(Duration::from_secs(
-                if bind_attempts < 12 { 5 } else { 30 }));
+            // 5 s always: a 30 s retry sleep plus TIME_WAIT
+            // after the GUI releases 18781 outran the 60 s
+            // takeover verify, so the GUI rebound and the
+            // restart loop repeated (2026-12-28 22:29).
+            std::thread::sleep(Duration::from_secs(5));
         };
         crate::hap::tstat_log(&format!(
             "power: listening on {POWER_PORT} ({} listener(s), {}) bind=0.0.0.0+[::] firewall[{}]",
@@ -2164,7 +2240,9 @@ pub fn start_power_server_ctx(
                 // service must not leave 18781 dead while
                 // the GUI looks healthy (2026-12-28).
                 let verify_takeover = |release: &Arc<AtomicBool>| {
-                    for _ in 0..12 {
+                    // 150 s: TIME_WAIT on the released port
+                    // can block the service bind for ~2 min.
+                    for _ in 0..30 {
                         std::thread::sleep(Duration::from_secs(5));
                         let tok = rebind_token.read()
                             .map(|t| t.clone()).unwrap_or_default();
@@ -2172,6 +2250,10 @@ pub fn start_power_server_ctx(
                             ProbeVerdict::Service => {
                                 crate::hap::tstat_log(
                                     "power: service takeover verified — service answers 18781");
+                            TAKEOVER_FAILURES.store(0,
+                                std::sync::atomic::Ordering::SeqCst);
+                            TAKEOVER_NEXT_TRY_MS.store(0,
+                                std::sync::atomic::Ordering::SeqCst);
                                 return;
                             }
                             ProbeVerdict::TokenMismatch => {
@@ -2186,7 +2268,8 @@ pub fn start_power_server_ctx(
                         }
                     }
                     crate::hap::tstat_log(
-                        "power: service did NOT take over 18781 within 60s of release — desktop rebinding as fallback");
+                        "power: service did NOT take over 18781 within 150s of release — desktop rebinding as fallback, takeover backed off");
+                    note_takeover_failure();
                     let _ = release;
                     start_power_server_ctx(
                         rebind_token.clone(),
@@ -2207,13 +2290,26 @@ pub fn start_power_server_ctx(
                     }
                     match state {
                         crate::service::ServiceState::Running => {
+                            let backoff =
+                                takeover_backoff_remaining_secs();
+                            if backoff > 0 {
+                                crate::hap::tstat_log(&format!(
+                                    "power: takeover backed off {backoff}s — desktop keeps 18781 and merges service sensors"));
+                                std::thread::sleep(
+                                    Duration::from_secs(
+                                        backoff.min(300)));
+                                continue;
+                            }
                             // GUI owns it because service was
                             // silent/stopped: restart service
                             // so a fresh process bind-retries,
                             // then release (releasing to a
                             // wedged service = nobody serves).
-                            crate::hap::tstat_log(
-                                "power: SYSTEM service running but desktop owns 18781 — restarting service, then releasing port for takeover");
+                            crate::hap::tstat_log(&format!(
+                                "power: SYSTEM service running but desktop owns 18781 — restarting service, then releasing port for takeover (attempt after {} failure(s), backoff {}s)",
+                                TAKEOVER_FAILURES.load(
+                                    std::sync::atomic::Ordering::SeqCst),
+                                takeover_backoff_remaining_secs()));
                             let ok = crate::service::
                                 try_restart_service();
                             crate::hap::tstat_log(&format!(
@@ -2438,6 +2534,17 @@ mod tests {
 
 
     #[test]
+    fn takeover_backoff_doubles_and_caps() {
+        assert_eq!(takeover_backoff_secs(0), 0);
+        assert_eq!(takeover_backoff_secs(1), 300);
+        assert_eq!(takeover_backoff_secs(2), 600);
+        assert_eq!(takeover_backoff_secs(3), 1200);
+        assert_eq!(takeover_backoff_secs(4), 2400);
+        assert_eq!(takeover_backoff_secs(5), 3600);
+        assert_eq!(takeover_backoff_secs(99), 3600);
+    }
+
+    #[test]
     fn peer_identity_and_logs_bound_and_sanitize() {
         // Handshake: full identity, header fallback, and
         // explicit unknown for an older Companion.
@@ -2448,6 +2555,11 @@ mod tests {
             "companion version=0.13.0 code=21 build=1798490000-abc1234 platform=android");
         assert!(peer_identity_label(&json!({}))
             .contains("version=unknown"));
+        // Loopback self-probe is not an older Companion.
+        assert!(peer_identity_label_from(&json!({}), true)
+            .contains("loopback self-probe"));
+        assert!(!peer_identity_label_from(&json!({}), true)
+            .contains("older Companion"));
         assert!(peer_identity_label(&json!({"_peer_header":
             "HomesteadCompanion/0.12.0+20"}))
             .contains("HomesteadCompanion/0.12.0+20"));
