@@ -618,8 +618,12 @@ class FleetTileTest {
         assertEquals("Unknown", Fleet.updateVerdict(
             app(iv = null, lv = null, patchAt = null,
                 installedPatchAt = null, state = "unknown")))
+        // Log available + installed=false is log-only
+        // evidence now: unknown/current, never not-installed.
+        // Not installed needs no log evidence.
         assertEquals("Not installed", Fleet.updateVerdict(
-            app(installed = false)))
+            app(logState = "not_found", installed = false,
+                iv = null, lv = null, state = "unknown")))
     }
 
     @Test fun presenceVerdictNeverNotInstalledWithEvidence() {
