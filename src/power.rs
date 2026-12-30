@@ -942,9 +942,11 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
             .filter(|s| s.contains("dts"))
             .and_then(|_| o.get("cpu_temp_c")
                 .and_then(|v| v.as_f64())));
-    if let Some((t, src)) = crate::stats::igpu_proxy_temp(
+    if let Some((t, src)) = crate::stats::igpu_proxy_temp_refresh(
         o.get("gpu_vendor").and_then(|v| v.as_str()),
+        false,
         o.get("gpu_temp_c").and_then(|v| v.as_f64()),
+        o.get("gpu_temp_source").and_then(|v| v.as_str()),
         package_dts) {
         o.insert("gpu_temp_c".into(), json!(t));
         o.insert("gpu_temp_source".into(), json!(src));
@@ -3088,6 +3090,13 @@ mod tests {
         assert_eq!(full4["gpu_temp_c"], 79.0);
         assert!(full4["gpu_temp_source"].as_str().unwrap()
             .contains("proxy"));
+        // Stale proxy refreshes value + timestamp each merge.
+        full4["cpu_temp_c"] = json!(72.0);
+        full4["cpu_temp_sampled_ms"] = json!(19_000);
+        merge_sensor_stats(full4.as_object_mut().unwrap(),
+            &sensor4, 20_000);
+        assert_eq!(full4["gpu_temp_c"], 72.0);
+        assert_eq!(full4["gpu_temp_sampled_ms"], 19_000);
     }
 
     #[test]

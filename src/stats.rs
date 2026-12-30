@@ -592,8 +592,24 @@ pub fn igpu_proxy_temp_ex(vendor: Option<&str>,
                           gpu_temp_c: Option<f64>,
                           package_temp_c: Option<f64>)
     -> Option<(f64, &'static str)> {
-    if gpu_temp_c.is_some() || vendor != Some("intel")
-        || discrete {
+    igpu_proxy_temp_refresh(vendor, discrete, gpu_temp_c,
+                            None, package_temp_c)
+}
+/// Like igpu_proxy_temp_ex, but an existing proxy value is
+/// refreshed from the newest package DTS every sampler cycle
+/// (field 2026-12-30: proxy set once, sampled_ms froze,
+/// Companion hid it as stale age_ms=1286571). Only a measured
+/// (non-proxy) GPU temp blocks the proxy.
+pub fn igpu_proxy_temp_refresh(vendor: Option<&str>,
+                          discrete: bool,
+                          gpu_temp_c: Option<f64>,
+                          gpu_temp_source: Option<&str>,
+                          package_temp_c: Option<f64>)
+    -> Option<(f64, &'static str)> {
+    let measured = gpu_temp_c.is_some()
+        && !gpu_temp_source.map(|s| s.contains("proxy"))
+            .unwrap_or(false);
+    if measured || vendor != Some("intel") || discrete {
         return None;
     }
     package_temp_c.map(|t| (t,
@@ -2392,10 +2408,11 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_temp_sampled_ms;
                 }
                 // Intel iGPU proxy: package DTS, labeled.
-                if let Some((t, src)) = igpu_proxy_temp_ex(
+                if let Some((t, src)) = igpu_proxy_temp_refresh(
                     stats.gpu_vendor.as_deref(),
                     stats.gpu_discrete,
                     stats.gpu_temp_c,
+                    stats.gpu_temp_source.as_deref(),
                     // Measured package DTS directly; headline
                     // temp only when its source is DTS.
                     stats.cpu_package_temp_c.or_else(||
@@ -2403,10 +2420,14 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                             .cpu_temp_source.as_deref()
                             .map(|s| s.contains("dts"))
                             .unwrap_or(false)))) {
+                    let prev_age_ms = now_ms()
+                        .saturating_sub(stats.gpu_temp_sampled_ms);
                     stats.gpu_temp_c = Some(t);
                     stats.gpu_temp_source = Some(src.into());
-                    stats.gpu_temp_sampled_ms =
-                        stats.cpu_temp_sampled_ms;
+                    // Freshest honest stamp: this cycle's DTS
+                    // read (cpu stamp can lag the cycle).
+                    stats.gpu_temp_sampled_ms = stats
+                        .cpu_temp_sampled_ms.max(stats.sampled_ms);
                     for g in stats.gpus.iter_mut()
                         .filter(|g| g.primary) {
                         g.temp_c = Some(t);
@@ -2414,6 +2435,15 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     }
                     log_gpu_thermal("intel", Some(t), src,
                         "no measured igpu sensor");
+                    if prev_age_ms > 15_000 {
+                        crate::hap::tstat_log(&format!(
+                            "gpu-thermal proxy refresh: \
+                             temp={t:.0}C prev_age_ms={prev_age_ms} \
+                             sampled_ms={} age_ms={}",
+                            stats.gpu_temp_sampled_ms,
+                            now_ms().saturating_sub(
+                                stats.gpu_temp_sampled_ms)));
+                    }
                 }
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
@@ -3324,6 +3354,14 @@ mod tests {
         assert!(!is_discrete_gpu("Intel(R) UHD Graphics", 0.0));
         assert_eq!(igpu_proxy_temp_ex(Some("intel"), true,
             None, Some(83.0)), None);
+        // Existing proxy refreshes; measured blocks.
+        assert_eq!(igpu_proxy_temp_refresh(Some("intel"),
+            false, Some(70.0),
+            Some("intel-igpu/package-dts (proxy, not measured iGPU)"),
+            Some(72.0)).map(|(t, _)| t), Some(72.0));
+        assert_eq!(igpu_proxy_temp_refresh(Some("intel"),
+            false, Some(81.0), Some("lhm wmi"), Some(72.0)),
+            None);
         assert!(gpu_temp_fallback("intel", true, false)
             .contains("proxy not applicable"));
         assert!(gpu_temp_fallback("amd", true, true)
