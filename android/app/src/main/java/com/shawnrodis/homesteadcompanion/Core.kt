@@ -240,6 +240,20 @@ object Gauges {
     }
 }
 
+/** Signed-in account line, collapsed by default: masked
+ *  summary, full address only on expand (Accounts tab). */
+object AccountLabel {
+    fun masked(raw: String): String {
+        val v = raw.trim()
+        if (v.isEmpty()) return ""
+        val dots = "\u2022\u2022\u2022"
+        val at = v.indexOf('@')
+        if (at > 0) return v.first() + dots + v.substring(at)
+        return if (v.length > 4)
+            v.take(2) + dots + v.takeLast(2) else dots
+    }
+}
+
 /** Refresh intervals: same options as desktop tiles
  *  (WEATHER_INTERVALS_MIN / CAR_POLL_INTERVALS_MIN in src/main.rs).
  *  Defaults match desktop: car 60 min, thermostat 30 min. */

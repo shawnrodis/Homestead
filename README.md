@@ -213,6 +213,15 @@ rate-limited catalog is left alone. The log names the
 trigger, each computer's cache and catalog age, the
 re-check decision and reason, fetch time, and verdicts.
 
+Patched 2026-12-30 (Companion v0.14.0): interface cleanup,
+nothing removed — Apps hides Update all when nothing is
+owed, build/served-by and the wattage breakdown sit behind
+Details, freshness reads "Updated just now", and tiles drop
+the tap hint; Accounts merges the OpenVPN explanations into
+one Details and collapses signed-in emails to a masked line;
+Settings About/Diagnostics are tighter. Every expand/collapse
+is logged.
+
 Patched 2026-12-30 (desktop v2.11.0 + Companion v0.14.0):
 CPU temperature and thermal throttling no longer depend on
 package watts reading. A CPU with a working DTS sensor but

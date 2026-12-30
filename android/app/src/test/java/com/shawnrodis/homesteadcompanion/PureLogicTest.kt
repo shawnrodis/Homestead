@@ -317,6 +317,19 @@ class HomeRefreshTest {
         assertEquals(false, HomeRefresh.wakeCar("worker"))
     }
 
+    @Test fun updatedAndMaskedLabels() {
+        assertEquals("Updated just now", Fleet.updatedLabel(0))
+        assertEquals("Updated just now", Fleet.updatedLabel(59))
+        assertEquals("Updated 2 min ago", Fleet.updatedLabel(120))
+        assertEquals("Updated 1 day ago", Fleet.updatedLabel(90_000))
+        assertEquals("Updated 3 days ago",
+            Fleet.updatedLabel(3 * 86_400))
+        assertEquals("s•••@example.com",
+            AccountLabel.masked("shawn@example.com"))
+        assertEquals("+1•••96", AccountLabel.masked("+18045550196"))
+        assertEquals("", AccountLabel.masked("  "))
+    }
+
     @Test fun ageLabelNamesAgeOrUnknown() {
         val now = 1_000_000L
         assertEquals("90s", HomeRefresh.ageLabel(now, now - 90_000L))

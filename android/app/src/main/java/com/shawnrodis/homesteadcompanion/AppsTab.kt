@@ -508,10 +508,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             },
             color = Orange, fontSize = 11.sp)
     } else if (selectedFleet?.fetchedAtMs != null) {
-        Text("Updated " + Fleet.ageLabel(
-            ((System.currentTimeMillis() -
-                selectedFleet.fetchedAtMs!!) / 1000)
-                .coerceAtLeast(0)) + " ago",
+        Text(Fleet.updatedLabel(
+            (System.currentTimeMillis() -
+                selectedFleet.fetchedAtMs!!) / 1000),
             color = Dim, fontSize = 11.sp)
     }
 
@@ -547,21 +546,23 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     Fleet.timeLabel(it),
                     color = Dim, fontSize = 11.sp) }
         }
-        Text("Homestead ${Fleet.versionLabel(catalog.homesteadVersion)} " +
+        CollapsibleLine(
+            "Homestead ${Fleet.versionLabel(catalog.homesteadVersion)}",
             "build=${catalog.buildStamp ?: "—"} " +
-            "served_by=${catalog.servedBy ?: "—"}",
-            color = Dim, fontSize = 11.sp)
+                "served_by=${catalog.servedBy ?: "—"}",
+            "apps build/served")
+        // Hidden entirely when nothing is owed.
+        val owed = catalog.apps.filter {
+            Fleet.updateVerdict(it) == "Update owed" }
+        if (owed.isNotEmpty()) {
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val owed = catalog.apps.filter {
-                Fleet.updateVerdict(it) == "Update owed" }
             ActionChip(
-                if (owed.isEmpty()) "Update all (none owed)"
-                else "Update all (${owed.size})",
-                filled = owed.isNotEmpty(),
-                enabled = owed.isNotEmpty() &&
-                    owed.none { busyApps[selected.id + "|" + it.id] == true }) {
+                "Update all (${owed.size})",
+                filled = true,
+                enabled = owed.none {
+                    busyApps[selected.id + "|" + it.id] == true }) {
                 // Sequential per-app queue with a landed
                 // confirmation per app (LR sequences the
                 // installs; Companion confirms each result).
@@ -593,6 +594,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     }
                 }.apply { isDaemon = true }.start()
             }
+        }
         }
         progress[selected.id + "|(catalog)"]?.let {
             Text(it, color = Dim, fontSize = 11.sp) }
@@ -954,10 +956,6 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             Text(it, color = Dim, fontSize = 10.sp,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        Text(if (expanded) "Tap to collapse"
-            else "Tap for actions",
-            color = Accent, fontSize = 10.sp, maxLines = 1,
-            softWrap = false)
     }
 }
 

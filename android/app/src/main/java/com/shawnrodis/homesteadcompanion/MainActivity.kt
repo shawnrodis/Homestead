@@ -1272,15 +1272,59 @@ fun CardBox(borderColor: Color = Border,
  *  summary visible — same cleanup as desktop Settings. */
 @Composable
 fun DetailsText(summary: String, body: String) {
+    val ctx = LocalContext.current
     var open by remember { mutableStateOf(false) }
     Text(summary, color = Dim, fontSize = 12.sp)
     Text(
         if (open) "▾ Details" else "▸ Details",
         color = Txt, fontSize = 12.sp,
-        modifier = Modifier.clickable { open = !open }
-            .padding(vertical = 2.dp),
+        modifier = Modifier.clickable {
+            open = !open
+            UiLog.tap(ctx, "details '$summary'",
+                if (open) "expanded" else "collapsed")
+        }.padding(vertical = 2.dp),
     )
     if (open) Text(body, color = Dim, fontSize = 11.sp)
+}
+
+/** One collapsed line; tap expands the body below it.
+ *  logLabel is generic — never the body (emails, stamps). */
+@Composable
+fun CollapsibleLine(summary: String, body: String,
+                    logLabel: String) {
+    val ctx = LocalContext.current
+    var open by remember(summary, body) { mutableStateOf(false) }
+    Text(
+        (if (open) "▾ " else "▸ ") + summary,
+        color = Dim, fontSize = 11.sp,
+        modifier = Modifier.clickable {
+            open = !open
+            UiLog.tap(ctx, "collapsible '$logLabel'",
+                if (open) "expanded" else "collapsed")
+        }.padding(vertical = 2.dp),
+    )
+    if (open) Text(body, color = Dim, fontSize = 11.sp)
+}
+
+/** Collapsed section under a Details-style toggle; the
+ *  content (explanations, breakdowns) stays one tap away. */
+@Composable
+fun DetailsSection(label: String,
+                   content: @Composable ColumnScope.() -> Unit) {
+    val ctx = LocalContext.current
+    var open by remember(label) { mutableStateOf(false) }
+    Text(
+        (if (open) "▾ " else "▸ ") + label,
+        color = Txt, fontSize = 12.sp,
+        modifier = Modifier.clickable {
+            open = !open
+            UiLog.tap(ctx, "details section '$label'",
+                if (open) "expanded" else "collapsed")
+        }.padding(vertical = 2.dp),
+    )
+    if (open) Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        content = content)
 }
 
 /** Compact pill action (Computers tab): filled accent, or outlined. */
@@ -2451,7 +2495,7 @@ fun PcStatsCard(
             awake == false -> {
                 Text("Unreachable — Homestead not responding" +
                     if (lastSeenMs > 0) " \u00b7 last seen " +
-                        "${(System.currentTimeMillis() - lastSeenMs) / 60000} min ago"
+                        Gauges.ago(lastSeenMs)
                     else "", color = Dim, fontSize = 12.sp)
             }
             st?.enabled == false -> {
@@ -2678,6 +2722,10 @@ fun PcStatsCard(
                             maxLines = 1, softWrap = false,
                             modifier = Modifier.width(if (detailed) 138.dp else 122.dp))
                     }
+                    // Explanation collapsed: gauge + total stay
+                    // visible; measured/modeled caption and the
+                    // estimate breakdown are one tap away.
+                    DetailsSection("Wattage details") {
                     fun w(v: Double?) = v?.let { "%.0f W".format(it) } ?: "--"
                     val tempsCaption = listOfNotNull(
                         cpuTemp.takeIf { it.isNotEmpty() }
@@ -2723,6 +2771,7 @@ fun PcStatsCard(
                                         * 100),
                             color = Dim, fontSize = 11.sp)
                     }
+                    }
                 }
                 // Desktop patch identity: version + build
                 // stamp (same-version patches differ) + who
@@ -2739,13 +2788,10 @@ fun PcStatsCard(
                         color = Dim, fontSize = 11.sp)
                 }
                 st.userIdleSecs?.let { idle ->
+                    // Gauges.ago: "1 day ago", never "1 days ago".
                     Text(
-                        "Last used " + when {
-                            idle < 60 -> "just now"
-                            idle < 3600 -> "${idle / 60} min ago"
-                            idle < 86400 -> "${idle / 3600} hr ago"
-                            else -> "${idle / 86400} days ago"
-                        },
+                        "Last used " + Gauges.ago(
+                            System.currentTimeMillis() - idle * 1000),
                         color = Dim, fontSize = 11.sp,
                     )
                 }
@@ -3116,7 +3162,10 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         }
         store.get("car_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
         if (Repo.droneSignedIn(ctx)) {
-            Text(store.get("drone_email") ?: "", color = Dim, fontSize = 12.sp)
+            (store.get("drone_email") ?: "").takeIf {
+                it.isNotBlank() }?.let { email ->
+                CollapsibleLine(AccountLabel.masked(email), email,
+                    "car account email") }
             ActionChip("Sign out") {
                 store.putSecret("drone_refresh", null); store.putSecret("drone_device", null)
                 store.putSecret("drone_id", null); store.put("drone_id_exp", null)
@@ -3187,7 +3236,10 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
         }
         store.get("thermo_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
         if (Repo.resideoSignedIn(ctx)) {
-            Text(store.get("resideo_email") ?: "", color = Dim, fontSize = 12.sp)
+            (store.get("resideo_email") ?: "").takeIf {
+                it.isNotBlank() }?.let { email ->
+                CollapsibleLine(AccountLabel.masked(email), email,
+                    "thermostat account email") }
             ActionChip("Sign out") {
                 store.putSecret("resideo_refresh", null); store.thermo = null
                 store.put("resideo_mac", null)
@@ -3233,7 +3285,9 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                 Text("● Signed in", color = Green, fontSize = 12.sp)
         }
         if (Tuya.signedIn(ctx)) {
-            Text(Tuya.username(ctx), color = Dim, fontSize = 12.sp)
+            Tuya.username(ctx).takeIf { it.isNotBlank() }?.let { user ->
+                CollapsibleLine(AccountLabel.masked(user), user,
+                    "smart life account") }
             Text("Plugs are discovered and power-cycled directly " +
                 "from this phone.", color = Dim, fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3470,11 +3524,9 @@ fun SettingsTab(
     }
     CardBox {
         Text("About", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Homestead Companion v${Updater.VERSION}",
-            color = Txt, fontSize = 13.sp)
-        Text("Thermostat + car + Computer stats + Wake-on-LAN widgets — " +
-            "the things the official apps don't widget, paired " +
-            "with desktop Homestead.",
+        Text("Homestead Companion v${Updater.VERSION} — thermostat, " +
+            "car, computer stats, and Wake-on-LAN widgets, " +
+            "paired with desktop Homestead.",
             color = Dim, fontSize = 12.sp)
         DetailsText(
             "OpenVPN route: OpenVPN3 core (AGPLv3).",
@@ -3490,9 +3542,11 @@ fun SettingsTab(
     }
     CardBox {
         Text("Diagnostics log", fontWeight = FontWeight.Bold, color = Txt)
-        Text("Always on — copy it if something misbehaves, or Send log " +
-            "opens a prefilled GitHub issue to review and submit. " +
-            "Nothing is sent automatically.", color = Dim, fontSize = 12.sp)
+        DetailsText(
+            "Always on. Nothing is sent automatically.",
+            "Copy it if something misbehaves, or Send log opens " +
+                "a prefilled GitHub issue to review and submit.",
+        )
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -3781,18 +3835,6 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
             )
         }
         Text(snap.detail, color = Dim, fontSize = 12.sp)
-        if (snap.hasProfile) {
-            DetailsText(
-                "Connects automatically when needed away from home.",
-                "On Wi-Fi it stays off while a paired computer " +
-                    "answers over the home network, and starts if " +
-                    "that stops answering. Disconnects shortly " +
-                    "after Companion leaves the " +
-                    "foreground, to save battery and free Android's " +
-                    "single VPN slot. Remove the profile to turn " +
-                    "this off.",
-            )
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ActionChip(
                 if (snap.hasProfile) "Replace .ovpn" else "Import .ovpn",
@@ -3823,9 +3865,24 @@ fun OpenVpnCard(run: (String, () -> Unit) -> Unit) {
                 ActionChip("Remove", color = Danger) { showRemove = true }
             }
         }
+        // One merged Details (was two): auto-connect + scope.
         DetailsText(
-            "Only Companion's own traffic uses this tunnel.",
-            "Other apps are unaffected. Android allows one VPN " +
+            if (snap.hasProfile)
+                "Connects automatically away from home; only " +
+                    "Companion traffic uses this tunnel."
+            else "Only Companion's own traffic uses this tunnel.",
+            (if (snap.hasProfile)
+                "Connects automatically when needed away from home. "
+            else "With a profile imported, it connects " +
+                "automatically when needed away from home. ") +
+                "On Wi-Fi it stays off while a paired computer " +
+                "answers over the home network, and starts if " +
+                "that stops answering. Disconnects shortly " +
+                "after Companion leaves the foreground, to save " +
+                "battery and free Android's single VPN slot. " +
+                "Remove the profile to turn this off. " +
+                "Only Companion's own traffic uses this tunnel. " +
+                "Other apps are unaffected. Android allows one VPN " +
                 "at a time, so this can replace another VPN and " +
                 "another VPN can replace this. The profile and " +
                 "credentials are stored encrypted on this phone, " +

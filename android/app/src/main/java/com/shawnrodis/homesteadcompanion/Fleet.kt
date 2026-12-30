@@ -142,6 +142,19 @@ object Fleet {
             .format(Date(ms))
     }
 
+    /** Apps freshness line: "Updated just now", never
+     *  "Updated 5s old ago". Singular day included. */
+    fun updatedLabel(secs: Long): String {
+        val s = secs.coerceAtLeast(0)
+        return "Updated " + when {
+            s < 60 -> "just now"
+            s < 3600 -> "${s / 60} min ago"
+            s < 86_400 -> "${s / 3600} hr ago"
+            s < 172_800 -> "1 day ago"
+            else -> "${s / 86_400} days ago"
+        }
+    }
+
     fun ageLabel(secs: Long?): String = when {
         secs == null -> "unknown age"
         secs < 90 -> "${secs}s old"
