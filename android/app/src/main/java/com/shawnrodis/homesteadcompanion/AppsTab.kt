@@ -140,9 +140,19 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     val pcs = remember { Pcs.list(ctx) }
     var selectedId by remember {
         mutableStateOf(Pcs.active(ctx)?.id ?: pcs.firstOrNull()?.id) }
+    // Instant render: last good catalog per computer
+    // (labeled cached with its age), pending placeholder
+    // where a computer has never answered. The refresh
+    // then replaces each computer as it lands.
     var fleets by remember {
-        mutableStateOf<List<Fleet.PcFleet>?>(null) }
+        mutableStateOf(pcs.map { pc ->
+            Fleet.cachedFleet(ctx, pc)
+                ?: Fleet.PcFleet(pc.name, null, pending = true)
+        }) }
     var loading by remember { mutableStateOf(false) }
+    var refreshGen by remember { mutableStateOf(0) }
+    // Render timing lines already logged, gen|pc.
+    val renderLogged = remember { mutableSetOf<String>() }
     // Per-app action progress: "appId" -> status line.
     val progress = remember { mutableStateMapOf<String, String>() }
     // Button lock: pressed action disables that app's
@@ -164,13 +174,66 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             return
         }
         loading = true
+        // Clear last round's errors; computers without a
+        // cache go back to "checking", cached ones keep
+        // showing (labeled) until their answer lands.
+        fleets = fleets.map { f ->
+            f.copy(error = null, pending = f.catalog == null) }
+        val gen = ++refreshGen
+        val main = android.os.Handler(
+            android.os.Looper.getMainLooper())
         DiagLog.log(ctx, "fleet fetch: refresh tapped, " +
-            "fetching ${pcs.size} computer(s)")
-        Thread {
-            val result = Fleet.allCatalogs(ctx, pcs)
-            android.os.Handler(android.os.Looper.getMainLooper())
-                .post { fleets = result; loading = false }
-        }.apply { isDaemon = true }.start()
+            "fetching ${pcs.size} computer(s) gen=$gen")
+        // Soft deadline: stop calling it "refreshing" after
+        // 20 s even if a dead computer is still climbing
+        // its ladder. Its late answer still lands and
+        // replaces the cache; a re-tap joins that same
+        // in-flight fetch instead of starting a second one.
+        main.postDelayed({
+            if (gen == refreshGen && loading) {
+                loading = false
+                fleets = fleets.map { f ->
+                    if (f.pending) f.copy(pending = false,
+                        error = "still checking — no answer " +
+                            "after 20s (asleep, off, or no " +
+                            "direct route)")
+                    else f
+                }
+                DiagLog.log(ctx, "fleet fetch: soft " +
+                    "deadline 20s gen=$gen — showing what " +
+                    "landed, late answers still accepted")
+            }
+        }, 20_000)
+        Fleet.refreshCatalogs(ctx, pcs,
+            onPc = { i, incoming ->
+                main.post {
+                    if (gen != refreshGen) return@post
+                    val t0 = System.currentTimeMillis()
+                    fleets = fleets.mapIndexed { j, existing ->
+                        if (j == i) Fleet.mergeFleetResult(
+                            existing, incoming)
+                        else existing
+                    }
+                    val key = "$gen|${pcs[i].id}"
+                    if (renderLogged.add(key)) {
+                        // Next main-loop turn: recomposition
+                        // for this computer has been scheduled.
+                        main.post {
+                            DiagLog.log(ctx, "fleet timing: " +
+                                "${pcs[i].name} render_ms=" +
+                                "${System.currentTimeMillis() - t0} " +
+                                "gen=$gen source=" +
+                                if (incoming.catalog != null)
+                                    "fresh" else "error")
+                        }
+                    }
+                }
+            },
+            onSettled = {
+                main.post {
+                    if (gen == refreshGen) loading = false
+                }
+            })
     }
     LaunchedEffect(Unit) { refresh() }
 
@@ -178,8 +241,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         ?: pcs.firstOrNull()
     // allCatalogs preserves pcs order; match by position,
     // not name (paired name may differ from hostname).
+    val displayFleets = Fleet.withKnownLatest(fleets)
     val selectedFleet = selected?.let { sel ->
-        fleets?.getOrNull(pcs.indexOfFirst { it.id == sel.id }) }
+        displayFleets.getOrNull(
+            pcs.indexOfFirst { it.id == sel.id }) }
     val catalog = selectedFleet?.catalog
 
     fun queueAction(pc: PairedPc, action: String,
@@ -255,20 +320,42 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         return
     }
 
-    // Fleet health header across all computers.
-    fleets?.let { all ->
+    // Fleet health header across all computers. Cached
+    // and still-checking computers are named as such —
+    // cached data never counts as freshly reachable.
+    run {
+        val all = displayFleets
         val health = Fleet.health(all)
+        val cachedCount = all.count {
+            it.catalog != null && it.fromCache }
+        val pendingNames = all.filter { it.pending }
+            .map { it.pcName }
         CardBox(borderColor = if (health.drift.isNotEmpty()
             || health.crashBadges > 0) Orange else Border) {
             Text("Fleet health", fontWeight = FontWeight.Bold,
                 color = Txt, fontSize = 14.sp)
-            Text("${health.reachable} of ${health.total} " +
-                "computers reachable · ${health.updatesOwed} " +
-                "update(s) owed" +
-                if (health.crashBadges > 0)
-                    " · ${health.crashBadges} crash badge(s)"
-                else "",
+            Text(if (cachedCount > 0 || pendingNames.isNotEmpty())
+                    "${health.reachable} of ${health.total} " +
+                        "computers with data · $cachedCount " +
+                        "cached · ${pendingNames.size} still " +
+                        "checking · ${health.updatesOwed} " +
+                        "update(s) owed so far" +
+                        if (health.crashBadges > 0)
+                            " · ${health.crashBadges} " +
+                                "crash badge(s)"
+                        else ""
+                else "${health.reachable} of ${health.total} " +
+                    "computers reachable · " +
+                    "${health.updatesOwed} update(s) owed" +
+                    if (health.crashBadges > 0)
+                        " · ${health.crashBadges} crash badge(s)"
+                    else "",
                 color = Txt, fontSize = 12.sp)
+            if (pendingNames.isNotEmpty()) {
+                Text("Checking " +
+                    pendingNames.joinToString(", ") + "…",
+                    color = Dim, fontSize = 11.sp)
+            }
             health.drift.forEach {
                 Text("Version drift: $it", color = Orange,
                     fontSize = 12.sp)
@@ -276,13 +363,14 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             health.staleWarnings.forEach {
                 Text(it, color = Orange, fontSize = 11.sp)
             }
-            all.filter { it.catalog == null }.forEach {
-                Text("${it.pcName}: ${it.error ?: "unreachable"}",
-                    color = Danger, fontSize = 11.sp)
-            }
+            all.filter { it.catalog == null && !it.pending }
+                .forEach {
+                    Text("${it.pcName}: " +
+                        (it.error ?: "unreachable"),
+                        color = Danger, fontSize = 11.sp)
+                }
         }
-    } ?: Text("Checking every paired computer…",
-        color = Dim, fontSize = 12.sp)
+    }
 
     // Computer chooser, always explicit.
     @OptIn(ExperimentalLayoutApi::class)
@@ -301,7 +389,11 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     actionMsg?.let { Text(it, color = Dim, fontSize = 12.sp) }
 
     if (catalog == null) {
-        if (!loading) CardBox {
+        if (selectedFleet?.pending == true) CardBox {
+            Text("Checking ${selected.name}…",
+                color = Dim, fontSize = 12.sp)
+        }
+        if (selectedFleet?.pending != true) CardBox {
             Text(selectedFleet?.error
                 ?: "No answer from ${selected.name} yet.",
                 color = Danger, fontSize = 12.sp)
@@ -320,6 +412,27 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         ) { fallbackLogs = false }
         CopyAllLogsButton()
         return
+    }
+
+    // Freshness banner: cached copies say so, with age;
+    // a failed refresh over a cache names the failure.
+    if (selectedFleet?.fromCache == true) {
+        Text("Showing " + Fleet.cachedLabel(
+                selectedFleet.fetchedAtMs,
+                System.currentTimeMillis()) +
+            when {
+                selectedFleet.error != null ->
+                    " — refresh failed: ${selectedFleet.error}"
+                loading -> " — refreshing…"
+                else -> ""
+            },
+            color = Orange, fontSize = 11.sp)
+    } else if (selectedFleet?.fetchedAtMs != null) {
+        Text("Updated " + Fleet.ageLabel(
+            ((System.currentTimeMillis() -
+                selectedFleet.fetchedAtMs!!) / 1000)
+                .coerceAtLeast(0)) + " ago",
+            color = Dim, fontSize = 11.sp)
     }
 
     CardBox {
@@ -662,9 +775,9 @@ fun AppIcon(pc: PairedPc, app: Fleet.FleetApp,
             size: androidx.compose.ui.unit.Dp) {
     val ctx = LocalContext.current
     var bmp by remember(pc.id, app.id, app.iconFingerprint) {
-        mutableStateOf<Bitmap?>(null) }
+        mutableStateOf(Fleet.iconCached(ctx, pc, app)) }
     LaunchedEffect(pc.id, app.id, app.iconFingerprint) {
-        if (app.iconFingerprint != null) Thread {
+        if (bmp == null && app.iconFingerprint != null) Thread {
             val loaded = Fleet.icon(ctx, pc, app)
             android.os.Handler(android.os.Looper.getMainLooper())
                 .post { bmp = loaded }

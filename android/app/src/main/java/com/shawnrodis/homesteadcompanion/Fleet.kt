@@ -510,7 +510,17 @@ object Fleet {
 
     data class PcFleet(val pcName: String,
                        val catalog: Catalog?,
-                       val error: String? = null)
+                       val error: String? = null,
+                       // When this catalog was actually fetched
+                       // from the computer (epoch ms). Cached
+                       // copies keep their original stamp so
+                       // the UI can label their age and never
+                       // present them as fresh.
+                       val fetchedAtMs: Long? = null,
+                       val fromCache: Boolean = false,
+                       // No answer yet this refresh (and no
+                       // cache to show): still checking.
+                       val pending: Boolean = false)
 
     data class Health(
         val reachable: Int, val total: Int,
@@ -638,6 +648,38 @@ object Fleet {
     // ---- tile icons (broker-served, phone-cached) ----
 
     private val iconMem = mutableMapOf<String, Bitmap>()
+    // Icons proven absent/unreachable this session, by
+    // pc|app|fingerprint: a refresh must not re-climb the
+    // route ladder for every tile that has no icon.
+    private val iconMiss = mutableSetOf<String>()
+    // One network fetch per icon at a time; duplicate
+    // tiles (grid + expanded card) share the result.
+    private val iconInFlight =
+        java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    private fun iconKey(pc: PairedPc, app: FleetApp): String? =
+        app.iconFingerprint?.let { "${pc.id}|${app.id}|$it" }
+
+    private fun iconFile(ctx: Context, key: String): File =
+        File(File(ctx.cacheDir, "fleet-icons"),
+            key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".png")
+
+    /** Memory/disk icon only — no network. Lets tiles
+     *  render their real icon in the first frame instead
+     *  of flashing the initial tile while a thread loads. */
+    fun iconCached(ctx: Context, pc: PairedPc,
+                   app: FleetApp): Bitmap? {
+        val key = iconKey(pc, app) ?: return null
+        synchronized(iconMem) { iconMem[key]?.let { return it } }
+        val file = iconFile(ctx, key)
+        if (!file.isFile || file.length() == 0L) return null
+        val bmp = try {
+            val bytes = file.readBytes()
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (e: Exception) { null } ?: return null
+        synchronized(iconMem) { iconMem[key] = bmp }
+        return bmp
+    }
 
     /** Real app icon from the computer's Launching
      *  Reality icon cache, cached on the phone by the
@@ -645,18 +687,37 @@ object Fleet {
      *  Null = no icon cached there (initial tile instead);
      *  never throws. Blocking. */
     fun icon(ctx: Context, pc: PairedPc, app: FleetApp): Bitmap? {
-        val fp = app.iconFingerprint ?: return null
-        val key = "${pc.id}|${app.id}|$fp"
-        synchronized(iconMem) { iconMem[key]?.let { return it } }
+        val key = iconKey(pc, app) ?: return null
+        iconCached(ctx, pc, app)?.let { return it }
+        synchronized(iconMiss) { if (key in iconMiss) return null }
+        val lock = iconInFlight.getOrPut(key) { Any() }
+        synchronized(lock) {
+            // Another tile may have fetched it while we waited.
+            iconCached(ctx, pc, app)?.let { return it }
+            synchronized(iconMiss) { if (key in iconMiss) return null }
+            return iconFetch(ctx, pc, app, key)
+        }
+    }
+
+    private fun iconFetch(ctx: Context, pc: PairedPc,
+                          app: FleetApp, key: String): Bitmap? {
         val dir = File(ctx.cacheDir, "fleet-icons")
-        val file = File(dir, key.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".png")
+        val file = iconFile(ctx, key)
         val bytes = try {
-            if (file.isFile && file.length() > 0) file.readBytes()
-            else {
+            run {
+                // Short timeout: an icon is decoration, and
+                // the route was just proven by the catalog
+                // fetch — never hold a tile (or the per-PC
+                // route lock) for a full ladder climb.
                 val o = Power.call(ctx, "GET",
                     "/power/lr-icon?app=${app.id}",
-                    timeoutMs = 15000, pc = pc, body = peerBody())
-                val b64 = str(o, "icon_png_b64") ?: return null
+                    timeoutMs = fleetTimeoutMs(
+                        Power.lastRouteLabel(pc)),
+                    pc = pc, body = peerBody())
+                val b64 = str(o, "icon_png_b64") ?: run {
+                    synchronized(iconMiss) { iconMiss += key }
+                    return null
+                }
                 val decoded = Base64.getDecoder().decode(b64)
                 dir.mkdirs()
                 // Bound the cache: drop this app's old icons.
@@ -670,14 +731,104 @@ object Fleet {
                 decoded
             }
         } catch (e: Exception) {
+            synchronized(iconMiss) { iconMiss += key }
             DiagLog.log(ctx, "fleet icon ${pc.name}/${app.id}: " +
-                "unavailable (${e.message}) — initial tile")
+                "unavailable (${e.message}) — initial tile, " +
+                "not retried this session")
             return null
         }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
             ?: return null
         synchronized(iconMem) { iconMem[key] = bmp }
         return bmp
+    }
+
+    // ---- refresh speed: timeouts, cache, merge ----
+
+    /** Catalog timeout by route knowledge (pure). A route
+     *  that already answered this session goes first in
+     *  the ladder, so fleet data needs only a short wait;
+     *  an unknown route still gets room to climb. Either
+     *  way the old flat 15 s (40 s ladder budget) is gone:
+     *  a dead computer must not hold the tab hostage, and
+     *  progressive rendering means it no longer blocks
+     *  the computers that did answer. */
+    fun fleetTimeoutMs(knownRoute: String?): Int =
+        if (knownRoute != null) 6_000 else 12_000
+
+    /** "cached copy from 5m old" wording (pure): cached
+     *  data is always labeled with its age. */
+    fun cachedLabel(fetchedAtMs: Long?, nowMs: Long): String =
+        if (fetchedAtMs == null) "cached copy, age unknown"
+        else "cached copy from " +
+            ageLabel(((nowMs - fetchedAtMs) / 1000)
+                .coerceAtLeast(0)) + " ago"
+
+    /** Merge one computer's refresh result over what is
+     *  on screen (pure). A failed refresh never blanks a
+     *  cached catalog: the cache stays, labeled, with the
+     *  failure named beside it. */
+    fun mergeFleetResult(existing: PcFleet?,
+                         incoming: PcFleet): PcFleet =
+        if (incoming.catalog != null) incoming
+        else if (existing?.catalog != null)
+            existing.copy(error = incoming.error,
+                pending = false)
+        else incoming
+
+    // Last good catalog per computer, memory + disk, so
+    // the Apps tab renders instantly and refreshes in
+    // place. Raw broker JSON is stored with its fetch
+    // stamp; parsing reuses parseCatalog unchanged.
+    private val catalogMem =
+        java.util.concurrent.ConcurrentHashMap<String, PcFleet>()
+
+    private fun catalogCacheFile(ctx: Context, pcId: String): File =
+        File(File(ctx.filesDir, "fleet-cache-v1"),
+            pcId.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".json")
+
+    private fun saveCatalogCache(ctx: Context, pc: PairedPc,
+                                 raw: JSONObject) {
+        val now = System.currentTimeMillis()
+        val fleet = PcFleet(pc.name,
+            parseCatalog(raw, pc.name),
+            fetchedAtMs = now, fromCache = false)
+        catalogMem[pc.id] = fleet
+        try {
+            val file = catalogCacheFile(ctx, pc.id)
+            file.parentFile?.mkdirs()
+            file.writeText(JSONObject()
+                .put("fetched_at_ms", now)
+                .put("catalog", raw).toString())
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "fleet cache ${pc.name}: " +
+                "save failed (${e.message}) — memory only")
+        }
+    }
+
+    /** Cached catalog for instant render, or null when
+     *  this computer has never answered. Always flagged
+     *  fromCache with its original fetch stamp. */
+    fun cachedFleet(ctx: Context, pc: PairedPc): PcFleet? {
+        catalogMem[pc.id]?.let {
+            return it.copy(fromCache = true, pending = false) }
+        val file = catalogCacheFile(ctx, pc.id)
+        if (!file.isFile) return null
+        return try {
+            val o = JSONObject(file.readText())
+            val fetchedAt = o.optLong("fetched_at_ms", 0L)
+                .takeIf { it > 0 }
+            val fleet = PcFleet(pc.name,
+                parseCatalog(o.getJSONObject("catalog"),
+                    pc.name),
+                fetchedAtMs = fetchedAt, fromCache = true)
+            catalogMem[pc.id] = fleet
+            fleet
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "fleet cache ${pc.name}: " +
+                "unreadable (${e.message}) — ignoring")
+            null
+        }
     }
 
     // ---- broker calls (blocking) ----
@@ -688,8 +839,11 @@ object Fleet {
     fun catalog(ctx: Context, pc: PairedPc): Catalog {
         try {
             val o = Power.call(ctx, "GET",
-                "/power/logs?catalog=1", timeoutMs = 15000,
+                "/power/logs?catalog=1",
+                timeoutMs = fleetTimeoutMs(
+                    Power.lastRouteLabel(pc)),
                 pc = pc, body = peerBody())
+            saveCatalogCache(ctx, pc, o)
             val result = parseCatalog(o, pc.name)
             DiagLog.log(ctx, "fleet catalog ${pc.name}: " +
                 "apps=${result.apps.size} " +
@@ -715,7 +869,10 @@ object Fleet {
     fun lrState(ctx: Context, pc: PairedPc): Catalog {
         try {
             val o = Power.call(ctx, "GET", "/power/lr-state",
-                timeoutMs = 15000, pc = pc, body = peerBody())
+                timeoutMs = fleetTimeoutMs(
+                    Power.lastRouteLabel(pc)),
+                pc = pc, body = peerBody())
+            saveCatalogCache(ctx, pc, o)
             return parseCatalog(o, pc.name)
         } catch (e: Exception) {
             val msg = logsErrorMessage(
@@ -1021,60 +1178,167 @@ object Fleet {
         return result
     }
 
-    /** Parallel catalog fetch for the Apps tab health
-     *  header / drift check. Blocking; per-PC failures
-     *  named, never fatal to the others. */
-    fun allCatalogs(ctx: Context, pcs: List<PairedPc>)
-        : List<PcFleet> {
+    // One in-flight catalog fetch per computer, shared by
+    // every refresh that asks while it runs: a re-tap (or
+    // the tab reopening) joins the established route
+    // session instead of queueing a second ladder climb
+    // behind the per-PC route lock.
+    private val catalogInFlight = java.util.concurrent
+        .ConcurrentHashMap<String,
+            MutableList<(PcFleet) -> Unit>>()
+    // Discrepancy lines already logged, by pc|fetchedAt:
+    // a joined/late result must not log them twice.
+    private val discrepancyLogged = mutableSetOf<String>()
+
+    /** Parallel, progressive catalog fetch for the Apps
+     *  tab. Every computer fetches at once on its own
+     *  thread; [onPc] fires (on a worker thread) the
+     *  moment that computer lands, so the UI renders it
+     *  without waiting for the slowest/dead one.
+     *  [onSettled] fires once when all have landed, with
+     *  latest-filled results; discrepancy logging runs
+     *  there, deduped per fetch. Timing is logged per
+     *  computer (route before/after, fetch ms, timeout)
+     *  plus one settle summary. Non-blocking. */
+    fun refreshCatalogs(ctx: Context, pcs: List<PairedPc>,
+                        onPc: (Int, PcFleet) -> Unit,
+                        onSettled: (List<PcFleet>) -> Unit) {
+        val startMs = System.currentTimeMillis()
         DiagLog.log(ctx, "fleet fetch: start computers=" +
-            pcs.joinToString(",") { it.name })
-        val results = ConcurrentLinkedQueue<Pair<Int, PcFleet>>()
-        val fetchStartMs = System.currentTimeMillis()
-        val threads = pcs.mapIndexed { i, pc ->
-            Thread {
-                val pcStartMs = System.currentTimeMillis()
-                results += i to try {
-                    PcFleet(pc.name, lrState(ctx, pc))
-                } catch (e: Exception) {
-                    PcFleet(pc.name, null,
-                        e.message ?: "unreachable")
-                }
+            pcs.joinToString(",") { pc ->
+                val cached = cachedFleet(ctx, pc)
+                pc.name + "[route=" +
+                    (Power.lastRouteLabel(pc) ?: "unknown") +
+                    " cache=" + (cached?.let {
+                        cachedLabel(it.fetchedAtMs, startMs) }
+                        ?: "none") + "]"
+            })
+        if (pcs.isEmpty()) { onSettled(emptyList()); return }
+        val results = arrayOfNulls<PcFleet>(pcs.size)
+        val fetchMs = LongArray(pcs.size) { -1 }
+        val remaining = java.util.concurrent.atomic
+            .AtomicInteger(pcs.size)
+        fun landed(i: Int, pc: PairedPc, fleet: PcFleet,
+                   ms: Long) {
+            results[i] = fleet
+            fetchMs[i] = ms
+            try { onPc(i, fleet) } catch (e: Exception) {
                 DiagLog.log(ctx, "fleet fetch: ${pc.name} " +
-                    "finished in " +
-                    "${System.currentTimeMillis() - pcStartMs}ms")
-            }.apply { isDaemon = true; start() }
-        }
-        val deadline = System.currentTimeMillis() + 45_000
-        for (t in threads) {
-            val wait = deadline - System.currentTimeMillis()
-            if (wait > 0) t.join(wait)
-        }
-        val byIndex = results.toMap()
-        val out = pcs.mapIndexed { i, pc ->
-            byIndex[i] ?: PcFleet(pc.name, null,
-                "timed out after " +
-                    "${System.currentTimeMillis() - fetchStartMs}ms " +
-                    "(asleep, off, or no direct route; " +
-                    "per-rung timings in the routes lines)")
-        }
-        val filled = withKnownLatest(out)
-        for (f in filled) {
-            if (f.catalog != null) {
-                DiagLog.log(ctx,
-                    "fleet fetch: ${f.pcName} ok apps=" +
-                        "${f.catalog.apps.size} lr=" +
-                        "${versionLabel(f.catalog.lrVersion)} " +
-                        "stale=${f.catalog.lrStale} " +
-                        "catalog_stale=${f.catalog.catalogStale}")
+                    "render callback failed (${e.message})")
+            }
+            if (remaining.decrementAndGet() != 0) return
+            val filled = withKnownLatest(
+                results.map { it!! })
+            for ((j, f) in filled.withIndex()) {
+                if (f.catalog == null) continue
+                val key = "${pcs[j].id}|${f.fetchedAtMs}"
+                val first = synchronized(discrepancyLogged) {
+                    discrepancyLogged.add(key) }
+                if (!first) continue
                 DiagLog.log(ctx,
                     discrepancySummary(f.pcName, f.catalog))
                 for (line in discrepancyLines(
                         f.pcName, f.catalog))
                     DiagLog.log(ctx, line)
             }
-            else DiagLog.log(ctx,
-                "fleet fetch: ${f.pcName} FAILED — ${f.error}")
+            DiagLog.log(ctx, "fleet timing: settled " +
+                "total_ms=${System.currentTimeMillis() - startMs} " +
+                pcs.indices.joinToString(" ") { j ->
+                    "${pcs[j].name}=${fetchMs[j]}ms" +
+                        if (results[j]?.catalog != null) ""
+                        else "(failed)"
+                })
+            try { onSettled(filled) } catch (e: Exception) {
+                DiagLog.log(ctx, "fleet fetch: settle " +
+                    "callback failed (${e.message})")
+            }
         }
-        return filled
+        pcs.forEachIndexed { i, pc ->
+            val callback: (PcFleet) -> Unit = { fleet ->
+                // Joined fetches report the original fetch
+                // duration via the stamp delta being ~0;
+                // the fetching thread logged the real ms.
+                landed(i, pc, fleet,
+                    fleet.fetchedAtMs?.let {
+                        (it - startMs).coerceAtLeast(0) } ?: -1)
+            }
+            val joined = synchronized(catalogInFlight) {
+                val existing = catalogInFlight[pc.id]
+                if (existing != null) {
+                    existing += callback; true
+                } else {
+                    catalogInFlight[pc.id] =
+                        mutableListOf(callback); false
+                }
+            }
+            if (joined) {
+                DiagLog.log(ctx, "fleet fetch: ${pc.name} " +
+                    "joined in-flight fetch (no second " +
+                    "ladder climb)")
+                return@forEachIndexed
+            }
+            Thread {
+                val routeBefore = Power.lastRouteLabel(pc)
+                val timeout = fleetTimeoutMs(routeBefore)
+                val t0 = System.currentTimeMillis()
+                val fleet = try {
+                    PcFleet(pc.name, lrState(ctx, pc),
+                        fetchedAtMs =
+                            System.currentTimeMillis(),
+                        fromCache = false)
+                } catch (e: Exception) {
+                    PcFleet(pc.name, null,
+                        e.message ?: "unreachable")
+                }
+                val ms = System.currentTimeMillis() - t0
+                DiagLog.log(ctx, "fleet timing: ${pc.name} " +
+                    "route_before=${routeBefore ?: "unknown"} " +
+                    "route_after=" +
+                    (Power.lastRouteLabel(pc) ?: "unknown") +
+                    " fetch_ms=$ms timeout_ms=$timeout " +
+                    if (fleet.catalog != null)
+                        "ok apps=${fleet.catalog.apps.size} " +
+                            "lr=${versionLabel(fleet.catalog.lrVersion)} " +
+                            "stale=${fleet.catalog.lrStale} " +
+                            "catalog_stale=${fleet.catalog.catalogStale}"
+                    else "FAILED — ${fleet.error}")
+                val callbacks = synchronized(catalogInFlight) {
+                    catalogInFlight.remove(pc.id)
+                        ?: mutableListOf()
+                }
+                for (cb in callbacks) try { cb(fleet) }
+                    catch (e: Exception) {
+                        DiagLog.log(ctx, "fleet fetch: " +
+                            "${pc.name} callback failed " +
+                            "(${e.message})")
+                    }
+            }.apply { isDaemon = true }.start()
+        }
     }
+
+    /** Blocking wrapper over [refreshCatalogs] for
+     *  callers that truly need the whole fleet at once.
+     *  Bounded: computers still out at the deadline are
+     *  named as timed out (their fetch keeps running and
+     *  still updates the cache when it lands). */
+    fun allCatalogs(ctx: Context, pcs: List<PairedPc>,
+                    deadlineMs: Long = 45_000)
+        : List<PcFleet> {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var settled: List<PcFleet>? = null
+        val partial = arrayOfNulls<PcFleet>(pcs.size)
+        refreshCatalogs(ctx, pcs,
+            onPc = { i, f -> partial[i] = f },
+            onSettled = { settled = it; latch.countDown() })
+        latch.await(deadlineMs,
+            java.util.concurrent.TimeUnit.MILLISECONDS)
+        settled?.let { return it }
+        return withKnownLatest(pcs.mapIndexed { i, pc ->
+            partial[i] ?: PcFleet(pc.name, null,
+                "timed out after ${deadlineMs}ms (asleep, " +
+                    "off, or no direct route; per-rung " +
+                    "timings in the routes lines)")
+        })
+    }
+
 }

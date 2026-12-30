@@ -896,3 +896,53 @@ class DiagLogHealthTest {
         assertEquals(null, DiagLog.parseHttpDateMs("junk"))
     }
 }
+
+class FleetRefreshSpeedTest {
+    private fun catalog() = Fleet.Catalog(
+        computer = "DESKTOP", homesteadVersion = "2.11.0",
+        buildStamp = null, servedBy = null,
+        lrInstalled = true, lrVersion = "0.1.0",
+        lrAgeSecs = 10, lrStale = false,
+        lrStaleReason = null, catalogAgeSecs = 10,
+        rateLimitUntil = null, nextCheckAt = null,
+        apps = emptyList())
+
+    @Test fun knownRouteGetsShortTimeout() {
+        assertEquals(6_000, Fleet.fleetTimeoutMs("LAN"))
+        assertEquals(6_000, Fleet.fleetTimeoutMs("VPN"))
+        assertEquals(12_000, Fleet.fleetTimeoutMs(null))
+    }
+
+    @Test fun failedRefreshKeepsLabeledCache() {
+        val cached = Fleet.PcFleet("DESKTOP", catalog(),
+            fetchedAtMs = 1_000L, fromCache = true)
+        val merged = Fleet.mergeFleetResult(cached,
+            Fleet.PcFleet("DESKTOP", null, "unreachable"))
+        // Cache stays on screen, still flagged cached with
+        // its original stamp; failure named beside it.
+        assertTrue(merged.catalog != null)
+        assertTrue(merged.fromCache)
+        assertEquals(1_000L, merged.fetchedAtMs)
+        assertEquals("unreachable", merged.error)
+        // A fresh answer replaces the cache outright.
+        val fresh = Fleet.PcFleet("DESKTOP", catalog(),
+            fetchedAtMs = 2_000L, fromCache = false)
+        val replaced = Fleet.mergeFleetResult(cached, fresh)
+        assertEquals(2_000L, replaced.fetchedAtMs)
+        assertEquals(false, replaced.fromCache)
+        // No cache: the failure itself is the result.
+        val bare = Fleet.mergeFleetResult(
+            Fleet.PcFleet("MAC", null, pending = true),
+            Fleet.PcFleet("MAC", null, "unreachable"))
+        assertNull(bare.catalog)
+        assertEquals("unreachable", bare.error)
+        assertEquals(false, bare.pending)
+    }
+
+    @Test fun cachedLabelAlwaysNamesAge() {
+        assertTrue(Fleet.cachedLabel(0L, 300_000L)
+            .contains("5m old"))
+        assertTrue(Fleet.cachedLabel(null, 300_000L)
+            .contains("age unknown"))
+    }
+}
