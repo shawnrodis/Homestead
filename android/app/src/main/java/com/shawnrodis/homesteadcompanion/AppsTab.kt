@@ -693,15 +693,35 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // status, versions, patch/updated. Two columns on a
     // phone in portrait, more when wider. Tap a tile to
     // expand its actions below the grid.
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val columns = (maxWidth / 170.dp).toInt()
-            .coerceIn(2, 4)
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            tileApps(catalog.apps).chunked(columns)
-                .forEach { rowApps ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()) {
-                    rowApps.forEach { app ->
+    // Separate sections per device: the selected
+    // computer's apps, this phone's mobile apps, and
+    // web/HTML apps. Platform gating applies inside
+    // each (Windows-only shows its reason, no Install).
+    val allApps = tileApps(catalog.apps)
+    val sections = listOf(
+        "On ${selected.name}" to allApps.filter {
+            it.logState != "phone_web_only" },
+        "This phone" to allApps.filter {
+            it.logState == "phone_web_only" &&
+                Fleet.phoneWeb(it)?.androidPackage != null },
+        "Web" to allApps.filter {
+            it.logState == "phone_web_only" &&
+                Fleet.phoneWeb(it)?.androidPackage == null },
+    ).filter { it.second.isNotEmpty() }
+    sections.forEach { (title, sectionApps) ->
+        Text(title, color = Dim, fontSize = 12.sp,
+            fontWeight = FontWeight.Bold)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val columns = (maxWidth / 170.dp).toInt()
+                .coerceIn(2, 4)
+            Column(verticalArrangement =
+                Arrangement.spacedBy(10.dp)) {
+                sectionApps.chunked(columns)
+                    .forEach { rowApps ->
+                    Row(horizontalArrangement =
+                        Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()) {
+                        rowApps.forEach { app ->
                         key(app.id) {
                             AppTile(selected, app,
                                 expanded = expandedId == app.id,
@@ -762,9 +782,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                     else "collapsed")
                             }
                         }
-                    }
-                    repeat(columns - rowApps.size) {
-                        Spacer(Modifier.weight(1f))
+                        }
+                        repeat(columns - rowApps.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
                     }
                 }
             }
