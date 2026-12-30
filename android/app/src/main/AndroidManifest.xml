@@ -36,6 +36,14 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Fleet phone-app detection: package visibility for
+         exactly Shawn's own Android apps, nothing else.
+         No QUERY_ALL_PACKAGES. -->
+    <queries>
+        <package android:name="com.shawnrodis.homesteadcompanion" />
+        <package android:name="com.shawnrodis.toolbox" />
+        <package android:name="com.shawnrodis.photocraftexpress" />
+    </queries>
 
     <application
         android:allowBackup="false"

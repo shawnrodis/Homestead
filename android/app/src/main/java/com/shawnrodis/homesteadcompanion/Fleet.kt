@@ -675,6 +675,107 @@ object Fleet {
         }
     }
 
+    /** Installed Android copy of a phone/web fleet app,
+     *  detected via the manifest <queries> packages only. */
+    data class PhoneInstall(
+        val packageName: String?,
+        val installed: Boolean,
+        val versionName: String?,
+        val versionCode: Long?,
+        val launchable: Boolean,
+    )
+
+    /** Current/owed verdict for a phone install vs the
+     *  catalog latest (pure). Same version = current;
+     *  older = owed; unknown latest = unknown, never
+     *  dressed up. Lumpiacraft has no Android package:
+     *  a web shortcut is not detectable without broad
+     *  launcher access, so it reports web-only. */
+    fun phoneVerdict(install: PhoneInstall?,
+                     latestVersion: String?): String {
+        if (install?.packageName == null) return "Web only"
+        if (!install.installed) return "Not installed"
+        val iv = install.versionName ?: return "Unknown"
+        val lv = latestVersion ?: return "Unknown"
+        fun parts(v: String) = v.trim().trimStart('v')
+            .split('.').map {
+                it.takeWhile { c -> c.isDigit() }
+                    .toLongOrNull() ?: 0L }
+        val a = parts(iv); val b = parts(lv)
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val x = a.getOrElse(i) { 0L }
+            val y = b.getOrElse(i) { 0L }
+            if (x < y) return "Update owed"
+            if (x > y) return "Current"
+        }
+        return "Current"
+    }
+
+    fun detectPhoneApp(ctx: Context, app: FleetApp)
+        : PhoneInstall? {
+        val pkg = phoneWeb(app)?.androidPackage ?: return null
+        return try {
+            val pm = ctx.packageManager
+            val info = if (android.os.Build.VERSION.SDK_INT >= 33)
+                pm.getPackageInfo(pkg,
+                    android.content.pm.PackageManager
+                        .PackageInfoFlags.of(0))
+            else @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, 0)
+            PhoneInstall(pkg, true, info.versionName,
+                if (android.os.Build.VERSION.SDK_INT >= 28)
+                    info.longVersionCode
+                else @Suppress("DEPRECATION")
+                    info.versionCode.toLong(),
+                pm.getLaunchIntentForPackage(pkg) != null)
+        } catch (e: Exception) {
+            PhoneInstall(pkg, false, null, null, false)
+        }
+    }
+
+    /** Phone section for Copy-all-logs: package, version,
+     *  build, verdict vs catalog latest, per phone app.
+     *  Discrepancy = catalog says owed/current while the
+     *  phone copy disagrees. */
+    fun phoneSection(ctx: Context,
+                     catalogs: List<Catalog>): String {
+        val latest = mutableMapOf<String, String?>()
+        for (c in catalogs) for (a in c.apps)
+            if (latest[a.id] == null)
+                latest[a.id] = a.latestVersion
+        val rows = listOf(
+            "companion" to "Homestead Companion",
+            "toolbox" to "Toolbox",
+            "photocraft" to "PhotoCraft",
+            "lumpiacraft" to "Lumpiacraft")
+        return buildString {
+            append("phone fleet apps (this phone; " +
+                "<queries> packages only)")
+            for ((id, label) in rows) {
+                val probe = FleetApp(id = id, label = label,
+                    logState = "phone_web_only",
+                    installed = null, installedVersion = null,
+                    latestVersion = latest[id],
+                    patchAt = null, lastUpdatedAt = null,
+                    updateState = null)
+                val install = detectPhoneApp(ctx, probe)
+                val verdict = phoneVerdict(
+                    install, latest[id])
+                append("\n$id: package=" +
+                    "${install?.packageName ?: "none (web)"} " +
+                    "installed=${install?.installed ?: false} " +
+                    "version=${install?.versionName ?: "—"} " +
+                    "build=${install?.versionCode ?: "—"} " +
+                    "latest=${latest[id] ?: "unknown"} " +
+                    "verdict=$verdict " +
+                    "launchable=${install?.launchable ?: false}")
+                if (id == "lumpiacraft") append(
+                    " note=web shortcut not detectable " +
+                        "without broad launcher access")
+            }
+        }
+    }
+
     // ---- tile icons (broker-served, phone-cached) ----
 
     private val iconMem = mutableMapOf<String, Bitmap>()
@@ -1289,6 +1390,10 @@ object Fleet {
                 "(newest lines)",
             DiagLog.text(ctx),
             maxLines = 400, maxChars = 24_000)
+        sections += BundleSection(
+            "Phone fleet apps — this phone",
+            phoneSection(ctx, pcs.mapNotNull {
+                cachedFleet(ctx, it)?.catalog }))
         val byIndex = perPc.toMap()
         pcs.forEachIndexed { i, pc ->
             val found = byIndex[i]

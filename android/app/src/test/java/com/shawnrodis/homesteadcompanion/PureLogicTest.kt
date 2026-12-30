@@ -777,6 +777,27 @@ class SendLogIssueUrlTest {
             app(true, "current", "phone_web_only")))
     }
 
+    @Test fun phoneVerdictCurrentOwedAbsentWeb() {
+        fun inst(v: String?) = Fleet.PhoneInstall(
+            "com.shawnrodis.toolbox", v != null, v,
+            if (v == null) null else 7L, v != null)
+        assertEquals("Current",
+            Fleet.phoneVerdict(inst("1.3.22"), "1.3.22"))
+        assertEquals("Update owed",
+            Fleet.phoneVerdict(inst("1.3.21"), "1.3.22"))
+        assertEquals("Current",
+            Fleet.phoneVerdict(inst("1.4.0"), "1.3.22"))
+        assertEquals("Not installed",
+            Fleet.phoneVerdict(inst(null), "1.3.22"))
+        assertEquals("Unknown",
+            Fleet.phoneVerdict(inst("1.3.22"), null))
+        assertEquals("Web only",
+            Fleet.phoneVerdict(null, "1.2.0"))
+        assertEquals("Web only", Fleet.phoneVerdict(
+            Fleet.PhoneInstall(null, false, null, null,
+                false), "1.2.0"))
+    }
+
     @Test fun fleetGzipRoundtrip() {
         val text = "log line with some detail\n".repeat(200)
         val encoded = Fleet.gzipB64(text)

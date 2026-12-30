@@ -167,6 +167,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var logsFor by remember { mutableStateOf<Fleet.FleetApp?>(null) }
     var notesFor by remember { mutableStateOf<String?>(null) }
     var confirmAlwaysForce by remember { mutableStateOf(false) }
+    var confirmPhoneInstall by remember {
+        mutableStateOf<Fleet.FleetApp?>(null) }
     var expandedId by remember { mutableStateOf<String?>(null) }
     var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
@@ -659,6 +661,46 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                 onPrimary = { action ->
                                     queueAction(selected, action,
                                         app) { refresh("app-action") }
+                                },
+                                phoneInstall = remember(
+                                    app.id, app.latestVersion) {
+                                    if (app.logState ==
+                                        "phone_web_only")
+                                        Fleet.detectPhoneApp(ctx, app)
+                                    else null
+                                },
+                                onPhonePrimary = {
+                                    val pw = Fleet.phoneWeb(app)
+                                    val install =
+                                        Fleet.detectPhoneApp(ctx, app)
+                                    val verdict = Fleet.phoneVerdict(
+                                        install, app.latestVersion)
+                                    DiagLog.log(ctx,
+                                        "fleet tile ${app.id}: " +
+                                            "phone primary " +
+                                            "verdict=$verdict " +
+                                            "installed=" +
+                                            "${install?.installed} " +
+                                            "version=" +
+                                            "${install?.versionName}")
+                                    when {
+                                        verdict == "Update owed" ||
+                                            verdict ==
+                                                "Not installed" ->
+                                            confirmPhoneInstall = app
+                                        install?.launchable == true &&
+                                            app.id != "companion" ->
+                                            pw?.androidPackage?.let {
+                                                ctx.packageManager
+                                                    .getLaunchIntentForPackage(it)
+                                                    ?.let { i ->
+                                                        ctx.startActivity(i)
+                                                    }
+                                            }
+                                        pw?.webUrl != null ->
+                                            openUrl(ctx, pw.webUrl)
+                                        else -> expandedId = app.id
+                                    }
                                 }) {
                                 expandedId =
                                     if (expandedId == app.id) null
@@ -725,51 +767,74 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             progress[selected.id + "|" + app.id]?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
             if (phoneOnly) {
-                Text(if (app.id == "companion")
-                    "This phone — you're in it. Updates " +
-                        "are in Settings."
-                    else "${app.label} is phone/web only — " +
-                        "there is no Windows install to " +
-                        "manage on ${selected.name}.",
-                    color = Dim, fontSize = 11.sp)
-                Fleet.phoneWeb(app)?.let { pw ->
-                    @OptIn(ExperimentalLayoutApi::class)
-                    FlowRow(
-                        horizontalArrangement =
-                            Arrangement.spacedBy(6.dp),
-                        verticalArrangement =
-                            Arrangement.spacedBy(6.dp)) {
-                        if (pw.androidPackage != null &&
-                            app.id != "companion") {
-                            val launch = ctx.packageManager
-                                .getLaunchIntentForPackage(
-                                    pw.androidPackage)
-                            if (launch != null) {
-                                ActionChip("Open on phone",
-                                    filled = true) {
-                                    DiagLog.log(ctx,
-                                        "fleet tile ${app.id}: " +
-                                            "open on phone")
-                                    ctx.startActivity(launch)
-                                }
-                            } else if (pw.apkUrl != null) {
-                                ActionChip("Get Android app",
-                                    filled = true) {
-                                    DiagLog.log(ctx,
-                                        "fleet tile ${app.id}: " +
-                                            "get Android app " +
-                                            pw.apkUrl)
-                                    openUrl(ctx, pw.apkUrl)
-                                }
+                val install = remember(app.id,
+                    app.latestVersion) {
+                    Fleet.detectPhoneApp(ctx, app) }
+                val pw = Fleet.phoneWeb(app)
+                val pVerdict = Fleet.phoneVerdict(
+                    install, app.latestVersion)
+                Text(when {
+                    app.id == "companion" ->
+                        "This phone — you're in it. " +
+                            "Package ${install?.packageName} · " +
+                            "v${install?.versionName} " +
+                            "build ${install?.versionCode}. " +
+                            "Updates are in Settings."
+                    install?.packageName == null ->
+                        "${app.label} is web only — a home-" +
+                            "screen shortcut can't be " +
+                            "detected without broad launcher " +
+                            "access."
+                    install.installed ->
+                        "On this phone: ${install.packageName} " +
+                            "· v${install.versionName} " +
+                            "build ${install.versionCode} · " +
+                            "$pVerdict" +
+                            (app.latestVersion?.let {
+                                " (latest v$it)" } ?: "")
+                    else ->
+                        "Not installed on this phone " +
+                            "(${install.packageName})" +
+                            (app.latestVersion?.let {
+                                " · latest v$it" } ?: "")
+                }, color = Dim, fontSize = 11.sp)
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(6.dp),
+                    verticalArrangement =
+                        Arrangement.spacedBy(6.dp)) {
+                    if (install?.launchable == true &&
+                        app.id != "companion") {
+                        ActionChip("Open on phone",
+                            filled = pVerdict != "Update owed") {
+                            DiagLog.log(ctx,
+                                "fleet tile ${app.id}: " +
+                                    "open on phone " +
+                                    "v${install.versionName}")
+                            pw?.androidPackage?.let { pkg ->
+                                ctx.packageManager
+                                    .getLaunchIntentForPackage(pkg)
+                                    ?.let { ctx.startActivity(it) }
                             }
                         }
-                        if (pw.webUrl != null) {
-                            ActionChip("Open web version") {
-                                DiagLog.log(ctx,
-                                    "fleet tile ${app.id}: " +
-                                        "open web ${pw.webUrl}")
-                                openUrl(ctx, pw.webUrl)
-                            }
+                    }
+                    if (pw?.apkUrl != null &&
+                        app.id != "companion" &&
+                        pVerdict in listOf("Update owed",
+                            "Not installed")) {
+                        ActionChip(
+                            if (pVerdict == "Update owed")
+                                "Update" else "Install",
+                            filled = true) {
+                            confirmPhoneInstall = app }
+                    }
+                    if (pw?.webUrl != null) {
+                        ActionChip("Open web version") {
+                            DiagLog.log(ctx,
+                                "fleet tile ${app.id}: " +
+                                    "open web ${pw.webUrl}")
+                            openUrl(ctx, pw.webUrl)
                         }
                     }
                 }
@@ -813,6 +878,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                 refresh("auto-update") }
                         }
                     }
+                }
+                run {
                     if (!app.notes.isNullOrBlank()) {
                         ActionChip(
                             if (notesFor == app.id)
@@ -845,8 +912,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             actionMsg = "Link copied: $url"
                         }
                     }
-                    ActionChip("Logs", enabled = !appBusy) {
-                        logsFor = app }
+                    if (!phoneOnly) {
+                        ActionChip("Logs", enabled = !appBusy) {
+                            logsFor = app }
+                    }
                 }
             }
         }
@@ -901,6 +970,43 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Button(onClick = { confirmFor = null },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Accent)) { Text("Cancel") }
+            },
+        )
+    }
+    confirmPhoneInstall?.let { app ->
+        val pw = Fleet.phoneWeb(app)
+        AlertDialog(
+            onDismissRequest = { confirmPhoneInstall = null },
+            containerColor = Card,
+            title = { Text(
+                "Install ${app.label} " +
+                    "${Fleet.versionLabel(app.latestVersion)} " +
+                    "on this phone?", color = Txt) },
+            text = { Text(
+                "This opens the release APK download. " +
+                    "Android will ask you to confirm the " +
+                    "install; nothing installs silently.",
+                color = Dim, fontSize = 12.sp) },
+            confirmButton = {
+                Button(onClick = {
+                    confirmPhoneInstall = null
+                    DiagLog.log(ctx,
+                        "fleet tile ${app.id}: phone " +
+                            "install/update confirmed " +
+                            "apk=${pw?.apkUrl}")
+                    pw?.apkUrl?.let { openUrl(ctx, it) }
+                }, colors = ButtonDefaults.buttonColors(
+                    containerColor = Accent)) {
+                    Text("Download APK")
+                }
+            },
+            dismissButton = {
+                Button(onClick = {
+                    confirmPhoneInstall = null },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Accent)) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -1038,8 +1144,13 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             expanded: Boolean, busy: Boolean,
             progress: String?, modifier: Modifier = Modifier,
             onPrimary: (String) -> Unit = {},
+            phoneInstall: Fleet.PhoneInstall? = null,
+            onPhonePrimary: () -> Unit = {},
             onTap: () -> Unit) {
-    val verdict = Fleet.updateVerdict(app)
+    val phoneOnly = app.logState == "phone_web_only"
+    val verdict = if (phoneOnly)
+        Fleet.phoneVerdict(phoneInstall, app.latestVersion)
+    else Fleet.updateVerdict(app)
     Column(modifier
         .clip(RoundedCornerShape(14.dp))
         .background(Card)
@@ -1077,7 +1188,19 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         Row(verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val primary = Fleet.primaryAction(app)
-            if (primary != null) {
+            if (phoneOnly) {
+                val label = when (verdict) {
+                    "Update owed" -> "Update"
+                    "Not installed" -> "Install"
+                    "Web only" -> "Open web"
+                    else -> if (app.id == "companion")
+                        "Details" else "Open"
+                }
+                ActionChip(label,
+                    filled = label == "Update" ||
+                        label == "Install",
+                    enabled = !busy) { onPhonePrimary() }
+            } else if (primary != null) {
                 ActionChip(
                     if (busy) "Working…"
                     else primary.replaceFirstChar {
