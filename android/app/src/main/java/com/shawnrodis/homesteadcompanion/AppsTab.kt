@@ -189,12 +189,21 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             try {
                 val queued = Fleet.lrAction(ctx, pc, action,
                     app?.id ?: "", confirm)
-                val done = Fleet.awaitAction(ctx, pc, queued.id) {
+                val done = Fleet.awaitAction(ctx, pc, queued.id,
+                    timeoutMs = Fleet.actionTimeoutMs(action)) {
                     st ->
                     android.os.Handler(
                         android.os.Looper.getMainLooper()).post {
                         progress[key] = "$label: ${st.state}" +
-                            (st.detail?.let { " — $it" } ?: "")
+                            (st.detail?.let { " — $it" } ?: "") +
+                            if (st.state == "running" &&
+                                action in setOf("force", "update",
+                                    "install", "update-all",
+                                    "rollback", "uninstall",
+                                    "close", "open"))
+                                " — approve the administrator " +
+                                    "prompt on ${pc.name} if shown"
+                            else ""
                     }
                 }
                 android.os.Handler(android.os.Looper.getMainLooper())

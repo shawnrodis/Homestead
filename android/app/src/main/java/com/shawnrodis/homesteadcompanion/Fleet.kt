@@ -1082,10 +1082,26 @@ object Fleet {
             key in locked
     }
 
+    // uac_needed/needs_uac stay terminal only so a result
+    // from an older Launching Reality still unlocks the
+    // button; current versions raise UAC on the target
+    // desktop and report landed/failed instead.
     val terminalStates = setOf(
         "done", "ok", "success", "succeeded", "landed",
         "failed", "error", "uac_needed", "needs_uac",
         "cancelled", "canceled", "unknown")
+
+    /** How long to poll one action to terminal (pure).
+     *  Install-class actions can wait on administrator
+     *  approval on the target desktop, then download and
+     *  install — the old flat 180s gave up mid-approval
+     *  and unlocked the button while work continued. */
+    fun actionTimeoutMs(action: String): Long =
+        when (action.lowercase()) {
+            "force", "update", "install", "update-all",
+            "rollback", "uninstall" -> 1_200_000
+            else -> 300_000
+        }
 
     fun isTerminal(state: String): Boolean =
         state.lowercase() in terminalStates
@@ -1094,7 +1110,7 @@ object Fleet {
      *  Returns the last status seen; progress callback
      *  fires on each poll for the UI list. */
     fun awaitAction(ctx: Context, pc: PairedPc, id: String,
-                    timeoutMs: Long = 180_000,
+                    timeoutMs: Long = 300_000,
                     onProgress: (LrStatus) -> Unit = {}): LrStatus {
         val deadline = System.currentTimeMillis() + timeoutMs
         var last = LrStatus(id, "queued", null, null)

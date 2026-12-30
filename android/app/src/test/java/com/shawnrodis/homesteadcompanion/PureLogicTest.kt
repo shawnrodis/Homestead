@@ -736,6 +736,25 @@ class SendLogIssueUrlTest {
         assertTrue(lock.tryAcquire("picket"))
     }
 
+    @Test fun actionTimeoutCoversUacWait() {
+        // Install-class: approval on the desktop + download
+        // + install must not hit the old 180s give-up.
+        for (a in listOf("force", "update", "install",
+                         "update-all", "rollback",
+                         "uninstall")) {
+            assertEquals(1_200_000L, Fleet.actionTimeoutMs(a))
+        }
+        for (a in listOf("open", "close", "refresh")) {
+            assertEquals(300_000L, Fleet.actionTimeoutMs(a))
+        }
+        // Old-version results still unlock; new ones land
+        // or fail after the desktop prompt.
+        assertTrue(Fleet.isTerminal("uac_needed"))
+        assertTrue(Fleet.isTerminal("landed"))
+        assertTrue(Fleet.isTerminal("failed"))
+        assertTrue(!Fleet.isTerminal("running"))
+    }
+
     @Test fun fleetGzipRoundtrip() {
         val text = "log line with some detail\n".repeat(200)
         val encoded = Fleet.gzipB64(text)
