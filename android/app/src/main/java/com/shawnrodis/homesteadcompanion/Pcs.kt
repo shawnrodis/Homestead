@@ -165,6 +165,26 @@ object Pcs {
         return listOf(pc)
     }
 
+    /** Adopt a proven current LAN address (advertised by
+     *  the desktop over an authenticated contact, or the
+     *  advertised address that just answered). DHCP moves
+     *  otherwise strand the paired address forever. */
+    fun adoptHost(ctx: Context, pc: PairedPc, host: String,
+                  port: Int): Boolean {
+        if (host.isEmpty() || host == pc.host) return false
+        val list = list(ctx)
+        if (list.none { it.id == pc.id }) return false
+        save(ctx, list.map {
+            if (it.id == pc.id) it.copy(host = host,
+                port = if (port in 1..65535) port else it.port)
+            else it
+        })
+        DiagLog.log(ctx, "pcs: ${pc.name} LAN address updated " +
+            "${maskHost(pc.host)} -> ${maskHost(host)} " +
+            "(advertised/proven; paired address was stale)")
+        return true
+    }
+
     fun save(ctx: Context, list: List<PairedPc>) {
         val ordered = sorted(list)
         val arr = JSONArray()

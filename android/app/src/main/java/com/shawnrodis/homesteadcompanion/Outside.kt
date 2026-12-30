@@ -1462,17 +1462,31 @@ object Routes {
         val candJson = body?.optJSONObject("outside")
             ?.optJSONObject("candidates") ?: return
         val cand = Candidates.fromJson(candJson)
-        if (cand.mappedHost.isEmpty() && cand.ipv6.isEmpty()) return
+        if (cand.mappedHost.isEmpty() && cand.ipv6.isEmpty() &&
+            cand.lanHost.isEmpty()) return
         val prev = presenceCache[pc.id]?.first
         val ts = nowSecs()
         presenceCache[pc.id] = cand to ts
         Store(ctx).put("presence_${pc.id}", JSONObject()
             .put("candidates", cand.toJson()).put("ts", ts).toString())
         if (prev == null || prev.mappedHost != cand.mappedHost ||
-            prev.mappedPort != cand.mappedPort || prev.ipv6 != cand.ipv6)
+            prev.mappedPort != cand.mappedPort || prev.ipv6 != cand.ipv6 ||
+            prev.lanHost != cand.lanHost)
             DiagLog.log(ctx, "routes: cached outside candidates for " +
-                "${pc.name} from direct contact (mapped=" +
-                "${cand.mappedHost.isNotEmpty()} ipv6=${cand.ipv6.size})")
+                "${pc.name} from direct contact (lan=" +
+                "${maskHost(cand.lanHost)} mapped=" +
+                "${maskHost(cand.mappedHost)}:${cand.mappedPort} " +
+                "ipv6=${cand.ipv6.size})")
+        // Authenticated contact just proved this desktop's
+        // current LAN address. Adopt it as the paired
+        // address: a DHCP move otherwise strands the LAN
+        // rung on the stale paired IP forever while the
+        // awake desktop answers mapped/punch (2026-12-30).
+        if (cand.lanHost.isNotEmpty() && cand.lanHost != pc.host &&
+            isPrivateHost(cand.lanHost)) {
+            Pcs.adoptHost(ctx, pc, cand.lanHost,
+                if (cand.lanPort in 1..65535) cand.lanPort else pc.port)
+        }
     }
 
     private fun persistedPresence(ctx: Context, pc: PairedPc):
@@ -1491,16 +1505,21 @@ object Routes {
     /** Desktop presence (candidates), cached. Persisted/direct-
      *  contact candidates return immediately; the mailbox is
      *  only polled when nothing is cached, it is forced, or the
-     *  cache is over 2 hours old. Returns candidates + ts. */
-    fun presence(ctx: Context, pc: PairedPc, force: Boolean = false): Pair<Candidates, Long>? {
+     *  cache is over 1 hour old. Returns candidates + ts. */
+    fun presence(ctx: Context, pc: PairedPc, force: Boolean = false,
+                 maxWaitMs: Int = 5_000): Pair<Candidates, Long>? {
         val token = Pcs.token(ctx, pc) ?: return null
         val now = System.currentTimeMillis()
         val fetched = presenceFetchedAt[pc.id] ?: 0
         val cached = persistedPresence(ctx, pc)
         if (!force && cached != null &&
             (cached.first.mappedHost.isNotEmpty() ||
-             cached.first.ipv6.isNotEmpty()) &&
-            nowSecs() - cached.second < 8 * 3600) {
+             cached.first.ipv6.isNotEmpty() ||
+             cached.first.lanHost.isNotEmpty()) &&
+            // 1 h trust (was 8 h): a mapped/LAN candidate
+            // that old can point at a previous DHCP lease;
+            // the mailbox poll is throttled to 10 min below.
+            nowSecs() - cached.second < 3600) {
             return cached
         }
         if (!force && now - fetched < 10 * 60_000) {
@@ -1511,8 +1530,9 @@ object Routes {
         val keys = Hs1Keys(token)
         // Desktop presence heartbeat is 6 h (change-driven
         // otherwise); look back 12 h so a heartbeat is never
-        // missed, and a cached copy is trusted for 8 h above.
-        val outcome = Mailbox.pollOutcome(keys.topic(toDesktop = false), "12h")
+        // missed, and a cached copy is trusted for 1 h above.
+        val outcome = Mailbox.pollOutcome(keys.topic(toDesktop = false), "12h",
+            maxWaitMs.coerceIn(1_000, 20_000))
         if (outcome.httpStatus == 429) {
             // Honor Retry-After (capped 15 min) before polling
             // presence again; cached candidates keep working.
@@ -1555,7 +1575,9 @@ object Routes {
             Store(ctx).put("presence_${pc.id}", JSONObject()
                 .put("candidates", best.first.toJson()).put("ts", best.second).toString())
             DiagLog.log(ctx, "routes: presence for ${pc.name} " +
-                "(ipv6=${best.first.ipv6.size} mapped=${best.first.mappedHost.isNotEmpty()} " +
+                "age=${nowSecs() - best.second}s " +
+                "(ipv6=${best.first.ipv6.size} lan=${maskHost(best.first.lanHost)} " +
+                "mapped=${maskHost(best.first.mappedHost)}:${best.first.mappedPort} " +
                 "srflx=${best.first.srflxHost.isNotEmpty()} nat=${best.first.nat})")
         } else {
             DiagLog.log(ctx, "routes: no presence in mailbox for ${pc.name} " +
@@ -1582,27 +1604,63 @@ object Routes {
     ): JSONObject {
         when (rung) {
             Rung.LAN -> {
-                if (!isPrivateHost(pc.host)) {
+                // Paired address, then the desktop-advertised
+                // LAN candidate (cached presence, no mailbox
+                // wait on this rung) when it differs: DHCP
+                // moves strand the paired address while the
+                // desktop is awake (2026-12-30).
+                val advertised = persistedPresence(ctx, pc)
+                    ?.first?.lanHost ?: ""
+                val targets = lanTargets(pc.host, advertised)
+                    .filter { isPrivateHost(it) }
+                if (targets.isEmpty()) {
                     OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
                     throw RouteFailure(rung, "paired address is not a LAN address")
                 }
-                val urlHost = if (pc.host.contains(':')) "[${pc.host}]" else pc.host
-                val r = try {
-                    Http.request(method, "http://$urlHost:${pc.port}$path",
-                        headers = mapOf(
-                            "Authorization" to "Bearer $token",
-                            "X-Homestead-Request-Id" to requestId,
-                            "X-Homestead-Peer" to Power.peerHeader(),
-                            "Content-Type" to "application/json",
-                        ),
-                        body = body?.toString(),
-                        timeoutMs = timeoutMs)
-                } catch (e: Exception) {
-                    OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
-                    throw RouteFailure(rung,
-                        "LAN unreachable (${e.javaClass.simpleName})")
+                if (advertised.isNotEmpty() && advertised != pc.host)
+                    logThrottled(ctx, "lan-adv-${pc.id}",
+                        "routes: ${pc.name} advertised LAN " +
+                            "${maskHost(advertised)} differs from " +
+                            "paired ${maskHost(pc.host)}; trying both")
+                var lastErr: Exception? = null
+                val rungStart = System.currentTimeMillis()
+                for ((index, host) in targets.withIndex()) {
+                    val left = timeoutMs -
+                        (System.currentTimeMillis() - rungStart).toInt()
+                    if (left < 400 && index > 0) break
+                    val perTarget = if (targets.size > 1 && index == 0)
+                        minOf(left, 1_500) else maxOf(left, 400)
+                    val urlHost = if (host.contains(':')) "[$host]" else host
+                    try {
+                        val r = Http.request(method,
+                            "http://$urlHost:${pc.port}$path",
+                            headers = mapOf(
+                                "Authorization" to "Bearer $token",
+                                "X-Homestead-Request-Id" to requestId,
+                                "X-Homestead-Peer" to Power.peerHeader(),
+                                "Content-Type" to "application/json",
+                            ),
+                            body = body?.toString(),
+                            timeoutMs = perTarget)
+                        if (host != pc.host) {
+                            DiagLog.log(ctx, "routes: ${pc.name} LAN " +
+                                "answered at advertised " +
+                                "${maskHost(host)} (paired " +
+                                "${maskHost(pc.host)} stale)")
+                            Pcs.adoptHost(ctx, pc, host, pc.port)
+                        }
+                        return httpResult(pc, r)
+                    } catch (e: ApiException) {
+                        throw e // definitive answer (401 etc.)
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
                 }
-                return httpResult(pc, r)
+                OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
+                throw RouteFailure(rung,
+                    "LAN unreachable (${lastErr?.javaClass?.simpleName}" +
+                        if (targets.size > 1)
+                            ", paired+advertised tried)" else ")")
             }
             Rung.VPN -> {
                 // The tunnel makes the paired LAN address routable
@@ -1654,7 +1712,8 @@ object Routes {
                     "IPv6 did not answer (${last?.let { plainReason(it) } ?: "unreachable"})")
             }
             Rung.MAPPED -> {
-                val presence = presence(ctx, pc)
+                val presence = presence(ctx, pc,
+                    maxWaitMs = minOf(5_000, timeoutMs))
                     ?: throw RouteFailure(rung,
                         "no presence from the desktop (off or asleep)")
                 val cand = presence.first
@@ -1678,7 +1737,8 @@ object Routes {
                     val target = InetSocketAddress(
                         DnsCache.resolve(cand.mappedHost), udpPort)
                     val session = UdpEndpoint.punch(ctx, pc, token,
-                        listOf(target), timeoutMs.toLong().coerceAtLeast(3000))
+                        listOf(target),
+                        timeoutMs.toLong().coerceIn(800, 8_000))
                         ?: throw RouteFailure(rung,
                             "mapped port ${plainReason(e)} — the router " +
                                 "mapping exists but nothing answered; check " +
@@ -1687,7 +1747,8 @@ object Routes {
                 }
             }
             Rung.PUNCH -> {
-                val presence = presence(ctx, pc)
+                val presence = presence(ctx, pc,
+                    maxWaitMs = minOf(5_000, timeoutMs))
                     ?: throw RouteFailure(rung,
                         "no presence from the desktop (off or asleep)")
                 val cand = presence.first
@@ -1703,9 +1764,26 @@ object Routes {
                     .put("purpose", "punch")
                     .put("machine_id", pc.machineId)
                     .put("candidates", phoneCand.toJson())
-                if (!Mailbox.publish(keys.topic(toDesktop = true),
-                        Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD)))
-                    throw RouteFailure(rung, "could not reach the rendezvous mailbox")
+                // Bounded publish (was the 15 s default inside
+                // a 4-8 s rung) with the HTTP status named:
+                // a 429 here is ntfy rate-limiting, not NAT.
+                val (pubStatus, pubRetry) = Mailbox.publishOutcome(
+                    keys.topic(toDesktop = true),
+                    Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD),
+                    minOf(5_000, maxOf(1_000, timeoutMs / 2)))
+                if (pubStatus == null || pubStatus !in 200..299) {
+                    DiagLog.log(ctx, "routes: punch offer for " +
+                        "${pc.name} mailbox publish failed " +
+                        "status=${pubStatus ?: "network"}" +
+                        (pubRetry?.let { " retry_after=${it}s" } ?: ""))
+                    throw RouteFailure(rung, when (pubStatus) {
+                        429 -> "punch offer mailbox rate-limited " +
+                            "(HTTP 429); desktop never got the knock"
+                        null -> "could not reach the rendezvous mailbox"
+                        else -> "punch offer mailbox publish failed " +
+                            "(HTTP $pubStatus)"
+                    })
+                }
                 val targets = (cand.udpTargets(pc.port) + listOfNotNull(
                     try {
                         InetSocketAddress(InetAddress.getByName(pc.host), pc.port)
@@ -1718,7 +1796,7 @@ object Routes {
                 // Explicit tests get the full window; background
                 // polling must not block stats for 12 s a tick.
                 val budget = if (explicitTest) 12_000L
-                    else timeoutMs.toLong().coerceIn(4_000, 8_000)
+                    else timeoutMs.toLong().coerceIn(800, 8_000)
                 val session = UdpEndpoint.punch(ctx, pc, token, targets, budget)
                     ?: throw RouteFailure(rung, when {
                         cand.nat == "symmetric" ->
@@ -1771,7 +1849,8 @@ object Routes {
             else (if (body != null) JSONObject(body.toString()) else JSONObject())
                 .put("_peer", Power.peerJson())
         val (status, respBody) = session.request(
-            requestId, method, path, payload, timeoutMs.toLong().coerceAtLeast(3000))
+            requestId, method, path, payload,
+            timeoutMs.toLong().coerceAtLeast(1_000))
         if (status == 401)
             throw ApiException("${pc.name} refused the pairing — pair with it again.")
         if (status != 200)
@@ -1948,7 +2027,7 @@ object Routes {
             }
         }
         val session = TcpHs1Session.connect(ctx, host, port, token, pc.machineId,
-            timeoutMs.coerceIn(1500, 6000))
+            minOf(timeoutMs, 6000).coerceAtLeast(800))
         tcpSessions[cacheKey] = session
         DiagLog.log(ctx, "routes: HS1/TCP session to ${pc.name} established")
         return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
@@ -2020,9 +2099,16 @@ object Routes {
             // token mismatch behind a healthy desktop
             // (field 2026-12-28 16:14).
             val outcomes = mutableMapOf<Rung, String>()
+            // Whole-ladder deadline + per-rung timings: a
+            // fleet fetch must name where its seconds went
+            // instead of timing out at 45 s unnamed.
+            val ladderStartMs = System.currentTimeMillis()
+            val ladderDeadlineMs = ladderStartMs +
+                ladderBudgetMs(timeoutMs, urgency)
+            val rungTimings = mutableMapOf<Rung, Long>()
             if (relayExcluded(path)) outcomes[Rung.RELAY] =
                 "not used for logs/Launching Reality (size + privacy)"
-            for (rung in rungs) {
+            for ((rungIndex, rung) in rungs.withIndex()) {
                 // Cooldowns keep 1-second stats polling from
                 // paying the full ladder every tick while away:
                 // LAN is re-probed once a minute, punch once a
@@ -2050,7 +2136,7 @@ object Routes {
                         "${skipSecs}s left after earlier failure)"
                     continue
                 }
-                val budget = when (rung) {
+                val cap = when (rung) {
                     Rung.LAN -> minOf(timeoutMs, 2500)
                     // Room for a tunnel that is already connecting
                     // (auto-connect on open) to finish.
@@ -2061,6 +2147,16 @@ object Routes {
                     Rung.RELAY -> maxOf(timeoutMs, 15_000)
                     else -> maxOf(timeoutMs, 3000)
                 }
+                val budgetLong = rungBudgetMs(cap.toLong(),
+                    ladderDeadlineMs - System.currentTimeMillis(),
+                    rungs.size - rungIndex - 1)
+                if (budgetLong == 0L) {
+                    outcomes[rung] = "skipped (ladder budget " +
+                        "${ladderBudgetMs(timeoutMs, urgency) / 1000}s exhausted)"
+                    continue
+                }
+                val budget = budgetLong.toInt()
+                val rungStartMs = System.currentTimeMillis()
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
                         body, requestId, budget)
@@ -2072,10 +2168,22 @@ object Routes {
                             rungFailedAt.remove(it)
                             rungCooldownMs.remove(it)
                         }
+                    rungTimings[rung] =
+                        System.currentTimeMillis() - rungStartMs
                     noteRoute(ctx, pc, rung)
                     cacheCandidates(ctx, pc, result)
+                    val ladderMs = System.currentTimeMillis() -
+                        ladderStartMs
+                    if (ladderMs > 10_000)
+                        DiagLog.log(ctx, "routes: ${pc.name} $path " +
+                            "via ${rung.label} after ${ladderMs}ms " +
+                            "rungs=" + rungTimings.entries
+                                .joinToString(",") {
+                                    "${it.key.label}:${it.value}ms" })
                     return result
                 } catch (e: RouteFailure) {
+                    rungTimings[rung] =
+                        System.currentTimeMillis() - rungStartMs
                     rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
                     // A relay/mailbox 429 gets a five-minute
                     // cooldown: retrying every minute only keeps
@@ -2108,7 +2216,10 @@ object Routes {
                 }
             }
             val routeDetail = Rung.values().joinToString("; ") {
-                r -> "${r.label}: ${outcomes[r] ?: "not tried"}" }
+                r -> "${r.label}: ${outcomes[r] ?: "not tried"}" } +
+                " [ladder ${System.currentTimeMillis() - ladderStartMs}ms " +
+                "rungs=" + rungTimings.entries.joinToString(",") {
+                    "${it.key.label}:${it.value}ms" } + "]"
             val message = "${pc.name} unreachable. " +
                 "Routes: $routeDetail"
             val recentlyReachable =
@@ -2565,7 +2676,9 @@ object ReverseChannel {
                 sleepQuiet(10_000)
                 continue
             }
-            val session = connect(ctx, pc, token)
+            val connected = connect(ctx, pc, token)
+            val session = connected?.first
+            val connectedKind = connected?.second ?: "?"
             if (session == null) {
                 // Asleep/off: exponential backoff with jitter
                 // to 5 min so a sleeping desktop costs ~12
@@ -2583,6 +2696,7 @@ object ReverseChannel {
             val connectedAt = System.currentTimeMillis()
             sessions[pcId] = session
             DiagLog.log(ctx, "outside: reverse channel to ${pc.name} up " +
+                "via $connectedKind " +
                 "(desktop can push find requests; no mailbox needed)")
             try {
                 while (running.containsKey(pcId) && !session.isClosed()) {
@@ -2597,9 +2711,21 @@ object ReverseChannel {
                     Routes.cacheCandidates(ctx, pc, respBody)
                     sleepQuiet(45_000)
                 }
+            } catch (e: InterruptedException) {
+                // Kick (network change) interrupts the
+                // keepalive wait: that is a deliberate
+                // reconnect, not a drop or a failure.
+                DiagLog.log(ctx, "outside: reverse channel to " +
+                    "${pc.name} via $connectedKind kicked after " +
+                    "${(System.currentTimeMillis() - connectedAt) / 1000}s; " +
+                    "reconnecting on the new network")
+                failures = 0
             } catch (e: Exception) {
                 DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
-                    "dropped (${e.javaClass.simpleName}); reconnecting")
+                    "via $connectedKind dropped " +
+                    "(${e.javaClass.simpleName}) after " +
+                    "${(System.currentTimeMillis() - connectedAt) / 1000}s; " +
+                    "reconnecting")
             } finally {
                 sessions.remove(pcId, session)
                 session.close()
@@ -2623,36 +2749,62 @@ object ReverseChannel {
         }
     }
 
-    private fun connect(ctx: Context, pc: PairedPc, token: String): TcpHs1Session? {
-        // (kind, host, port) — kind only in logs, never the IP.
-        val targets = mutableListOf<Triple<String, String, Int>>()
-        // Cached mapped/IPv6 first when away: the LAN address
-        // times out on cellular and would delay every reconnect.
-        // Candidates come from direct-contact cache / persisted
-        // presence — no mailbox publish needed.
-        val cand = try { Routes.presence(ctx, pc)?.first } catch (e: Exception) { null }
+    private fun connect(ctx: Context, pc: PairedPc, token: String):
+            Pair<TcpHs1Session, String>? {
+        // (kind, host, port) — kind/masked only in logs.
+        val presence = try { Routes.presence(ctx, pc) }
+            catch (e: Exception) { null }
+        val cand = presence?.first
+        val lanTargets = lanTargets(pc.host, cand?.lanHost ?: "")
+            .map { host ->
+                (if (host == pc.host) "lan" else "lan-advertised") to host
+            }
+        val outsideTargets = mutableListOf<Triple<String, String, Int>>()
         if (cand != null) {
-            cand.ipv6.forEach { targets += Triple("ipv6", it, pc.port) }
+            cand.ipv6.forEach {
+                outsideTargets += Triple("ipv6", it, pc.port) }
             if (cand.mappedHost.isNotEmpty())
-                targets += Triple("mapped", cand.mappedHost, cand.mappedPort)
+                outsideTargets += Triple("mapped", cand.mappedHost,
+                    cand.mappedPort)
         }
-        targets += Triple("lan", pc.host, pc.port)
+        // LAN first when it last proved itself (at home the
+        // mapped hairpin refusing first only delays the
+        // channel); mapped/IPv6 first when away, where LAN
+        // would just time out. Advertised LAN included
+        // either way (DHCP move, 2026-12-30).
+        val lanFirst = Routes.lastRouteLabel(pc.id) == "LAN" ||
+            System.currentTimeMillis() - Routes.lastLanSuccessMs() <
+                10 * 60_000L
+        val lanTriples = lanTargets.map {
+            Triple(it.first, it.second, pc.port) }
+        val targets = if (lanFirst) lanTriples + outsideTargets
+            else outsideTargets + lanTriples
         val distinct = targets.distinctBy { it.second to it.third }
         Routes.logThrottled(ctx, "reverse-try-${pc.id}",
             "outside: reverse channel to ${pc.name} " +
                 "trying ${distinct.joinToString(",") { it.first }}" +
+                " presence_age=" +
+                (presence?.let { "${nowSecs() - it.second}s" }
+                    ?: "none") +
+                " paired_lan=${maskHost(pc.host)} " +
+                "advertised_lan=${maskHost(cand?.lanHost ?: "")} " +
+                "mapped=${maskHost(cand?.mappedHost ?: "")}" +
                 if (cand == null) " (no cached candidates)" else "")
         for ((kind, host, port) in distinct) {
+            val startedMs = System.currentTimeMillis()
             try {
                 val session = TcpHs1Session.connect(ctx, host, port, token,
-                    pc.machineId, 4_000)
+                    pc.machineId, 3_000)
                 DiagLog.log(ctx, "outside: reverse channel to " +
-                    "${pc.name} connected via $kind")
-                return session
+                    "${pc.name} connected via $kind in " +
+                    "${System.currentTimeMillis() - startedMs}ms")
+                return session to kind
             } catch (e: Exception) {
                 Routes.logThrottled(ctx, "reverse-fail-${pc.id}-$kind",
                     "outside: reverse channel to " +
-                        "${pc.name} $kind failed (${e.javaClass.simpleName})")
+                        "${pc.name} $kind failed " +
+                        "(${e.javaClass.simpleName}) after " +
+                        "${System.currentTimeMillis() - startedMs}ms")
             }
         }
         return null

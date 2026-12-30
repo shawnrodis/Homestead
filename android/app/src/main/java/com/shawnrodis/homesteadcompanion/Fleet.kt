@@ -1029,14 +1029,19 @@ object Fleet {
         DiagLog.log(ctx, "fleet fetch: start computers=" +
             pcs.joinToString(",") { it.name })
         val results = ConcurrentLinkedQueue<Pair<Int, PcFleet>>()
+        val fetchStartMs = System.currentTimeMillis()
         val threads = pcs.mapIndexed { i, pc ->
             Thread {
+                val pcStartMs = System.currentTimeMillis()
                 results += i to try {
                     PcFleet(pc.name, lrState(ctx, pc))
                 } catch (e: Exception) {
                     PcFleet(pc.name, null,
                         e.message ?: "unreachable")
                 }
+                DiagLog.log(ctx, "fleet fetch: ${pc.name} " +
+                    "finished in " +
+                    "${System.currentTimeMillis() - pcStartMs}ms")
             }.apply { isDaemon = true; start() }
         }
         val deadline = System.currentTimeMillis() + 45_000
@@ -1047,7 +1052,10 @@ object Fleet {
         val byIndex = results.toMap()
         val out = pcs.mapIndexed { i, pc ->
             byIndex[i] ?: PcFleet(pc.name, null,
-                "timed out (asleep, off, or no direct route)")
+                "timed out after " +
+                    "${System.currentTimeMillis() - fetchStartMs}ms " +
+                    "(asleep, off, or no direct route; " +
+                    "per-rung timings in the routes lines)")
         }
         val filled = withKnownLatest(out)
         for (f in filled) {

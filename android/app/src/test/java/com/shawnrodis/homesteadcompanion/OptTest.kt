@@ -466,3 +466,34 @@ class RouteOutageTest {
                 "PC", "mapped", 0L, 3, 180_000L))
     }
 }
+
+class RouteBudgetTest {
+    @Test fun fleetLadderFitsFleetDeadline() {
+        // Fleet lr-state timeout 15 s, fleet deadline 45 s.
+        assertEquals(40_000L,
+            ladderBudgetMs(15_000, RouteUrgency.MANUAL))
+        assertTrue(ladderBudgetMs(15_000, RouteUrgency.MANUAL) < 45_000)
+        assertEquals(12_000L,
+            ladderBudgetMs(3_000, RouteUrgency.POLL_FOREGROUND))
+    }
+    @Test fun rungBudgetReservesLaterRungs() {
+        assertEquals(2_500L, rungBudgetMs(2_500, 40_000, 5))
+        // VPN cap 15 s cannot starve the four rungs after it.
+        assertEquals(10_200L, rungBudgetMs(15_000, 15_000, 4))
+        assertEquals(0L, rungBudgetMs(15_000, 500, 0))
+        assertEquals(5_000L, rungBudgetMs(15_000, 5_000, 0))
+    }
+    @Test fun lanTargetsIncludeAdvertised() {
+        assertEquals(listOf("192.168.1.20"),
+            lanTargets("192.168.1.20", "192.168.1.20"))
+        assertEquals(listOf("192.168.1.20", "192.168.1.44"),
+            lanTargets("192.168.1.20", "192.168.1.44"))
+        assertEquals(listOf("192.168.1.44"),
+            lanTargets("", "192.168.1.44"))
+    }
+    @Test fun maskHostHidesFullAddress() {
+        assertEquals("192.168.x.x", maskHost("192.168.1.20"))
+        assertEquals("203.0.x.x", maskHost("203.0.113.9"))
+        assertEquals("none", maskHost(""))
+    }
+}

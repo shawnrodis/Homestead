@@ -767,3 +767,51 @@ class TransitionLogGate(
         }
     }
 }
+
+/** Mask a host for logs (same shape as desktop): subnet
+ *  class only, never the full address. Pure. */
+fun maskHost(host: String): String {
+    if (host.isEmpty()) return "none"
+    val v4 = host.split(".")
+    if (v4.size == 4 && v4.all { it.toIntOrNull() in 0..255 })
+        return "${v4[0]}.${v4[1]}.x.x"
+    if (host.contains(':'))
+        return host.substringBefore(':') + ":…"
+    return "host"
+}
+
+/** LAN targets in order: paired address first, then the
+ *  desktop-advertised LAN candidate when it differs (DHCP
+ *  move — the paired address alone stranded an awake Mac,
+ *  2026-12-30). Pure. */
+fun lanTargets(pairedHost: String, advertisedHost: String): List<String> =
+    listOf(pairedHost, advertisedHost)
+        .filter { it.isNotEmpty() }.distinct()
+
+/**
+ * Whole-ladder budget (pure). Each rung used to get the
+ * caller's full timeout (or more), so a 15 s fleet call
+ * could climb for 100 s+, blow the 45 s fleet deadline,
+ * and hold the per-PC call lock the whole time. Manual
+ * work gets caller timeout + 25 s for the extra rungs
+ * (fleet: 40 s inside its 45 s deadline); polling gets
+ * 4x its short timeout, still bounded.
+ */
+fun ladderBudgetMs(timeoutMs: Int, urgency: RouteUrgency): Long =
+    when (urgency) {
+        RouteUrgency.MANUAL ->
+            minOf(timeoutMs.toLong() + 25_000L, 60_000L)
+        else -> minOf(timeoutMs.toLong() * 4, 30_000L)
+    }
+
+/** One rung's share of the remaining ladder budget: its
+ *  own cap, but never so much that later rungs starve
+ *  (reserve ~1.2 s each) and never past the deadline.
+ *  0 = skip this rung. Pure. */
+fun rungBudgetMs(capMs: Long, remainingMs: Long,
+                 rungsLeftAfter: Int): Long {
+    if (remainingMs < 800) return 0
+    val reserve = rungsLeftAfter * 1_200L
+    return minOf(capMs, maxOf(800L, remainingMs - reserve))
+        .coerceAtMost(remainingMs)
+}

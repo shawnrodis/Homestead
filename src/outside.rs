@@ -178,6 +178,31 @@ pub fn now_secs() -> u64 {
     crate::power::now_secs()
 }
 
+/// Mask a host for logs: enough to tell whether two
+/// endpoints are the same machine/subnet, never the full
+/// address (diagnostics bundles get shared). IPv4 keeps
+/// the first two octets + last octet class only via x;
+/// IPv6 keeps the first group. Pure.
+pub fn mask_host(host: &str) -> String {
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        let o = v4.octets();
+        return format!("{}.{}.x.x", o[0], o[1]);
+    }
+    if host.contains(':') {
+        let first = host.split(':').next().unwrap_or("");
+        return format!("{first}:…");
+    }
+    if host.is_empty() { "none".into() } else { "host".into() }
+}
+
+/// Masked "host:port" for transition logs. Pure.
+pub fn mask_endpoint(ep: &Option<(String, u16)>) -> String {
+    match ep {
+        Some((h, port)) => format!("{}:{port}", mask_host(h)),
+        None => "none".into(),
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -2162,6 +2187,13 @@ fn manager_loop(manager: Arc<Manager>) {
     }
     let mut mapping_due = Instant::now();
     let mut stun_due = Instant::now();
+    // Transition instrumentation (2026-12-30, awake Mac
+    // unreachable on LAN+mapped): last advertised LAN and
+    // when the current router mapping was registered, so a
+    // DHCP move / stale mapping is visible in the log with
+    // its age instead of inferred from phone timeouts.
+    let mut last_lan: Option<String> = None;
+    let mut mapping_since: Option<Instant> = None;
     // Stagger desktops sharing one public IP (ntfy limits are
     // per-IP): first presence waits a machine-derived offset.
     let stagger = manager.machine_id.bytes()
@@ -2205,17 +2237,57 @@ fn manager_loop(manager: Arc<Manager>) {
         // Refresh candidates.
         let mut cand = manager.candidates();
         cand.ipv6 = ipv6_candidates();
-        if let Some(lan) = crate::power::lan_ip() {
-            cand.lan = Some((lan, crate::power::POWER_PORT));
+        let lan_now = crate::power::lan_ip();
+        cand.lan = lan_now.clone()
+            .map(|lan| (lan, crate::power::POWER_PORT));
+        if lan_now != last_lan {
+            log(&format!(
+                "outside: advertised LAN {} -> {} (port {}){}",
+                mask_host(last_lan.as_deref().unwrap_or("")),
+                mask_host(lan_now.as_deref().unwrap_or("")),
+                crate::power::POWER_PORT,
+                if last_lan.is_some() {
+                    " — address changed; remapping + republishing presence"
+                } else { "" }));
+            if last_lan.is_some() {
+                // A DHCP move strands the router mapping on
+                // the old internal address (mapped refused/
+                // timeout while awake) until half-lease
+                // renewal. Remap now, not in up to 30 min.
+                mapping_due = Instant::now();
+            }
+            last_lan = lan_now.clone();
+        }
+        // Mapping registered for a different internal
+        // address than we hold now is stale by definition.
+        if let (Some(lan), Some(m)) = (&lan_now,
+            manager.mapping.lock().unwrap().as_ref()) {
+            if m.internal.to_string() != *lan
+                && Instant::now() >= mapping_due - Duration::from_secs(3) {
+                log(&format!(
+                    "outside: mapping internal {} != current LAN {} (mapping age {}s) — remapping now",
+                    mask_host(&m.internal.to_string()),
+                    mask_host(lan),
+                    mapping_since.map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0)));
+                mapping_due = Instant::now();
+            }
         }
         if Instant::now() >= mapping_due {
             match crate::power::lan_ip().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
                 Some(internal) => match try_map(internal) {
                     Ok(m) => {
                         log(&format!(
-                            "outside: {} mapped TCP {} / UDP {} -> {}:{} (lease {}s)",
-                            m.method, m.tcp_port, m.udp_port, internal, crate::power::POWER_PORT, m.lease_secs
+                            "outside: {} mapped TCP {} / UDP {} -> {}:{} (lease {}s, previous mapping age {}s, renew in {}s, external {})",
+                            m.method, m.tcp_port, m.udp_port,
+                            mask_host(&internal.to_string()),
+                            crate::power::POWER_PORT, m.lease_secs,
+                            mapping_since.map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0),
+                            (m.lease_secs as u64 / 2).max(60),
+                            mask_host(&m.external_host)
                         ));
+                        mapping_since = Some(Instant::now());
                         cand.mapped = Some((m.external_host.clone(), m.tcp_port));
                         cand.mapped_udp_port = Some(m.udp_port);
                         *manager.mapping_error.lock().unwrap() = String::new();
@@ -2234,7 +2306,10 @@ fn manager_loop(manager: Arc<Manager>) {
                         }
                     }
                     Err(e) => {
-                        log(&format!("outside: port mapping failed ({e}) — IPv6/punch may still work"));
+                        log(&format!(
+                            "outside: port mapping failed ({e}) — IPv6/punch may still work (previous mapping age {}s, retry in 30s)",
+                            mapping_since.map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0)));
                         *manager.mapping_error.lock().unwrap() = e;
                         cand.mapped = None;
                         cand.mapped_udp_port = None;
@@ -2319,11 +2394,14 @@ fn manager_loop(manager: Arc<Manager>) {
                     .and_then(|c| c.as_object_mut()) {
                     c.remove("nat");
                     c.remove("mapping_error");
-                    // srflx/LAN flap and are not needed to find
-                    // us (mapped/IPv6 are); publishing on them
-                    // burned quota across three desktops.
+                    // srflx flaps and is not needed to find
+                    // us; publishing on it burned quota.
+                    // LAN stays in the key (2026-12-30): a
+                    // DHCP move must republish, or Companion
+                    // keeps dialing the paired stale address
+                    // for the 6 h heartbeat. LAN changes are
+                    // rare and still debounced 10 min.
                     c.remove("srflx");
-                    c.remove("lan");
                 }
             }
             p.to_string()
@@ -2337,11 +2415,18 @@ fn manager_loop(manager: Arc<Manager>) {
                 match publish_mailbox_kind(&keys.topic(false), &sealed, PublishKind::Presence) {
                     Ok(()) => {
                         log(&format!(
-                            "outside: presence published (ipv6={} mapped={} srflx={} nat={})",
+                            "outside: presence published (reason={} since_last={}s ipv6={} lan={} mapped={} srflx={} nat={} mapping_age={}s)",
+                            if presence_key != last_published_json {
+                                "change" } else { "heartbeat" },
+                            last_publish.map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0),
                             cand.ipv6.len(),
-                            cand.mapped.is_some(),
+                            mask_endpoint(&cand.lan),
+                            mask_endpoint(&cand.mapped),
                             cand.srflx.is_some(),
-                            if cand.nat.is_empty() { "?" } else { &cand.nat }
+                            if cand.nat.is_empty() { "?" } else { &cand.nat },
+                            mapping_since.map(|t| t.elapsed().as_secs())
+                                .unwrap_or(0)
                         ));
                         last_publish = Some(Instant::now());
                         last_published_json = presence_key.clone();
@@ -3804,6 +3889,17 @@ mod tests {
         assert!(!rl.allow(ip));
         // A different IP still has its own budget.
         assert!(rl.allow("203.0.113.10".parse().unwrap()));
+    }
+
+    #[test]
+    fn mask_host_never_leaks_full_address() {
+        assert_eq!(mask_host("192.168.1.20"), "192.168.x.x");
+        assert_eq!(mask_host("203.0.113.9"), "203.0.x.x");
+        assert_eq!(mask_host("2601:1234::5"), "2601:…");
+        assert_eq!(mask_host(""), "none");
+        assert_eq!(mask_endpoint(&Some(("192.168.1.20".into(), 18781))),
+                   "192.168.x.x:18781");
+        assert_eq!(mask_endpoint(&None), "none");
     }
 
     #[test]

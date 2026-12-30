@@ -2434,9 +2434,16 @@ pub fn start_power_server_ctx(
             std::thread::sleep(Duration::from_secs(5));
         };
         crate::hap::tstat_log(&format!(
-            "power: listening on {POWER_PORT} ({} listener(s), {}) bind=0.0.0.0+[::] firewall[{}]",
+            "power: listening on {POWER_PORT} ({} listener(s) [{}], {}) bind=0.0.0.0+[::] advertised_lan={} firewall[{}]",
             listeners.len(),
+            listeners.iter()
+                .map(|l| l.local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|_| "?".into()))
+                .collect::<Vec<_>>().join(","),
             if ctx.service { "SYSTEM service, pre-login" } else { "desktop" },
+            crate::outside::mask_endpoint(
+                &lan_ip().map(|h| (h, POWER_PORT))),
             crate::pairing::firewall_rule_status()));
         // Outside manager: mapping/presence/HS1 for the owner.
         {
@@ -2663,6 +2670,13 @@ pub fn start_power_server_ctx(
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(60));
                 let mut misses = 0;
+                // LAN self-probe state (transition-logged):
+                // loopback answering proves the accept loop,
+                // not that LAN peers can reach us — macOS
+                // Application Firewall / AP isolation drop
+                // inbound while loopback stays healthy
+                // (awake Mac, phone LAN timeout, 2026-12-30).
+                let mut lan_probe_state: Option<String> = None;
                 loop {
                     if health_release.load(Ordering::SeqCst) {
                         return; // released to service on purpose
@@ -2697,6 +2711,26 @@ pub fn start_power_server_ctx(
                                     health_ctx.clone(), false);
                                 return;
                             }
+                        }
+                    }
+                    // Self-probe via our own advertised LAN
+                    // address (identity, our token). A silent
+                    // verdict here + healthy loopback + phone
+                    // timeouts points at OS firewall / AP
+                    // isolation, not sleep or a dead listener.
+                    if let Some(lan) = lan_ip() {
+                        let verdict = probe_at(&lan, &tok);
+                        let state = format!(
+                            "{verdict:?} via {}",
+                            crate::outside::mask_host(&lan));
+                        if lan_probe_state.as_deref()
+                            != Some(state.as_str()) {
+                            crate::hap::tstat_log(&format!(
+                                "power: LAN self-probe {state} (loopback probe misses={misses}){}",
+                                if verdict == ProbeVerdict::Silent {
+                                    " — inbound LAN may be blocked (OS firewall/AP isolation) even though this machine is awake"
+                                } else { "" }));
+                            lan_probe_state = Some(state);
                         }
                     }
                     std::thread::sleep(Duration::from_secs(30));
@@ -2767,11 +2801,19 @@ pub fn probe_verdict(status: u16, body: &Value) -> ProbeVerdict {
 }
 
 pub fn probe_service_ex(token: &str) -> ProbeVerdict {
+    probe_at("127.0.0.1", token)
+}
+
+/// Identity probe at a specific host (loopback or our own
+/// advertised LAN address for the self-probe above).
+pub fn probe_at(host: &str, token: &str) -> ProbeVerdict {
+    let addr: std::net::SocketAddr =
+        match format!("{host}:{POWER_PORT}").parse() {
+            Ok(a) => a,
+            Err(_) => return ProbeVerdict::Silent,
+        };
     let Ok(mut stream) = TcpStream::connect_timeout(
-        &format!("127.0.0.1:{POWER_PORT}")
-            .parse().unwrap_or_else(|_| "127.0.0.1:18781"
-                .parse().unwrap()),
-        Duration::from_millis(700)) else {
+        &addr, Duration::from_millis(700)) else {
         return ProbeVerdict::Silent;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));

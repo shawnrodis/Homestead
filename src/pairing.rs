@@ -272,9 +272,52 @@ pub fn heal_firewall_at_startup() {
 #[cfg(not(target_os = "windows"))]
 pub fn heal_firewall_at_startup() {}
 
-#[cfg(not(target_os = "windows"))]
+/// Parse socketfilterfw output into a short status (pure).
+/// macOS Application Firewall silently drops inbound to a
+/// blocked/unsigned app — the awake-but-LAN-unreachable
+/// shape — so the startup log must name it on Mac too,
+/// not "n/a" (2026-12-30).
+pub fn parse_mac_firewall(global: &str, stealth: &str,
+                          app: &str) -> String {
+    let pick = |text: &str, words: &[&str]| -> String {
+        let lower = text.to_lowercase();
+        for w in words {
+            if lower.contains(w) { return (*w).to_string(); }
+        }
+        "unknown".into()
+    };
+    format!("macos global={} stealth={} app={}",
+        pick(global, &["enabled", "disabled"]),
+        pick(stealth, &["enabled", "disabled"]),
+        pick(app, &["blocked", "permitted", "allowed"]))
+}
+
+#[cfg(target_os = "macos")]
 pub fn firewall_rule_status() -> String {
-    "n/a (not Windows)".to_string()
+    let run = |args: &[&str]| -> String {
+        let mut cmd = std::process::Command::new(
+            "/usr/libexec/ApplicationFirewall/socketfilterfw");
+        cmd.args(args);
+        crate::output_logged(
+            "firewall-mac", "socketfilterfw",
+            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            &mut cmd)
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string()).unwrap_or_default();
+    // App bundle path is what the firewall keys on; the
+    // executable inside it is accepted too. Try exe first.
+    parse_mac_firewall(
+        &run(&["--getglobalstate"]),
+        &run(&["--getstealthmode"]),
+        &run(&["--getappblocked", &exe]))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn firewall_rule_status() -> String {
+    "n/a (not Windows/macOS)".to_string()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -455,6 +498,22 @@ pub fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_firewall_parse() {
+        assert_eq!(
+            parse_mac_firewall(
+                "Firewall is enabled. (State = 1)",
+                "Stealth mode disabled",
+                "/Applications/Homestead.app is permitted."),
+            "macos global=enabled stealth=disabled app=permitted");
+        assert_eq!(
+            parse_mac_firewall("Firewall is disabled.",
+                "Stealth mode enabled", "is blocked."),
+            "macos global=disabled stealth=enabled app=blocked");
+        assert_eq!(parse_mac_firewall("", "", ""),
+            "macos global=unknown stealth=unknown app=unknown");
+    }
 
     #[test]
     fn qr_matrix_has_quiet_zone() {
