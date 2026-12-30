@@ -43,6 +43,24 @@ fun rungCooldownSkipSecs(
     return if (left > 0) left / 1000 else 0L
 }
 
+/** Route outage recovery (pure): a full-ladder failure
+ *  opens an outage; the next proven route closes it. Only
+ *  outages >=15 s log — a single slow poll that recovers
+ *  on the next try is not an outage worth a line. */
+object RouteOutage {
+    const val MIN_LOG_MS = 15_000L
+    fun recoveredLine(pcName: String, rungLabel: String,
+                      outageStartMs: Long?, failures: Int,
+                      nowMs: Long): String? {
+        val start = outageStartMs ?: return null
+        val outageMs = nowMs - start
+        if (outageMs < MIN_LOG_MS) return null
+        return "routes: $pcName recovered via $rungLabel " +
+            "after ${outageMs / 1000}s unreachable " +
+            "($failures full-ladder failure(s))"
+    }
+}
+
 /**
  * Exponential backoff after a FULL route-ladder failure for one
  * computer (every rung failed — it is asleep/off). 30 s doubling

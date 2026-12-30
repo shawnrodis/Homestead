@@ -7126,10 +7126,10 @@ enum NetResult {
     DiscFrequent { session: Session },
     DiscErr(String),
     ControlDone { id: String, ok: bool, backup: String, announce: bool },
-    UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, result: Result<Option<(ReleaseInfo, String)>, String> },
+    UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, took_ms: u64, result: Result<Option<(ReleaseInfo, String)>, String> },
     UpdateProgress { got: u64, total: u64 },
-    UpdateDownloaded { result: Result<std::path::PathBuf, String> },
-    UpdatePrepared { result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
+    UpdateDownloaded { took_ms: u64, result: Result<std::path::PathBuf, String> },
+    UpdatePrepared { took_ms: u64, result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
     GroupDone { title: String, total: usize, failed: Vec<String> },
 }
 
@@ -10566,6 +10566,7 @@ impl App {
             String::new()
         } else { self.cfg.update.etag.clone() };
         std::thread::spawn(move || {
+            let phase_started = Instant::now();
             // Ok(None) = 304 Not Modified (ETag): the release
             // list is unchanged and the check cost no rate limit.
             let result: Result<Option<(ReleaseInfo, String)>, String> = (|| {
@@ -10606,7 +10607,7 @@ impl App {
                     .map(|info| Some((info, new_etag)))
                     .ok_or_else(|| "Couldn't read the update info from GitHub — try again in a bit.".to_string())
             })();
-            let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, trigger, result });
+            let _ = tx.send(NetResult::UpdateChecked { manual, reinstall, trigger, took_ms: phase_started.elapsed().as_millis() as u64, result });
         });
     }
 
@@ -10889,6 +10890,7 @@ impl App {
         let url = info.asset_url.clone();
         let name = info.asset_name.clone();
         std::thread::spawn(move || {
+            let phase_started = Instant::now();
             lower_download_thread_priority();
             let result: Result<std::path::PathBuf, String> = (|| {
                 let mut resp = http_client()
@@ -10943,7 +10945,7 @@ impl App {
                 }
                 Ok(path)
             })();
-            let _ = tx.send(NetResult::UpdateDownloaded { result });
+            let _ = tx.send(NetResult::UpdateDownloaded { took_ms: phase_started.elapsed().as_millis() as u64, result });
         });
     }
 
@@ -15100,7 +15102,7 @@ impl App {
                         self.toast(format!("Command failed for {}", name), true);
                     }
                 }
-                NetResult::UpdateChecked { manual, reinstall, trigger, result } => {
+                NetResult::UpdateChecked { manual, reinstall, trigger, took_ms, result } => {
                     self.update_checking = false;
                     match result {
                         // 304: release list unchanged (ETag). A
@@ -15108,7 +15110,7 @@ impl App {
                         // still owed an install — retry it.
                         Ok(None) => {
                             crate::hap::tstat_log(&format!(
-                                "Update check result ({trigger}): not modified (ETag), installed {APP_VERSION}"));
+                                "Update check result ({trigger}): not modified (ETag), installed {APP_VERSION}, took_ms={took_ms}"));
                             self.update_auto_retries = 0;
                             self.update_retry_at = None;
                             if let Some(info) = self.pending_update() {
@@ -15171,7 +15173,7 @@ impl App {
                             }
                             let patched = patch_available(&info, &self.cfg.update.installed_fingerprint, &self.cfg.update.dismissed_patch);
                             crate::hap::tstat_log(&format!(
-                                "Update check result ({trigger}): latest {} (installed {}), asset {} updated {} fingerprint={} — {}",
+                                "Update check result ({trigger}): latest {} (installed {}), asset {} updated {} fingerprint={} — {} took_ms={took_ms}",
                                 info.version, APP_VERSION, info.asset_name, info.asset_updated_at,
                                 fingerprint_short(&info.fingerprint()), outcome
                             ));
@@ -15252,7 +15254,7 @@ impl App {
                         }
                         Err(e) => {
                             crate::hap::tstat_log(&format!(
-                                "Update check failed ({trigger}): {e}"
+                                "Update check failed ({trigger}) after {took_ms}ms: {e}"
                             ));
                             if manual {
                                 self.update_error = Some(format!("Update check failed: {}", e));
@@ -15299,7 +15301,7 @@ impl App {
                 NetResult::UpdateProgress { got, total } => {
                     self.update_dl = Some((got, total));
                 }
-                NetResult::UpdateDownloaded { result } => {
+                NetResult::UpdateDownloaded { took_ms, result } => {
                     self.update_dl = None;
                     self.update_stage = None;
                     match result {
@@ -15318,7 +15320,7 @@ impl App {
                                 .unwrap_or("")
                                 .to_string();
                             crate::hap::tstat_log(&format!(
-                                "update: download complete file={actual} bytes={}",
+                                "update: download complete file={actual} bytes={} took_ms={took_ms}",
                                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)));
                             if !expected.is_empty()
                                 && actual == format!("{expected}.download") {
@@ -15340,6 +15342,7 @@ impl App {
                                         let tx = self.tx.clone();
                                         let dmg = path.clone();
                                         std::thread::spawn(move || {
+                                            let phase_started = Instant::now();
                                             let result = match update_install_for(std::env::consts::OS) {
                                                 UpdateInstall::MacSelfUpdate =>
                                                     prepare_mac_update(&dmg, &info).map(UpdatePlan::Mac),
@@ -15347,6 +15350,7 @@ impl App {
                                                     prepare_windows_update(&dmg, &info).map(UpdatePlan::Windows),
                                             };
                                             let _ = tx.send(NetResult::UpdatePrepared {
+                                                took_ms: phase_started.elapsed().as_millis() as u64,
                                                 result,
                                                 dmg,
                                             });
@@ -15364,11 +15368,11 @@ impl App {
                         Err(e) => {
                             self.update_error = Some(format!(
                                 "Download failed: {e} — retrying automatically"));
-                            self.schedule_update_retry(&format!("download failed: {e}"));
+                            self.schedule_update_retry(&format!("download failed after {took_ms}ms: {e}"));
                         }
                     }
                 }
-                NetResult::UpdatePrepared { result, dmg } => {
+                NetResult::UpdatePrepared { took_ms, result, dmg } => {
                     match result {
                         Ok(plan) => {
                             // Verified (name/size/SHA-256) +
@@ -15379,7 +15383,7 @@ impl App {
                             // is re-offered instead of swallowed.
                             if let Some(info) = &self.update_info {
                                 crate::hap::tstat_log(&format!(
-                                    "update: {} verified (size + SHA-256) and staged — installing automatically",
+                                    "update: {} verified (size + SHA-256) and staged in {took_ms}ms — installing automatically",
                                     info.version));
                                 self.cfg.update.staged_fingerprint = info.fingerprint();
                                 self.cfg.update.staged_at_ms = now_ms();
@@ -15397,7 +15401,7 @@ impl App {
                         Err(e) => {
                             self.update_stage = None;
                             crate::hap::tstat_log(&format!(
-                                "self-update preparation failed: {e}"
+                                "self-update preparation failed after {took_ms}ms: {e}"
                             ));
                             let _ = crate::crash::export_diagnostics(
                                 "update-failure", true);

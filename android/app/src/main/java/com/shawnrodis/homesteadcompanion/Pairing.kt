@@ -48,6 +48,7 @@ object Pairing {
     }
 
     fun pair(ctx: Context, qrText: String): Report {
+        val pairStartedMs = System.currentTimeMillis()
         // Compact form hsp1:host:port:key (base64url, no padding)
         // keeps the QR sparse; legacy JSON still accepted.
         val text = qrText.trim()
@@ -399,6 +400,9 @@ object Pairing {
 
         Widgets.updateAll(ctx)
         items.forEach { DiagLog.log(ctx, "pair: ${if (it.ok) "ok" else "MISS"} ${it.label} — ${it.detail}") }
+        DiagLog.log(ctx, "pair: complete in " +
+            "${System.currentTimeMillis() - pairStartedMs}ms " +
+            "(${items.count { it.ok }}/${items.size} ok)")
         return Report(items)
     }
 }

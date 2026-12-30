@@ -510,11 +510,36 @@ pub fn thermal_log_due(prev_key: Option<&str>, key: &str,
         || (failing && secs_since_log >= 300)
 }
 
+/// Absence tracking (pure): returns (new missing-since,
+/// recovered-after secs). A sensor that returns after an
+/// absence names how long it was gone on the transition
+/// line that already logs — no extra lines.
+pub fn absence_recovery(missing_since: Option<u64>,
+                        present: bool, now: u64)
+    -> (Option<u64>, Option<u64>) {
+    match (missing_since, present) {
+        (Some(since), true) =>
+            (None, Some(now.saturating_sub(since))),
+        (None, false) => (Some(now), None),
+        (keep, _) => (keep, None),
+    }
+}
+
+/// Slow sampler cycle gate (pure): a cycle that blocks
+/// >=1.5 s (PawnIO/WMI/smi stall) logs at most once a
+/// minute; repeats count as suppressed in that line.
+pub fn slow_cycle_log_due(cycle_ms: u64,
+                          secs_since_log: Option<u64>) -> bool {
+    cycle_ms >= 1500
+        && secs_since_log.map(|s| s >= 60).unwrap_or(true)
+}
+
 /// Log one CPU thermal sample (transition/heartbeat) and
 /// mirror temp/throttling/fallback into the health line.
 pub fn log_cpu_thermal(t: &CpuThermal) {
     use std::sync::Mutex;
-    static LAST: Mutex<Option<(String, u64)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(String, u64, Option<u64>)>> =
+        Mutex::new(None);
     let fallback = if t.temp_c.is_some() { "none" }
         else { t.source.as_str() };
     crate::crash::set_thermal_status(
@@ -522,23 +547,28 @@ pub fn log_cpu_thermal(t: &CpuThermal) {
     let key = format!("present={} throttling={:?} source={}",
         t.temp_c.is_some(), t.throttling, t.source);
     let now = now_ms() / 1000;
-    let due = match LAST.lock() {
+    let (due, recovered) = match LAST.lock() {
         Ok(mut last) => {
             let due = thermal_log_due(
-                last.as_ref().map(|(k, _)| k.as_str()), &key,
-                last.as_ref().map(|(_, at)| now.saturating_sub(*at))
+                last.as_ref().map(|(k, _, _)| k.as_str()), &key,
+                last.as_ref().map(|(_, at, _)| now.saturating_sub(*at))
                     .unwrap_or(0),
                 t.temp_c.is_none());
-            if due { *last = Some((key, now)); }
-            due
+            let (missing, recovered) = absence_recovery(
+                last.as_ref().and_then(|(_, _, m)| *m),
+                t.temp_c.is_some(), now);
+            let at = if due { now }
+                else { last.as_ref().map(|(_, at, _)| *at).unwrap_or(now) };
+            *last = Some((key, at, missing));
+            (due, recovered)
         }
-        Err(_) => false,
+        Err(_) => (false, None),
     };
     if due {
         crate::hap::tstat_log(&format!(
             "thermal: cpu_temp_c={} package_c={} core_c={} \
              tjmax_c={} throttling={} throttling_log={} \
-             source={:?} fallback={fallback:?} diag=[{}]",
+             source={:?} fallback={fallback:?}{} diag=[{}]",
             t.temp_c.map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "null".into()),
             t.package_temp_c.map(|v| format!("{v:.0}"))
@@ -551,7 +581,10 @@ pub fn log_cpu_thermal(t: &CpuThermal) {
                 .unwrap_or_else(|| "unknown".into()),
             t.throttling_log.map(|b| b.to_string())
                 .unwrap_or_else(|| "unknown".into()),
-            t.source, t.diag));
+            t.source,
+            recovered.map(|s| format!(" recovered_after_s={s}"))
+                .unwrap_or_default(),
+            t.diag));
     }
 }
 
@@ -699,30 +732,38 @@ pub fn parse_lhm_gpu_temp(text: &str) -> Option<f64> {
 pub fn log_gpu_thermal(vendor: &str, temp_c: Option<f64>,
                        source: &str, fallback: &str) {
     use std::sync::Mutex;
-    static LAST: Mutex<Option<(String, u64)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(String, u64, Option<u64>)>> =
+        Mutex::new(None);
     crate::crash::set_gpu_thermal_status(
         vendor, temp_c, source, fallback);
     let key = format!("vendor={vendor} present={} source={source}",
         temp_c.is_some());
     let now = now_ms() / 1000;
-    let due = match LAST.lock() {
+    let (due, recovered) = match LAST.lock() {
         Ok(mut last) => {
             let due = thermal_log_due(
-                last.as_ref().map(|(k, _)| k.as_str()), &key,
-                last.as_ref().map(|(_, at)| now.saturating_sub(*at))
+                last.as_ref().map(|(k, _, _)| k.as_str()), &key,
+                last.as_ref().map(|(_, at, _)| now.saturating_sub(*at))
                     .unwrap_or(0),
                 temp_c.is_none());
-            if due { *last = Some((key, now)); }
-            due
+            let (missing, recovered) = absence_recovery(
+                last.as_ref().and_then(|(_, _, m)| *m),
+                temp_c.is_some(), now);
+            let at = if due { now }
+                else { last.as_ref().map(|(_, at, _)| *at).unwrap_or(now) };
+            *last = Some((key, at, missing));
+            (due, recovered)
         }
-        Err(_) => false,
+        Err(_) => (false, None),
     };
     if due {
         crate::hap::tstat_log(&format!(
             "gpu-thermal: vendor={vendor} gpu_temp_c={} \
-             source={source:?} fallback={fallback:?}",
+             source={source:?} fallback={fallback:?}{}",
             temp_c.map(|v| format!("{v:.0}"))
-                .unwrap_or_else(|| "null".into())));
+                .unwrap_or_else(|| "null".into()),
+            recovered.map(|s| format!(" recovered_after_s={s}"))
+                .unwrap_or_default()));
     }
 }
 
@@ -2347,6 +2388,12 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
         let mut sampler = os::Sampler::new();
         let mut power = power::PowerSampler::new();
         let mut was_demanded = false;
+        // Sampler timing: slow-cycle + start-to-start gap
+        // (sleep/wake or a blocking sensor read stalls every
+        // stats consumer; sampled_ms alone never said why).
+        let mut prev_cycle_start: Option<std::time::Instant> = None;
+        let mut last_slow_log: Option<std::time::Instant> = None;
+        let mut suppressed_slow: u64 = 0;
         loop {
             if !enabled.load(Ordering::Relaxed) {
                 if let Ok(mut slot) = shared.write() {
@@ -2365,6 +2412,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
             }
             was_demanded = is_demanded;
             if !is_demanded {
+                prev_cycle_start = None;
                 // Enabled but nobody polling: keep the flag (the
                 // processes endpoint gates on it) and last values,
                 // sample nothing — no PawnIO, no nvidia-smi/NVML,
@@ -2375,6 +2423,18 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
+            let cycle_start = std::time::Instant::now();
+            if let Some(prev) = prev_cycle_start {
+                let gap_s = prev.elapsed().as_secs();
+                // Nominal cadence is ~3 s + sample time; a
+                // >15 s start-to-start gap while demanded is
+                // sleep/wake or a wedged read, once per gap.
+                if gap_s > 15 {
+                    crate::hap::tstat_log(&format!(
+                        "stats sampler gap: {gap_s}s between cycles (sleep/wake or stalled read); values were stale meanwhile"));
+                }
+            }
+            prev_cycle_start = Some(cycle_start);
             SAMPLE_COUNT.fetch_add(1, Ordering::Relaxed);
             let mut stats = shared.read().map(|s| s.clone()).unwrap_or_default();
             sampler.sample(&mut stats);
@@ -2460,6 +2520,21 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.disk_active_pct = slot.disk_active_pct;
                 stats.disk_drives = slot.disk_drives.clone();
                 *slot = stats;
+            }
+            let cycle_ms = cycle_start.elapsed().as_millis() as u64;
+            if cycle_ms >= 1500 {
+                if slow_cycle_log_due(cycle_ms,
+                    last_slow_log.map(|t| t.elapsed().as_secs())) {
+                    crate::hap::tstat_log(&format!(
+                        "stats sampler slow cycle: {cycle_ms}ms{}",
+                        if suppressed_slow > 0 {
+                            format!(" (+{suppressed_slow} slow cycles suppressed)")
+                        } else { String::new() }));
+                    suppressed_slow = 0;
+                    last_slow_log = Some(std::time::Instant::now());
+                } else {
+                    suppressed_slow += 1;
+                }
             }
             std::thread::sleep(Duration::from_millis(3000));
         }
@@ -3309,6 +3384,20 @@ mod tests {
         assert!(!thermal_log_due(Some("a"), "a", 299, true));
         assert!(thermal_log_due(Some("a"), "a", 300, true));
         assert!(!thermal_log_due(Some("a"), "a", 99_999, false));
+        // Absence recovery: missing stamps once, return
+        // reports the outage, steady states stay quiet.
+        assert_eq!(absence_recovery(None, false, 100),
+            (Some(100), None));
+        assert_eq!(absence_recovery(Some(100), false, 160),
+            (Some(100), None));
+        assert_eq!(absence_recovery(Some(100), true, 460),
+            (None, Some(360)));
+        assert_eq!(absence_recovery(None, true, 460),
+            (None, None));
+        assert!(slow_cycle_log_due(1500, None));
+        assert!(!slow_cycle_log_due(1499, None));
+        assert!(!slow_cycle_log_due(9000, Some(59)));
+        assert!(slow_cycle_log_due(9000, Some(60)));
         // Implausible TjMax: temps null, bits still honest.
         let t = intel_thermal(Some(0), Some(pkg), None);
         assert_eq!(t.temp_c, None);

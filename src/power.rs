@@ -2474,14 +2474,15 @@ pub fn start_power_server_ctx(
                 let verify_takeover = |release: &Arc<AtomicBool>| {
                     // 150 s: TIME_WAIT on the released port
                     // can block the service bind for ~2 min.
-                    for _ in 0..30 {
+                    for probe in 0..30 {
                         std::thread::sleep(Duration::from_secs(5));
+                        let waited_s = (probe + 1) * 5;
                         let tok = rebind_token.read()
                             .map(|t| t.clone()).unwrap_or_default();
                         match probe_service_ex(&tok) {
                             ProbeVerdict::Service => {
-                                crate::hap::tstat_log(
-                                    "power: service takeover verified — service answers 18781");
+                                crate::hap::tstat_log(&format!(
+                                    "power: service takeover verified after ~{waited_s}s — service answers 18781"));
                             TAKEOVER_FAILURES.store(0,
                                 std::sync::atomic::Ordering::SeqCst);
                             TAKEOVER_NEXT_TRY_MS.store(0,
@@ -2489,8 +2490,8 @@ pub fn start_power_server_ctx(
                                 return;
                             }
                             ProbeVerdict::TokenMismatch => {
-                                crate::hap::tstat_log(
-                                    "power: service took 18781 but REJECTS pairing token — healing via elevated resync");
+                                crate::hap::tstat_log(&format!(
+                                    "power: service took 18781 after ~{waited_s}s but REJECTS pairing token — healing via elevated resync"));
                                 std::thread::spawn(|| {
                                     crate::service::heal_token_mismatch();
                                 });

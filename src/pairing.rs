@@ -353,15 +353,26 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
         let status = status.clone();
         let cancel = cancel.clone();
         std::thread::spawn(move || {
+            // Session outcome + duration land in the log
+            // (status text alone never reached a copied log,
+            // so expired/cancelled pairings were invisible).
+            let session_started = Instant::now();
+            let mut stray_requests: u64 = 0;
             let deadline = Instant::now() + Duration::from_secs(300);
             loop {
                 if cancel.load(Ordering::SeqCst) {
+                    crate::hap::tstat_log(&format!(
+                        "pair: session cancelled after {}s ({} stray request(s))",
+                        session_started.elapsed().as_secs(), stray_requests));
                     if let Ok(mut s) = status.lock() {
                         *s = "Cancelled — pairing was stopped here, so the code no longer works. Start pairing again when ready.".to_string();
                     }
                     return;
                 }
                 if Instant::now() > deadline {
+                    crate::hap::tstat_log(&format!(
+                        "pair: session expired after {}s with no scan ({} stray request(s))",
+                        session_started.elapsed().as_secs(), stray_requests));
                     if let Ok(mut s) = status.lock() {
                         *s = "Expired — the code only lasts 5 minutes. Start pairing again for a fresh code, then scan it right away.".to_string();
                     }
@@ -384,11 +395,15 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                             );
                             let _ = stream.write_all(resp.as_bytes());
                             let _ = stream.flush();
+                            crate::hap::tstat_log(&format!(
+                                "pair: paired after {}s ({} stray request(s) first)",
+                                session_started.elapsed().as_secs(), stray_requests));
                             if let Ok(mut s) = status.lock() {
                                 *s = "Paired ✓ — settings, Wake-on-LAN machine, PC stats and Find My Phone sent to the phone. Sign in to each account there.".to_string();
                             }
                             return; // one-shot: key dies here
                         } else {
+                            stray_requests += 1;
                             let _ = stream.write_all(
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             );
@@ -397,7 +412,10 @@ pub fn start_pairing(payload: Value) -> Result<PairingSession, String> {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(150));
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        crate::hap::tstat_log(&format!(
+                            "pair: session failed after {}s: {e}",
+                            session_started.elapsed().as_secs()));
                         if let Ok(mut s) = status.lock() {
                             *s = "Failed — the pairing server stopped unexpectedly (network change?). Check Wi-Fi/Ethernet, then start pairing again.".to_string();
                         }

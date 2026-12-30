@@ -449,3 +449,20 @@ class CacheAndBatchTest {
             null, "", 23.0, ""))
     }
 }
+
+class RouteOutageTest {
+    @Test fun shortBlipStaysSilent() {
+        assertNull(RouteOutage.recoveredLine(
+            "PC", "LAN", 1_000L, 1, 10_000L))
+        assertNull(RouteOutage.recoveredLine(
+            "PC", "LAN", null, 0, 999_000L))
+    }
+
+    @Test fun realOutageNamesDurationAndFailures() {
+        assertEquals(
+            "routes: PC recovered via mapped after 180s " +
+                "unreachable (3 full-ladder failure(s))",
+            RouteOutage.recoveredLine(
+                "PC", "mapped", 0L, 3, 180_000L))
+    }
+}

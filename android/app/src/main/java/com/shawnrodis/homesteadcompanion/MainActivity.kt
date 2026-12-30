@@ -90,6 +90,9 @@ class MainActivity : ComponentActivity() {
     private var pendingThermo by mutableStateOf<String?>(null)
 
     private val launchStartedMs = System.currentTimeMillis()
+    // Foreground/background session timing for lifecycle lines.
+    private var foregroundSinceMs = 0L
+    private var backgroundSinceMs = 0L
     private var firstFrameLogged = false
 
     // UI freeze watchdog: a 500 ms main-thread heartbeat
@@ -200,7 +203,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        DiagLog.log(this, "lifecycle: foreground")
+        val nowMs = System.currentTimeMillis()
+        DiagLog.log(this, "lifecycle: foreground" +
+            if (backgroundSinceMs > 0L)
+                " after ${(nowMs - backgroundSinceMs) / 1000}s background"
+            else "")
+        foregroundSinceMs = nowMs
+        backgroundSinceMs = 0L
         val snap = OpenVpn.snapshot(this)
         val consent = if (snap.hasProfile)
             OpenVpn.permissionIntent(this) else null
@@ -214,7 +223,13 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        DiagLog.log(this, "lifecycle: background")
+        val nowMs = System.currentTimeMillis()
+        DiagLog.log(this, "lifecycle: background" +
+            if (foregroundSinceMs > 0L)
+                " after ${(nowMs - foregroundSinceMs) / 1000}s foreground"
+            else "")
+        backgroundSinceMs = nowMs
+        foregroundSinceMs = 0L
         // Flush batched activity/cache writes before background.
         Store.flushBatched()
         OpenVpn.appBackground(this)

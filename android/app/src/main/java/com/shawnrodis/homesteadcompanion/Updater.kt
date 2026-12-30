@@ -446,11 +446,13 @@ object Updater {
         DiagLog.log(ctx, "update: downloading v${update.version} " +
             "(patched=${update.patched})")
         val downloadStarted = System.currentTimeMillis()
+        var verifyStarted = 0L
         try {
             Http.download(ctx, update.url, file)
             DiagLog.log(ctx, "update: download complete " +
                 "bytes=${file.length()} " +
                 "ms=${System.currentTimeMillis() - downloadStarted}")
+            verifyStarted = System.currentTimeMillis()
             val parts = update.fingerprint.split("|")
             val expectedSize = parts.getOrNull(1)?.toLongOrNull()
             val expectedDigest = parts.getOrNull(3)
@@ -473,7 +475,7 @@ object Updater {
             file.delete()
             throw e
         }
-        DiagLog.log(ctx, "update: v${update.version} verified (size + SHA-256 + signer) — installing automatically")
+        DiagLog.log(ctx, "update: v${update.version} verified (size + SHA-256 + signer) in ${System.currentTimeMillis() - verifyStarted}ms — installing automatically")
         val store = Store(ctx)
         store.put("update_pending_fingerprint", update.fingerprint)
         store.put("update_pending_version", update.version)
@@ -516,6 +518,7 @@ object Updater {
      *  permission not granted); the receiver then surfaces
      *  the system prompt directly, no in-app press first. */
     private fun installViaSession(ctx: Context, file: File, update: Update) {
+        val installStarted = System.currentTimeMillis()
         val installer = ctx.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(
             PackageInstaller.SessionParams.MODE_FULL_INSTALL)
@@ -539,7 +542,7 @@ object Updater {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
             session.commit(pending.intentSender)
         }
-        DiagLog.log(ctx, "update: install session committed for v${update.version}")
+        DiagLog.log(ctx, "update: install session committed for v${update.version} in ${System.currentTimeMillis() - installStarted}ms (bytes=${file.length()})")
     }
 
     private fun sha256(file: File): String {

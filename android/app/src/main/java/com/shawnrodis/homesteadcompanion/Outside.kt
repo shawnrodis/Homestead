@@ -1343,6 +1343,11 @@ object Routes {
     // polling skips the network entirely inside the window and
     // replays the last failure; manual work never waits.
     private val ladderBackoff = ConcurrentHashMap<String, LadderBackoff>()
+    // Open route outage per computer (first full-ladder
+    // failure + count), closed by the next proven route so
+    // recovery logs its duration instead of silence when
+    // the same rung answers again.
+    private val routeOutage = ConcurrentHashMap<String, Pair<Long, Int>>()
     @Volatile private var lastLanSuccessMs = 0L
     @Volatile private var lastMappedSuccessMs = 0L
     // Change-only route/reverse logging + 5-minute summaries.
@@ -1438,7 +1443,12 @@ object Routes {
         }
         // Any proven route ends the asleep backoff instantly.
         ladderBackoff[pc.id]?.reset()
-        if (previous != rung)
+        val outage = routeOutage.remove(pc.id)
+        val recovered = RouteOutage.recoveredLine(
+            pc.name, rung.label, outage?.first,
+            outage?.second ?: 0, System.currentTimeMillis())
+        if (recovered != null) DiagLog.log(ctx, recovered)
+        else if (previous != rung)
             DiagLog.log(ctx, "routes: ${pc.name} now reached via ${rung.label}")
     }
 
@@ -2104,8 +2114,12 @@ object Routes {
             val recentlyReachable =
                 System.currentTimeMillis() -
                     (lastRouteAt[pc.id] ?: 0L) < 10 * 60_000L
+            val failNow = System.currentTimeMillis()
+            routeOutage.merge(pc.id, failNow to 1) { old, _ ->
+                old.first to old.second + 1
+            }
             val delay = backoff.noteFailure(
-                System.currentTimeMillis(), urgency, message,
+                failNow, urgency, message,
                 recentlyReachable)
             if (delay > 0) {
                 // State change only: each escalation logs once,
