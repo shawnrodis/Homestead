@@ -583,8 +583,9 @@ struct Config {
     server_mode: bool,
     /// Outside-network access (v2.2.0): Companion reaches this
     /// computer away from home (IPv6 / router mapping / hole-punch /
-    /// manual HS1). None = auto: on once a phone is paired,
-    /// off (no exposure) before pairing. Some(false) = LAN only.
+    /// manual HS1). Always on once a phone is paired, no exposure
+    /// before pairing, and no toggle (2026-12-30). Legacy stored
+    /// values are ignored/migrated to on at startup.
     #[serde(default)]
     outside_enabled: Option<bool>,
     /// Smart Life/Tuya plug powering THIS computer (Settings ->
@@ -883,7 +884,7 @@ fn companion_payload(cfg: &Config) -> Value {
             // for the IPv6 rung before presence is fetched.
             "machine_id": crate::power::machine_id(),
             "ipv6": crate::outside::ipv6_candidates(),
-            "outside": cfg.outside_enabled != Some(false),
+            "outside": true,
             // Associated smart plug (id/name only — no Tuya
             // credentials ever leave this computer).
             "plug_id": cfg.power_plug_id,
@@ -985,13 +986,8 @@ fn companion_pairing_lines(cfg: &Config) -> Vec<(bool, String)> {
     }
     lines.push((true,
         "Find My Phone: pairing turns phone listening on and registers the phone here".into()));
-    if cfg.outside_enabled == Some(false) {
-        lines.push((false,
-            "Outside-network access: off here — Companion reaches this computer on your home network only".into()));
-    } else {
-        lines.push((true,
-            "Outside-network access: on once paired — Companion can reach this computer away from home (encrypted HS1 routes; the pairing token itself never leaves your network)".into()));
-    }
+    lines.push((true,
+        "Outside-network access: on once paired — Companion can reach this computer away from home (encrypted HS1 routes; the pairing token itself never leaves your network)".into()));
     if cfg.pc_stats_enabled {
         lines.push((true,
             "Computer stats: on — CPU/GPU/RAM shared with the phone".into()));

@@ -1704,7 +1704,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
     }
     pcs.forEach { pc ->
         key(pc.id) {
-            var showFallback by remember(pc.id) { mutableStateOf(false) }
             // One card per PC; most recently active gets the accent border.
             CardBox(borderColor = if (pc.id == activeId) Accent else Border) {
                 PcStatsCard(
@@ -1725,7 +1724,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                 PcControls(
                     run, pc, onPower, awake = awakeByPc[pc.id],
                     onRemove = { removePuzzleFor = pc },
-                    onFallback = { showFallback = !showFallback },
                 )
                 PcPlugRow(run, pc, goAccounts) { pcs = Pcs.list(ctx) }
                 // Route-in-use chip + per-rung test. The ladder:
@@ -1739,14 +1737,9 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
                         color = if (route == "LAN" || route == null) Dim else Green,
                         fontSize = 11.sp, fontWeight = FontWeight.Medium,
                     )
-                    if (!pc.outsideEnabled)
-                        Text("outside access off for this computer",
-                            color = Orange, fontSize = 11.sp)
                     Spacer(Modifier.weight(1f))
                     TestRoutesButton(pc) { routeTick++ }
                 }
-                if (showFallback)
-                    PcFallbackEditor(run, pc) { pcs = Pcs.list(ctx) }
             }
         }
     }
@@ -1830,34 +1823,6 @@ fun TestRoutesButton(pc: PairedPc, onTested: () -> Unit = {}) {
     }
 }
 
-/** Advanced for one paired computer: the per-computer
- *  outside-network refusal switch. (The manual fallback address
- *  was deleted 2026-12-20; stored values are ignored.) */
-@Composable
-fun PcFallbackEditor(
-    run: (String, () -> Unit) -> Unit, pc: PairedPc, onSaved: () -> Unit,
-) {
-    val ctx = LocalContext.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Advanced", color = Txt,
-            fontSize = 13.sp, fontWeight = FontWeight.Bold)
-        // Per-PC outside-network refusal: LAN only for this computer.
-        Row(verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("Outside-network access", color = Txt, fontSize = 13.sp)
-                Text("Off = this computer is reachable on your home " +
-                    "network only, even if the desktop allows outside routes.",
-                    color = Dim, fontSize = 11.sp)
-            }
-            Switch(checked = pc.outsideEnabled, onCheckedChange = { on ->
-                Pcs.setOutsideEnabled(ctx, pc.id, on)
-                onSaved()
-            })
-        }
-    }
-}
-
 /** In-app equivalent of the Wake-on-LAN widget for one paired computer:
  *  Wake (magic packet to its WoL target), and puzzle-gated
  *  Hibernate/Sleep/Reboot through that PC's own power endpoint. */
@@ -1867,7 +1832,6 @@ fun PcControls(
     onPower: (WolTarget, String) -> Unit,
     awake: Boolean? = null,
     onRemove: (() -> Unit)? = null,
-    onFallback: (() -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val target = Wol.targets(ctx).firstOrNull {
@@ -1879,8 +1843,8 @@ fun PcControls(
     var waking by remember(pc.id) {
         mutableStateOf(Power.isWaking(pc.id)) }
     var wakeStatus by remember(pc.id) { mutableStateOf<String?>(null) }
-    // FlowRow, not Row: with Wake + Hibernate + Reboot +
-    // Advanced + ✕ the chips don't fit one line, and a plain Row
+    // FlowRow, not Row: with Wake + Hibernate + Reboot + ✕
+    // the chips may not fit one line, and a plain Row
     // squeezes the last chip until its label wraps mid-word.
     // Wrapping whole chips to a second line is the clean fallback.
     @OptIn(ExperimentalLayoutApi::class)
@@ -1937,7 +1901,6 @@ fun PcControls(
             host = pc.host, power = true, pcId = pc.id)
         ActionChip("Hibernate") { onPower(powerTarget, "hibernate") }
         ActionChip("Reboot", color = Danger) { onPower(powerTarget, "reboot") }
-        onFallback?.let { ActionChip("Advanced", color = Dim, onClick = it) }
         onRemove?.let { ActionChip("✕", color = Danger, onClick = it) }
     }
     if (waking || wakeStatus != null)

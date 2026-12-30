@@ -1006,7 +1006,6 @@ object UdpEndpoint {
             }
         }
         val (pc, keys) = pcForKeyId(ctx, payload.copyOf(8)) ?: return
-        if (!pc.outsideEnabled) return // per-computer refusal toggle
         // Desktop punch hello: role desktop, pinned to nothing
         // (it cannot know a phone machine id); key_id + AEAD
         // prove the pairing.
@@ -1550,7 +1549,7 @@ object Routes {
                 "srflx=${best.first.srflxHost.isNotEmpty()} nat=${best.first.nat})")
         } else {
             DiagLog.log(ctx, "routes: no presence in mailbox for ${pc.name} " +
-                "(desktop off, asleep, or outside access off there)")
+                "(desktop off or asleep)")
         }
         return best ?: presenceCache[pc.id]
     }
@@ -1647,7 +1646,7 @@ object Routes {
             Rung.MAPPED -> {
                 val presence = presence(ctx, pc)
                     ?: throw RouteFailure(rung,
-                        "no presence from the desktop (off/asleep, or outside access off there)")
+                        "no presence from the desktop (off or asleep)")
                 val cand = presence.first
                 if (cand.mappedHost.isEmpty())
                     throw RouteFailure(rung,
@@ -1680,7 +1679,7 @@ object Routes {
             Rung.PUNCH -> {
                 val presence = presence(ctx, pc)
                     ?: throw RouteFailure(rung,
-                        "no presence from the desktop (off/asleep, or outside access off there)")
+                        "no presence from the desktop (off or asleep)")
                 val cand = presence.first
                 if (cand.srflxHost.isEmpty() && cand.mappedHost.isEmpty())
                     throw RouteFailure(rung,
@@ -1916,7 +1915,7 @@ object Routes {
                 "relay mailbox timed out — no answer from ${pc.name} through " +
                     "the sealed relay (last resort; depends on ntfy " +
                     "availability/rate limits, and the desktop may be " +
-                    "off/asleep or outside access off there)"
+                    "off or asleep)"
         })
     }
 
@@ -1974,10 +1973,10 @@ object Routes {
         synchronized(lock) {
             val requestId = UUID.randomUUID().toString()
             clearVpnCooldownsIfTunnelUp(ctx)
-            val ladder = if (pc.outsideEnabled)
-                listOf(Rung.LAN, Rung.VPN, Rung.IPV6, Rung.MAPPED,
-                    Rung.PUNCH, Rung.RELAY)
-            else listOf(Rung.LAN)
+            // Outside-network access is always on once paired;
+            // there is no per-computer refusal (2026-12-30).
+            val ladder = listOf(Rung.LAN, Rung.VPN, Rung.IPV6,
+                Rung.MAPPED, Rung.PUNCH, Rung.RELAY)
             // Logs/LR never ride relay: drop the rung and
             // say so in the failure, instead of a relay 404
             // that reads like an old desktop.
@@ -2011,11 +2010,6 @@ object Routes {
             // token mismatch behind a healthy desktop
             // (field 2026-12-28 16:14).
             val outcomes = mutableMapOf<Rung, String>()
-            if (!pc.outsideEnabled) {
-                for (rung in Rung.values())
-                    if (rung != Rung.LAN) outcomes[rung] =
-                        "not tried (outside access off for this computer)"
-            }
             if (relayExcluded(path)) outcomes[Rung.RELAY] =
                 "not used for logs/Launching Reality (size + privacy)"
             for (rung in rungs) {
@@ -2133,19 +2127,6 @@ object Routes {
         resetBackoff(pc.id, "test routes")
         val token = Pcs.token(ctx, pc)
             ?: return listOf(RouteRow(Rung.LAN, false, "no power token — pair again"))
-        if (!pc.outsideEnabled) {
-            val lan = try {
-                attempt(ctx, pc, token, Rung.LAN, "GET", "/power/identity",
-                    null, UUID.randomUUID().toString(), 3000)
-                RouteRow(Rung.LAN, true, "reached ${pc.name} on the home network")
-            } catch (e: Exception) {
-                RouteRow(Rung.LAN, false, e.message ?: "unreachable")
-            }
-            return listOf(lan) + listOf(Rung.VPN, Rung.IPV6, Rung.MAPPED,
-                    Rung.PUNCH, Rung.RELAY)
-                .map { RouteRow(it, null,
-                    "outside-network access is off for this computer (Advanced)") }
-        }
         // Fresh presence so rows reflect the desktop right now.
         val presence = presence(ctx, pc, force = true)
         val presenceAgeMin = presence?.let {
@@ -2250,7 +2231,7 @@ object OutsideMailbox {
         var failureStreak = 0
         while (running.containsKey(pcId)) {
             val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
-            if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
+            if (pc == null || !FindPhone.isListening(ctx)) {
                 Thread.sleep(10_000)
                 since = "2m"
                 continue
@@ -2561,7 +2542,7 @@ object ReverseChannel {
         var failures = 0
         while (running.containsKey(pcId)) {
             val pc = Pcs.list(ctx).firstOrNull { it.id == pcId }
-            if (pc == null || !pc.outsideEnabled || !FindPhone.isListening(ctx)) {
+            if (pc == null || !FindPhone.isListening(ctx)) {
                 sleepQuiet(10_000)
                 continue
             }

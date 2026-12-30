@@ -29,9 +29,6 @@ data class PairedPc(
     /** Global IPv6 candidates from pairing (refreshed by
      *  desktop presence) for the IPv6 rung of the ladder. */
     val ipv6: List<String> = emptyList(),
-    /** Per-PC outside-network refusal (Advanced): false =
-     *  LAN only for this computer, whatever the desktop allows. */
-    val outsideEnabled: Boolean = true,
     /** Smart Life plug powering this computer (default none).
      *  The phone's choice is authoritative and takes effect
      *  immediately; telling the PC is best-effort background
@@ -64,7 +61,6 @@ data class PairedPc(
         }
         if (machineId.isNotEmpty()) put("machine_id", machineId)
         if (ipv6.isNotEmpty()) put("ipv6", org.json.JSONArray(ipv6))
-        if (!outsideEnabled) put("outside_enabled", false)
         if (plugId.isNotEmpty()) { put("plug_id", plugId); put("plug_name", plugName) }
     }
 
@@ -86,7 +82,8 @@ data class PairedPc(
                     arr.optString(it).takeIf { v -> v.isNotEmpty() }
                 }
             } ?: emptyList(),
-            outsideEnabled = o.optBoolean("outside_enabled", true),
+            // Legacy "outside_enabled" is ignored: outside-network
+            // access is always on once paired (2026-12-30).
             plugId = o.optString("plug_id").takeIf { it.isNotEmpty() && it != "null" } ?: "",
             plugName = o.optString("plug_name").takeIf { it != "null" } ?: "",
             // Legacy "plug_pending" keys are ignored: the phone's
@@ -125,9 +122,23 @@ object Pcs {
         if (raw != null) {
             return try {
                 val arr = JSONArray(raw)
-                sorted((0 until arr.length())
+                val parsed = sorted((0 until arr.length())
                     .map { PairedPc.fromJson(arr.getJSONObject(it)) }
                     .filter { it.id.isNotEmpty() && it.host.isNotEmpty() })
+                // Migration (2026-12-30): the per-computer
+                // outside-access refusal is gone. Strip any stored
+                // off value so no hidden LAN-only restriction can
+                // survive the toggle's removal.
+                val legacyOff = (0 until arr.length()).count {
+                    arr.getJSONObject(it).optBoolean("outside_enabled", true) == false
+                }
+                if ((0 until arr.length()).any {
+                        arr.getJSONObject(it).has("outside_enabled") }) {
+                    save(ctx, parsed)
+                    DiagLog.log(ctx, "pcs: outside-network access always on; " +
+                        "migrated $legacyOff stored off value(s) to on")
+                }
+                parsed
             } catch (e: Exception) {
                 // Corrupt paired list must not read as "never paired".
                 if (System.currentTimeMillis() - lastParseFailLogMs > 60_000) {
@@ -387,8 +398,6 @@ object Pcs {
                         winner.fallbackPort else loser.fallbackPort,
                     statsEnabled = winner.statsEnabled || loser.statsEnabled,
                     ipv6 = winner.ipv6.ifEmpty { loser.ipv6 },
-                    // A refusal on either record sticks.
-                    outsideEnabled = winner.outsideEnabled && loser.outsideEnabled,
                     plugId = winner.plugId.ifEmpty { loser.plugId },
                     plugName = if (winner.plugId.isNotEmpty()) winner.plugName else loser.plugName,
                 )
@@ -613,17 +622,6 @@ object Pcs {
     fun setStatsEnabled(ctx: Context, id: String, on: Boolean) {
         val list = list(ctx).map { if (it.id == id) it.copy(statsEnabled = on) else it }
         save(ctx, list)
-    }
-
-    /** Per-PC outside-network refusal toggle (Advanced). */
-    fun setOutsideEnabled(ctx: Context, id: String, on: Boolean) {
-        val list = list(ctx).map {
-            if (it.id == id) it.copy(outsideEnabled = on) else it
-        }
-        save(ctx, list)
-        DiagLog.log(ctx, "pcs: outside-network access for " +
-            "${list.firstOrNull { it.id == id }?.name ?: id} " +
-            if (on) "allowed" else "refused (LAN only)")
     }
 
     fun setPlug(ctx: Context, id: String, plugId: String,

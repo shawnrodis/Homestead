@@ -288,6 +288,9 @@ object Pairing {
                         "power-cycle it (off, 5 seconds, on) through " +
                         "another awake paired computer")
             }
+            // Always on once paired (2026-12-30); no toggle on
+            // either side. A payload saying otherwise is an old
+            // desktop that has not updated yet.
             val outsideOn = power.optBoolean("outside", true)
             items += if (outsideOn)
                 Item(true, "Outside-network access",
@@ -296,8 +299,8 @@ object Pairing {
                         "encrypted HS1; the pairing token never leaves your network)")
             else
                 Item(false, "Outside-network access",
-                    "off on the desktop — home network only " +
-                        "(desktop Settings → Accounts → Outside-network access)")
+                    "that desktop build still has it off — update Homestead " +
+                        "there and it turns on by itself")
         } else {
             items += Item(false, "PC power control",
                 "desktop sent no power endpoint — awake status and sleep/hibernate unavailable")

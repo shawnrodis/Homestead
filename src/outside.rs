@@ -778,15 +778,16 @@ impl Mode {
     pub fn parse(s: &str) -> Mode {
         match s {
             "on" => Mode::On,
-            "off" => Mode::Off,
+            // Legacy stored "off" migrates to on (2026-12-30):
+            // outside-network access has no toggle anymore.
             _ => Mode::Auto,
         }
     }
     pub fn from_config(v: Option<bool>) -> Mode {
         match v {
             Some(true) => Mode::On,
-            Some(false) => Mode::Off,
-            None => Mode::Auto,
+            // Legacy stored false migrates to on (2026-12-30).
+            _ => Mode::Auto,
         }
     }
 }
@@ -812,7 +813,10 @@ impl OutsideState {
         *self.mode.lock().unwrap()
     }
     pub fn set_mode(&self, mode: Mode) {
-        *self.mode.lock().unwrap() = mode;
+        // Off no longer exists as a choice; normalize any
+        // legacy caller/config value to Auto (on once paired).
+        *self.mode.lock().unwrap() =
+            if mode == Mode::Off { Mode::Auto } else { mode };
     }
     pub fn paired(&self) -> bool {
         self.paired.load(Ordering::Relaxed)
@@ -824,7 +828,8 @@ impl OutsideState {
         self.paired.store(paired, Ordering::Relaxed);
     }
     pub fn effective(&self) -> bool {
-        self.paired() && self.mode() != Mode::Off
+        // Always on once paired; nothing exposed before pairing.
+        self.paired()
     }
     pub fn status(&self) -> String {
         let s = self.status.lock().unwrap().clone();
@@ -833,8 +838,6 @@ impl OutsideState {
         }
         if !self.paired() {
             "Off — pair a phone first; nothing is exposed before pairing.".into()
-        } else if self.mode() == Mode::Off {
-            "Off — Companion can reach this PC on your home network only.".into()
         } else {
             "Starting…".into()
         }
@@ -1980,11 +1983,11 @@ fn handle_data_json(
         }
         return;
     }
-    // Toggle turned off since this session opened: outside
-    // routes are closed, including established sessions.
+    // Unpaired since this session opened: outside routes are
+    // closed, including established sessions.
     if !manager.state.effective() {
         let resp = json!({"id": id, "status": 403,
-            "body": {"error": "outside-network access is off on this PC"}});
+            "body": {"error": "no phone is paired with this PC"}});
         respond(resp.to_string().as_bytes());
         return;
     }
@@ -2706,7 +2709,7 @@ fn handle_relay_req(manager: &Arc<Manager>, keys: Keys, frame: &Value) {
             Decision::Drop // first attempt still dispatching
         } else if !manager.state.effective() {
             Decision::Respond(403, json!({
-                "error": "outside-network access is off on this PC"
+                "error": "no phone is paired with this PC"
             }))
         } else if !relay_allowed(&method, &path) {
             Decision::Respond(404, json!({"error": "not available over the relay rung"}))
@@ -2857,7 +2860,7 @@ fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Dur
         Err(_) => {
             manager.relay_waiters.lock().unwrap().remove(&id);
             log(&format!("outside: find {path} relay went unanswered"));
-            Err("Relay rung went unanswered (Companion listening? outside access allowed for this PC?)".into())
+            Err("Relay rung went unanswered (Companion listening? Companion updated?)".into())
         }
     }
 }
@@ -2865,7 +2868,7 @@ fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Dur
 pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let manager = manager().ok_or("outside access is not running on this PC")?;
     if !manager.state.effective() {
-        return Err("outside-network access is off".into());
+        return Err("no phone is paired with this PC".into());
     }
     // A live session the phone already holds (its background
     // reverse channel, or a recent registration/stats session)
@@ -2907,7 +2910,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(30);
     let direct_deadline = started + Duration::from_secs(10);
-    let mut last_err = "phone did not open an outside session (Companion listening? outside access allowed for this PC?)".to_string();
+    let mut last_err = "phone did not open an outside session (Companion listening? Companion updated?)".to_string();
     // Direct rung first: a session the phone opens (or already
     // holds) gets the request; one attempt, then relay.
     while Instant::now() < direct_deadline {
@@ -2933,7 +2936,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     // the offer loop's relay-resp routing. Keys are re-derived
     // so a token rotation during the direct wait is honored.
     if !manager.state.effective() {
-        return Err("outside-network access is off".into());
+        return Err("no phone is paired with this PC".into());
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining < Duration::from_secs(3) {
@@ -2965,7 +2968,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
         Err(_) => {
             manager.relay_waiters.lock().unwrap().remove(&id);
             Err(format!(
-                "{last_err} Relay rung also went unanswered (Companion listening? outside access allowed for this PC?)"
+                "{last_err} Relay rung also went unanswered (Companion listening? Companion updated?)"
             ))
         }
     }
@@ -4179,8 +4182,11 @@ mod tests {
         assert!(!state.effective(), "no exposure before pairing");
         state.note_paired();
         assert!(state.effective(), "auto on once paired");
+        // Legacy Off migrates to on: no toggle remains.
         state.set_mode(Mode::Off);
-        assert!(!state.effective());
+        assert!(state.effective());
+        assert_eq!(Mode::parse("off"), Mode::Auto);
+        assert_eq!(Mode::from_config(Some(false)), Mode::Auto);
         state.set_mode(Mode::On);
         assert!(state.effective());
         let unpaired_on = OutsideState::new(Mode::On, false);
