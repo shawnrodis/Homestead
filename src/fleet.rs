@@ -949,7 +949,18 @@ pub fn find_app_icon(base: &Path, app: &FleetApp)
     if let Ok(entries) = std::fs::read_dir(icons.join("thumbs")) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&prefix) && name.ends_with(".png") {
+            // Real thumbs are <Repo>-<px>-<hash>.png. The
+            // prefix alone also matches LR's own menu-bar
+            // template thumb (LaunchingReality-tray-44-…,
+            // black on transparent, smallest file) — served
+            // to Companion it rendered as a blank tile
+            // (2026-12-30). Require a numeric px segment.
+            let px_segment = name.strip_prefix(&prefix)
+                .and_then(|rest| rest.split('-').next())
+                .map(|seg| !seg.is_empty()
+                    && seg.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false);
+            if px_segment && name.ends_with(".png") {
                 if let Ok(m) = e.metadata() {
                     if m.is_file() && m.len() <= 512 * 1024 {
                         thumbs.push((m.len(), e.path()));
@@ -1629,6 +1640,18 @@ mod tests {
             b"\x89PNG\r\n\x1a\nrest").unwrap();
         let picket = fleet_app("picket").unwrap();
         assert!(icon_fingerprint(&base, picket).is_some());
+        // LR's menu-bar template thumb must never be served
+        // as the app icon (blank tile, 2026-12-30).
+        std::fs::write(thumbs.join(
+            "LaunchingReality-tray-44-0123456789abcdef.png"),
+            b"\x89PNG\r\n\x1a\ntray").unwrap();
+        assert!(icon_b64(&base,
+            fleet_app("launching-reality").unwrap()).is_none());
+        std::fs::write(thumbs.join(
+            "LaunchingReality-144-0123456789abcdef.png"),
+            b"\x89PNG\r\n\x1a\nreal-icon-bytes").unwrap();
+        assert!(icon_b64(&base,
+            fleet_app("launching-reality").unwrap()).is_some());
         assert!(icon_b64(&base, picket).is_some());
         assert!(icon_b64(&base,
             fleet_app("toolbox").unwrap()).is_none());
