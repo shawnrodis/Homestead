@@ -113,11 +113,13 @@ pub struct GpuInfo {
 impl PcStats {
     pub fn to_json(&self) -> Value {
         let est = crate::hwinfo::estimate(self);
-        json!({
+        // arch is inserted after the literal below: this
+        // json! is at the macro recursion limit, one more
+        // field in the literal fails the build.
+        let mut payload = json!({
             "awake": true,
             "hostname": crate::power::hostname(),
             "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
             "cpu_pct": self.cpu_pct,
             "ram_pct": self.ram_pct,
             "ram_used_gb": self.ram_used_gb,
@@ -212,7 +214,9 @@ impl PcStats {
                     "age_secs": a.age_secs,
                 })).collect::<Vec<_>>()
             }),
-        })
+        });
+        payload["arch"] = json!(std::env::consts::ARCH);
+        payload
     }
 }
 
