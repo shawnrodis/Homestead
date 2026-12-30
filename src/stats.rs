@@ -760,15 +760,38 @@ mod nvml {
 
 /// Record a GPU temp read + log availability transitions
 /// (source / null reason), never values per-sample.
+/// Hold the last measured temp through a transient null
+/// (<=15 s, sampled_ms stays honest so Companion hides it
+/// past that). Mac IOReport temp flickered null between
+/// readings (2026-12-30); Windows already held, Mac/GPU
+/// did not. Pure.
+pub fn hold_temp(prev: Option<f64>, prev_ms: u64,
+                 new: Option<f64>, now_ms: u64)
+    -> Option<(f64, u64)> {
+    match new {
+        Some(t) => Some((t, now_ms)),
+        None => prev
+            .filter(|_| now_ms.saturating_sub(prev_ms) <= 15_000)
+            .map(|t| (t, prev_ms)),
+    }
+}
+
 fn set_gpu_temp(stats: &mut PcStats, temp_c: Option<f64>, source: &str) {
-    stats.gpu_temp_c = temp_c;
-    stats.gpu_temp_sampled_ms = now_ms();
-    stats.gpu_temp_source = Some(if temp_c.is_some() {
-        source.to_string()
-    } else {
-        format!("{source} unavailable (null reading)")
-    });
-    log_temp_state("gpu", temp_c.is_some(),
+    match hold_temp(stats.gpu_temp_c,
+                    stats.gpu_temp_sampled_ms, temp_c, now_ms()) {
+        Some((t, at)) => {
+            stats.gpu_temp_c = Some(t);
+            stats.gpu_temp_sampled_ms = at;
+            stats.gpu_temp_source = Some(source.to_string());
+        }
+        None => {
+            stats.gpu_temp_c = None;
+            stats.gpu_temp_sampled_ms = now_ms();
+            stats.gpu_temp_source = Some(format!(
+                "{source} unavailable (null reading)"));
+        }
+    }
+    log_temp_state("gpu", stats.gpu_temp_c.is_some(),
         stats.gpu_temp_source.as_deref().unwrap_or(""));
 }
 
@@ -2167,14 +2190,27 @@ mod power {
             let (cpu, gpu, source) = {
                 let (cpu, gpu, src, cpu_t, gpu_t) =
                     self.mac_measured();
-                stats.cpu_temp_c = cpu_t;
-                stats.cpu_temp_sampled_ms = super::now_ms();
-                stats.cpu_temp_source = Some(if cpu_t.is_some() {
-                    "ioreport cpu_temp_avg".into()
-                } else {
-                    "ioreport cpu temp unavailable (null)".into()
-                });
-                super::log_temp_state("cpu", cpu_t.is_some(),
+                // Hold last temp <=15 s through IOReport
+                // null flicker, same as Windows.
+                match super::hold_temp(
+                    stats.cpu_temp_c, stats.cpu_temp_sampled_ms,
+                    cpu_t, super::now_ms()) {
+                    Some((t, at)) => {
+                        stats.cpu_temp_c = Some(t);
+                        stats.cpu_temp_sampled_ms = at;
+                        stats.cpu_temp_source =
+                            Some("ioreport cpu_temp_avg".into());
+                    }
+                    None => {
+                        stats.cpu_temp_c = None;
+                        stats.cpu_temp_sampled_ms = super::now_ms();
+                        stats.cpu_temp_source = Some(
+                            "ioreport cpu temp unavailable (null)"
+                                .into());
+                    }
+                }
+                super::log_temp_state("cpu",
+                    stats.cpu_temp_c.is_some(),
                     stats.cpu_temp_source.as_deref().unwrap_or(""));
                 super::set_gpu_temp(stats, gpu_t,
                     "ioreport gpu_temp_avg");
@@ -2495,6 +2531,18 @@ mod disk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_temp_flicker() {
+        // Transient null within 15 s holds, honest stamp.
+        assert_eq!(hold_temp(Some(60.0), 1_000, None, 10_000),
+                   Some((60.0, 1_000)));
+        // Past 15 s, null wins.
+        assert_eq!(hold_temp(Some(60.0), 1_000, None, 20_000),
+                   None);
+        assert_eq!(hold_temp(None, 0, Some(61.0), 5_000),
+                   Some((61.0, 5_000)));
+    }
 
     #[test]
     fn watts_json_gpu_only_derives_total_and_max() {

@@ -77,11 +77,20 @@ class LadderBackoff {
     /** Record a full-ladder failure; returns the backoff delay
      *  now in force (0 for manual calls, which never arm it). */
     @Synchronized
-    fun noteFailure(nowMs: Long, urgency: RouteUrgency, message: String): Long {
+    fun noteFailure(nowMs: Long, urgency: RouteUrgency,
+                    message: String,
+                    recentlyReachable: Boolean = false): Long {
         lastMessage = message
         if (urgency == RouteUrgency.MANUAL) return 0L
         failures++
-        val delay = delayFor(failures, urgency)
+        // Flap grace: a computer reachable minutes ago that
+        // stops answering (Mac power-nap / Wi-Fi roam,
+        // 2026-12-30: 3 min all-route timeouts, then mapped
+        // recovered) gets a short first backoff so recovery
+        // is noticed in seconds, not after the 30-120 s
+        // asleep ladder. Later failures escalate normally.
+        val delay = if (recentlyReachable && failures == 1)
+            FLAP_GRACE_MS else delayFor(failures, urgency)
         untilMs = nowMs + delay
         return delay
     }
@@ -95,6 +104,7 @@ class LadderBackoff {
 
     companion object {
         const val BASE_MS = 30_000L
+        const val FLAP_GRACE_MS = 10_000L
         const val FG_CAP_MS = 120_000L
         const val BG_CAP_MS = 15 * 60_000L
     }

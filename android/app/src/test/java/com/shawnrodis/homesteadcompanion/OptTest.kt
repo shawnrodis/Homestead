@@ -15,6 +15,17 @@ import java.util.concurrent.atomic.AtomicInteger
  *  throttle, LAN-first, wake batching, delta merge, relay
  *  compression, caches, write batching, image sizing. */
 class LadderBackoffTest {
+    @org.junit.Test fun flapGraceFirstFailureOnly() {
+        val b = LadderBackoff()
+        org.junit.Assert.assertEquals(10_000L,
+            b.noteFailure(0, RouteUrgency.POLL_FOREGROUND,
+                "x", recentlyReachable = true))
+        // Second failure escalates to the asleep ladder.
+        org.junit.Assert.assertEquals(60_000L,
+            b.noteFailure(10_000, RouteUrgency.POLL_FOREGROUND,
+                "x", recentlyReachable = true))
+    }
+
     @Test fun doublesToForegroundCap() {
         val b = LadderBackoff()
         var now = 0L

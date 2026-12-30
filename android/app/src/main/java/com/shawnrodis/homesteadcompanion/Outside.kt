@@ -2107,8 +2107,12 @@ object Routes {
                 r -> "${r.label}: ${outcomes[r] ?: "not tried"}" }
             val message = "${pc.name} unreachable. " +
                 "Routes: $routeDetail"
+            val recentlyReachable =
+                System.currentTimeMillis() -
+                    (lastRouteAt[pc.id] ?: 0L) < 10 * 60_000L
             val delay = backoff.noteFailure(
-                System.currentTimeMillis(), urgency, message)
+                System.currentTimeMillis(), urgency, message,
+                recentlyReachable)
             if (delay > 0) {
                 // State change only: each escalation logs once,
                 // repeats inside the window never reach here.

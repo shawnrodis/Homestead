@@ -1258,7 +1258,10 @@ object Power {
         else "${catalog.size} sensors groups=" +
             catalog.map { it.group }.distinct().sorted()
                 .joinToString(",")
-        synchronized(catalogLogged) {
+        // Basic polls carry no catalog by design; logging
+        // absent/present alternation was pure noise. Only
+        // the present-count transitions log.
+        if (o.has("sensors_catalog")) synchronized(catalogLogged) {
             val gate = catalogLogged.getOrPut(tName) {
                 TransitionLogGate() }
             gate.check(catState,
