@@ -50,6 +50,13 @@ object Fleet {
         // executable, log, launching_reality, self, none).
         val presence: String? = null,
         val presenceSource: String? = null,
+        // Raw Launching Reality side, before broker
+        // presence evidence / Companion inference, for
+        // discrepancy logging. Null = LR had no entry
+        // (or an older desktop did not pass it through).
+        val lrInstalled: Boolean? = null,
+        val latestFingerprint: String? = null,
+        val latestFromOtherPc: Boolean = false,
     )
 
     data class Catalog(
@@ -73,6 +80,8 @@ object Fleet {
         val catalogStale: Boolean = false,
         val catalogStaleReason: String? = null,
         val os: String? = null,
+        // LR's own owed count from state.json, raw.
+        val lrOwedCount: Long? = null,
     )
 
     data class AppLogs(
@@ -198,6 +207,85 @@ object Fleet {
         return "Unknown"
     }
 
+    /** Companion-vs-Launching-Reality discrepancies for
+     *  one computer (pure). Companion derives its tile
+     *  verdict from LR state plus broker presence
+     *  evidence plus version/patch inference; every place
+     *  that derivation disagrees with LR's raw
+     *  update_state / installed flag gets one line naming
+     *  both sides, the fingerprint LR judged against,
+     *  state/catalog age, and the reason — so a fleet
+     *  log shows exactly which side said what. */
+    fun discrepancyLines(pcName: String,
+                         c: Catalog): List<String> {
+        val out = mutableListOf<String>()
+        fun fpShort(fp: String?): String =
+            fp?.take(80) ?: "unknown"
+        for (app in c.apps) {
+            if (app.logState == "phone_web_only") continue
+            val verdict = updateVerdict(app)
+            val presence = presenceVerdict(app)
+            val lrState = (app.updateState ?: "")
+                .lowercase().ifEmpty { null }
+            val reasons = mutableListOf<String>()
+            when {
+                lrState == "owed" && verdict != "Update owed" ->
+                    reasons += "lr-owed-companion-not-owed"
+                lrState == "current" &&
+                    verdict == "Update owed" ->
+                    reasons += "lr-current-companion-owed"
+                lrState == "unknown" &&
+                    (verdict == "Current" ||
+                        verdict == "Update owed") ->
+                    reasons += "lr-unknown-companion-decided"
+                lrState == null && c.lrInstalled &&
+                    app.lrInstalled == null ->
+                    reasons += "lr-entry-missing"
+            }
+            if (app.lrInstalled != null && presence != null &&
+                app.lrInstalled != presence)
+                reasons += "presence-override" +
+                    "(source=${app.presenceSource ?: "unknown"})"
+            if (app.latestFromOtherPc)
+                reasons += "latest-filled-from-other-pc"
+            if (reasons.isEmpty()) continue
+            out += "fleet discrepancy $pcName app=${app.id} " +
+                "companion_verdict=$verdict " +
+                "lr_state=${lrState ?: "none"} " +
+                "companion_presence=${presence ?: "unknown"} " +
+                "lr_installed=${app.lrInstalled ?: "unknown"} " +
+                "installed_version=" +
+                "${app.installedVersion ?: "unknown"} " +
+                "latest=${app.latestVersion ?: "unknown"} " +
+                "patch_at=${app.patchAt ?: "unknown"} " +
+                "installed_patch_at=" +
+                "${app.installedPatchAt ?: "unknown"} " +
+                "fingerprint=${fpShort(app.latestFingerprint)} " +
+                "state_age_s=${c.lrAgeSecs ?: "unknown"} " +
+                "catalog_age_s=${c.catalogAgeSecs ?: "unknown"} " +
+                "reason=${reasons.joinToString(",")}"
+        }
+        return out
+    }
+
+    /** One summary line per computer, always emitted so
+     *  a clean fleet log proves the check ran. */
+    fun discrepancySummary(pcName: String,
+                           c: Catalog): String {
+        val mismatches = discrepancyLines(pcName, c).size
+        val companionOwed = c.apps.count {
+            updateVerdict(it) == "Update owed" }
+        val lrOwedApps = c.apps.count {
+            (it.updateState ?: "").lowercase() == "owed" }
+        return "fleet discrepancy summary $pcName " +
+            "mismatches=$mismatches apps=${c.apps.size} " +
+            "lr_owed_count=${c.lrOwedCount ?: "unknown"} " +
+            "lr_owed_apps=$lrOwedApps " +
+            "companion_owed=$companionOwed " +
+            "state_age_s=${c.lrAgeSecs ?: "unknown"} " +
+            "catalog_age_s=${c.catalogAgeSecs ?: "unknown"}"
+    }
+
     fun parseCatalog(o: JSONObject, fallbackName: String): Catalog {
         val lr = o.optJSONObject("lr")
         val catalog = lr?.optJSONObject("catalog")
@@ -229,6 +317,9 @@ object Fleet {
                 previousVersion = str(a, "previous_version"),
                 presence = str(a, "presence"),
                 presenceSource = str(a, "presence_source"),
+                lrInstalled = boolOrNull(a, "lr_installed"),
+                latestFingerprint =
+                    str(a, "latest_fingerprint"),
             )
         }
         return Catalog(
@@ -245,6 +336,7 @@ object Fleet {
                 "catalog_stale", false) ?: false,
             catalogStaleReason = str(catalog, "stale_reason"),
             os = str(o, "os"),
+            lrOwedCount = longOrNull(lr, "updates_owed_count"),
             catalogAgeSecs = longOrNull(catalog, "age_secs"),
             rateLimitUntil = if (catalog == null
                 || catalog.isNull("rate_limit_until")) null
@@ -291,7 +383,8 @@ object Fleet {
             f.copy(catalog = c.copy(apps = c.apps.map { app ->
                 if (app.latestVersion == null &&
                     known[app.id] != null) {
-                    app.copy(latestVersion = known[app.id])
+                    app.copy(latestVersion = known[app.id],
+                        latestFromOtherPc = true)
                 } else app
             }))
         }
@@ -835,8 +928,12 @@ object Fleet {
                         " CRASH-SUSPECTED" else "")
             }
         }
+        val inventoryFull = inventory + "\n" +
+            discrepancySummary(pc.name, catalog) +
+            discrepancyLines(pc.name, catalog)
+                .joinToString("") { "\n$it" }
         sections += BundleSection(
-            "${pc.name} — version inventory", inventory)
+            "${pc.name} — version inventory", inventoryFull)
         for (app in catalog.apps) {
             when (app.logState) {
                 "available" -> {
@@ -954,12 +1051,19 @@ object Fleet {
         }
         val filled = withKnownLatest(out)
         for (f in filled) {
-            if (f.catalog != null) DiagLog.log(ctx,
-                "fleet fetch: ${f.pcName} ok apps=" +
-                    "${f.catalog.apps.size} lr=" +
-                    "${versionLabel(f.catalog.lrVersion)} " +
-                    "stale=${f.catalog.lrStale} " +
-                    "catalog_stale=${f.catalog.catalogStale}")
+            if (f.catalog != null) {
+                DiagLog.log(ctx,
+                    "fleet fetch: ${f.pcName} ok apps=" +
+                        "${f.catalog.apps.size} lr=" +
+                        "${versionLabel(f.catalog.lrVersion)} " +
+                        "stale=${f.catalog.lrStale} " +
+                        "catalog_stale=${f.catalog.catalogStale}")
+                DiagLog.log(ctx,
+                    discrepancySummary(f.pcName, f.catalog))
+                for (line in discrepancyLines(
+                        f.pcName, f.catalog))
+                    DiagLog.log(ctx, line)
+            }
             else DiagLog.log(ctx,
                 "fleet fetch: ${f.pcName} FAILED — ${f.error}")
         }

@@ -522,6 +522,52 @@ class SendLogIssueUrlTest {
         assertEquals(0, health.staleWarnings.size)
     }
 
+    @Test fun fleetDiscrepancyLinesNameBothSides() {
+        fun app(id: String, state: String?,
+                lrInstalled: Boolean? = true,
+                presence: String? = "installed",
+                source: String? = "launching_reality",
+                iv: String? = "1.0.0",
+                latest: String? = "1.0.0") = Fleet.FleetApp(
+            id, id, "available", true, iv, latest,
+            "200", null, state, false,
+            installedPatchAt = "100", presence = presence,
+            presenceSource = source, lrInstalled = lrInstalled,
+            latestFingerprint = "App-Setup.exe@2026-12-30" +
+                " size=1 digest=abc")
+        val catalog = Fleet.Catalog(
+            "PC", "2.11.0", "b", "desktop", true, "0.1.0",
+            42, false, null, 99, null, null,
+            listOf(
+                // LR current, Companion infers owed from
+                // installed patch older than latest patch.
+                app("picket", "current"),
+                // LR says not installed, broker bundle
+                // evidence overrides presence.
+                app("papertrail", "unknown",
+                    lrInstalled = false, source = "app_bundle"),
+                // Agreement: no line.
+                app("homestead", "owed", latest = "1.1.0"),
+            ), lrOwedCount = 1)
+        val lines = Fleet.discrepancyLines("MAC", catalog)
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].contains("app=picket"))
+        assertTrue(lines[0].contains(
+            "companion_verdict=Update owed"))
+        assertTrue(lines[0].contains("lr_state=current"))
+        assertTrue(lines[0].contains("fingerprint=App-Setup"))
+        assertTrue(lines[0].contains("state_age_s=42"))
+        assertTrue(lines[0].contains(
+            "reason=lr-current-companion-owed"))
+        assertTrue(lines[1].contains("app=papertrail"))
+        assertTrue(lines[1].contains("lr_installed=false"))
+        assertTrue(lines[1].contains("presence-override"))
+        val summary = Fleet.discrepancySummary("MAC", catalog)
+        assertTrue(summary.contains("mismatches=2"))
+        assertTrue(summary.contains("lr_owed_count=1"))
+        assertTrue(summary.contains("companion_owed=2"))
+    }
+
     @Test fun fleetErrorWordingAndRelayExclusion() {
         // app_log_not_found is NOT an old desktop.
         val notFound = Fleet.logsErrorMessage(404,

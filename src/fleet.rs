@@ -633,6 +633,11 @@ pub fn normalize_lr_app(v: &Value) -> Value {
             .or_else(|| clean_str(&v["previous_version"])),
         "busy": clean_str(&v["busy"]),
         "note": clean_str(&v["note"]),
+        // Raw LR fingerprint, passed through so Companion
+        // can log LR-vs-Companion discrepancies with the
+        // exact asset LR is judging against.
+        "latest_fingerprint":
+            clean_str(&v["latest_fingerprint"]),
     })
 }
 
@@ -669,6 +674,7 @@ pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
             } else {
                 "no Launching Reality state found on this computer (not installed, or it has never run)"
             },
+            "updates_owed_count": null,
             "catalog": {
                 "last_success_at": null, "last_attempt_at": null,
                 "rate_limit_until": null, "stale_reason": null,
@@ -702,6 +708,8 @@ pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
         "lr_version": clean_str(&state["lr_version"]),
         "generated_at": state["generated_at"].clone(),
         "age_secs": age,
+        "updates_owed_count":
+            state["updates_owed_count"].as_u64(),
         "stale": stale,
         "catalog_stale": catalog_stale,
         "stale_reason": age.filter(|a| *a > 3600).map(|a|
@@ -1028,6 +1036,13 @@ pub fn catalog_json_with_base(
                 .and_then(|e| clean_str(&e["previous_version"])),
             "busy": entry.and_then(|e| clean_str(&e["busy"])),
             "note": entry.and_then(|e| clean_str(&e["note"])),
+            // Raw LR side, untouched by broker presence
+            // evidence: Companion compares its verdict
+            // against these to catch discrepancies.
+            "lr_installed": entry
+                .and_then(|e| e["installed"].as_bool()),
+            "latest_fingerprint": entry
+                .and_then(|e| clean_str(&e["latest_fingerprint"])),
         })
     }).collect()
 }
@@ -1787,6 +1802,7 @@ mod tests {
             "last_updated_at": 222, "update_state": "current",
             "force_backoff": null, "rollback_available": true,
             "rollback_version": "0.0.9", "busy": "", "note": "",
+            "latest_fingerprint": "App-Setup.exe@2026-12-30 size=1 digest=abc",
         });
         std::fs::write(base.join("state.json"), json!({
             "schema": 1, "schema_version": 1,
@@ -1802,6 +1818,7 @@ mod tests {
             ],
         }).to_string()).unwrap();
         let lr = read_lr_state(Some(&base), 1_000_000);
+        assert_eq!(lr["updates_owed_count"], 0);
         let catalog = catalog_json(&[root.clone()], &lr);
         let by_id = |id: &str| catalog.iter()
             .find(|a| a["id"] == id).unwrap().clone();
@@ -1817,6 +1834,11 @@ mod tests {
             assert_eq!(a["installed_patch_at"], 100, "{slug}");
             assert_eq!(a["last_updated_at"], 222, "{slug}");
             assert_eq!(a["previous_version"], "0.0.9", "{slug}");
+            // Raw LR side passes through for Companion
+            // discrepancy logging.
+            assert_eq!(a["lr_installed"], true, "{slug}");
+            assert!(a["latest_fingerprint"].as_str()
+                .unwrap().contains("digest=abc"), "{slug}");
         }
         // LR self tile from its own state.
         let lr_tile = by_id("launching-reality");
