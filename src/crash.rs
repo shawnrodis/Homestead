@@ -25,6 +25,27 @@ static WRITING: AtomicBool = AtomicBool::new(false);
 static STARTED: std::sync::OnceLock<std::time::Instant> =
     std::sync::OnceLock::new();
 static UPDATE_STATUS: Mutex<String> = Mutex::new(String::new());
+static THERMAL_STATUS: Mutex<String> = Mutex::new(String::new());
+
+/// Record CPU temp/throttling/fallback for the health line
+/// (set by the stats sampler; sanitized slugs only).
+pub fn set_thermal_status(temp_c: Option<f64>,
+                          throttling: Option<bool>,
+                          fallback: &str) {
+    let line = format!("cpu_temp_c={} throttling={} fallback={}",
+        temp_c.map(|t| format!("{t:.0}"))
+            .unwrap_or_else(|| "null".into()),
+        throttling.map(|b| b.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        health_slug(fallback));
+    if let Ok(mut slot) = THERMAL_STATUS.lock() { *slot = line; }
+}
+fn thermal_status() -> String {
+    THERMAL_STATUS.lock().ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.clone())
+        .unwrap_or_else(|| "cpu_temp_c=unknown throttling=unknown fallback=unknown".into())
+}
 
 /// Record the update verdict for the health line (set by
 /// the desktop after each check; the service leaves it
@@ -74,14 +95,17 @@ pub fn health_line(errors_recent: usize) -> String {
         BUILD_STAMP,
         &format!("{}-{}", std::env::consts::OS,
                  std::env::consts::ARCH),
-        Some(uptime_secs()), &update_status(), errors_recent)
+        Some(uptime_secs()), &update_status(), errors_recent,
+        &thermal_status())
 }
 pub fn health_line_for(app: &str, version: &str, build: &str,
                        os: &str, uptime_s: Option<u64>,
-                       update: &str, errors_recent: usize)
+                       update: &str, errors_recent: usize,
+                       thermal: &str)
     -> String {
     format!("health: app={} version={} build={} os={} \
-             uptime_s={} update={} errors_recent={errors_recent}",
+             uptime_s={} update={} errors_recent={errors_recent} \
+             {thermal}",
         health_slug(app), health_slug(version),
         health_slug(build), health_slug(os),
         uptime_s.map(|u| u.to_string())
@@ -423,11 +447,14 @@ mod tests {
     fn health_line_and_http_date() {
         let h = health_line_for("Homestead", "2.11.0",
             "abc123", "windows-x86_64", Some(42),
-            "up-to-date (latest 2.11.0)", 3);
+            "up-to-date (latest 2.11.0)", 3,
+            "cpu_temp_c=83 throttling=true fallback=none");
         assert!(h.starts_with("health: app=Homestead \
             version=2.11.0 build=abc123"), "{h}");
         assert!(h.contains("uptime_s=42"), "{h}");
-        assert!(h.ends_with("errors_recent=3"), "{h}");
+        assert!(h.contains("errors_recent=3"), "{h}");
+        assert!(h.contains("cpu_temp_c=83 throttling=true \
+            fallback=none"), "{h}");
         assert_eq!(parse_http_date_epoch(
             "Wed, 30 Dec 2026 16:49:15 GMT"),
             Some(1798649355));

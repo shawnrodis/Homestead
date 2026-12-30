@@ -47,6 +47,14 @@ pub fn service_phone_path() -> PathBuf { program_data_dir().join("phone.json") }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServiceState { NotInstalled, Stopped, Running, Unknown }
 impl ServiceState {
+    pub fn slug(self) -> &'static str {
+        match self {
+            ServiceState::NotInstalled => "not-installed",
+            ServiceState::Stopped => "stopped",
+            ServiceState::Running => "running",
+            ServiceState::Unknown => "unknown",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             ServiceState::NotInstalled => "not installed — Companion power/stats need Homestead running after sign-in",

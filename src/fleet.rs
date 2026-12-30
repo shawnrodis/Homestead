@@ -1295,7 +1295,8 @@ pub fn app_log_text(
                     "update-available",
                 (Some(_), Some(_)) => "up-to-date",
                 _ => "unknown",
-            }, errors)
+            }, errors,
+            "cpu_temp_c=unknown throttling=unknown fallback=unknown")
     };
     let header = format!(
         "{health}\n{} logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\napp={} installed_version={} latest_version={}",

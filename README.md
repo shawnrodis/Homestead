@@ -203,7 +203,12 @@ Companion's Computers card warns on active throttling or
 package temperature at/above 90 °C (boolean only, no
 invented percentage). Server mode may re-offer the service
 install once per build when the service is missing, so a
-server does not stay GUI-served with null temps.
+server does not stay GUI-served with null temps. Thermal
+diagnostics log service state, sensor-port probe result,
+per-MSR read outcome (error codes, TjMax, DTS delta,
+computed temp), fallback reason, and throttling on first
+failure/transitions plus a 5-minute failing heartbeat;
+temp/throttling/fallback ride the log health line.
 
 Patched 2026-12-28 (desktop v2.11.0 Windows): I
 hardened Homestead against antivirus false positives

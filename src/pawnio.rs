@@ -299,6 +299,10 @@ impl MsrEnergy {
                 let (core, core_err) = self.read_msr_err(0x19C);
                 let mut t = crate::stats::intel_thermal(
                     tjmax, pkg, core);
+                t.diag = format!("{} msr_win32_err \
+                    tjmax={tj_err} pkg={pkg_err} core={core_err} \
+                    rapl_available={}", t.diag,
+                    self.rapl_available);
                 if t.temp_c.is_none() {
                     t.source = format!(
                         "intel dts msr unreadable/implausible (pawnio tjmax_ok={} win32_error={tj_err}, package_ok={} win32_error={pkg_err}, core_ok={} win32_error={core_err})",
@@ -311,9 +315,15 @@ impl MsrEnergy {
                 match self.execute_err("ioctl_read_smn", 0x0005_9800) {
                     (Some(raw), _) if raw != 0 => {
                         match crate::stats::amd_tctl_c(raw) {
-                            Some(t) => CpuThermal::simple(
-                                Some(t),
-                                "amd zen tctl smn (pawnio)".into()),
+                            Some(t) => {
+                                let mut th = CpuThermal::simple(
+                                    Some(t),
+                                    "amd zen tctl smn (pawnio)".into());
+                                th.diag = format!(
+                                    "smn=0x59800:ok rapl_available={}",
+                                    self.rapl_available);
+                                th
+                            }
                             None => CpuThermal::simple(None,
                                 format!(
                                 "amd tctl implausible (smn={raw:#x})")),

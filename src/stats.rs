@@ -359,6 +359,9 @@ pub struct CpuThermal {
     pub tjmax_c: Option<f64>,
     pub throttling: Option<bool>,
     pub throttling_log: Option<bool>,
+    /// Sanitized diagnostic detail for the log (which MSRs
+    /// read, readout deltas, computed temps, error codes).
+    pub diag: String,
 }
 
 impl CpuThermal {
@@ -427,9 +430,103 @@ pub fn intel_thermal(tjmax_msr: Option<u64>,
         .then(|| bits.iter().any(|b| b.0));
     let throttling_log = (!bits.is_empty())
         .then(|| bits.iter().any(|b| b.1));
+    let diag = intel_thermal_diag(tjmax_msr, pkg, core,
+        tjmax_c, package_temp_c, core_temp_c,
+        throttling, throttling_log);
     CpuThermal {
         temp_c, source: source.into(), package_temp_c,
-        core_temp_c, tjmax_c, throttling, throttling_log,
+        core_temp_c, tjmax_c, throttling, throttling_log, diag,
+    }
+}
+
+/// Pure, sanitized MSR-level diagnostic (numbers/booleans
+/// only): which thermal MSRs read, DTS readout delta below
+/// TjMax, reading-valid bit, computed temps, status bits.
+/// Logged on transition/heartbeat so a server whose temps
+/// don't surface names the exact failing link.
+pub fn intel_thermal_diag(
+    tjmax_msr: Option<u64>, pkg: Option<u64>,
+    core: Option<u64>, tjmax_c: Option<f64>,
+    package_temp_c: Option<f64>, core_temp_c: Option<f64>,
+    throttling: Option<bool>, throttling_log: Option<bool>,
+) -> String {
+    fn reg(name: &str, msr: &str, v: Option<u64>,
+           temp: Option<f64>) -> String {
+        match v {
+            Some(raw) => format!(
+                "{name}={msr}:ok delta={} valid={} temp_c={}",
+                (raw >> 16) & 0x7F, raw & (1 << 31) != 0,
+                temp.map(|t| format!("{t:.0}"))
+                    .unwrap_or_else(|| "null".into())),
+            None => format!("{name}={msr}:missing"),
+        }
+    }
+    format!("tjmax_msr=0x1a2:{} tjmax_c={} {} {} \
+             throttling={} throttling_log={}",
+        if tjmax_msr.is_some() { "ok" } else { "missing" },
+        tjmax_c.map(|t| format!("{t:.0}"))
+            .unwrap_or_else(|| "null".into()),
+        reg("pkg_msr", "0x1b1", pkg, package_temp_c),
+        reg("core_msr", "0x19c", core, core_temp_c),
+        throttling.map(|b| b.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        throttling_log.map(|b| b.to_string())
+            .unwrap_or_else(|| "unknown".into()))
+}
+
+/// Thermal log gate (pure): first sample and every
+/// transition log immediately; a still-failing state
+/// repeats on a 5-minute heartbeat, a healthy state never
+/// repeats. No per-sample spam.
+pub fn thermal_log_due(prev_key: Option<&str>, key: &str,
+                       secs_since_log: u64,
+                       failing: bool) -> bool {
+    prev_key != Some(key)
+        || (failing && secs_since_log >= 300)
+}
+
+/// Log one CPU thermal sample (transition/heartbeat) and
+/// mirror temp/throttling/fallback into the health line.
+pub fn log_cpu_thermal(t: &CpuThermal) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(String, u64)>> = Mutex::new(None);
+    let fallback = if t.temp_c.is_some() { "none" }
+        else { t.source.as_str() };
+    crate::crash::set_thermal_status(
+        t.temp_c, t.throttling, fallback);
+    let key = format!("present={} throttling={:?} source={}",
+        t.temp_c.is_some(), t.throttling, t.source);
+    let now = now_ms() / 1000;
+    let due = match LAST.lock() {
+        Ok(mut last) => {
+            let due = thermal_log_due(
+                last.as_ref().map(|(k, _)| k.as_str()), &key,
+                last.as_ref().map(|(_, at)| now.saturating_sub(*at))
+                    .unwrap_or(0),
+                t.temp_c.is_none());
+            if due { *last = Some((key, now)); }
+            due
+        }
+        Err(_) => false,
+    };
+    if due {
+        crate::hap::tstat_log(&format!(
+            "thermal: cpu_temp_c={} package_c={} core_c={} \
+             tjmax_c={} throttling={} throttling_log={} \
+             source={:?} fallback={fallback:?} diag=[{}]",
+            t.temp_c.map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into()),
+            t.package_temp_c.map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into()),
+            t.core_temp_c.map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into()),
+            t.tjmax_c.map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into()),
+            t.throttling.map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            t.throttling_log.map(|b| b.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            t.source, t.diag));
     }
 }
 
@@ -2352,6 +2449,10 @@ mod power {
                 stats.cpu_tjmax_c = None;
                 stats.cpu_thermal_throttling = None;
                 stats.cpu_thermal_throttling_log = None;
+                crate::crash::set_thermal_status(
+                    stats.cpu_temp_c, None,
+                    if stats.cpu_temp_c.is_some() { "none" }
+                    else { "ioreport-null" });
                 super::log_temp_state("cpu",
                     stats.cpu_temp_c.is_some(),
                     stats.cpu_temp_source.as_deref().unwrap_or(""));
@@ -2367,6 +2468,7 @@ mod power {
             let (cpu, gpu, source) = {
                 let (cpu, cpu_source) = self.cpu_measured();
                 let therm = self.cpu_temp();
+                super::log_cpu_thermal(&therm);
                 match therm.temp_c {
                     Some(t) => {
                         stats.cpu_temp_c = Some(t);
@@ -2787,6 +2889,25 @@ mod tests {
         let t = intel_thermal(Some(tj), Some((22u64 << 16) | 0x1), None);
         assert_eq!(t.temp_c, None);
         assert_eq!(t.throttling, Some(true));
+        // Diag names each MSR, delta, valid bit, temps.
+        let d = intel_thermal_diag(Some(tj), Some(pkg),
+            Some(core), Some(105.0), Some(83.0), Some(82.0),
+            Some(true), Some(true));
+        assert!(d.contains("pkg_msr=0x1b1:ok delta=22 \
+            valid=true temp_c=83"), "{d}");
+        assert!(d.contains("core_msr=0x19c:ok delta=23"), "{d}");
+        assert!(d.contains("throttling=true"), "{d}");
+        let d = intel_thermal_diag(None, None, None, None,
+            None, None, None, None);
+        assert!(d.contains("pkg_msr=0x1b1:missing"), "{d}");
+        assert!(d.contains("throttling=unknown"), "{d}");
+        // Log gate: first + transitions immediate, failing
+        // heartbeat at 300 s, healthy never repeats.
+        assert!(thermal_log_due(None, "a", 0, false));
+        assert!(thermal_log_due(Some("a"), "b", 0, false));
+        assert!(!thermal_log_due(Some("a"), "a", 299, true));
+        assert!(thermal_log_due(Some("a"), "a", 300, true));
+        assert!(!thermal_log_due(Some("a"), "a", 99_999, false));
         // Implausible TjMax: temps null, bits still honest.
         let t = intel_thermal(Some(0), Some(pkg), None);
         assert_eq!(t.temp_c, None);

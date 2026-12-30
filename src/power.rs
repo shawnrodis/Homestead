@@ -91,6 +91,24 @@ fn channel_log_due(
     }
     due
 }
+/// Service state for probe diagnostics, cached 60 s:
+/// service_state() spawns sc.exe, and the probe runs every
+/// 2 s — the diagnostic must not become the load.
+fn service_state_slug_cached() -> &'static str {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(&'static str, i64)>> =
+        Mutex::new(None);
+    let now = crate::outside::now_secs() as i64;
+    if let Ok(mut cache) = CACHE.lock() {
+        if let Some((slug, at)) = *cache {
+            if now - at < 60 { return slug; }
+        }
+        let slug = crate::service::service_state().slug();
+        *cache = Some((slug, now));
+        return slug;
+    }
+    "unknown"
+}
 fn log_sensor_diag(key: String, display: String) {
     use std::sync::{Mutex, OnceLock};
     static STATE: OnceLock<Mutex<std::collections::HashMap<String, (String, i64)>>> =
@@ -1080,19 +1098,37 @@ fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
             // failed (field 2026-12-28 10060).
             match &fetched {
                 Ok(sensor) => log_sensor_diag(
-                    format!("sensor-fetch|ok|{}", sensor["build_stamp"]
-                        .as_str().unwrap_or("unknown")),
-                    format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={} cpu_thermal_throttling={}",
+                    format!("sensor-fetch|ok|{}|temp={}|throttling={}",
+                        sensor["build_stamp"]
+                            .as_str().unwrap_or("unknown"),
+                        sensor["cpu_temp_c"].is_number(),
+                        sensor["cpu_thermal_throttling"].as_bool()
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "unknown".into())),
+                    format!("power: sensor probe ok service_state={} service_build={} cpu_temp_present={} cpu_temp_c={} cpu_watts_present={} cpu_thermal_throttling={} cpu_temp_source={:?}",
+                        // sc.exe only on the diagnostic path:
+                        // temp missing is when state matters.
+                        if sensor["cpu_temp_c"].is_number() {
+                            "running(sensor-answered)"
+                        } else {
+                            service_state_slug_cached()
+                        },
                         sensor["build_stamp"].as_str().unwrap_or("unknown"),
                         sensor["cpu_temp_c"].is_number(),
+                        sensor["cpu_temp_c"].as_f64()
+                            .map(|t| format!("{t:.0}"))
+                            .unwrap_or_else(|| "null".into()),
                         sensor["watts"]["cpu"].is_number(),
                         sensor["cpu_thermal_throttling"]
                             .as_bool()
                             .map(|b| b.to_string())
-                            .unwrap_or_else(|| "unknown".into()))),
+                            .unwrap_or_else(|| "unknown".into()),
+                        sensor["cpu_temp_source"].as_str()
+                            .unwrap_or("unknown"))),
                 Err(why) => log_sensor_diag(
                     format!("sensor-fetch|err|{why}"),
-                    format!("power: sensor probe FAILED {why}")),
+                    format!("power: sensor probe FAILED service_state={} error={why}",
+                        service_state_slug_cached())),
             }
             if let Ok(mut state) = cache.lock() {
                 if fetched.is_ok() {
