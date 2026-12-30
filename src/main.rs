@@ -784,10 +784,26 @@ fn start_plug_watcher(
     std::thread::spawn(move || {
         let mut handled: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Unchanged-file skip (patched 2026-12-30): the
+        // finished plug-cycle.json sat on disk and was
+        // re-read + re-parsed every second forever. A new
+        // request rewrites the file, changing the stamp.
+        let mut seen: std::collections::HashMap<
+            std::path::PathBuf, (std::time::SystemTime, u64)> =
+            std::collections::HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             for dir in plug_dirs() {
                 let path = crate::power::plug_cycle_file_in(&dir);
+                let stamp = std::fs::metadata(&path).ok()
+                    .and_then(|m| m.modified().ok()
+                        .map(|t| (t, m.len())));
+                match stamp {
+                    Some(st) if seen.get(&path) == Some(&st) =>
+                        continue,
+                    Some(st) => { seen.insert(path.clone(), st); }
+                    None => { seen.remove(&path); continue; }
+                }
                 let Some(mut req) = crate::power::read_json_file(&path)
                     else { continue };
                 if req["status"].as_str() != Some("pending") { continue; }

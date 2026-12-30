@@ -479,10 +479,46 @@ pub fn write_json_file(path: &std::path::Path, v: &Value) {
         }
     }
 }
+/// plugs.json cache (patched 2026-12-30): every stats
+/// poll (1 s per computer card) re-read and re-parsed this
+/// file for the association chip. Cached by path+mtime+
+/// size like the fleet log tails; a write from the GUI or
+/// Companion changes the stamp and the next poll re-reads.
+type PlugsStamp = Option<(std::time::SystemTime, u64)>;
+fn plugs_stamp(path: &std::path::Path) -> PlugsStamp {
+    std::fs::metadata(path).ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())))
+}
+fn plugs_cache_fresh(
+    cached: Option<(&std::path::Path, PlugsStamp)>,
+    path: &std::path::Path, stamp: PlugsStamp,
+) -> bool {
+    cached.map(|(p, s)| p == path && s == stamp)
+        .unwrap_or(false)
+}
 fn plugs_json(ctx: &PowerContext) -> Value {
-    read_json_file(&plugs_file_in(&plug_dir(ctx)))
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(
+        std::path::PathBuf, PlugsStamp, Value)>>> =
+        OnceLock::new();
+    let path = plugs_file_in(&plug_dir(ctx));
+    let stamp = plugs_stamp(&path);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((p, s, v)) = &*guard {
+            if plugs_cache_fresh(
+                Some((p.as_path(), *s)), &path, stamp) {
+                return v.clone();
+            }
+        }
+    }
+    let value = read_json_file(&path)
         .unwrap_or_else(|| json!({"plugs": [], "associated_id": "",
-            "associated_name": "", "updated_at": 0}))
+            "associated_name": "", "updated_at": 0}));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path, stamp, value.clone()));
+    }
+    value
 }
 fn plug_assoc_json(ctx: &PowerContext) -> Value {
     let p = plugs_json(ctx);
@@ -2974,6 +3010,20 @@ mod tests {
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("", "abc"));
     }
+    #[test]
+    fn plugs_cache_stamp_decision() {
+        let path = std::path::Path::new("/x/plugs.json");
+        let stamp = Some((std::time::SystemTime::UNIX_EPOCH, 42));
+        assert!(plugs_cache_fresh(Some((path, stamp)), path, stamp));
+        // Changed size or path re-reads; missing file is a
+        // stamp too (appearing later must be picked up).
+        assert!(!plugs_cache_fresh(Some((path, stamp)), path,
+            Some((std::time::SystemTime::UNIX_EPOCH, 43))));
+        assert!(!plugs_cache_fresh(Some((path, None)), path, stamp));
+        assert!(plugs_cache_fresh(Some((path, None)), path, None));
+        assert!(!plugs_cache_fresh(None, path, stamp));
+    }
+
     #[test]
     fn probe_verdict_names_token_mismatch() {
         // Field 2026-12-28: a 401 identity reply parsed as
