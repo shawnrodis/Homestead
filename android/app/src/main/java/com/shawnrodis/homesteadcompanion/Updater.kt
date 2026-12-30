@@ -38,7 +38,8 @@ import java.security.MessageDigest
  *  own prompt is Android's. If Android blocks the prompt
  *  from the background, a high-priority notification is
  *  posted instead and the next opening re-presents it.
- *  Companion releases are prereleases tagged companion-vX.Y.Z.
+ *  Companion releases are full releases (never prereleases)
+ *  tagged companion-vX.Y.Z.
  *  Patch detection: same version, different asset fingerprint
  *  (name|size|updated_at|digest) = patched build available.
  *  The fingerprint is only recorded as installed once the

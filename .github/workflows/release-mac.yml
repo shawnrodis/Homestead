@@ -49,7 +49,7 @@ env:
 
 jobs:
   build-dmg:
-    # Companion Android prereleases (companion-v*) are not desktop
+    # Companion Android releases (companion-v*) are not desktop
     # releases; never build a DMG for them.
     if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'v') }}
     runs-on: macos-15-intel

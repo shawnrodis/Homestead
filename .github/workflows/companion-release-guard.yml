@@ -1,0 +1,20 @@
+name: Companion release guard
+
+# Companion releases are always full releases, never prereleases.
+# If one is ever published with the prerelease flag, clear it.
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: write
+
+jobs:
+  unflag-prerelease:
+    if: ${{ startsWith(github.event.release.tag_name, 'companion-') && github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clear prerelease flag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "${{ github.event.release.tag_name }}" --repo "${{ github.repository }}" --prerelease=false

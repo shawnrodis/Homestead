@@ -141,7 +141,8 @@ throttle, and shows the update banner (plus a popup on Home)
 when a new or patched build is available. Later hides it only
 until the next opening. Downloads are verified by SHA-256
 before install. Companion releases are tagged
-`companion-vX.Y.Z` (prereleases, so the desktop updater never
-sees them) and version independently of desktop.
+`companion-vX.Y.Z` as full releases, never prereleases (the
+desktop updater skips them by tag prefix) and version
+independently of desktop.
 
 Build: `./gradlew :app:assembleRelease` (JDK 17, Android SDK 35).

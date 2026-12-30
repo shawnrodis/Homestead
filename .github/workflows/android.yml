@@ -1,7 +1,8 @@
 name: Build Companion Android
 
 # Homestead Companion APK. Releases are tagged companion-vX.Y.Z
-# (prereleases); this workflow just builds the APK artifact.
+# and are always full releases, never prereleases; this
+# workflow just builds the APK artifact.
 on:
   push:
     branches: [main]
