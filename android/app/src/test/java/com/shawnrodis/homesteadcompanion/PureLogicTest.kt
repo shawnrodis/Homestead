@@ -421,6 +421,15 @@ class SendLogIssueUrlTest {
         assertTrue(bundle.contains("(phone/web only)"))
         // Per-section char bound respected (plus header/truncation note).
         assertTrue(bundle.length < 6000 + 2000)
+        // Companion section override: bigger newest tail.
+        val companion = Fleet.assembleBundle("header", listOf(
+            Fleet.BundleSection(
+                "Homestead Companion diagnostics — this phone " +
+                    "(newest lines)", big,
+                maxLines = 400, maxChars = 24_000)))
+        assertTrue(companion.contains("line 499"))
+        assertTrue(companion.contains("line 300"))
+        assertTrue(companion.length > 20_000)
     }
 
     @Test fun fleetHealthDriftCrashAndVerdicts() {

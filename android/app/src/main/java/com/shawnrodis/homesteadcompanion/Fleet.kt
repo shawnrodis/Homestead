@@ -357,6 +357,10 @@ object Fleet {
     data class BundleSection(
         val title: String, val body: String?,
         val error: String? = null,
+        // Per-section bound overrides (Companion's own log
+        // gets a bigger newest tail than fleet sections).
+        val maxLines: Int? = null,
+        val maxChars: Int? = null,
     )
 
     /** One clipboard text from many sections, each bounded
@@ -382,11 +386,13 @@ object Fleet {
                 continue
             }
             val lines = body.lines()
-            var kept = lines.takeLast(maxLines)
+            val lineBound = section.maxLines ?: maxLines
+            val charBound = section.maxChars ?: maxChars
+            var kept = lines.takeLast(lineBound)
             var text = kept.joinToString("\n")
             var charTruncated = false
-            if (text.length > maxChars) {
-                text = text.takeLast(maxChars)
+            if (text.length > charBound) {
+                text = text.takeLast(charBound)
                 // Whole lines only after the char cut.
                 val nl = text.indexOf('\n')
                 if (nl >= 0) text = text.substring(nl + 1)
@@ -862,9 +868,15 @@ object Fleet {
             if (wait > 0) t.join(wait)
         }
         val sections = mutableListOf<BundleSection>()
+        // Companion's own log FIRST, with the same newest
+        // tail Copy diagnostics uses (400 lines / 24k chars):
+        // at the fleet 120/6000 bound only ~40 of its long
+        // lines survived, hiding the newest evidence.
         sections += BundleSection(
-            "Homestead Companion diagnostics — this phone",
-            DiagLog.text(ctx))
+            "Homestead Companion diagnostics — this phone " +
+                "(newest lines)",
+            DiagLog.text(ctx),
+            maxLines = 400, maxChars = 24_000)
         val byIndex = perPc.toMap()
         pcs.forEachIndexed { i, pc ->
             val found = byIndex[i]
@@ -876,7 +888,9 @@ object Fleet {
         val header = "Homestead fleet logs (copied $stamp)\n" +
             "${Power.ownLabel()}\n" +
             "computers=${pcs.joinToString(", ") { it.name }}" +
-            "\nper-section bound: newest 120 lines / 6000 chars"
+            "\nCompanion section first: newest 400 lines / " +
+            "24000 chars; other sections: newest 120 lines / " +
+            "6000 chars"
         val bundle = assembleBundle(header, sections)
         val result = DiagLog.copyTextToClipboard(ctx,
             "Homestead fleet logs", bundle)
