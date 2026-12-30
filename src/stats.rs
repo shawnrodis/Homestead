@@ -540,6 +540,12 @@ pub struct GpuSampler {
     /// failures, retry at most every 10 min.
     smi_failures: u32,
     smi_retry_at: Option<std::time::Instant>,
+    /// nvidia-smi binary absent (spawn NotFound): permanent
+    /// for this process — an Intel-only machine will not
+    /// grow one, so never spawn/log it again. A binary that
+    /// exists but fails keeps the 3x/10-min gate above (a
+    /// driver could recover); absence cannot.
+    smi_absent: bool,
 }
 
 impl GpuSampler {
@@ -550,6 +556,7 @@ impl GpuSampler {
             nvml: None,
             smi_failures: 0,
             smi_retry_at: None,
+            smi_absent: false,
         }
     }
 }
@@ -784,6 +791,21 @@ fn log_temp_state(which: &str, present: bool, source: &str) {
     }
 }
 
+/// May nvidia-smi be spawned at all? Absent binary: never
+/// again. Present but failing: only once the retry gate
+/// opens. Pure, unit-tested.
+fn smi_spawn_allowed(absent: bool, failures: u32,
+                     retry_due: bool) -> bool {
+    !absent && (failures < 3 || retry_due)
+}
+
+/// A spawn error that means the binary does not exist —
+/// the permanent-gate trigger. Other errors (permission,
+/// transient) keep the retry gate.
+fn smi_error_is_absent(kind: std::io::ErrorKind) -> bool {
+    kind == std::io::ErrorKind::NotFound
+}
+
 fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     // macOS has no NVIDIA/NVML/nvidia-smi: GPU comes from
     // IOReport in the power sampler. Probing/spawning here
@@ -823,25 +845,28 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         // NVML read failed mid-run (driver reset?): fall back
         // to nvidia-smi for this sample, keep NVML for next.
     }
+    if !smi_spawn_allowed(sampler.smi_absent,
+        sampler.smi_failures,
+        sampler.smi_retry_at
+            .map(|t| std::time::Instant::now() >= t)
+            .unwrap_or(true)) {
+        // No NVIDIA here; counters path below only.
+        stats.gpu_pct = None;
+        stats.gpu_mem_used_gb = None;
+        stats.gpu_mem_total_gb = None;
+        stats.gpu_name = None;
+        stats.gpu_util_source = None;
+        stats.gpu_watts = None;
+        stats.gpu_watts_limit = None;
+        #[cfg(not(target_os = "macos"))]
+        set_gpu_temp(stats, None,
+            "no nvidia gpu (nvidia-smi absent/failing, gated)");
+        #[cfg(target_os = "windows")]
+        sampler.win.sample(stats);
+        return;
+    }
     if sampler.smi_failures >= 3 {
-        if sampler.smi_retry_at
-            .map(|t| std::time::Instant::now() < t)
-            .unwrap_or(false) {
-            // No NVIDIA here; counters path below only.
-            stats.gpu_pct = None;
-            stats.gpu_mem_used_gb = None;
-            stats.gpu_mem_total_gb = None;
-            stats.gpu_name = None;
-            stats.gpu_util_source = None;
-            stats.gpu_watts = None;
-            stats.gpu_watts_limit = None;
-            #[cfg(not(target_os = "macos"))]
-            set_gpu_temp(stats, None,
-                "no nvidia gpu (nvidia-smi absent/failing, gated)");
-            #[cfg(target_os = "windows")]
-            sampler.win.sample(stats);
-            return;
-        }
+        // Retry gate opened: fresh failure budget.
         sampler.smi_failures = 0;
     }
     GPU_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -855,9 +880,17 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         },
         "--format=csv,noheader,nounits",
     ]);
-    if let Ok(out) = crate::output_logged(
+    let spawned = crate::output_logged(
         "gpu-nvidia-smi", "nvidia-smi",
-        &["--query-gpu".into()], &mut cmd) {
+        &["--query-gpu".into()], &mut cmd);
+    if let Err(e) = &spawned {
+        if smi_error_is_absent(e.kind()) && !sampler.smi_absent {
+            sampler.smi_absent = true;
+            crate::hap::tstat_log(
+                "gpu: nvidia-smi not found — no NVIDIA here, not spawning it again");
+        }
+    }
+    if let Ok(out) = spawned {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some((name, util, used, total, watts, limit, temp_c)) =
@@ -1614,9 +1647,10 @@ mod os {
 /// nvidia-smi, query PDH, or touch IOReport. The endpoint
 /// stamps `note_demand` on every /power/stats and
 /// /power/processes hit; Companion polls ~1 s in-app (5 s for
-/// non-selected PCs), so a 20 s window keeps cadence identical
-/// while watched and drops to zero sampling when nobody is
-/// looking. Demand start/stop transitions log once each, with
+/// non-selected PCs), so the 90 s silence lease (below)
+/// keeps cadence identical while watched, rides out bursty
+/// polling gaps, and still drops to zero sampling when
+/// nobody is looking. Demand start/stop transitions log once each, with
 /// the sample/spawn counters, so the saving is measurable.
 static LAST_DEMAND_MS: AtomicU64 = AtomicU64::new(0);
 static LOW_POWER: AtomicBool = AtomicBool::new(false);
@@ -1634,7 +1668,13 @@ pub fn set_low_power(on: bool) {
         note_demand();
     }
 }
-const DEMAND_WINDOW_MS: u64 = 20_000;
+/// Asymmetric lease: demand starts sampling immediately,
+/// but stopping needs ~90 s of silence. The old symmetric
+/// 20 s window lapsed between bursty Companion polls
+/// (backgrounded app, route failover, non-selected PC at
+/// 5 s cadence with retries), churning start/stop and
+/// re-warming counters/sensors every cycle.
+const DEMAND_WINDOW_MS: u64 = 90_000;
 
 pub fn note_demand() {
     LAST_DEMAND_MS.store(now_ms(), Ordering::Relaxed);
@@ -2573,6 +2613,28 @@ mod tests {
         assert!(demanded_at(1_000_000, 1_000_000));
         assert!(demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS - 1));
         assert!(!demanded_at(1_000_000, 1_000_000 + DEMAND_WINDOW_MS));
+        // Asymmetric lease: ~90 s of silence before stop, so
+        // bursty polling gaps (30-60 s) never churn start/stop.
+        assert_eq!(DEMAND_WINDOW_MS, 90_000);
+        assert!(demanded_at(1_000_000, 1_060_000));
+        assert!(!demanded_at(1_000_000, 1_090_000));
+    }
+
+    #[test]
+    fn nvidia_smi_absent_gates_permanently() {
+        // Binary absent: never spawn again, whatever the
+        // failure count or retry clock says.
+        assert!(!smi_spawn_allowed(true, 0, true));
+        assert!(!smi_spawn_allowed(true, 99, true));
+        // Present but failing: 3x then retry-gated.
+        assert!(smi_spawn_allowed(false, 0, false));
+        assert!(smi_spawn_allowed(false, 2, false));
+        assert!(!smi_spawn_allowed(false, 3, false));
+        assert!(smi_spawn_allowed(false, 3, true));
+        assert!(smi_error_is_absent(
+            std::io::ErrorKind::NotFound));
+        assert!(!smi_error_is_absent(
+            std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]

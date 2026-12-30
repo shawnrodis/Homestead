@@ -622,6 +622,56 @@ class FleetTileTest {
             app(installed = false)))
     }
 
+    @Test fun presenceVerdictNeverNotInstalledWithEvidence() {
+        // Log-only (Mac without Launching Reality): unknown,
+        // even if an older desktop said installed=false.
+        val logOnly = app(installed = false, iv = null,
+            lv = null, state = "unknown")
+        assertEquals(null, Fleet.presenceVerdict(logOnly))
+        assertEquals("Unknown", Fleet.updateVerdict(logOnly))
+        // Bundle evidence: installed.
+        val bundled = app(installed = false, iv = null,
+            state = "unknown").copy(
+            presence = "installed",
+            presenceSource = "app_bundle")
+        assertEquals(true, Fleet.presenceVerdict(bundled))
+        // Explicit not-installed, no log: false.
+        val absent = app(logState = "not_found",
+            installed = false, iv = null, state = "unknown")
+            .copy(presence = "not_installed",
+                presenceSource = "launching_reality")
+        assertEquals(false, Fleet.presenceVerdict(absent))
+        assertEquals("Not installed",
+            Fleet.updateVerdict(absent))
+        // Presence unknown from broker wins over stale false.
+        val unknown = app(logState = "not_found",
+            installed = false, iv = null, state = "unknown")
+            .copy(presence = "unknown",
+                presenceSource = "log")
+        assertEquals(null, Fleet.presenceVerdict(unknown))
+    }
+
+    @Test fun knownLatestFillsAcrossComputers() {
+        fun catalog(apps: List<Fleet.FleetApp>) =
+            Fleet.Catalog("PC", "2.11.0", "b", "desktop",
+                false, null, null, true, null, null, null,
+                null, apps)
+        val desktop = Fleet.PcFleet("DESKTOP", catalog(listOf(
+            app(installed = null, iv = "1.3.0", lv = null,
+                state = "unknown"))))
+        val server = Fleet.PcFleet("SERVER", catalog(listOf(
+            app(iv = "1.4.0", lv = "1.4.0"))))
+        val filled = Fleet.withKnownLatest(
+            listOf(desktop, server))
+        assertEquals("1.4.0",
+            filled[0].catalog!!.apps[0].latestVersion)
+        // Installed version stays per-computer.
+        assertEquals("1.3.0",
+            filled[0].catalog!!.apps[0].installedVersion)
+        assertEquals("Update owed",
+            Fleet.updateVerdict(filled[0].catalog!!.apps[0]))
+    }
+
     @Test fun manualTapBypassesRungCooldown() {
         // Every rung failed 1 s ago, 60 s cooldown: polling
         // skips, an explicit tap never does.

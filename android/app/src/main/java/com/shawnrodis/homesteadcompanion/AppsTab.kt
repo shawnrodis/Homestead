@@ -328,7 +328,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             fontSize = 14.sp)
         if (!catalog.lrInstalled) {
             Text("Not installed on ${selected.name}, or it " +
-                "has never run there. App versions below are " +
+                "has never run there. Presence below comes " +
+                "from the apps/logs on disk; versions stay " +
                 "unknown until it runs once.",
                 color = Orange, fontSize = 12.sp)
         } else {
@@ -534,7 +535,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!phoneOnly && app.installed == true) {
+                if (!phoneOnly && Fleet.presenceVerdict(app) == true) {
                     // No Update button once current: the tile
                     // confirmation persists instead.
                     if (verdict != "Current") {
@@ -563,7 +564,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     ActionChip("Uninstall", color = Danger,
                         enabled = !appBusy) {
                         confirmFor = "uninstall" to app }
-                } else if (!phoneOnly && app.installed == false) {
+                } else if (!phoneOnly && Fleet.presenceVerdict(app) == false) {
                     ActionChip(
                         if (appBusy) "Working…" else "Install",
                         filled = true, enabled = !appBusy) {
@@ -627,7 +628,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
 }
 
 private fun installedLine(app: Fleet.FleetApp): String =
-    (when (app.installed) {
+    (when (Fleet.presenceVerdict(app)) {
         true -> "Installed"
         false -> "Not installed"
         null -> "Installed: —"

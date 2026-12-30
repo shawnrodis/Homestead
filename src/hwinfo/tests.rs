@@ -23,9 +23,13 @@ fn fields_parsing_basic_by_default() {
 
 #[test]
 fn demand_window_gates_groups() {
-    assert!(!demanded_at(0, 100_000));
-    assert!(demanded_at(90_000, 100_000));
-    assert!(!demanded_at(70_000, 100_000));
+    assert!(!demanded_at(0, 200_000));
+    assert!(demanded_at(190_000, 200_000));
+    // 90 s silence lease: a 60 s polling gap (bursty
+    // Companion) must not stop the group; 90 s does.
+    assert!(demanded_at(140_000, 200_000));
+    assert!(demanded_at(110_001, 200_000));
+    assert!(!demanded_at(110_000, 200_000));
     // Cadence table bounds every group.
     assert_eq!(GROUP_CADENCE_MS.len(), GROUPS.len());
     assert!(GROUP_CADENCE_MS.iter().all(|c| *c >= 1000));

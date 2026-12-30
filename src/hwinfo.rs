@@ -84,7 +84,10 @@ pub fn fields_echo(mask: u32) -> Vec<&'static str> {
     out
 }
 
-const DEMAND_WINDOW_MS: u64 = 20_000;
+/// Same asymmetric lease as stats demand: groups start on
+/// first ask, stop only after ~90 s of silence, so bursty
+/// polling does not churn the detail sampler.
+const DEMAND_WINDOW_MS: u64 = 90_000;
 /// Per-group sample cadence while demanded (resource bound,
 /// Shawn 2026-12-25): cheap counters at 2 s; groups whose
 /// read spawns PowerShell/WMI or walks slow sources at 5 s;

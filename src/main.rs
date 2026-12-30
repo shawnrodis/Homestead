@@ -7355,6 +7355,15 @@ fn update_period_ms(last_check_ms: i64) -> i64 {
     let jitter = (last_check_ms.unsigned_abs() % 120) as i64 * 1000;
     UPDATE_PERIOD_MS - 60 * 1000 + jitter
 }
+/// LR-deferral recheck delay: ~5 min with the same 4-6 min
+/// jitter shape as the periodic check, so deferring to
+/// Launching Reality's catalog does not re-read its state
+/// (or log) on every repaint, and a fleet does not wake in
+/// lockstep when the catalog goes stale.
+fn lr_defer_ms(now_ms: i64) -> i64 {
+    UPDATE_PERIOD_MS - 60 * 1000
+        + (now_ms.unsigned_abs() % 120) as i64 * 1000
+}
 /// Backoff after a failed check/download/install attempt:
 /// 45 s, 2 m, 5 m, 15 m, then 30 m. The periodic
 /// check keeps running underneath regardless.
@@ -9009,6 +9018,10 @@ struct App {
     /// This install came from the manual button: bypasses
     /// the fullscreen restart deferral.
     update_manual_install: bool,
+    /// Periodic check deferred to Launching Reality's fresh
+    /// catalog until this wall-clock ms (0 = not deferred).
+    /// Manual/on-open/resume checks never consult it.
+    update_lr_defer_until_ms: i64,
     update_ok_written: bool,
     // dashboard grid (workstream B): measured row heights per signature
     row_heights: HashMap<String, f32>,
@@ -9518,6 +9531,7 @@ impl App {
             update_auto_retries: 0,
             update_deferred_since: None,
             update_manual_install: false,
+            update_lr_defer_until_ms: 0,
             update_ok_written: false,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),
@@ -10430,6 +10444,48 @@ impl App {
                 && self.update_stage.is_none()
                 && self.update_launch_plan.is_none()
             {
+                // Launching Reality catalog authority: when
+                // LR's state/catalog are fresh and it already
+                // knows Homestead is current or update-owed,
+                // the periodic GitHub check is redundant —
+                // LR owns the next step either way. Defer
+                // ~5 min (jittered) and re-ask then; absent/
+                // stale LR falls through to the standalone
+                // check. Explicit checks (manual, on-open,
+                // resume, retry) never defer. The GUI reads
+                // its own profile (+ LAUNCHING_REALITY_DIR);
+                // the SYSTEM service's profile scan lives in
+                // fleet::profile_roots(true) for lr-state,
+                // and an unreadable Documents here simply
+                // means standalone, never an error.
+                if now_ms() < self.update_lr_defer_until_ms {
+                    ctx.request_repaint_after(Duration::from_millis(
+                        (self.update_lr_defer_until_ms - now_ms())
+                            .clamp(1_000, 360_000) as u64));
+                    return;
+                }
+                let roots = crate::fleet::profile_roots(false);
+                let base = crate::fleet::lr_base_dir(&roots);
+                let lr = crate::fleet::read_lr_state_cached_ex(
+                    base.as_deref(),
+                    (now_ms() / 1000).max(0) as u64,
+                    crate::fleet::lr_exe_installed(&roots));
+                if let Some(state) =
+                    crate::fleet::lr_catalog_authority(
+                        &lr, (now_ms() / 1000).max(0) as u64) {
+                    let defer = lr_defer_ms(now_ms());
+                    self.update_lr_defer_until_ms =
+                        now_ms() + defer;
+                    crate::hap::tstat_log(&format!(
+                        "update: periodic GitHub check deferred to Launching Reality catalog (homestead={state}, state_age={}s, catalog_age={}s, recheck in ~{}s)",
+                        lr["age_secs"].as_u64().unwrap_or(0),
+                        lr["catalog"]["age_secs"].as_u64()
+                            .unwrap_or(0),
+                        defer / 1000));
+                    ctx.request_repaint_after(
+                        Duration::from_millis(defer as u64));
+                    return;
+                }
                 self.spawn_update_check_inner(false, false, "periodic");
                 ctx.request_repaint_after(Duration::from_millis(
                     update_period_ms(self.cfg.update.last_check_ms) as u64));
@@ -27761,6 +27817,15 @@ mod tests {
     }
 
     #[test]
+    fn lr_defer_jitter_about_five_minutes() {
+        for now in [0, 1, 123_456_789, 1_767_000_000_000] {
+            let defer = lr_defer_ms(now);
+            assert!((4 * 60 * 1000..=6 * 60 * 1000)
+                .contains(&defer), "{defer}");
+        }
+    }
+
+    #[test]
     fn update_recheck_due_after_period() {
         assert_eq!(UPDATE_PERIOD_MS, 5 * 60 * 1000);
         // Jittered: 4–6 min depending on last check, so a
@@ -30076,6 +30141,7 @@ mod tests {
             update_auto_retries: 0,
             update_deferred_since: None,
             update_manual_install: false,
+            update_lr_defer_until_ms: 0,
             update_ok_written: false,
             row_heights: HashMap::new(),
             cell_rects: Vec::new(),

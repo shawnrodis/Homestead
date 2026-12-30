@@ -410,6 +410,20 @@ fn lr_base_dirs(roots: &[ProfileRoot]) -> Vec<PathBuf> {
     // mtime alone let an empty newer folder shadow the
     // real, publishing one (2026-12-30 lr_not_found).
     let mut dirs: Vec<(bool, SystemTime, PathBuf)> = Vec::new();
+    // LAUNCHING_REALITY_DIR overrides the Documents base
+    // (LR's own override). It names the dir holding
+    // state.json; absent/unreadable simply falls through
+    // to the profile scan — never an error, which matters
+    // for the SYSTEM service resolving another profile.
+    if let Some(dir) = std::env::var_os("LAUNCHING_REALITY_DIR")
+        .map(PathBuf::from).filter(|d| d.is_dir()) {
+        let state_t = mtime(&dir.join("state.json"));
+        let t = state_t
+            .or_else(|| std::fs::metadata(&dir)
+                .and_then(|m| m.modified()).ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        dirs.push((state_t.is_some(), t, dir));
+    }
     for root in roots {
         for d in &root.documents {
             let base = d.join("Launching Reality");
@@ -672,6 +686,8 @@ pub fn app_versions(slug: &str, lr: &Value)
     let mut latest = entry
         .and_then(|e| clean_str(&e["latest_version"]));
     if slug == "homestead" {
+        // This binary answering is proof Homestead is here.
+        installed = Some(true);
         installed_version = Some(env!("CARGO_PKG_VERSION").into());
     }
     if slug == "launching-reality" {
@@ -690,10 +706,148 @@ pub fn app_versions(slug: &str, lr: &Value)
             latest = installed_version.clone();
         }
     }
-    if lr["state_present"].as_bool() != Some(true) {
-        latest = None;
-    }
+    // A known latest stays known even when the state flag
+    // is absent/stale: blanking it turned every tile
+    // Unknown on computers without a live LR state, even
+    // though the catalog entry itself carried the version.
+    // Absent entry still means latest unknown — never
+    // fabricated from the installed version.
     (installed, installed_version, latest)
+}
+
+/// On-disk presence evidence for one app, independent of
+/// Launching Reality: a macOS .app bundle or a Windows
+/// per-user/Program Files exe. LR state alone decided
+/// "installed" before, so on a Mac (no LR) File Namer AI /
+/// Leveling Reality rendered "Not installed" while their
+/// logs were right there. Fixed candidate names only —
+/// label and repo-id spellings, never request input.
+/// Returns the evidence kind: "app_bundle" | "executable".
+pub fn app_presence_evidence(app: &FleetApp,
+                             roots: &[ProfileRoot])
+    -> Option<&'static str> {
+    let names = [app.label, app.lr_id];
+    // macOS bundles: /Applications plus each profile's
+    // ~/Applications (derived from its Documents parent,
+    // which also keeps this testable off-Mac).
+    let mut app_dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    app_dirs.push(PathBuf::from("/Applications"));
+    for root in roots {
+        for d in &root.documents {
+            if let Some(home) = d.parent() {
+                app_dirs.push(home.join("Applications"));
+            }
+        }
+        // ~/Library/Application Support -> home is two up.
+        if let Some(home) = root.roaming.parent()
+            .and_then(|p| p.parent()) {
+            app_dirs.push(home.join("Applications"));
+        }
+    }
+    app_dirs.sort(); app_dirs.dedup();
+    for dir in &app_dirs {
+        for name in names {
+            if dir.join(format!("{name}.app")).is_dir() {
+                return Some("app_bundle");
+            }
+        }
+    }
+    // Windows exes: per-user Programs install, then
+    // Program Files. Both label and repo-id spellings.
+    for root in roots {
+        for name in names {
+            let dir = root.local.join("Programs").join(name);
+            if dir.join(format!("{name}.exe")).is_file() {
+                return Some("executable");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(var) {
+            for name in names {
+                if PathBuf::from(&base).join(name)
+                    .join(format!("{name}.exe")).is_file() {
+                    return Some("executable");
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Presence verdict for one catalog tile (pure): bundle/exe
+/// evidence or LR saying installed proves installed; a log
+/// alone proves the app ran here but not that it is still
+/// installed, so it is unknown — never "not installed";
+/// only LR explicitly saying false with no other evidence
+/// is not installed. Returns (installed, presence, source).
+pub fn presence_verdict(
+    lr_installed: Option<bool>,
+    evidence: Option<&'static str>,
+    log_available: bool,
+    self_app: bool,
+) -> (Option<bool>, &'static str, &'static str) {
+    if self_app {
+        return (Some(true), "installed", "self");
+    }
+    if let Some(kind) = evidence {
+        return (Some(true), "installed", kind);
+    }
+    if lr_installed == Some(true) {
+        return (Some(true), "installed", "launching_reality");
+    }
+    if log_available {
+        return (None, "unknown", "log");
+    }
+    if lr_installed == Some(false) {
+        return (Some(false), "not_installed",
+                "launching_reality");
+    }
+    (None, "unknown", "none")
+}
+
+/// Is Launching Reality's catalog fresh and authoritative
+/// enough that Homestead's own periodic GitHub check can
+/// defer to it? Pure over the normalized lr state: state
+/// generated within ~20 min, catalog success within
+/// ~30 min with no stale reason, and LR's Homestead entry
+/// says current or update-owed (either way LR owns the
+/// next step). Anything else — absent, stale, unknown —
+/// means Homestead checks standalone exactly as before.
+/// Returns the Homestead update_state when deferring.
+pub fn lr_catalog_authority(lr: &Value, now: u64)
+    -> Option<String> {
+    if lr["state_present"].as_bool() != Some(true) {
+        return None;
+    }
+    let fresh = |v: &Value, max_age: u64| -> bool {
+        epoch_secs(v).map(|t| {
+            // Small future skew is clock noise, not proof
+            // of staleness; beyond that, distrust it.
+            t <= now.saturating_add(300)
+                && now.saturating_sub(t) <= max_age
+        }).unwrap_or(false)
+    };
+    if !fresh(&lr["generated_at"], 20 * 60) {
+        return None;
+    }
+    let catalog = &lr["catalog"];
+    if clean_str(&catalog["stale_reason"]).is_some()
+        || !fresh(&catalog["last_success_at"], 30 * 60) {
+        return None;
+    }
+    let app = fleet_app("homestead")?;
+    let entry = lr_entry(app, lr)?;
+    let state = clean_str(&entry["update_state"])?;
+    let low = state.to_lowercase();
+    if low.contains("current") || low.contains("up-to-date")
+        || low.contains("owed") || low.contains("available") {
+        Some(state)
+    } else {
+        None
+    }
 }
 
 /// Catalog metadata for every registry app. No paths.
@@ -708,7 +862,7 @@ pub fn catalog_json_with_base(
     roots: &[ProfileRoot], lr: &Value, base: Option<&Path>,
 ) -> Vec<Value> {
     FLEET_APPS.iter().map(|app| {
-        let (installed, installed_version, latest) =
+        let (lr_installed, installed_version, latest) =
             app_versions(app.slug, lr);
         let entry = lr_entry(app, lr);
         let (log_state, log_mtime, log_size, crash) =
@@ -733,6 +887,15 @@ pub fn catalog_json_with_base(
                     None => ("not_found", None, None, None),
                 }
             };
+        let evidence = if app.kind == "phone_web_only" {
+            None
+        } else {
+            app_presence_evidence(app, roots)
+        };
+        let (installed, presence, presence_source) =
+            presence_verdict(lr_installed, evidence,
+                log_state == "available",
+                app.slug == "homestead");
         json!({
             "id": app.slug,
             "label": app.label,
@@ -742,6 +905,8 @@ pub fn catalog_json_with_base(
             "crash_suspected": crash.is_some(),
             "crash_hint": crash,
             "installed": installed,
+            "presence": presence,
+            "presence_source": presence_source,
             "installed_version": installed_version,
             "latest_version": latest,
             "lr_id": app.lr_id,
@@ -1524,6 +1689,141 @@ mod tests {
         assert_eq!(b["age_secs"], 1000);
         assert_eq!(b["lr_version"], "0.2.0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn presence_bundle_exe_log_and_lr_verdicts() {
+        // Pure verdict table.
+        assert_eq!(presence_verdict(Some(false),
+            Some("app_bundle"), true, false),
+            (Some(true), "installed", "app_bundle"));
+        assert_eq!(presence_verdict(None,
+            Some("executable"), false, false).0, Some(true));
+        assert_eq!(presence_verdict(Some(true), None,
+            false, false),
+            (Some(true), "installed", "launching_reality"));
+        // Log-only: unknown, never not-installed — even
+        // when LR explicitly said false.
+        assert_eq!(presence_verdict(Some(false), None,
+            true, false), (None, "unknown", "log"));
+        assert_eq!(presence_verdict(None, None, true, false),
+            (None, "unknown", "log"));
+        assert_eq!(presence_verdict(Some(false), None,
+            false, false),
+            (Some(false), "not_installed", "launching_reality"));
+        assert_eq!(presence_verdict(None, None, false, false),
+            (None, "unknown", "none"));
+        assert_eq!(presence_verdict(None, None, false, true),
+            (Some(true), "installed", "self"));
+
+        // Mac shape: no LR state, File Namer AI bundle in
+        // ~/Applications + log present; Leveling Reality
+        // log only. Neither may read not-installed.
+        let (dir, root) = temp_root("presence");
+        let apps = dir.join("Applications");
+        std::fs::create_dir_all(
+            apps.join("FileNamerAI.app")).unwrap();
+        let fn_dir = root.roaming.join("com.example")
+            .join("filenamer_flutter");
+        std::fs::create_dir_all(&fn_dir).unwrap();
+        std::fs::write(fn_dir.join("filenamer_diagnostics.log"),
+            "ran\n").unwrap();
+        let lr_dir = root.documents[0].join("Leveling Reality");
+        std::fs::create_dir_all(&lr_dir).unwrap();
+        std::fs::write(lr_dir.join("leveling-reality.log"),
+            "ran\n").unwrap();
+        // Windows exe evidence for Picket.
+        let picket_exe = root.local.join("Programs")
+            .join("Picket");
+        std::fs::create_dir_all(&picket_exe).unwrap();
+        std::fs::write(picket_exe.join("Picket.exe"), b"MZ")
+            .unwrap();
+        let no_lr = read_lr_state(None, 1_000_000);
+        let catalog = catalog_json(&[root.clone()], &no_lr);
+        let by_id = |id: &str| catalog.iter()
+            .find(|a| a["id"] == id).unwrap().clone();
+        let f = by_id("filenamerai");
+        assert_eq!(f["installed"], true);
+        assert_eq!(f["presence"], "installed");
+        assert_eq!(f["presence_source"], "app_bundle");
+        assert_eq!(f["log_state"], "available");
+        let l = by_id("levelingreality");
+        assert!(l["installed"].is_null());
+        assert_eq!(l["presence"], "unknown");
+        assert_eq!(l["presence_source"], "log");
+        let pk = by_id("picket");
+        assert_eq!(pk["installed"], true);
+        assert_eq!(pk["presence_source"], "executable");
+        // Homestead self-proof without LR.
+        assert_eq!(by_id("homestead")["installed"], true);
+        assert_eq!(by_id("homestead")["presence_source"],
+            "self");
+        // No evidence, no LR: unknown, not not-installed.
+        let uc = by_id("utilitycloset");
+        assert!(uc["installed"].is_null());
+        assert_eq!(uc["presence"], "unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_latest_kept_without_live_lr_state() {
+        // Entry carries latest but the state flag is absent
+        // (stale/absent LR): latest must not be blanked.
+        let lr = json!({
+            "state_present": false,
+            "apps": [{ "id": "Picket", "label": "Picket",
+                "installed": true, "installed_version": "1.3.0",
+                "latest_version": "1.4.0" }],
+        });
+        let (_, iv, latest) = app_versions("picket", &lr);
+        assert_eq!(iv.as_deref(), Some("1.3.0"));
+        assert_eq!(latest.as_deref(), Some("1.4.0"));
+    }
+
+    #[test]
+    fn lr_catalog_authority_freshness() {
+        let now = 1_000_000u64;
+        let mk = |gen: u64, cat: u64, stale: Value,
+                  state: &str| json!({
+            "state_present": true, "generated_at": gen,
+            "catalog": { "last_success_at": cat,
+                "stale_reason": stale },
+            "apps": [{ "id": "Homestead",
+                "label": "Homestead",
+                "update_state": state }],
+        });
+        // Fresh + current/owed: defer.
+        assert_eq!(lr_catalog_authority(
+            &mk(now - 60, now - 300, Value::Null, "current"),
+            now).as_deref(), Some("current"));
+        assert!(lr_catalog_authority(
+            &mk(now - 60, now - 300, Value::Null,
+                "update-owed"), now).is_some());
+        // Boundaries: 20 min state / 30 min catalog.
+        assert!(lr_catalog_authority(
+            &mk(now - 1200, now - 1800, Value::Null,
+                "current"), now).is_some());
+        assert!(lr_catalog_authority(
+            &mk(now - 1201, now - 300, Value::Null,
+                "current"), now).is_none());
+        assert!(lr_catalog_authority(
+            &mk(now - 60, now - 1801, Value::Null,
+                "current"), now).is_none());
+        // Stale reason, unknown state, absent state: no.
+        assert!(lr_catalog_authority(
+            &mk(now - 60, now - 300, json!("rate limited"),
+                "current"), now).is_none());
+        assert!(lr_catalog_authority(
+            &mk(now - 60, now - 300, Value::Null, "unknown"),
+            now).is_none());
+        assert!(lr_catalog_authority(
+            &read_lr_state(None, now), now).is_none());
+        // No Homestead entry: no deferral.
+        let mut no_entry = mk(now - 60, now - 300,
+            Value::Null, "current");
+        no_entry["apps"] = json!([]);
+        assert!(lr_catalog_authority(&no_entry, now).is_none());
     }
 
     #[test]

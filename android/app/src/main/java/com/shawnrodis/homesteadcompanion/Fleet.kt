@@ -43,6 +43,13 @@ object Fleet {
         val iconFingerprint: String? = null,
         val busy: String? = null,
         val note: String? = null,
+        // Presence verdict from the desktop broker, last
+        // with defaults so positional constructors keep
+        // working: installed|not_installed|unknown plus
+        // where the evidence came from (app_bundle,
+        // executable, log, launching_reality, self, none).
+        val presence: String? = null,
+        val presenceSource: String? = null,
     )
 
     data class Catalog(
@@ -133,6 +140,30 @@ object Fleet {
         else -> "${secs / 86_400}d old"
     }
 
+    /** Presence verdict, mirroring the desktop broker:
+     *  bundle/exe evidence or LR installed = true; log-only
+     *  evidence = unknown (null), never not-installed —
+     *  including against an older desktop that still
+     *  reports installed=false for a log-available app;
+     *  only an explicit not-installed with no log/bundle
+     *  evidence is false. */
+    fun presenceVerdict(app: FleetApp): Boolean? {
+        when (app.presence) {
+            "installed" -> return true
+            "not_installed" ->
+                if (app.logState != "available") return false
+                else return null
+            "unknown" -> return null
+        }
+        if (app.presenceSource == "app_bundle" ||
+            app.presenceSource == "executable" ||
+            app.presenceSource == "self") return true
+        if (app.installed == true) return true
+        if (app.logState == "available" ||
+            app.presenceSource == "log") return null
+        return app.installed
+    }
+
     /** Update owed / current / unknown. "Current" is only
      *  claimed when both versions are known and equal (or
      *  LR explicitly says current); missing proof is
@@ -143,7 +174,8 @@ object Fleet {
         val state = (app.updateState ?: "").lowercase()
         if (state == "owed" || state.contains("owed")
             || state.contains("available")) return "Update owed"
-        if (app.installed == false) return "Not installed"
+        if (presenceVerdict(app) == false)
+            return "Not installed"
         val iv = app.installedVersion
         val lv = app.latestVersion
         if (iv != null && lv != null && iv != lv)
@@ -194,6 +226,8 @@ object Fleet {
                 crashHint = str(a, "crash_hint"),
                 rollbackAvailable = boolOrNull(a, "rollback_available"),
                 previousVersion = str(a, "previous_version"),
+                presence = str(a, "presence"),
+                presenceSource = str(a, "presence_source"),
             )
         }
         return Catalog(
@@ -218,6 +252,47 @@ object Fleet {
                 else catalog.opt("next_check_at")?.toString(),
             apps = apps,
         )
+    }
+
+    /** Latest is a global fact (the newest release), so a
+     *  computer without Launching Reality must not blank
+     *  it to Unknown when another paired computer's LR
+     *  catalog already knows it. Fill null latest versions
+     *  from any catalog in the sweep; installed versions
+     *  stay strictly per-computer. Pure. */
+    fun withKnownLatest(fleets: List<PcFleet>): List<PcFleet> {
+        fun verKey(v: String): List<Long> =
+            v.trim().trimStart('v').split('.')
+                .map { it.takeWhile { c -> c.isDigit() }
+                    .toLongOrNull() ?: 0L }
+        val known = mutableMapOf<String, String>()
+        for (f in fleets) {
+            for (app in f.catalog?.apps ?: emptyList()) {
+                val lv = app.latestVersion ?: continue
+                val cur = known[app.id]
+                val newer = cur == null || run {
+                    val a = verKey(lv); val b = verKey(cur)
+                    var r = false
+                    for (i in 0 until maxOf(a.size, b.size)) {
+                        val x = a.getOrElse(i) { 0L }
+                        val y = b.getOrElse(i) { 0L }
+                        if (x != y) { r = x > y; break }
+                    }
+                    r
+                }
+                if (newer) known[app.id] = lv
+            }
+        }
+        if (known.isEmpty()) return fleets
+        return fleets.map { f ->
+            val c = f.catalog ?: return@map f
+            f.copy(catalog = c.copy(apps = c.apps.map { app ->
+                if (app.latestVersion == null &&
+                    known[app.id] != null) {
+                    app.copy(latestVersion = known[app.id])
+                } else app
+            }))
+        }
     }
 
     /** Fleet-log failure wording (pure). The broker's
@@ -838,7 +913,8 @@ object Fleet {
             byIndex[i] ?: PcFleet(pc.name, null,
                 "timed out (asleep, off, or no direct route)")
         }
-        for (f in out) {
+        val filled = withKnownLatest(out)
+        for (f in filled) {
             if (f.catalog != null) DiagLog.log(ctx,
                 "fleet fetch: ${f.pcName} ok apps=" +
                     "${f.catalog.apps.size} lr=" +
@@ -848,6 +924,6 @@ object Fleet {
             else DiagLog.log(ctx,
                 "fleet fetch: ${f.pcName} FAILED — ${f.error}")
         }
-        return out
+        return filled
     }
 }
