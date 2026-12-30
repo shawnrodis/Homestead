@@ -2200,6 +2200,23 @@ fn handle(
     let peer_class = peer_addr
         .map(|a| crate::outside::classify(a.ip()))
         .unwrap_or(crate::outside::PeerClass::Public);
+    // Inbound proof marker, transition-only: which class
+    // of peer last reached the listener (loopback health
+    // probe vs LAN phone vs public HS1), so "awake but
+    // unreachable" separates no-inbound from bad-inbound.
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LAST_PEER_CLASS: AtomicU8 = AtomicU8::new(255);
+        let code = match peer_class {
+            crate::outside::PeerClass::Loopback => 0,
+            crate::outside::PeerClass::Private => 1,
+            crate::outside::PeerClass::Public => 2,
+        };
+        if LAST_PEER_CLASS.swap(code, Ordering::SeqCst) != code {
+            crate::hap::tstat_log(&format!(
+                "power: inbound peer class -> {peer_class:?} (listener proof)"));
+        }
+    }
     let mut peek = [0u8; 4];
     let peeked = stream.peek(&mut peek).unwrap_or(0);
     if peeked == 4 && &peek == crate::outside::MAGIC {

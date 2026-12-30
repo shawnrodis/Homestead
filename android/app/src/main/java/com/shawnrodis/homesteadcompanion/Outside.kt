@@ -1796,6 +1796,13 @@ object Routes {
                     ?: throw RouteFailure(rung,
                         "no presence from the desktop (off or asleep)")
                 val cand = presence.first
+                logThrottled(ctx, "mapped-src-${pc.id}",
+                    "routes: decision ${pc.name} mapped " +
+                        "source=presence age=" +
+                        "${nowSecs() - presence.second}s " +
+                        "endpoint=${maskHost(cand.mappedHost)}:" +
+                        "${cand.mappedPort} stale=" +
+                        "${nowSecs() - presence.second > 3600}")
                 if (cand.mappedHost.isEmpty())
                     throw RouteFailure(rung,
                         "router did not map a port" +
@@ -2134,6 +2141,11 @@ object Routes {
         // calls always climb the ladder immediately.
         val backoff = backoffFor(pc.id)
         if (backoff.shouldSkip(System.currentTimeMillis(), urgency)) {
+            logThrottled(ctx, "route-backoff-${pc.id}",
+                "routes: decision ${pc.name} skip ladder " +
+                    "reason=asleep-backoff failures=" +
+                    "${backoff.failures} urgency=" +
+                    urgency.name.lowercase())
             throw ApiException(backoff.lastMessage
                 ?: "${pc.name} unreachable — asleep, off, or Homestead not running.")
         }
@@ -2189,6 +2201,31 @@ object Routes {
                 listOf(preferred) +
                     effectiveLadder.filter { it != preferred }
             else effectiveLadder
+            // Route decision proof marker (transition-only,
+            // no spam): which rung leads, why, how old the
+            // proof is, and the full order chosen. A changed
+            // decision logs once; repeats summarize.
+            val proofAgeS = lastRouteAt[pc.id]?.let {
+                (System.currentTimeMillis() - it) / 1000 }
+            val decisionReason = when {
+                preferred != null ->
+                    "proven-${preferred.label}-fresh"
+                lastRoute[pc.id] == null -> "no-proven-route"
+                lastRoute[pc.id] == Rung.RELAY ->
+                    "relay-never-leads"
+                else -> "proven-${lastRoute[pc.id]?.label}-stale"
+            }
+            logThrottled(ctx, "route-decision-${pc.id}",
+                "routes: decision ${pc.name} lead=" +
+                    "${rungs.firstOrNull()?.label} reason=" +
+                    "$decisionReason proof_age=" +
+                    "${proofAgeS?.let { "${it}s" } ?: "none"} " +
+                    "order=" + rungs.joinToString(">") { it.label } +
+                    " urgency=" + urgency.name.lowercase() +
+                    " budget=" +
+                    "${ladderBudgetMs(timeoutMs, urgency) / 1000}s" +
+                    if (relayExcluded(path))
+                        " relay=excluded-logs" else "")
             val now = System.currentTimeMillis()
             // Every route named in the final failure, tried
             // or not — a generic "unreachable" hid a service
@@ -2230,6 +2267,11 @@ object Routes {
                 if (skipSecs > 0) {
                     outcomes[rung] = "skipped (cooldown " +
                         "${skipSecs}s left after earlier failure)"
+                    logThrottled(ctx,
+                        "route-skip-${pc.id}-${rung.label}",
+                        "routes: decision ${pc.name} skip " +
+                            "${rung.label} reason=cooldown " +
+                            "left=${skipSecs}s")
                     continue
                 }
                 val cap = when (rung) {
