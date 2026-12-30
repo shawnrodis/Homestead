@@ -77,13 +77,19 @@ pub fn fleet_app(slug: &str) -> Option<&'static FleetApp> {
 pub const LR_ACTIONS: &[&str] = &[
     "refresh", "update", "force", "install", "uninstall",
     "open", "close", "update-all", "rollback",
+    // Desktop parity: reinstall/patch, Check for updates,
+    // Automatic updates / Always force update toggles.
+    "reinstall", "check-updates",
+    "auto-update-on", "auto-update-off",
+    "always-force-on", "always-force-off",
 ];
 
 /// Actions that destroy or force-replace an install: the
 /// request must carry an explicit confirm flag (Companion
 /// shows a confirmation dialog naming the app first).
 pub fn lr_action_needs_confirm(action: &str) -> bool {
-    matches!(action, "uninstall" | "force" | "rollback")
+    matches!(action, "uninstall" | "force" | "rollback"
+             | "always-force-on")
 }
 
 /// A user profile's roots. Documents has several candidates
@@ -745,8 +751,22 @@ pub fn epoch_secs(v: &Value) -> Option<u64> {
 }
 
 fn clean_str(v: &Value) -> Option<String> {
+    clean_str_n(v, 120)
+}
+
+fn clean_str_n(v: &Value, cap: usize) -> Option<String> {
     v.as_str().map(|s| s.chars()
-        .filter(|c| !c.is_control()).take(120).collect::<String>())
+        .filter(|c| !c.is_control()).take(cap)
+        .collect::<String>())
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Release-notes text: newlines kept, other controls
+/// stripped, bounded so state stays a tile payload.
+fn clean_text(v: &Value, cap: usize) -> Option<String> {
+    v.as_str().map(|s| s.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(cap).collect::<String>())
         .filter(|s| !s.trim().is_empty())
 }
 
@@ -777,6 +797,14 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         // exact asset LR is judging against.
         "latest_fingerprint":
             clean_str(&v["latest_fingerprint"]),
+        // Card details / toggles for Companion parity.
+        "description": clean_str_n(&v["description"], 300),
+        "homepage": clean_str_n(&v["homepage"], 300),
+        "html_url": clean_str_n(&v["html_url"], 300),
+        "web_url": clean_str_n(&v["web_url"], 300),
+        "notes": clean_text(&v["notes"], 4000),
+        "auto_update": v["auto_update"].as_bool(),
+        "download_size": v["download_size"].clone(),
     })
 }
 
@@ -849,6 +877,8 @@ pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
         "age_secs": age,
         "updates_owed_count":
             state["updates_owed_count"].as_u64(),
+        "always_force_update":
+            state["always_force_update"].as_bool(),
         "stale": stale,
         "catalog_stale": catalog_stale,
         "stale_reason": age.filter(|a| *a > 3600).map(|a|
@@ -1196,6 +1226,21 @@ pub fn catalog_json_with_base(
                 .and_then(|e| e["installed"].as_bool()),
             "latest_fingerprint": entry
                 .and_then(|e| clean_str(&e["latest_fingerprint"])),
+            "description": entry
+                .and_then(|e| clean_str_n(&e["description"], 300)),
+            "homepage": entry
+                .and_then(|e| clean_str_n(&e["homepage"], 300)),
+            "html_url": entry
+                .and_then(|e| clean_str_n(&e["html_url"], 300)),
+            "web_url": entry
+                .and_then(|e| clean_str_n(&e["web_url"], 300)),
+            "notes": entry
+                .and_then(|e| clean_text(&e["notes"], 4000)),
+            "auto_update": entry
+                .and_then(|e| e["auto_update"].as_bool()),
+            "download_size": entry
+                .map(|e| e["download_size"].clone())
+                .unwrap_or(Value::Null),
         })
     }).collect()
 }
@@ -1397,7 +1442,9 @@ pub fn read_lr_result(base: &Path, id: &str) -> Option<Value> {
         "id": id,
         "state": clean_str(&v["state"])
             .unwrap_or_else(|| "unknown".into()),
-        "detail": clean_str(&v["detail"]),
+        // Outcome detail (UAC declined/timeout + retry
+        // hint) runs past the 120-char label cap.
+        "detail": clean_str_n(&v["detail"], 1000),
         "relaunch": v["relaunch"].as_bool(),
         "finished_at": v["finished_at"].clone(),
     }))
@@ -2326,6 +2373,20 @@ mod tests {
         assert!(lr_action_needs_confirm("uninstall"));
         assert!(lr_action_needs_confirm("force"));
         assert!(!lr_action_needs_confirm("update"));
+        for a in ["reinstall", "check-updates",
+                  "auto-update-on", "auto-update-off",
+                  "always-force-on", "always-force-off"] {
+            assert!(LR_ACTIONS.contains(&a), "{a}");
+        }
+        assert!(lr_action_needs_confirm("always-force-on"));
+        assert!(!lr_action_needs_confirm("reinstall"));
+        // Long UAC outcome detail is not label-truncated.
+        let long = "x".repeat(300);
+        assert_eq!(clean_str_n(&json!(long), 1000)
+            .unwrap().len(), 300);
+        // Notes keep line breaks, drop other controls.
+        assert_eq!(clean_text(&json!("a\nb\u{7}c"), 4000)
+            .unwrap(), "a\nbc");
         assert!(valid_command_id("abc-123_X.y"));
         for bad in ["../x", "a/b", "", ".hidden", "a..b"] {
             assert!(!valid_command_id(bad), "{bad:?}");

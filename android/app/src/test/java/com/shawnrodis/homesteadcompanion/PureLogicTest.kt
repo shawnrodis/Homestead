@@ -741,7 +741,8 @@ class SendLogIssueUrlTest {
         // + install must not hit the old 180s give-up.
         for (a in listOf("force", "update", "install",
                          "update-all", "rollback",
-                         "uninstall")) {
+                         "uninstall", "reinstall",
+                         "check-updates")) {
             assertEquals(1_200_000L, Fleet.actionTimeoutMs(a))
         }
         for (a in listOf("open", "close", "refresh")) {
@@ -753,6 +754,27 @@ class SendLogIssueUrlTest {
         assertTrue(Fleet.isTerminal("landed"))
         assertTrue(Fleet.isTerminal("failed"))
         assertTrue(!Fleet.isTerminal("running"))
+    }
+
+    @Test fun primaryActionOnTile() {
+        fun app(installed: Boolean?, state: String?,
+                log: String = "available") = Fleet.FleetApp(
+            id = "picket", label = "Picket", logState = log,
+            installed = installed,
+            installedVersion = "1.1", latestVersion = "1.1",
+            patchAt = null, lastUpdatedAt = null,
+            updateState = state, presence =
+                if (installed == true) "installed"
+                else if (installed == false)
+                    "not_installed" else "unknown")
+        assertEquals("install",
+            Fleet.primaryAction(app(false, "current")))
+        assertEquals("update",
+            Fleet.primaryAction(app(true, "owed")))
+        assertEquals("open",
+            Fleet.primaryAction(app(true, "current")))
+        assertEquals(null, Fleet.primaryAction(
+            app(true, "current", "phone_web_only")))
     }
 
     @Test fun fleetGzipRoundtrip() {

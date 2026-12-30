@@ -165,6 +165,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var confirmFor by remember {
         mutableStateOf<Pair<String, Fleet.FleetApp>?>(null) }
     var logsFor by remember { mutableStateOf<Fleet.FleetApp?>(null) }
+    var notesFor by remember { mutableStateOf<String?>(null) }
+    var confirmAlwaysForce by remember { mutableStateOf(false) }
     var expandedId by remember { mutableStateOf<String?>(null) }
     var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
@@ -587,7 +589,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             finalState = st.state
                             latch.countDown()
                         }
-                        latch.await(200,
+                        latch.await(
+                            Fleet.actionTimeoutMs("update") / 1000 + 60,
                             java.util.concurrent.TimeUnit.SECONDS)
                         landed += "${app.label}: $finalState"
                         android.os.Handler(
@@ -604,6 +607,29 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 }.apply { isDaemon = true }.start()
             }
         }
+        }
+        // Compact catalog actions: Check for updates is
+        // the desktop button (a real pass); Always force
+        // mirrors Settings, confirmed when arming.
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ActionChip("Check for updates",
+                enabled = busyApps[selected.id + "|(catalog)"] != true) {
+                queueAction(selected, "check-updates", null) {
+                    refresh("check-updates") }
+            }
+            catalog.alwaysForceUpdate?.let { on ->
+                ActionChip(
+                    "Always force: ${if (on) "On" else "Off"}",
+                    filled = on,
+                    enabled = busyApps[selected.id + "|(catalog)"] != true) {
+                    if (on) queueAction(selected,
+                        "always-force-off", null) {
+                        refresh("always-force") }
+                    else confirmAlwaysForce = true
+                }
+            }
         }
         progress[selected.id + "|(catalog)"]?.let {
             Text(it, color = Dim, fontSize = 11.sp) }
@@ -629,7 +655,11 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                 expanded = expandedId == app.id,
                                 busy = busyApps[selected.id + "|" + app.id] == true,
                                 progress = progress[selected.id + "|" + app.id],
-                                modifier = Modifier.weight(1f)) {
+                                modifier = Modifier.weight(1f),
+                                onPrimary = { action ->
+                                    queueAction(selected, action,
+                                        app) { refresh("app-action") }
+                                }) {
                                 expandedId =
                                     if (expandedId == app.id) null
                                     else app.id
@@ -683,6 +713,14 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Text("Crash suspected in log tail" +
                     (app.crashHint?.let { ": $it" } ?: ""),
                     color = Orange, fontSize = 11.sp)
+            }
+            app.description?.let {
+                Text(it, color = Dim, fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis) }
+            if (notesFor == app.id) {
+                app.notes?.let {
+                    Text(it, color = Dim, fontSize = 11.sp) }
             }
             progress[selected.id + "|" + app.id]?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
@@ -741,23 +779,16 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!phoneOnly && Fleet.presenceVerdict(app) == true) {
-                    // No Update button once current: the tile
-                    // confirmation persists instead.
-                    if (verdict != "Current") {
-                        ActionChip(
-                            if (appBusy) "Working…" else "Update",
-                            filled = verdict == "Update owed",
-                            enabled = !appBusy) {
-                            queueAction(selected, "update", app) {
-                                refresh("app-action") }
-                        }
+                    if (verdict == "Update owed") {
+                        ActionChip("Open", enabled = !appBusy) {
+                            queueAction(selected, "open", app) }
                     }
                     ActionChip("Force", enabled = !appBusy) {
                         confirmFor = "force" to app }
-                    ActionChip("Open", enabled = !appBusy) {
-                        queueAction(selected, "open", app) }
                     ActionChip("Close", enabled = !appBusy) {
-                        queueAction(selected, "close", app) }
+                        confirmFor = "close" to app }
+                    ActionChip("Reinstall", enabled = !appBusy) {
+                        confirmFor = "reinstall" to app }
                     if (app.rollbackAvailable == true) {
                         ActionChip("Rollback" +
                             (app.previousVersion?.let {
@@ -769,15 +800,51 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     ActionChip("Uninstall", color = Danger,
                         enabled = !appBusy) {
                         confirmFor = "uninstall" to app }
-                } else if (!phoneOnly && Fleet.presenceVerdict(app) == false) {
-                    ActionChip(
-                        if (appBusy) "Working…" else "Install",
-                        filled = true, enabled = !appBusy) {
-                        queueAction(selected, "install", app) {
-                            refresh("app-action") }
-                    }
                 }
                 if (!phoneOnly) {
+                    app.autoUpdate?.let { on ->
+                        ActionChip(
+                            "Automatic updates: " +
+                                if (on) "On" else "Off",
+                            filled = on, enabled = !appBusy) {
+                            queueAction(selected,
+                                if (on) "auto-update-off"
+                                else "auto-update-on", app) {
+                                refresh("auto-update") }
+                        }
+                    }
+                    if (!app.notes.isNullOrBlank()) {
+                        ActionChip(
+                            if (notesFor == app.id)
+                                "Hide release notes"
+                            else "Release notes") {
+                            notesFor = if (notesFor == app.id)
+                                null else app.id
+                            DiagLog.log(ctx,
+                                "fleet tile ${app.id}: " +
+                                    "release notes " +
+                                    if (notesFor == app.id)
+                                        "shown" else "hidden")
+                        }
+                    }
+                    app.homepage?.takeIf {
+                        it.startsWith("http") }?.let { url ->
+                        ActionChip("Website") { openUrl(ctx, url) }
+                    }
+                    app.htmlUrl?.takeIf {
+                        it.startsWith("http") }?.let { url ->
+                        ActionChip("GitHub") { openUrl(ctx, url) }
+                        ActionChip("All releases") {
+                            openUrl(ctx, "$url/releases") }
+                    }
+                    (app.webUrl ?: app.homepage)?.takeIf {
+                        it.startsWith("http") }?.let { url ->
+                        ActionChip("Copy link") {
+                            DiagLog.copyTextToClipboard(
+                                ctx, app.label, url)
+                            actionMsg = "Link copied: $url"
+                        }
+                    }
                     ActionChip("Logs", enabled = !appBusy) {
                         logsFor = app }
                 }
@@ -800,6 +867,16 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         "Reality does the removal; if Windows " +
                         "asks for admin approval (UAC), that " +
                         "prompt appears on ${selected.name}."
+                    "close" -> "This closes ${app.label} on " +
+                        "${selected.name}, including any " +
+                        "unsaved work in it. If it runs as " +
+                        "administrator, that prompt appears " +
+                        "on ${selected.name}."
+                    "reinstall" -> "This reinstalls the " +
+                        "latest ${app.label} patch on " +
+                        "${selected.name} over the current " +
+                        "install. Administrator approval, if " +
+                        "needed, appears on ${selected.name}."
                     "rollback" -> "This reinstalls the previous " +
                         "${app.label} version" +
                         (app.previousVersion?.let { " (v$it)" }
@@ -824,6 +901,41 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Button(onClick = { confirmFor = null },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Accent)) { Text("Cancel") }
+            },
+        )
+    }
+    if (confirmAlwaysForce) {
+        AlertDialog(
+            onDismissRequest = { confirmAlwaysForce = false },
+            containerColor = Card,
+            title = { Text(
+                "Always force update on ${selected.name}?",
+                color = Txt) },
+            text = { Text(
+                "Apps in use on ${selected.name} will be " +
+                    "closed, updated, and reopened " +
+                    "automatically instead of waiting. " +
+                    "Administrator approval may appear " +
+                    "there. Per-app Automatic updates " +
+                    "still applies.",
+                color = Dim, fontSize = 12.sp) },
+            confirmButton = {
+                Button(onClick = {
+                    confirmAlwaysForce = false
+                    queueAction(selected, "always-force-on",
+                        null, confirm = true) {
+                        refresh("always-force") }
+                }, colors = ButtonDefaults.buttonColors(
+                    containerColor = Danger)) {
+                    Text("Turn on")
+                }
+            },
+            dismissButton = {
+                Button(onClick = { confirmAlwaysForce = false },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Accent)) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -925,6 +1037,7 @@ fun AppIcon(pc: PairedPc, app: Fleet.FleetApp,
 fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             expanded: Boolean, busy: Boolean,
             progress: String?, modifier: Modifier = Modifier,
+            onPrimary: (String) -> Unit = {},
             onTap: () -> Unit) {
     val verdict = Fleet.updateVerdict(app)
     Column(modifier
@@ -957,13 +1070,26 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         Text("Updated ${Fleet.timeLabel(app.lastUpdatedAt)}",
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
-        if (app.crashSuspected) {
-            Text("Crash suspected", color = Orange,
-                fontSize = 10.sp, maxLines = 1, softWrap = false)
-        }
-        progress?.let {
-            Text(it, color = Dim, fontSize = 10.sp,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        // One primary action on the tile; everything else
+        // is in the overflow panel (tap tile / ···).
+        // Progress and crash detail live there too, so
+        // tiles stay even.
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val primary = Fleet.primaryAction(app)
+            if (primary != null) {
+                ActionChip(
+                    if (busy) "Working…"
+                    else primary.replaceFirstChar {
+                        it.uppercase() },
+                    filled = primary != "open",
+                    enabled = !busy) { onPrimary(primary) }
+            } else {
+                ActionChip("Details", enabled = !busy) { onTap() }
+            }
+            Spacer(Modifier.weight(1f))
+            Text("···", color = Dim, fontSize = 14.sp,
+                fontWeight = FontWeight.Bold)
         }
     }
 }

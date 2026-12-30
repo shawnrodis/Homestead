@@ -57,6 +57,14 @@ object Fleet {
         val lrInstalled: Boolean? = null,
         val latestFingerprint: String? = null,
         val latestFromOtherPc: Boolean = false,
+        // Desktop card details / toggles (null on old
+        // desktop builds; UI hides what it cannot prove).
+        val description: String? = null,
+        val homepage: String? = null,
+        val htmlUrl: String? = null,
+        val webUrl: String? = null,
+        val notes: String? = null,
+        val autoUpdate: Boolean? = null,
     )
 
     data class Catalog(
@@ -82,6 +90,7 @@ object Fleet {
         val os: String? = null,
         // LR's own owed count from state.json, raw.
         val lrOwedCount: Long? = null,
+        val alwaysForceUpdate: Boolean? = null,
     )
 
     data class AppLogs(
@@ -333,6 +342,12 @@ object Fleet {
                 lrInstalled = boolOrNull(a, "lr_installed"),
                 latestFingerprint =
                     str(a, "latest_fingerprint"),
+                description = str(a, "description"),
+                homepage = str(a, "homepage"),
+                htmlUrl = str(a, "html_url"),
+                webUrl = str(a, "web_url"),
+                notes = str(a, "notes"),
+                autoUpdate = boolOrNull(a, "auto_update"),
             )
         }
         return Catalog(
@@ -350,6 +365,8 @@ object Fleet {
             catalogStaleReason = str(catalog, "stale_reason"),
             os = str(o, "os"),
             lrOwedCount = longOrNull(lr, "updates_owed_count"),
+            alwaysForceUpdate =
+                boolOrNull(lr, "always_force_update"),
             catalogAgeSecs = longOrNull(catalog, "age_secs"),
             rateLimitUntil = if (catalog == null
                 || catalog.isNull("rate_limit_until")) null
@@ -1099,9 +1116,22 @@ object Fleet {
     fun actionTimeoutMs(action: String): Long =
         when (action.lowercase()) {
             "force", "update", "install", "update-all",
-            "rollback", "uninstall" -> 1_200_000
+            "rollback", "uninstall", "reinstall",
+            "check-updates" -> 1_200_000
             else -> 300_000
         }
+
+    /** The one primary action on a tile (pure); the rest
+     *  live in the overflow panel. Install when absent,
+     *  Update when owed, Open when installed/current,
+     *  null for phone/web (its panel has the links). */
+    fun primaryAction(app: FleetApp): String? = when {
+        app.logState == "phone_web_only" -> null
+        presenceVerdict(app) == false -> "install"
+        updateVerdict(app) == "Update owed" -> "update"
+        presenceVerdict(app) == true -> "open"
+        else -> null
+    }
 
     fun isTerminal(state: String): Boolean =
         state.lowercase() in terminalStates

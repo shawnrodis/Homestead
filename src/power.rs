@@ -1528,7 +1528,9 @@ fn fleet_dispatch(
         }
         // refresh / update-all act on the whole catalog;
         // every other action names exactly one app.
-        let app_optional = matches!(action, "refresh" | "update-all");
+        let app_optional = matches!(action, "refresh"
+            | "update-all" | "check-updates"
+            | "always-force-on" | "always-force-off");
         if !app_optional && !valid_action_app(app, &lr) {
             return (400, json!({ "error": "unknown_app",
                 "app": app,
