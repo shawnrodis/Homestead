@@ -229,7 +229,9 @@ pub fn filter_empty(v: Value) -> Value {
 /// sampled_ms}. Units inferred from key suffix / sensor
 /// type; unknown leaves still ship with unit "" and
 /// Companion renders them raw — never dropped for being new.
-pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
+pub fn sensor_catalog(
+    basic: &Map<String, Value>, detail: &Value,
+) -> Value {
     let mut out: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let sampled = basic["sampled_ms"].as_u64().unwrap_or(0);

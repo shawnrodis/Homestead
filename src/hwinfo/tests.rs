@@ -230,7 +230,8 @@ fn sensor_catalog_flattens_basic_and_detail_generically() {
             {"name": "Fan #1", "type": "Fan",
              "value": 900.0, "hardware": "/lpc/0"}]},
     });
-    let cat = sensor_catalog(&basic, &detail);
+    let cat = sensor_catalog(
+        basic.as_object().unwrap(), &detail);
     let arr = cat.as_array().unwrap();
     let by_id = |id: &str| arr.iter()
         .find(|e| e["id"] == id).cloned();
@@ -247,14 +248,14 @@ fn sensor_catalog_flattens_basic_and_detail_generically() {
     assert_eq!(by_id("cpu_thermal_throttling_log").unwrap()
         ["value"], 1.0);
     // Unknown throttling ships no entry (never a fake 0).
+    let basic2 = json!({"sampled_ms": 1000,
+                "cpu_thermal_throttling": null});
     let cat2 = sensor_catalog(
-        &json!({"sampled_ms": 1000,
-                "cpu_thermal_throttling": null}),
-        &json!({}));
+        basic2.as_object().unwrap(), &json!({}));
     assert!(cat2.as_array().unwrap().iter()
         .all(|e| e["id"] != "cpu_thermal_throttling"));
     // Per-GPU catalog entries (multi-GPU).
-    let cat3 = sensor_catalog(&json!({"sampled_ms": 1000,
+    let basic3 = json!({"sampled_ms": 1000,
         "gpu_temp_sampled_ms": 990,
         "gpus": [
             {"name": "Intel UHD", "vendor": "intel",
@@ -262,8 +263,9 @@ fn sensor_catalog_flattens_basic_and_detail_generically() {
              "temp_source": "intel-igpu/package-dts (proxy)"},
             {"name": "Intel Arc A770", "vendor": "intel",
              "temp_c": null, "mem_total_gb": 16.0,
-             "temp_source": "unavailable"}]}),
-        &json!({}));
+             "temp_source": "unavailable"}]});
+    let cat3 = sensor_catalog(
+        basic3.as_object().unwrap(), &json!({}));
     let ids: Vec<&str> = cat3.as_array().unwrap().iter()
         .filter_map(|e| e["id"].as_str()).collect();
     assert!(ids.contains(&"gpu0.temp_c"), "{ids:?}");

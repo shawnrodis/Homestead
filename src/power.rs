@@ -2019,8 +2019,10 @@ fn dispatch_inner(
                         json!(crate::hwinfo::fields_echo(fields_mask)));
                     let detail =
                         crate::hwinfo::detail_json(fields_mask);
+                    // No clone of the whole payload per poll:
+                    // the catalog reads the basic map in place.
                     let catalog = crate::hwinfo::sensor_catalog(
-                        &Value::Object(o.clone()), &detail);
+                        o, &detail);
                     o.insert("sensors_catalog".into(), catalog);
                     o.insert("detail".into(), detail);
                 }

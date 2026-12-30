@@ -132,8 +132,14 @@ pub fn sanitize_log_line(line: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         // (value_start, json_form) for the first matching form.
+        // First-byte guard: form A needs a key's first letter,
+        // form B a quote — most bytes skip the key scan.
         let mut action: Option<(usize, bool)> = None;
-        for key in KEYS {
+        let first = lower.as_bytes()[i];
+        for key in if first == b'"'
+            || KEYS.iter().any(|k| k.as_bytes()[0] == first)
+            { &KEYS[..] } else { &[][..] } {
+            let key = *key;
             // Form A: key=...
             if lower[i..].starts_with(key)
                 && lower[i + key.len()..].starts_with('=')
@@ -209,6 +215,21 @@ pub fn sanitize_log_line(line: &str) -> String {
     redact_network_and_paths(&out)
 }
 
+/// This machine's names for the sanitizer, read once:
+/// (lowercased name, original byte length).
+fn machine_names() -> &'static [(String, usize)] {
+    static NAMES: std::sync::OnceLock<Vec<(String, usize)>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        ["COMPUTERNAME", "HOSTNAME"].iter()
+            .filter_map(|var| std::env::var(var).ok())
+            .map(|name| name.trim().to_string())
+            .filter(|name| name.len() >= 4)
+            .map(|name| (name.to_ascii_lowercase(), name.len()))
+            .collect()
+    })
+}
+
 /// Second sanitizer pass: IP addresses (loopback kept), camera
 /// URLs, URL userinfo, ntfy topics, and home-directory paths
 /// (which carry the username) never reach the diagnostics log,
@@ -216,18 +237,26 @@ pub fn sanitize_log_line(line: &str) -> String {
 fn redact_network_and_paths(line: &str) -> String {
     let mut s = line.to_string();
     // Camera URLs carry credentials and the camera address.
-    for scheme in ["rtsp://", "rtsps://"] {
-        // Advance past each replacement: the redacted text still
-        // contains the scheme, so rescanning from 0 never ends.
-        let mut search = 0;
-        while let Some(rel) = s[search..].to_ascii_lowercase().find(scheme) {
-            let start = search + rel;
-            let rest = &s[start + scheme.len()..];
-            let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-                .map(|i| start + scheme.len() + i).unwrap_or(s.len());
-            s.replace_range(start..end, "rtsp://[redacted]");
-            search = start + "rtsp://[redacted]".len();
-            if search >= s.len() { break; }
+    {
+        // One lowercase copy for both schemes, replaced in
+        // lockstep with s (the replacement is already
+        // lowercase) instead of lowercasing the suffix per
+        // hit. Advance past each replacement: the redacted
+        // text still contains the scheme, so rescanning
+        // from 0 never ends.
+        let mut lower = s.to_ascii_lowercase();
+        for scheme in ["rtsp://", "rtsps://"] {
+            let mut search = 0;
+            while let Some(rel) = lower[search..].find(scheme) {
+                let start = search + rel;
+                let rest = &s[start + scheme.len()..];
+                let end = rest.find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                    .map(|i| start + scheme.len() + i).unwrap_or(s.len());
+                s.replace_range(start..end, "rtsp://[redacted]");
+                lower.replace_range(start..end, "rtsp://[redacted]");
+                search = start + "rtsp://[redacted]".len();
+                if search >= s.len() { break; }
+            }
         }
     }
     // URL userinfo: scheme://user:pass@host
@@ -319,10 +348,10 @@ fn redact_network_and_paths(line: &str) -> String {
             if !replaced { break; }
         }
         // hostname=/host=/machine= style values.
+        let mut lower = s.to_ascii_lowercase();
         for key in ["hostname=", "host=", "machine=",
                     "computername=", "pc_name=", "device_host="] {
             loop {
-                let lower = s.to_ascii_lowercase();
                 let mut done = true;
                 let mut search = 0;
                 while let Some(rel) = lower[search..].find(key) {
@@ -342,6 +371,7 @@ fn redact_network_and_paths(line: &str) -> String {
                         && !s[v_start..].starts_with("[ip]")
                         && !val.eq_ignore_ascii_case("localhost") {
                         s.replace_range(v_start..v_end, "[host]");
+                        lower = s.to_ascii_lowercase();
                         done = false;
                     }
                     search = v_start + "[host]".len();
@@ -350,26 +380,24 @@ fn redact_network_and_paths(line: &str) -> String {
                 if done { break; }
             }
         }
-        // This machine's own name, wherever a log line used it.
-        for var in ["COMPUTERNAME", "HOSTNAME"] {
-            if let Ok(name) = std::env::var(var) {
-                let name = name.trim().to_string();
-                if name.len() >= 4 {
-                    loop {
-                        let lower = s.to_ascii_lowercase();
-                        match lower.find(&name.to_ascii_lowercase()) {
-                            Some(at) => {
-                                s.replace_range(at..at + name.len(),
-                                                "[host]");
-                            }
-                            None => break,
-                        }
+        // This machine's own name, wherever a log line used
+        // it. Cached: env lookup + lowercase per log line
+        // was pure repeat work (the name cannot change
+        // under a running process).
+        for (name_lower, name_len) in machine_names() {
+            loop {
+                let lower = s.to_ascii_lowercase();
+                match lower.find(name_lower) {
+                    Some(at) => {
+                        s.replace_range(at..at + name_len,
+                                        "[host]");
                     }
+                    None => break,
                 }
             }
         }
         // E-mail addresses (account names ride in error text).
-        {
+        if s.contains('@') {
             let mut out = String::with_capacity(s.len());
             let bytes = s.as_bytes();
             let mut i = 0;
@@ -419,7 +447,9 @@ fn redact_network_and_paths(line: &str) -> String {
     // (7+ colons), wherever they sit in the line — peer=fe80::1,
     // [fe80::1]:8080, fe80::1%eth0. Boundary checks keep Rust
     // paths (crate::hap) and times (12:00:01) intact.
-    {
+    // Guard is exact: a match needs "::" or 7+ colons.
+    if s.contains("::")
+        || s.bytes().filter(|b| *b == b':').count() >= 7 {
         let bytes = s.as_bytes();
         let mut out = String::with_capacity(s.len());
         let mut i = 0;
@@ -482,7 +512,7 @@ fn redact_network_and_paths(line: &str) -> String {
     }
     // IPv4 addresses (loopback / unspecified kept: they name
     // no device). Version strings have three parts, not four.
-    {
+    if s.contains('.') {
         let bytes = s.as_bytes();
         let mut out = String::with_capacity(s.len());
         let mut i = 0;
@@ -613,7 +643,13 @@ pub fn tstat_log(line: &str) {
     drop(buf);
     // Service mode (--service, SYSTEM, no UI to read the buffer):
     // also append to the file named by the environment.
-    if let Ok(path) = std::env::var("HOMESTEAD_LOG_FILE") {
+    // Env is fixed at process start; cache the lookup
+    // instead of re-reading it on every log line.
+    static LOG_FILE: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    if let Some(path) = LOG_FILE
+        .get_or_init(|| std::env::var("HOMESTEAD_LOG_FILE").ok())
+        .clone() {
         use std::io::Write;
         // The SYSTEM service owns this log under ProgramData
         // (SYSTEM+Admins ACL); the desktop GUI must be able to
