@@ -417,6 +417,15 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
     val ctx = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
+    // Apps pull-down: a one-shot signal into the tab's own
+    // cache-first fleet refresh (no remount, so the chosen
+    // computer, expanded tile, and scroll stay put), plus
+    // its loading state for the pull indicator.
+    var appsPullSignal by remember { mutableIntStateOf(0) }
+    var appsRefreshing by remember { mutableStateOf(false) }
+    // Pull indicator only for a pull (or a pull joining a
+    // tab-open fetch), not for tab-open refresh itself.
+    var appsPullActive by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     // Tabs the status/error banner belongs on (see
     // CompanionTabs). A DroneMobile error has no business
@@ -688,6 +697,25 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
     fun pullRefresh() {
         if (capturing) return
         val origin = tab
+        // Apps: pull-down goes straight to the tab's
+        // cache-first progressive fleet refresh — the same
+        // path opening the tab takes, joining any fetch
+        // already in flight. No stats pre-pass and no
+        // refreshTick remount (that reset the chosen
+        // computer and expanded tile, and the catalogs
+        // only refetched after every stats call landed).
+        if (origin == CompanionTabs.APPS) {
+            appsPullActive = true
+            // Optimistic, same frame as the gesture, so the
+            // pull indicator does not snap back before the
+            // tab's effect starts the fetch.
+            appsRefreshing = true
+            appsPullSignal = Fleet.RefreshSignals.next()
+            DiagLog.log(ctx, "pull-refresh: tab=Apps " +
+                "trigger=pull-down signal=$appsPullSignal " +
+                "already_refreshing=$appsRefreshing")
+            return
+        }
         val scopeTabs = when (origin) {
             CompanionTabs.COMPUTERS -> setOf(CompanionTabs.COMPUTERS)
             CompanionTabs.APPS -> setOf(CompanionTabs.APPS)
@@ -763,13 +791,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                     Pcs.list(ctx).forEach { refreshPc(it) }
                     refreshUnpairedWol()
                 }
-                // Apps: reachability for every paired computer;
-                // the refreshTick bump on completion remounts
-                // the tab, which refetches every fleet catalog.
-                CompanionTabs.APPS -> {
-                    Power.reconcilePcs(ctx, force = true)
-                    Pcs.list(ctx).forEach { refreshPc(it) }
-                }
+                // Apps never reaches here: pullRefresh()
+                // routes it to the tab's fleet refresh above.
                 // Accounts: both account sessions, each paired
                 // PC's stats on/off + reachability, Find My Phone
                 // registration with every desktop.
@@ -876,6 +899,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
     // switching tabs does not hammer GitHub; the opening check
     // above is the unthrottled one.
     LaunchedEffect(tab) {
+        if (tab != CompanionTabs.APPS) {
+            appsRefreshing = false; appsPullActive = false
+        }
         if (tab == 0) Thread {
             val found = try { Updater.check(ctx, force = false, trigger = "home-tab") }
                 catch (e: Exception) { Updater.cached(ctx) }
@@ -944,7 +970,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
         },
     ) { pad ->
         PullToRefreshBox(
-            isRefreshing = busy && !capturing,
+            isRefreshing = (busy ||
+                (tab == CompanionTabs.APPS && appsPullActive &&
+                    appsRefreshing)) && !capturing,
             onRefresh = { pullRefresh() },
             modifier = Modifier.fillMaxSize().padding(pad),
         ) {
@@ -1017,7 +1045,12 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         onPower = { target, action -> powerPuzzleFor = target to action }) }
                     CompanionTabs.APPS -> { LogPage(tab, "Apps"); AppsTab(
                         run = { label, block -> run(label, block = block) },
-                        goAccounts = { tab = CompanionTabs.ACCOUNTS }) }
+                        goAccounts = { tab = CompanionTabs.ACCOUNTS },
+                        pullRefreshSignal = appsPullSignal,
+                        onRefreshingChanged = {
+                            appsRefreshing = it
+                            if (!it) appsPullActive = false
+                        }) }
                     CompanionTabs.ACCOUNTS -> { LogPage(tab, "Accounts"); AccountsTab(
                         run = { label, block -> run(label, block = block) }) }
                     else -> { LogPage(tab, "Settings"); SettingsTab(

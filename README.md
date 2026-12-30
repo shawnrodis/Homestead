@@ -191,6 +191,16 @@ at startup.
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
 
+Patched 2026-12-30 (Companion v0.14.0): the Apps tab has
+no Refresh button. Opening the tab or pulling down
+refreshes it — cached fleet data shows instantly with its
+age, each computer updates as it answers, and a pull
+during a refresh joins that refresh instead of starting
+another. Refresh catalog stays: that one asks Launching
+Reality on the chosen computer to re-check its catalog.
+The log names the trigger, each computer's cache age,
+fetch time, and update verdicts.
+
 Patched 2026-12-30 (desktop v2.11.0 + Companion v0.14.0):
 CPU temperature and thermal throttling no longer depend on
 package watts reading. A CPU with a working DTS sensor but

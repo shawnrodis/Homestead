@@ -776,6 +776,39 @@ object Fleet {
                 pending = false)
         else incoming
 
+    /** Per-computer verdict counts for one log line (pure),
+     *  so a refresh log shows the outcome per computer
+     *  without a screenshot of the tiles. */
+    fun verdictSummary(c: Catalog?): String {
+        if (c == null) return "verdict=unreachable"
+        fun n(v: String) = c.apps.count { updateVerdict(it) == v }
+        return "owed=${n("Update owed")} " +
+            "current=${n("Current")} " +
+            "unknown=${n("Unknown")} " +
+            "not_installed=${n("Not installed")} " +
+            "phone_web=${n("Phone/web only")} " +
+            "crash=${c.apps.count { it.crashSuspected }}"
+    }
+
+    /** One-shot refresh signals (pull-down): the app shell
+     *  mints a signal, the Apps tab claims it once. A tab
+     *  remount (leaving and returning, a refreshTick bump)
+     *  replays the same signal value into its effect, and
+     *  the claim is what stops that replay from counting
+     *  as a second pull. Process-wide, so values stay
+     *  unique across activity recreations too. */
+    object RefreshSignals {
+        private val seq = java.util.concurrent.atomic
+            .AtomicInteger(0)
+        private val handled = mutableSetOf<Int>()
+        fun next(): Int = seq.incrementAndGet()
+        @Synchronized fun claim(signal: Int): Boolean {
+            if (signal <= 0) return false
+            handled.removeIf { it < signal - 64 }
+            return handled.add(signal)
+        }
+    }
+
     // Last good catalog per computer, memory + disk, so
     // the Apps tab renders instantly and refreshes in
     // place. Raw broker JSON is stored with its fetch
@@ -1201,17 +1234,22 @@ object Fleet {
      *  computer (route before/after, fetch ms, timeout)
      *  plus one settle summary. Non-blocking. */
     fun refreshCatalogs(ctx: Context, pcs: List<PairedPc>,
+                        trigger: String = "unspecified",
                         onPc: (Int, PcFleet) -> Unit,
                         onSettled: (List<PcFleet>) -> Unit) {
         val startMs = System.currentTimeMillis()
-        DiagLog.log(ctx, "fleet fetch: start computers=" +
+        DiagLog.log(ctx, "fleet fetch: start " +
+            "trigger=$trigger computers=" +
             pcs.joinToString(",") { pc ->
                 val cached = cachedFleet(ctx, pc)
                 pc.name + "[route=" +
                     (Power.lastRouteLabel(pc) ?: "unknown") +
                     " cache=" + (cached?.let {
                         cachedLabel(it.fetchedAtMs, startMs) }
-                        ?: "none") + "]"
+                        ?: "none") + " cache_age_s=" +
+                    (cached?.fetchedAtMs?.let {
+                        ((startMs - it) / 1000).coerceAtLeast(0)
+                    } ?: "none") + "]"
             })
         if (pcs.isEmpty()) { onSettled(emptyList()); return }
         val results = arrayOfNulls<PcFleet>(pcs.size)
@@ -1241,12 +1279,18 @@ object Fleet {
                         f.pcName, f.catalog))
                     DiagLog.log(ctx, line)
             }
+            val health = health(filled)
             DiagLog.log(ctx, "fleet timing: settled " +
+                "trigger=$trigger " +
                 "total_ms=${System.currentTimeMillis() - startMs} " +
+                "reachable=${health.reachable}/${health.total} " +
+                "updates_owed=${health.updatesOwed} " +
+                "crash_badges=${health.crashBadges} " +
+                "drift=${health.drift.size} " +
                 pcs.indices.joinToString(" ") { j ->
-                    "${pcs[j].name}=${fetchMs[j]}ms" +
-                        if (results[j]?.catalog != null) ""
-                        else "(failed)"
+                    "${pcs[j].name}=${fetchMs[j]}ms[" +
+                        verdictSummary(results[j]?.catalog) +
+                        "]"
                 })
             try { onSettled(filled) } catch (e: Exception) {
                 DiagLog.log(ctx, "fleet fetch: settle " +
@@ -1273,8 +1317,8 @@ object Fleet {
             }
             if (joined) {
                 DiagLog.log(ctx, "fleet fetch: ${pc.name} " +
-                    "joined in-flight fetch (no second " +
-                    "ladder climb)")
+                    "trigger=$trigger joined in-flight " +
+                    "fetch (no second ladder climb)")
                 return@forEachIndexed
             }
             Thread {
@@ -1298,6 +1342,7 @@ object Fleet {
                     " fetch_ms=$ms timeout_ms=$timeout " +
                     if (fleet.catalog != null)
                         "ok apps=${fleet.catalog.apps.size} " +
+                            verdictSummary(fleet.catalog) + " " +
                             "lr=${versionLabel(fleet.catalog.lrVersion)} " +
                             "stale=${fleet.catalog.lrStale} " +
                             "catalog_stale=${fleet.catalog.catalogStale}"
@@ -1327,7 +1372,7 @@ object Fleet {
         val latch = java.util.concurrent.CountDownLatch(1)
         var settled: List<PcFleet>? = null
         val partial = arrayOfNulls<PcFleet>(pcs.size)
-        refreshCatalogs(ctx, pcs,
+        refreshCatalogs(ctx, pcs, trigger = "all-catalogs",
             onPc = { i, f -> partial[i] = f },
             onSettled = { settled = it; latch.countDown() })
         latch.await(deadlineMs,

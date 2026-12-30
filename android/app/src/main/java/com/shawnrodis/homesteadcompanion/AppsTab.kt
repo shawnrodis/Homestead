@@ -135,7 +135,9 @@ fun FleetLogsViewer(pc: PairedPc, app: Fleet.FleetApp,
  *  destructive actions confirm by app name first. */
 @Composable
 fun AppsTab(run: (String, () -> Unit) -> Unit,
-            goAccounts: () -> Unit) {
+            goAccounts: () -> Unit,
+            pullRefreshSignal: Int = 0,
+            onRefreshingChanged: (Boolean) -> Unit = {}) {
     val ctx = LocalContext.current
     val pcs = remember { Pcs.list(ctx) }
     var selectedId by remember {
@@ -167,10 +169,18 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
-    fun refresh() {
+    // Every trigger (tab open, pull-down, an action landing)
+    // runs this same cache-first progressive path: cached
+    // catalogs stay on screen labeled with their age, each
+    // computer replaces its copy as it lands, and a trigger
+    // that arrives mid-refresh joins the in-flight fetch
+    // instead of starting a second one. The trigger source
+    // is logged so a log alone shows why a refresh ran.
+    fun refresh(source: String) {
         if (loading) {
-            DiagLog.log(ctx,
-                "fleet fetch: refresh tap ignored (already loading)")
+            DiagLog.log(ctx, "fleet fetch: refresh " +
+                "trigger=$source joined in-flight " +
+                "gen=$refreshGen (no second fetch)")
             return
         }
         loading = true
@@ -182,8 +192,18 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         val gen = ++refreshGen
         val main = android.os.Handler(
             android.os.Looper.getMainLooper())
-        DiagLog.log(ctx, "fleet fetch: refresh tapped, " +
-            "fetching ${pcs.size} computer(s) gen=$gen")
+        val nowMs = System.currentTimeMillis()
+        DiagLog.log(ctx, "fleet fetch: refresh " +
+            "trigger=$source gen=$gen " +
+            "computers=${pcs.size} cache=[" +
+            pcs.indices.joinToString(",") { i ->
+                val f = fleets.getOrNull(i)
+                pcs[i].name + "=" + when {
+                    f?.catalog == null -> "none"
+                    f.fetchedAtMs == null -> "age-unknown"
+                    else -> "${(nowMs - f.fetchedAtMs) / 1000}s"
+                }
+            } + "]")
         // Soft deadline: stop calling it "refreshing" after
         // 20 s even if a dead computer is still climbing
         // its ladder. Its late answer still lands and
@@ -204,7 +224,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     "landed, late answers still accepted")
             }
         }, 20_000)
-        Fleet.refreshCatalogs(ctx, pcs,
+        Fleet.refreshCatalogs(ctx, pcs, trigger = source,
             onPc = { i, incoming ->
                 main.post {
                     if (gen != refreshGen) return@post
@@ -235,7 +255,17 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 }
             })
     }
-    LaunchedEffect(Unit) { refresh() }
+    // Opening the tab refreshes (the tab leaves composition
+    // when another tab is picked, so returning remounts it
+    // and this runs again); pull-down arrives as a one-shot
+    // signal from the app-level PullToRefreshBox. The signal
+    // claim keeps a remount from replaying an old pull.
+    LaunchedEffect(Unit) { refresh("tab-open") }
+    LaunchedEffect(pullRefreshSignal) {
+        if (Fleet.RefreshSignals.claim(pullRefreshSignal))
+            refresh("pull-down")
+    }
+    LaunchedEffect(loading) { onRefreshingChanged(loading) }
 
     val selected = pcs.firstOrNull { it.id == selectedId }
         ?: pcs.firstOrNull()
@@ -297,14 +327,17 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         }.apply { isDaemon = true }.start()
     }
 
+    // No Refresh button: opening the tab and pulling down
+    // both refresh; the header only names the state.
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Apps", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
-        ActionChip(if (loading) "Refreshing…" else "Refresh",
-            enabled = !loading) { refresh() }
+        if (loading) Text("Refreshing…", color = Dim,
+            fontSize = 12.sp)
     }
     Text("Launching Reality on each paired computer: " +
-        "installed apps, versions, updates, and logs.",
+        "installed apps, versions, updates, and logs. " +
+        "Pull down to refresh.",
         color = Dim, fontSize = 11.sp)
 
     if (pcs.isEmpty()) {
@@ -475,7 +508,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ActionChip(if (busyApps["(catalog)"] == true) "Refreshing catalog…" else "Refresh catalog", enabled = busyApps["(catalog)"] != true) {
-                queueAction(selected, "refresh", null) { refresh() }
+                queueAction(selected, "refresh", null) {
+                    refresh("catalog-action") }
             }
             val owed = catalog.apps.filter {
                 Fleet.updateVerdict(it) == "Update owed" }
@@ -512,7 +546,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     }
                     android.os.Handler(
                         android.os.Looper.getMainLooper()).post {
-                        refresh()
+                        refresh("update-all")
                     }
                 }.apply { isDaemon = true }.start()
             }
@@ -661,7 +695,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             filled = verdict == "Update owed",
                             enabled = !appBusy) {
                             queueAction(selected, "update", app) {
-                                refresh() }
+                                refresh("app-action") }
                         }
                     }
                     ActionChip("Force", enabled = !appBusy) {
@@ -686,7 +720,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         if (appBusy) "Working…" else "Install",
                         filled = true, enabled = !appBusy) {
                         queueAction(selected, "install", app) {
-                            refresh() }
+                            refresh("app-action") }
                     }
                 }
                 if (!phoneOnly) {
@@ -725,7 +759,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Button(onClick = {
                     confirmFor = null
                     queueAction(selected, action, app,
-                        confirm = true) { refresh() }
+                        confirm = true) { refresh("app-action") }
                 }, colors = ButtonDefaults.buttonColors(
                     containerColor = Danger)) {
                     Text("${action.replaceFirstChar {

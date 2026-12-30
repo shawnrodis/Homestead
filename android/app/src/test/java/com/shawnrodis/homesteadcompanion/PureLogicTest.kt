@@ -939,6 +939,46 @@ class FleetRefreshSpeedTest {
         assertEquals(false, bare.pending)
     }
 
+    @Test fun pullSignalClaimsOnceAcrossRemounts() {
+        // A pull mints one signal; the tab claims it once.
+        // A remount replaying the same value (leaving and
+        // returning) must not count as a second pull, and
+        // the idle 0 never claims.
+        val signal = Fleet.RefreshSignals.next()
+        assertTrue(Fleet.RefreshSignals.claim(signal))
+        assertEquals(false, Fleet.RefreshSignals.claim(signal))
+        assertEquals(false, Fleet.RefreshSignals.claim(0))
+        val next = Fleet.RefreshSignals.next()
+        assertTrue(next != signal)
+        assertTrue(Fleet.RefreshSignals.claim(next))
+    }
+
+    @Test fun verdictSummaryCountsEveryVerdict() {
+        fun app(id: String, state: String?,
+                log: String = "available",
+                installed: Boolean? = true,
+                crash: Boolean = false) = Fleet.FleetApp(
+            id, id, log, installed, "1.0.0", "1.0.0",
+            null, null, state, crashSuspected = crash)
+        val c = catalog().copy(apps = listOf(
+            app("a", "owed", crash = true),
+            app("b", "current"),
+            app("c", null),
+            app("d", null, log = "not_found",
+                installed = false),
+            app("e", null, log = "phone_web_only")))
+        val summary = Fleet.verdictSummary(c)
+        assertTrue(summary, summary.contains("owed=1"))
+        assertTrue(summary, summary.contains("current=1"))
+        assertTrue(summary, summary.contains("unknown=1"))
+        assertTrue(summary,
+            summary.contains("not_installed=1"))
+        assertTrue(summary, summary.contains("phone_web=1"))
+        assertTrue(summary, summary.contains("crash=1"))
+        assertEquals("verdict=unreachable",
+            Fleet.verdictSummary(null))
+    }
+
     @Test fun cachedLabelAlwaysNamesAge() {
         assertTrue(Fleet.cachedLabel(0L, 300_000L)
             .contains("5m old"))
