@@ -648,6 +648,33 @@ pub fn igpu_proxy_temp_refresh(vendor: Option<&str>,
     package_temp_c.map(|t| (t,
         "intel-igpu/package-dts (proxy, not measured iGPU)"))
 }
+/// Single-writer rule (pure): an Intel iGPU with no measured
+/// temp is owned by the 3 s sampler — only it reads package
+/// DTS, so only it may log/report the final gpu-thermal
+/// state (proxy or honest null). The 1 s GPU thread has no
+/// CPU temp and used to log null between sampler proxy
+/// lines; two writers alternating through one dedupe key
+/// made every line a "transition" (field 2026-12-30 server:
+/// proxy 72C / null every ~3 s). Measured temps and every
+/// other vendor/discrete case still log where they are read.
+pub fn gpu_thermal_deferred_to_sampler(vendor: &str,
+                                       discrete: bool,
+                                       temp_c: Option<f64>)
+    -> bool {
+    vendor == "intel" && !discrete && temp_c.is_none()
+}
+/// Proxy hold (pure): package DTS missing for one sampler
+/// cycle keeps the last proxy (honest old stamp) for up to
+/// 15 s instead of flapping proxy -> null -> proxy; past
+/// that the sampler transitions to the honest null once.
+pub fn igpu_proxy_held(temp_c: Option<f64>,
+                       source: Option<&str>,
+                       sampled_ms: u64, now_ms: u64) -> bool {
+    temp_c.is_some()
+        && source.map(|s| s.contains("proxy")).unwrap_or(false)
+        && sampled_ms > 0
+        && now_ms.saturating_sub(sampled_ms) <= 15_000
+}
 /// Vendor-generic GPU temp source choice (pure): returns
 /// (source label, fallback reason). Measured paths win;
 /// Intel falls to the labeled package-DTS proxy; AMD has no
@@ -1223,12 +1250,20 @@ fn set_gpu_temp(stats: &mut PcStats, temp_c: Option<f64>, source: &str) {
                 "{source} unavailable (null reading)"));
         }
     }
-    log_temp_state("gpu", stats.gpu_temp_c.is_some(),
-        stats.gpu_temp_source.as_deref().unwrap_or(""));
     let vendor = stats.gpu_vendor.clone().unwrap_or_else(||
         stats.gpu_name.as_deref().map(gpu_vendor_from_name)
             .unwrap_or("unknown").to_string());
     stats.gpu_vendor = Some(vendor.clone());
+    // Intel iGPU null is not a final state: the sampler owns
+    // it (proxy or honest null, one writer). Logging it here
+    // too alternated null/proxy through the dedupe key and
+    // spammed gpu-thermal + the health line every cycle.
+    if gpu_thermal_deferred_to_sampler(&vendor,
+        stats.gpu_discrete, stats.gpu_temp_c) {
+        return;
+    }
+    log_temp_state("gpu", stats.gpu_temp_c.is_some(),
+        stats.gpu_temp_source.as_deref().unwrap_or(""));
     let src = stats.gpu_temp_source.clone().unwrap_or_default();
     log_gpu_thermal(&vendor, stats.gpu_temp_c, &src,
         if stats.gpu_temp_c.is_some() { "none" } else { &src });
@@ -2338,13 +2373,26 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
                         // A null from this thread must not
-                        // clobber the labeled iGPU proxy.
-                        let keep_proxy = gpu.gpu_temp_c.is_none()
-                            && slot.gpu_temp_c.is_some()
+                        // clobber sampler-owned Intel iGPU
+                        // state (labeled proxy, or its honest
+                        // null): the sampler is the single
+                        // writer for that state, in the slot
+                        // as well as the log. A stale measured
+                        // temp is not sampler-owned and still
+                        // yields to this thread's null, so the
+                        // proxy can take over when LHM vanishes.
+                        let keep_sampler = gpu.gpu_temp_c.is_none()
+                            && gpu_thermal_deferred_to_sampler(
+                                slot.gpu_vendor.as_deref()
+                                    .unwrap_or(""),
+                                gpu.gpu_discrete, None)
                             && slot.gpu_temp_source.as_deref()
-                                .map(|s| s.contains("proxy"))
+                                .map(|s| s.contains("proxy")
+                                    || s == gpu_temp_fallback(
+                                        "intel", false, false))
                                 .unwrap_or(false);
-                        if gpu.gpu_temp_sampled_ms > 0 && !keep_proxy {
+                        if gpu.gpu_temp_sampled_ms > 0
+                            && !keep_sampler {
                             slot.gpu_temp_c = gpu.gpu_temp_c;
                             slot.gpu_temp_source = gpu.gpu_temp_source;
                             slot.gpu_temp_sampled_ms =
@@ -2493,6 +2541,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         g.temp_c = Some(t);
                         g.temp_source = Some(src.into());
                     }
+                    log_temp_state("gpu", true, src);
                     log_gpu_thermal("intel", Some(t), src,
                         "no measured igpu sensor");
                     if prev_age_ms > 15_000 {
@@ -2504,6 +2553,37 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                             now_ms().saturating_sub(
                                 stats.gpu_temp_sampled_ms)));
                     }
+                } else if gpu_thermal_deferred_to_sampler(
+                    stats.gpu_vendor.as_deref().unwrap_or(""),
+                    stats.gpu_discrete, None)
+                    && !(stats.gpu_temp_c.is_some()
+                        && !stats.gpu_temp_source.as_deref()
+                            .map(|s| s.contains("proxy"))
+                            .unwrap_or(false))
+                    && !igpu_proxy_held(stats.gpu_temp_c,
+                        stats.gpu_temp_source.as_deref(),
+                        stats.gpu_temp_sampled_ms, now_ms()) {
+                    // No package DTS either: the sampler (sole
+                    // writer for this state) records the honest
+                    // null once, then the 5-min failing
+                    // heartbeat. Constant source string, so the
+                    // dedupe key stays stable across cycles —
+                    // the GPU thread's varying null note never
+                    // reaches the log.
+                    let fallback =
+                        gpu_temp_fallback("intel", false, false);
+                    stats.gpu_temp_c = None;
+                    stats.gpu_temp_source =
+                        Some(fallback.clone());
+                    stats.gpu_temp_sampled_ms = stats.sampled_ms;
+                    for g in stats.gpus.iter_mut()
+                        .filter(|g| g.primary) {
+                        g.temp_c = None;
+                        g.temp_source = Some(fallback.clone());
+                    }
+                    log_temp_state("gpu", false, &fallback);
+                    log_gpu_thermal("intel", None,
+                        &fallback, &fallback);
                 }
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
@@ -3455,6 +3535,46 @@ mod tests {
             .contains("proxy not applicable"));
         assert!(gpu_temp_fallback("amd", true, true)
             .contains("adl dll present"));
+        // Single writer: only the sampler logs Intel iGPU
+        // null/proxy; the GPU thread's null is deferred, so
+        // alternating writers cannot defeat the dedupe.
+        assert!(gpu_thermal_deferred_to_sampler(
+            "intel", false, None));
+        assert!(!gpu_thermal_deferred_to_sampler(
+            "intel", false, Some(72.0)));
+        assert!(!gpu_thermal_deferred_to_sampler(
+            "intel", true, None));
+        assert!(!gpu_thermal_deferred_to_sampler(
+            "amd", false, None));
+        assert!(!gpu_thermal_deferred_to_sampler(
+            "nvidia", false, None));
+        // Steady proxy (value may move) logs once, never
+        // per cycle; steady null heartbeats at 300 s only.
+        let proxy_key = "vendor=intel present=true \
+            source=intel-igpu/package-dts \
+            (proxy, not measured iGPU)";
+        assert!(thermal_log_due(None, proxy_key, 0, false));
+        assert!(!thermal_log_due(Some(proxy_key),
+            proxy_key, 3, false));
+        assert!(!thermal_log_due(Some(proxy_key),
+            proxy_key, 99_999, false));
+        let null_key = "vendor=intel present=false \
+            source=intel igpu temp unavailable";
+        assert!(thermal_log_due(Some(proxy_key),
+            null_key, 3, true));
+        assert!(!thermal_log_due(Some(null_key),
+            null_key, 299, true));
+        assert!(thermal_log_due(Some(null_key),
+            null_key, 300, true));
+        // One missing DTS cycle holds the proxy; a stale
+        // one does not, and measured never counts as proxy.
+        let src = Some(
+            "intel-igpu/package-dts (proxy, not measured iGPU)");
+        assert!(igpu_proxy_held(Some(72.0), src, 1_000, 4_000));
+        assert!(!igpu_proxy_held(Some(72.0), src, 1_000, 16_001));
+        assert!(!igpu_proxy_held(Some(72.0),
+            Some("lhm wmi"), 1_000, 4_000));
+        assert!(!igpu_proxy_held(None, src, 1_000, 4_000));
     }
 
     #[test]
