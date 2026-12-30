@@ -1645,17 +1645,6 @@ object Power {
                 gpuTempC = d("gpu_temp_c"),
                 gpuVendor = cleanStr(o, "gpu_vendor"),
                 gpuSummary = cleanStr(o, "gpu_summary"),
-            gpuSummary = gpuSummaryLines(
-                o.optJSONArray("gpus")?.let { arr ->
-                    (0 until arr.length()).map { i ->
-                        val g = arr.optJSONObject(i)
-                        Triple(g?.optString("name") ?: "GPU",
-                            g?.optString("vendor") ?: "unknown",
-                            if (g?.has("temp_c") == true &&
-                                !g.isNull("temp_c"))
-                                g.getDouble("temp_c") else null)
-                    }
-                } ?: emptyList()),
                 cpuTempSource = cleanStr(o, "cpu_temp_source"),
                 gpuTempSource = cleanStr(o, "gpu_temp_source"),
                 cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
