@@ -51,7 +51,8 @@ object PhoneInstall {
                             c.isDigit() || c in 'a'..'f' ||
                                 c in 'A'..'F' } }
             kind == "web" && repo in setOf("Toolbox", "Lumpiacraft") ->
-                url.startsWith("https://")
+                url.startsWith(
+                    "https://shawnrodis.github.io/$repo/")
             else -> false
         }
     }
@@ -88,6 +89,39 @@ object PhoneInstall {
             cmd.optString("repo"))
         report(ctx, cmd, "declined",
             "declined on the phone")
+    }
+
+    /** Install/update pressed on this phone (Apps tab):
+     *  same verified path as Send to phone. The caller
+     *  already confirmed in a dialog; Android confirms
+     *  again. Returns false when the catalog gave no
+     *  verified asset (caller falls back to browser). */
+    fun installLocal(ctx: Context, repo: String,
+                     name: String, version: String?,
+                     url: String?, size: Long?,
+                     digest: String?): Boolean {
+        if (url == null || size == null || digest == null)
+            return false
+        val cmd = JSONObject()
+            .put("id", "local-" +
+                System.currentTimeMillis())
+            .put("repo", repo).put("kind", "apk")
+            .put("name", name)
+            .put("version", version ?: "")
+            .put("url", url).put("size", size)
+            .put("digest", digest)
+        if (!valid(cmd)) {
+            DiagLog.log(ctx, "phone-install: local install " +
+                "refused, catalog asset not verified " +
+                "repo=$repo")
+            return false
+        }
+        Store(ctx).put(KEY, cmd.toString())
+        DiagLog.log(ctx, "phone-install: local install " +
+            "confirmed in Apps tab repo=$repo " +
+            "v${version ?: "?"}")
+        confirm(ctx)
+        return true
     }
 
     /** User confirmed in Companion. Blocking download/verify

@@ -89,7 +89,7 @@ pub const LR_ACTIONS: &[&str] = &[
 /// shows a confirmation dialog naming the app first).
 pub fn lr_action_needs_confirm(action: &str) -> bool {
     matches!(action, "uninstall" | "force" | "rollback"
-             | "always-force-on")
+             | "reinstall" | "close" | "always-force-on")
 }
 
 /// A user profile's roots. Documents has several candidates
@@ -804,6 +804,10 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         "web_url": clean_str_n(&v["web_url"], 300),
         "notes": clean_text(&v["notes"], 4000),
         "auto_update": v["auto_update"].as_bool(),
+        "android_url": clean_str_n(&v["android_url"], 300),
+        "android_size": v["android_size"].clone(),
+        "android_digest":
+            clean_str_n(&v["android_digest"], 80),
         "download_size": v["download_size"].clone(),
     })
 }
@@ -1238,6 +1242,13 @@ pub fn catalog_json_with_base(
                 .and_then(|e| clean_text(&e["notes"], 4000)),
             "auto_update": entry
                 .and_then(|e| e["auto_update"].as_bool()),
+            "android_url": entry
+                .and_then(|e| clean_str_n(&e["android_url"], 300)),
+            "android_size": entry
+                .map(|e| e["android_size"].clone())
+                .unwrap_or(Value::Null),
+            "android_digest": entry.and_then(|e|
+                clean_str_n(&e["android_digest"], 80)),
             "download_size": entry
                 .map(|e| e["download_size"].clone())
                 .unwrap_or(Value::Null),
@@ -2379,7 +2390,8 @@ mod tests {
             assert!(LR_ACTIONS.contains(&a), "{a}");
         }
         assert!(lr_action_needs_confirm("always-force-on"));
-        assert!(!lr_action_needs_confirm("reinstall"));
+        assert!(lr_action_needs_confirm("reinstall"));
+        assert!(lr_action_needs_confirm("close"));
         // Long UAC outcome detail is not label-truncated.
         let long = "x".repeat(300);
         assert_eq!(clean_str_n(&json!(long), 1000)
@@ -2449,7 +2461,8 @@ pub fn valid_phone_command(cmd: &Value) -> bool {
                     && d.chars().all(|c| c.is_ascii_hexdigit()))
                 .unwrap_or(false),
         ("Toolbox" | "Lumpiacraft", "web") =>
-            url.starts_with("https://"),
+            url.starts_with(&format!(
+                "https://shawnrodis.github.io/{repo}/")),
         _ => false,
     }
 }
@@ -2496,10 +2509,34 @@ pub fn spawn_phone_command_watcher(
 ) {
     std::thread::spawn(move || {
         let mut unpaired_logged = false;
+        let mut pairing_written: Option<(bool, u64)> = None;
         loop {
             std::thread::sleep(
                 std::time::Duration::from_secs(3));
             let Some(base) = lr_phone_base() else { continue };
+            // Publish pairing state for Launching Reality:
+            // fresh + unpaired disables Send to phone there
+            // with the reason instead of a silent queue.
+            crate::power::refresh_phone_registration(&phone);
+            let paired = phone.read().ok()
+                .and_then(|s| s.clone()).is_some()
+                || token.read().map(|t| !t.is_empty())
+                    .unwrap_or(false);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0);
+            let stale = pairing_written
+                .map(|(p, at)| p != paired || now - at >= 60)
+                .unwrap_or(true);
+            if stale {
+                let body = json!({"paired": paired,
+                    "updated_at": now}).to_string();
+                if std::fs::write(
+                    base.join("phone-pairing.json"), body)
+                    .is_ok() {
+                    pairing_written = Some((paired, now));
+                }
+            }
             let dir = base.join("phone-commands");
             let Ok(entries) = std::fs::read_dir(&dir)
             else { continue };

@@ -65,6 +65,12 @@ object Fleet {
         val webUrl: String? = null,
         val notes: String? = null,
         val autoUpdate: Boolean? = null,
+        // Verified Android asset from the catalog (null on
+        // old desktops; phone install then falls back to
+        // the browser download, labeled as such).
+        val androidUrl: String? = null,
+        val androidSize: Long? = null,
+        val androidDigest: String? = null,
     )
 
     data class Catalog(
@@ -348,6 +354,9 @@ object Fleet {
                 webUrl = str(a, "web_url"),
                 notes = str(a, "notes"),
                 autoUpdate = boolOrNull(a, "auto_update"),
+                androidUrl = str(a, "android_url"),
+                androidSize = longOrNull(a, "android_size"),
+                androidDigest = str(a, "android_digest"),
             )
         }
         return Catalog(
@@ -648,23 +657,34 @@ object Fleet {
         val androidPackage: String?,
         val apkUrl: String?,
         val webUrl: String?,
+        val repo: String? = null,
+        val apkSize: Long? = null,
+        val apkDigest: String? = null,
     )
 
     fun phoneWeb(app: FleetApp): PhoneWeb? {
         val v = app.latestVersion
         return when (app.id) {
+            // Catalog asset wins (verified size/digest);
+            // the constructed URL is only the fallback for
+            // old desktops that do not publish it.
             "photocraft" -> PhoneWeb(
                 "com.shawnrodis.photocraftexpress",
-                v?.let { "https://github.com/shawnrodis/" +
+                app.androidUrl ?: v?.let {
+                    "https://github.com/shawnrodis/" +
                     "PhotoCraftExpress/releases/download/" +
                     "v$it/PhotoCraftExpress_v$it.apk" },
-                null)
+                null, "PhotoCraftExpress",
+                app.androidSize, app.androidDigest)
             "toolbox" -> PhoneWeb(
                 "com.shawnrodis.toolbox",
-                v?.let { "https://github.com/shawnrodis/" +
+                app.androidUrl ?: v?.let {
+                    "https://github.com/shawnrodis/" +
                     "Toolbox/releases/download/" +
                     "v$it/Toolbox_v$it.apk" },
-                "https://shawnrodis.github.io/Toolbox/")
+                "https://shawnrodis.github.io/Toolbox/",
+                "Toolbox", app.androidSize,
+                app.androidDigest)
             "lumpiacraft" -> PhoneWeb(
                 null, null,
                 "https://shawnrodis.github.io/Lumpiacraft/")

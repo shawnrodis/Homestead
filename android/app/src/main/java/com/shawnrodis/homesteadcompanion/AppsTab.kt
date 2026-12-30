@@ -1014,21 +1014,38 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     "${Fleet.versionLabel(app.latestVersion)} " +
                     "on this phone?", color = Txt) },
             text = { Text(
-                "This opens the release APK download. " +
-                    "Android will ask you to confirm the " +
-                    "install; nothing installs silently.",
+                if (pw?.apkDigest != null)
+                    "Downloads the verified release " +
+                    "(size + SHA-256 checked), then " +
+                    "Android asks you to confirm. " +
+                    "Nothing installs silently."
+                else
+                    "This opens the release APK " +
+                    "download. Android will ask you " +
+                    "to confirm the install; nothing " +
+                    "installs silently.",
                 color = Dim, fontSize = 12.sp) },
             confirmButton = {
                 Button(onClick = {
                     confirmPhoneInstall = null
+                    val verified = pw?.repo?.let { repo ->
+                        PhoneInstall.installLocal(ctx, repo,
+                            app.label, app.latestVersion,
+                            pw.apkUrl, pw.apkSize,
+                            pw.apkDigest) } ?: false
                     DiagLog.log(ctx,
                         "fleet tile ${app.id}: phone " +
                             "install/update confirmed " +
+                            "verified=$verified " +
                             "apk=${pw?.apkUrl}")
-                    pw?.apkUrl?.let { openUrl(ctx, it) }
+                    if (!verified) {
+                        pw?.apkUrl?.let { openUrl(ctx, it) }
+                    }
                 }, colors = ButtonDefaults.buttonColors(
                     containerColor = Accent)) {
-                    Text("Download APK")
+                    Text(if (pw?.apkDigest != null)
+                        "Download and install"
+                        else "Download APK")
                 }
             },
             dismissButton = {
