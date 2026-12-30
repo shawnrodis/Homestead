@@ -8989,6 +8989,7 @@ struct App {
     // render from a late repaint timer. Maxima reset each
     // 10 s window; last_pass persists across flushes.
     stat_last_pass: Option<Instant>,
+    prev_pass_on_screen: bool,
     auto_scale_init: bool,
     stat_max_pass_gap_ms: u64,
     stat_max_drain_ms: u64,
@@ -9560,6 +9561,7 @@ impl App {
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
+            prev_pass_on_screen: false,
             auto_scale_init: false,
             stat_max_pass_gap_ms: 0,
             stat_max_drain_ms: 0,
@@ -10553,6 +10555,9 @@ impl App {
                     req = req.header("If-None-Match", &etag);
                 }
                 let resp = req.send().map_err(|e| e.to_string())?;
+                crate::crash::note_server_date(
+                    resp.headers().get("date")
+                        .and_then(|h| h.to_str().ok()));
                 let status = resp.status();
                 if status.as_u16() == 304 {
                     return Ok(None);
@@ -10801,6 +10806,10 @@ impl App {
         true
     }
     fn fleet_status_line(&self) -> String {
+        crate::crash::set_update_status(
+            if self.cfg.update.last_result.is_empty() {
+                "none yet"
+            } else { &self.cfg.update.last_result });
         let role = if self.cfg.server_mode { "server" }
             else if cfg!(target_os = "macos") { "mac" } else { "main" };
         format!("fleet: Homestead {} build={} fingerprint={} role={} last-update-check={} result={}",
@@ -10838,6 +10847,16 @@ impl App {
             ));
             return;
         }
+        // Disk + clock preflight before download bytes move.
+        // Warns only; a skewed clock never blocks the update.
+        crate::crash::set_update_status("downloading");
+        let target_dir = if cfg!(target_os = "windows") {
+            update_cache_dir()
+        } else {
+            std::env::temp_dir()
+        };
+        crate::crash::log_update_preflight(
+            &info.asset_name, info.asset_size, &target_dir);
         self.update_error = None;
         self.update_stage = Some(format!("Downloading version {}…", info.version));
         self.update_dl = Some((0, info.asset_size));
@@ -10858,6 +10877,9 @@ impl App {
                 if !resp.status().is_success() {
                     return Err(format!("download failed (HTTP {})", resp.status().as_u16()));
                 }
+                crate::crash::log_clock_skew(
+                    resp.headers().get("date")
+                        .and_then(|h| h.to_str().ok()));
                 let total = resp.content_length().unwrap_or(0);
                 // Installer cache (patched 2026-12-28): on
                 // Windows the verified installer lives in
@@ -24033,6 +24055,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let pass_started = Instant::now();
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             crate::hap::tstat_log(&format!(
@@ -24139,10 +24162,27 @@ impl eframe::App for App {
         // and the previous one — the true UI cadence, which
         // the camera summaries can only imply via show rate.
         let pass_now = Instant::now();
+        let on_screen_now =
+            window_on_screen(ui.ctx(), self.window_hidden);
         if let Some(last) = self.stat_last_pass {
-            let gap_ms = pass_now.duration_since(last).as_millis() as u64;
+            let gap = pass_now.duration_since(last);
+            let gap_ms = gap.as_millis() as u64;
             self.stat_max_pass_gap_ms = self.stat_max_pass_gap_ms.max(gap_ms);
+            // Freeze watchdog: gap past 2 s only counts when
+            // both passes were on screen and frames were
+            // expected (cameras/drag/download/screenshot);
+            // idle and hidden gaps are timers, not freezes.
+            let active = !self.pumps.is_empty()
+                || self.drag.is_some()
+                || self.drag_pending.is_some()
+                || self.update_dl.is_some()
+                || self.screenshot_job.is_some();
+            crate::crash::log_ui_stall(
+                gap.as_secs_f32(),
+                on_screen_now && self.prev_pass_on_screen,
+                active);
         }
+        self.prev_pass_on_screen = on_screen_now;
         self.stat_last_pass = Some(pass_now);
         // Live previews (v1.2.0): reconcile pumps and upload the
         // latest frames as textures before anything renders.
@@ -24183,6 +24223,8 @@ impl eframe::App for App {
                 self.poll_pairing_outcome();
             }
             ui.ctx().request_repaint_after(HIDDEN_HEARTBEAT);
+            crate::crash::log_ui_pass_duration(
+                pass_started.elapsed());
             return;
         }
         let pal = self.pal();
@@ -24239,6 +24281,7 @@ impl eframe::App for App {
         self.pairing_popup_window(ui.ctx());
         self.drag_ghost(ui.ctx());
         self.show_toasts(ui.ctx());
+        crate::crash::log_ui_pass_duration(pass_started.elapsed());
     }
 }
 
@@ -30169,6 +30212,7 @@ mod tests {
             cam_gen: HashMap::new(),
             held_textures: HashMap::new(),
             stat_last_pass: None,
+            prev_pass_on_screen: false,
             auto_scale_init: false,
             stat_max_pass_gap_ms: 0,
             stat_max_drain_ms: 0,

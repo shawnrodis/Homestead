@@ -346,13 +346,15 @@ class DiagLogCopyTextTest {
             "2026-12-27 12:00:00 event number $it with some detail text"
         }
         val clip = DiagLog.copyText(body, "2026-12-28 00:30:00")
-        assertTrue(clip.length <= DiagLog.MAX_COPY_CHARS + 100)
+        assertTrue(clip.length <= DiagLog.MAX_COPY_CHARS + 300)
         assertTrue(clip.startsWith(
+            "health: app=HomesteadCompanion "))
+        assertTrue(clip.contains(
             "Homestead Companion diagnostics (copied 2026-12-28 00:30:00, newest "))
         assertTrue(clip.contains("event number 1999"))
         assertTrue(!clip.contains("event number 0 "))
-        // Whole lines only: no partial first line after the header.
-        assertTrue(clip.lines()[1].startsWith("2026-12-27"))
+        // Whole lines only: no partial first line after headers.
+        assertTrue(clip.lines()[2].startsWith("2026-12-27"))
     }
 
     @Test fun smallLogCopiedWholeAndEmptyHandled() {
@@ -371,6 +373,8 @@ class DiagLogExportBodyTest {
         }
         val out = DiagLog.exportBody(body, "manual",
             "2026-12-28 23:00:00.000 -0500", "0.14.0")
+        assertTrue(out.startsWith(
+            "health: app=HomesteadCompanion "))
         assertTrue(out.contains("reason: manual"))
         assertTrue(out.contains("newest 500 of 900 lines"))
         assertTrue(out.contains("event 899"))
@@ -391,6 +395,7 @@ class SendLogIssueUrlTest {
         assertTrue(url.contains("event%20number%20499"))
         assertTrue(!url.contains("event%20number%200%20"))
         assertTrue(url.contains("newest%20lines%20only"))
+        assertTrue(url.contains("health%3A%20app%3D"))
     }
 
     @Test fun redactsAgainAndHandlesEmpty() {
@@ -779,5 +784,26 @@ class PhoneWebTest {
         assertEquals(null, lumpia.androidPackage)
         assertTrue(lumpia.webUrl!!.contains("Lumpiacraft"))
         assertEquals(null, Fleet.phoneWeb(app("picket", "1.3.0")))
+    }
+}
+
+
+class DiagLogHealthTest {
+    @Test fun healthLineShapeAndStallVerdict() {
+        val h = DiagLog.healthLinePure("0.14.0", "22",
+            "android-16-sdk36", 42, "up-to-date (installed v0.14.0)", 3)
+        assertTrue(h.startsWith(
+            "health: app=HomesteadCompanion version=0.14.0"))
+        assertTrue(h.contains("uptime_s=42"))
+        assertTrue(h.endsWith("errors_recent=3"))
+        assertEquals(2, DiagLog.recentErrorCount(
+            listOf("ok", "x failed", "ERROR y")))
+        assertEquals(3000L, DiagLog.uiStallMs(3000, 500))
+        assertEquals(null, DiagLog.uiStallMs(600, 500))
+        assertEquals(null, DiagLog.uiStallMs(60_000, 500))
+        assertEquals(1798649355000L,
+            DiagLog.parseHttpDateMs(
+                "Wed, 30 Dec 2026 16:49:15 GMT"))
+        assertEquals(null, DiagLog.parseHttpDateMs("junk"))
     }
 }

@@ -1238,6 +1238,7 @@ function pickReleaseAssets(json) {
     version: String(json.tag_name).replace(/^v/, ""),
     pageUrl: json.html_url || "",
     htmlName: html.name,
+    htmlSize: html.size || 0,
     htmlUrl: html.browser_download_url || "",
     fingerprint: [html.name, html.size || 0, html.updated_at || "", html.digest || ""].join("|"),
     notes: changelogSnippet(json.body || ""),
@@ -2009,10 +2010,87 @@ function diagLog(msg) {
     localStorage.setItem("homestead_diag_log", JSON.stringify(lines));
   } catch (e) {}
 }
+function healthSlug(v) {
+  var slug = String(v || "").replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug ? slug.slice(0, 60) : "unknown";
+}
+/* One-line health summary: first line of copied/shared logs. */
+function healthLine(lines) {
+  var errors = (lines || []).filter(function (l) {
+    return /error|failed|crash/i.test(l);
+  }).length;
+  var st = {};
+  try { st = loadUpdateStore(); } catch (e) {}
+  return "health: app=HomesteadWeb version=" + APP_VERSION +
+    " build=web os=" + healthSlug(navigator.platform || "web") +
+    " uptime_s=" + Math.round(performance.now() / 1000) +
+    " update=" + healthSlug(st.lastResult || "unknown") +
+    " errors_recent=" + errors;
+}
 function diagText() {
   var lines = [];
   try { lines = JSON.parse(localStorage.getItem("homestead_diag_log") || "[]"); } catch (e) {}
-  return "Homestead (web) diagnostics\n" + fleetLine() + "\n" + (lines.join("\n") || "(log is empty)");
+  return healthLine(lines.slice(-400)) +
+    "\nHomestead (web) diagnostics\n" + fleetLine() + "\n" +
+    (lines.join("\n") || "(log is empty)");
+}
+/* UI freeze watchdog: 500 ms heartbeat while visible; a gap
+   past cadence + 2 s (capped 10 s: longer is a hidden tab)
+   logs once, deduped to one line a minute. */
+(function () {
+  var last = 0, lastLog = 0;
+  setInterval(function () {
+    if (document.visibilityState !== "visible") { last = 0; return; }
+    var now = performance.now();
+    if (last) {
+      var gap = now - last;
+      if (gap > 2500 && gap <= 10000 &&
+          now - lastLog >= 60000) {
+        lastLog = now;
+        diagLog("ui stall: main-thread gap " +
+          Math.round(gap) + "ms (expected heartbeat ~500ms)");
+      }
+    }
+    last = now;
+  }, 500);
+})();
+/* Update preflight: clock skew vs the GitHub Date header
+   (noted at check time) and browser storage headroom vs
+   asset + margin. Logging only; never blocks the update. */
+var serverClockOffsetS = null;
+function noteServerDate(dateHeader) {
+  var t = Date.parse(dateHeader || "");
+  if (!isNaN(t)) {
+    serverClockOffsetS = Math.round((Date.now() - t) / 1000);
+  }
+}
+function logUpdatePreflight(info) {
+  var size = (info && info.htmlSize) || 0;
+  var need = size + 64 * 1024 * 1024 + Math.floor(size / 4);
+  if (serverClockOffsetS === null) {
+    diagLog("update preflight: clock_offset_s=unknown " +
+      "(no GitHub Date header seen yet)");
+  } else if (Math.abs(serverClockOffsetS) > 300) {
+    diagLog("update preflight WARNING clock skew: " +
+      "clock_offset_s=" + serverClockOffsetS +
+      " vs GitHub Date header (>5 min — check the " +
+      "system clock; proceeding)");
+  } else {
+    diagLog("update preflight: clock_offset_s=" +
+      serverClockOffsetS + " vs GitHub Date header");
+  }
+  if (navigator.storage && navigator.storage.estimate) {
+    navigator.storage.estimate().then(function (est) {
+      var free = (est.quota || 0) - (est.usage || 0);
+      diagLog("update preflight" +
+        (free < need ? " WARNING disk space" : "") +
+        ": " + ((info && info.htmlName) || "update") +
+        " free_bytes=" + free + " need_bytes=" + need +
+        " (asset " + size + " + margin, browser storage)");
+    }).catch(function () {});
+  }
 }
 function toast(msg, isErr) {
   var t = el("div", "toast" + (isErr ? " err" : ""), msg);
@@ -2395,6 +2473,7 @@ function scheduleReloadRetry(info, ms, why) {
 var updateFailures = 0;
 
 function maybeAutoReload(info, manual) {
+  logUpdatePreflight(info);
   var st = loadUpdateStore();
   var hosted = location.protocol === "http:" || location.protocol === "https:";
   if (!hosted) {
@@ -2454,6 +2533,7 @@ async function checkForUpdate(manual, reinstall) {
     var headers = { "Accept": "application/vnd.github+json" };
     if (st.etag && !reinstall) headers["If-None-Match"] = st.etag;
     var res = await fetch(RELEASES_API, { headers: headers });
+    noteServerDate(res.headers.get("Date"));
     if (res.status === 304) {
       updateLog("check: not modified (ETag), installed " + APP_VERSION);
       st = loadUpdateStore();
@@ -2488,6 +2568,7 @@ async function checkForUpdate(manual, reinstall) {
       " — " + st.lastResult);
     updateLog(fleetLine());
     if (reinstall) {
+      logUpdatePreflight(info);
       if (older) {
         toast("Latest release " + info.version + " is older than your " +
           APP_VERSION + " — not reinstalling", true);

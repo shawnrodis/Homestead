@@ -1265,8 +1265,25 @@ pub fn app_log_text(
         .map(crate::hap::sanitize_log_line).collect();
     let total = clean.len();
     let kept = lines.min(total);
+    let errors = crate::crash::recent_error_count(
+        clean[total - kept..].iter().map(|l| l.as_str()));
+    let health = if app.slug == "homestead" {
+        crate::crash::health_line(errors)
+    } else {
+        crate::crash::health_line_for(&app.slug,
+            installed_version.unwrap_or("unknown"), "unknown",
+            &format!("{}-{}", std::env::consts::OS,
+                     std::env::consts::ARCH),
+            None,
+            match (installed_version, latest) {
+                (Some(i), Some(l)) if i != l =>
+                    "update-available",
+                (Some(_), Some(_)) => "up-to-date",
+                _ => "unknown",
+            }, errors)
+    };
     let header = format!(
-        "{} logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\napp={} installed_version={} latest_version={}",
+        "{health}\n{} logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\napp={} installed_version={} latest_version={}",
         app.label, app.slug,
         installed_version.unwrap_or("unknown"),
         latest.unwrap_or("unknown"));
@@ -1540,7 +1557,8 @@ mod tests {
             app, "DESKTOP-TEST", "2026-12-28 16:00:00",
             None, None, &raw, 120);
         assert_eq!((kept, total), (120, 500));
-        assert!(text.starts_with("Picket logs — DESKTOP-TEST"));
+        assert!(text.starts_with("health: app=picket "), "{text}");
+        assert!(text.contains("Picket logs — DESKTOP-TEST"));
         assert!(text.contains("installed_version=unknown"));
         assert!(text.contains("latest_version=unknown"));
         assert!(!text.contains("sekrit"));

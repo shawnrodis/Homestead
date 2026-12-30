@@ -909,7 +909,8 @@ object Fleet {
                 "timed out after 90s (asleep, off, or no " +
                     "direct route — relay is not used for logs)")
         }
-        val header = "Homestead fleet logs (copied $stamp)\n" +
+        val header = DiagLog.healthLine(ctx) + "\n" +
+            "Homestead fleet logs (copied $stamp)\n" +
             "${Power.ownLabel()}\n" +
             "computers=${pcs.joinToString(", ") { it.name }}" +
             "\nCompanion section first: newest 400 lines / " +

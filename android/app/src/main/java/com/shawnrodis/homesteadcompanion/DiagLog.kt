@@ -6,6 +6,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Process
+import android.os.StatFs
+import android.os.SystemClock
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -65,9 +68,146 @@ object DiagLog {
         } catch (_: Exception) {}
     }
 
+
+    private fun healthSlug(v: String): String {
+        val slug = v.map { c ->
+            if (c.isLetterOrDigit() || c in ".-_") c else '-'
+        }.joinToString("").replace(Regex("-+"), "-").trim('-')
+        return if (slug.isEmpty()) "unknown" else slug.take(60)
+    }
+
+    /** Error-ish lines in a log tail (cheap scan). */
+    fun recentErrorCount(lines: List<String>): Int =
+        lines.count {
+            val low = it.lowercase()
+            "error" in low || "failed" in low || "crash" in low
+        }
+
+    /** One-line health summary (pure): first line of every
+     *  copied/shared log. */
+    fun healthLinePure(version: String, build: String,
+                       os: String, uptimeS: Long?,
+                       update: String, errorsRecent: Int): String =
+        "health: app=HomesteadCompanion " +
+            "version=${healthSlug(version)} " +
+            "build=${healthSlug(build)} os=${healthSlug(os)} " +
+            "uptime_s=${uptimeS?.toString() ?: "unknown"} " +
+            "update=${healthSlug(update)} " +
+            "errors_recent=$errorsRecent"
+
+    fun uptimeS(): Long =
+        ((SystemClock.elapsedRealtime() -
+            Process.getStartElapsedRealtime()) / 1000)
+            .coerceAtLeast(0)
+
+    private fun updateStatus(ctx: Context): String = try {
+        Store(ctx).get("update_last_result") ?: "unknown"
+    } catch (_: Exception) { "unknown" }
+
+    /** Health line with live state; errors counted over the
+     *  newest 400 log lines. */
+    fun healthLine(ctx: Context): String {
+        val tail = try {
+            if (file(ctx).exists())
+                file(ctx).readText().lines().takeLast(400)
+            else emptyList()
+        } catch (_: Exception) { emptyList() }
+        return healthLinePure(
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE.toString(),
+            "android-${Build.VERSION.RELEASE}-sdk${Build.VERSION.SDK_INT}",
+            uptimeS(), updateStatus(ctx),
+            recentErrorCount(tail))
+    }
+
+    // --- Update preflight: disk + clock skew ---
+
+    @Volatile private var serverClockOffsetS: Long? = null
+
+    /** Parse an HTTP Date header to epoch ms (pure-ish). */
+    fun parseHttpDateMs(v: String?): Long? = try {
+        if (v.isNullOrBlank()) null else
+            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz",
+                Locale.US).parse(v)?.time
+    } catch (_: Exception) { null }
+
+    /** Remember a GitHub Date header (no log per response). */
+    fun noteServerDate(date: String?) {
+        val server = parseHttpDateMs(date) ?: return
+        serverClockOffsetS =
+            (System.currentTimeMillis() - server) / 1000
+    }
+
+    /** Log clock skew vs the server Date header. Logging
+     *  only — never blocks an update. Warns past 5 minutes. */
+    fun logClockSkew(ctx: Context, date: String?) {
+        noteServerDate(date)
+        val off = serverClockOffsetS
+        when {
+            off == null -> log(ctx,
+                "update preflight: clock_offset_s=unknown " +
+                    "(no GitHub Date header seen yet)")
+            kotlin.math.abs(off) > 300 -> log(ctx,
+                "update preflight WARNING clock skew: " +
+                    "clock_offset_s=$off vs GitHub Date " +
+                    "header (>5 min — check the system " +
+                    "clock; proceeding)")
+            else -> log(ctx,
+                "update preflight: clock_offset_s=$off " +
+                    "vs GitHub Date header")
+        }
+    }
+
+    /** Before an update download/install: free space on the
+     *  target volume vs asset + margin (64 MiB + a quarter
+     *  of the asset), and clock skew. Warns only. */
+    fun logUpdatePreflight(ctx: Context, assetName: String,
+                           assetSize: Long, dir: File) {
+        val need = assetSize + 64L * 1024 * 1024 + assetSize / 4
+        val free = try {
+            StatFs(dir.absolutePath).availableBytes
+        } catch (_: Exception) { -1L }
+        when {
+            free < 0 -> log(ctx,
+                "update preflight: $assetName free space unknown")
+            free < need -> log(ctx,
+                "update preflight WARNING disk space: " +
+                    "$assetName free_bytes=$free " +
+                    "need_bytes=$need (asset $assetSize " +
+                    "+ margin) — download/install may fail")
+            else -> log(ctx,
+                "update preflight: $assetName " +
+                    "free_bytes=$free need_bytes=$need " +
+                    "(asset $assetSize + margin)")
+        }
+        logClockSkew(ctx, null)
+    }
+
+    // --- UI freeze watchdog ---
+
+    /** Stall verdict (pure): main-thread heartbeat gap past
+     *  the expected cadence + 2 s, capped at 10 s (longer is
+     *  background/sleep, not a freeze). */
+    fun uiStallMs(gapMs: Long, expectedMs: Long): Long? =
+        if (gapMs > expectedMs + 2000 && gapMs <= 10_000)
+            gapMs else null
+
+    @Volatile private var lastUiStallAtMs = 0L
+
+    /** Log a UI stall once, deduped to one line per minute. */
+    fun logUiStall(ctx: Context, gapMs: Long, expectedMs: Long) {
+        val stall = uiStallMs(gapMs, expectedMs) ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastUiStallAtMs < 60_000) return
+        lastUiStallAtMs = now
+        log(ctx, "ui stall: main-thread gap ${stall}ms " +
+            "(expected heartbeat ~${expectedMs}ms)")
+    }
+
     fun text(ctx: Context): String = try {
         val body = if (file(ctx).exists()) file(ctx).readText() else ""
-        "Homestead Companion diagnostics\n" + sanitize(body).ifEmpty { "(log is empty)" }
+        healthLine(ctx) + "\nHomestead Companion diagnostics\n" +
+            sanitize(body).ifEmpty { "(log is empty)" }
     } catch (e: Exception) { "Homestead Companion diagnostics\n(could not read log: ${e.message})" }
 
     // Paste targets truncate long clips from the end, so copying
@@ -80,7 +220,9 @@ object DiagLog {
     /** Pure tail builder (unit-tested): newest lines of [body]
      *  within [maxChars], whole lines only, sanitized. */
     fun copyText(body: String, stamp: String,
-                 maxChars: Int = MAX_COPY_CHARS): String {
+                 maxChars: Int = MAX_COPY_CHARS,
+                 update: String = "unknown",
+                 uptimeS: Long? = null): String {
         val lines = sanitize(body).lines().filter { it.isNotBlank() }
         val kept = ArrayDeque<String>()
         var used = 0
@@ -91,7 +233,13 @@ object DiagLog {
         val note = if (kept.size < lines.size)
             "newest ${kept.size} of ${lines.size} lines"
         else "all ${lines.size} lines"
-        return "Homestead Companion diagnostics (copied $stamp, $note)\n" +
+        val health = healthLinePure(
+            BuildConfig.VERSION_NAME,
+            BuildConfig.VERSION_CODE.toString(),
+            "android-${Build.VERSION.RELEASE}-sdk${Build.VERSION.SDK_INT}",
+            uptimeS, update, recentErrorCount(kept))
+        return health + "\n" +
+            "Homestead Companion diagnostics (copied $stamp, $note)\n" +
             if (kept.isEmpty()) "(log is empty)" else kept.joinToString("\n")
     }
 
@@ -103,7 +251,8 @@ object DiagLog {
         val body = try {
             if (file(ctx).exists()) file(ctx).readText() else ""
         } catch (_: Exception) { "" }
-        val clip = copyText(body, stamp)
+        val clip = copyText(body, stamp,
+            update = updateStatus(ctx), uptimeS = uptimeS())
         return try {
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
                 as ClipboardManager
@@ -194,7 +343,13 @@ object DiagLog {
             val note = if (truncated)
                 " (newest lines only — Copy diagnostics in the app" +
                     " grabs the full log)" else ""
-            return "What happened:\n\n\n---\n" +
+            val health = healthLinePure(version,
+                BuildConfig.VERSION_CODE.toString(),
+                "android-${Build.VERSION.RELEASE}-sdk${Build.VERSION.SDK_INT}",
+                try { uptimeS() } catch (_: Exception) { null },
+                "unknown",
+                recentErrorCount(tail.lines()))
+            return health + "\n\nWhat happened:\n\n\n---\n" +
                 "Homestead Companion $version\n" +
                 "Android: sdk=" + Build.VERSION.SDK_INT +
                 " release=" + Build.VERSION.RELEASE + "\n\n" +
@@ -258,6 +413,7 @@ object DiagLog {
             else ""
         } catch (_: Exception) { "" }
         return buildString {
+            appendLine(healthLine(ctx))
             appendLine("Homestead Companion crash report")
             appendLine("time: " + SimpleDateFormat(
                 "yyyy-MM-dd HH:mm:ss.SSS Z", Locale.US).format(Date()))
@@ -292,10 +448,14 @@ object DiagLog {
     /** Pure export body (unit-tested): header + newest 500
      *  lines, sanitized, truncation stated. */
     fun exportBody(body: String, reason: String, stamp: String,
-                   version: String): String {
+                   version: String,
+                   health: String? = null): String {
         val lines = sanitize(body).lines().filter { it.isNotBlank() }
         val kept = lines.takeLast(500)
         return buildString {
+            appendLine(health ?: healthLinePure(version,
+                BuildConfig.VERSION_CODE.toString(), "android",
+                null, "unknown", recentErrorCount(kept)))
             appendLine("Homestead Companion diagnostics export")
             appendLine("time: $stamp")
             appendLine("version: $version")
@@ -330,7 +490,8 @@ object DiagLog {
         val raw = try {
             if (file(ctx).exists()) file(ctx).readText() else ""
         } catch (_: Exception) { "" }
-        val body = exportBody(raw, reason, human, BuildConfig.VERSION_NAME)
+        val body = exportBody(raw, reason, human,
+            BuildConfig.VERSION_NAME, healthLine(ctx))
         val name = writeToDownloads(
             ctx, "Homestead-Companion-diagnostics-$stamp-$reason", body)
         log(ctx, "diagnostics export reason=$reason automatic=$automatic " +

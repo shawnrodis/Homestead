@@ -91,6 +91,25 @@ class MainActivity : ComponentActivity() {
     private val launchStartedMs = System.currentTimeMillis()
     private var firstFrameLogged = false
 
+    // UI freeze watchdog: a 500 ms main-thread heartbeat
+    // while resumed. A gap past cadence + 2 s means the
+    // main thread was wedged; deduped in DiagLog. Stopped
+    // on pause so background time never counts.
+    private val uiHeartbeat =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private var uiHeartbeatLastMs = 0L
+    private val uiHeartbeatTick = object : Runnable {
+        override fun run() {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (uiHeartbeatLastMs > 0) {
+                DiagLog.logUiStall(this@MainActivity,
+                    now - uiHeartbeatLastMs, 500)
+            }
+            uiHeartbeatLastMs = now
+            uiHeartbeat.postDelayed(this, 500)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // No showWhenLocked here: the ring's Stop screen is
@@ -163,10 +182,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        uiHeartbeatLastMs = 0L
+        uiHeartbeat.removeCallbacks(uiHeartbeatTick)
+        uiHeartbeat.postDelayed(uiHeartbeatTick, 500)
         if (FindPhone.isRinging) {
             DiagLog.log(this, "find-phone: MainActivity resumed while ringing " +
                 "source=${intent?.getStringExtra("find_ring_source")}")
         }
+    }
+
+    override fun onPause() {
+        uiHeartbeat.removeCallbacks(uiHeartbeatTick)
+        super.onPause()
     }
 
     override fun onStart() {

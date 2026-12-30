@@ -97,17 +97,18 @@ object Http {
         if (net != null) {
             DiagLog.log(ctx, "update: downloading over the underlying network (VPN bypass)")
             try {
-                downloadOn(url, file) { u -> net.openConnection(URL(u)) as HttpURLConnection }
+                downloadOn(ctx, url, file) { u -> net.openConnection(URL(u)) as HttpURLConnection }
                 return
             } catch (e: Exception) {
                 DiagLog.log(ctx, "update: underlying-network download failed " +
                     "(${e.javaClass.simpleName}); retrying on default routing")
             }
         }
-        downloadOn(url, file) { u -> URL(u).openConnection() as HttpURLConnection }
+        downloadOn(ctx, url, file) { u -> URL(u).openConnection() as HttpURLConnection }
     }
 
-    private fun downloadOn(url: String, file: java.io.File,
+    private fun downloadOn(ctx: android.content.Context,
+                           url: String, file: java.io.File,
                            open: (String) -> HttpURLConnection) {
         var current = url
         repeat(5) {
@@ -123,6 +124,8 @@ object Http {
                 return@repeat
             }
             if (code != 200) throw ApiException("Download failed (HTTP $code).")
+            // Freshest clock-skew sample, before body streams.
+            DiagLog.logClockSkew(ctx, conn.getHeaderField("Date"))
             conn.inputStream.use { input ->
                 file.outputStream().use { input.copyTo(it) }
             }

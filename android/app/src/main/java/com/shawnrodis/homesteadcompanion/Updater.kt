@@ -58,6 +58,7 @@ object Updater {
     private const val THROTTLE_MS = 30L * 60 * 1000
     private const val PENDING_GRACE_MS = 10L * 60 * 1000
     private val checkLock = Any()
+    @Volatile var lastServerDate: String? = null
 
     data class Update(
         val version: String, val url: String, val fingerprint: String,
@@ -273,6 +274,7 @@ object Updater {
         store.get("update_etag")?.takeIf { it.isNotEmpty() }
             ?.let { headers["If-None-Match"] = it }
         val r = Http.request("GET", RELEASES, headers = headers)
+        lastServerDate = r.header("Date")
         if (r.status == 304) throw NotModified()
         if (r.status == 403 || r.status == 429) {
             // Honest backoff: honor GitHub's reset, persist
@@ -436,6 +438,10 @@ object Updater {
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() } // no stale APKs pile up
         val file = File(dir, "Homestead-Companion-v${update.version}.apk")
+        DiagLog.noteServerDate(lastServerDate)
+        DiagLog.logUpdatePreflight(ctx, file.name,
+            update.fingerprint.split("|").getOrNull(1)
+                ?.toLongOrNull() ?: 0L, dir)
         DiagLog.log(ctx, "update: downloading v${update.version} " +
             "(patched=${update.patched})")
         val downloadStarted = System.currentTimeMillis()

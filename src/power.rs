@@ -1237,7 +1237,10 @@ pub fn build_logs_text(
     let total = clean.len();
     let kept = lines.min(total);
     let header = format!(
-        "Homestead desktop logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\nversion={} served_by={served_by} desktop_build={} service_build={}",
+        "{}\nHomestead desktop logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\nversion={} served_by={served_by} desktop_build={} service_build={}",
+        crate::crash::health_line(
+            crate::crash::recent_error_count(
+                clean[total - kept..].iter().map(|l| l.as_str()))),
         env!("CARGO_PKG_VERSION"),
         desktop_build.unwrap_or("unknown"),
         service_build.unwrap_or("unknown"));
@@ -2775,7 +2778,8 @@ mod tests {
             "DESKTOP-TEST", "service", None, Some("b-svc"),
             "2026-12-28 15:40:00", &sections, 300);
         assert_eq!((kept, total), (300, 500));
-        assert!(text.starts_with(
+        assert!(text.starts_with("health: app=Homestead "), "{text}");
+        assert!(text.contains(
             "Homestead desktop logs — DESKTOP-TEST"));
         assert!(text.contains("desktop_build=unknown"));
         assert!(text.contains("service_build=b-svc"));

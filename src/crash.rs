@@ -11,6 +11,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 pub const BUILD_STAMP: &str = match option_env!("HOMESTEAD_BUILD_STAMP") {
     Some(s) => s,
@@ -19,6 +20,206 @@ pub const BUILD_STAMP: &str = match option_env!("HOMESTEAD_BUILD_STAMP") {
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static WRITING: AtomicBool = AtomicBool::new(false);
+
+
+static STARTED: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+static UPDATE_STATUS: Mutex<String> = Mutex::new(String::new());
+
+/// Record the update verdict for the health line (set by
+/// the desktop after each check; the service leaves it
+/// unknown rather than guessing).
+pub fn set_update_status(status: &str) {
+    if let Ok(mut slot) = UPDATE_STATUS.lock() {
+        *slot = status.to_string();
+    }
+}
+fn update_status() -> String {
+    UPDATE_STATUS.lock().ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.clone())
+        .unwrap_or_else(|| "unknown".into())
+}
+pub fn uptime_secs() -> u64 {
+    STARTED.get().map(|t| t.elapsed().as_secs()).unwrap_or(0)
+}
+fn health_slug(v: &str) -> String {
+    let slug: String = v.chars().map(|c|
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            c
+        } else { '-' }).collect();
+    let mut collapsed = String::new();
+    for c in slug.chars() {
+        if c == '-' && collapsed.ends_with('-') { continue; }
+        collapsed.push(c);
+    }
+    let slug = collapsed.trim_matches('-');
+    if slug.is_empty() { "unknown".into() }
+    else { slug.chars().take(60).collect() }
+}
+/// Error-ish lines in a log tail (cheap scan, no parsing).
+pub fn recent_error_count<'a>(
+    lines: impl Iterator<Item = &'a str>) -> usize {
+    lines.filter(|l| {
+        let low = l.to_ascii_lowercase();
+        low.contains("error") || low.contains("failed")
+            || low.contains("crash")
+    }).count()
+}
+/// One-line health summary: first line of every copied or
+/// shared log, so a pasted tail identifies itself even when
+/// the session-start line has scrolled out of the budget.
+pub fn health_line(errors_recent: usize) -> String {
+    health_line_for("Homestead", env!("CARGO_PKG_VERSION"),
+        BUILD_STAMP,
+        &format!("{}-{}", std::env::consts::OS,
+                 std::env::consts::ARCH),
+        Some(uptime_secs()), &update_status(), errors_recent)
+}
+pub fn health_line_for(app: &str, version: &str, build: &str,
+                       os: &str, uptime_s: Option<u64>,
+                       update: &str, errors_recent: usize)
+    -> String {
+    format!("health: app={} version={} build={} os={} \
+             uptime_s={} update={} errors_recent={errors_recent}",
+        health_slug(app), health_slug(version),
+        health_slug(build), health_slug(os),
+        uptime_s.map(|u| u.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        health_slug(update))
+}
+
+/// Parse an HTTP Date header (IMF-fixdate, GMT) to epoch
+/// seconds. Manual: no date-parser dependency for one header.
+pub fn parse_http_date_epoch(v: &str) -> Option<i64> {
+    let parts: Vec<&str> = v.split_whitespace().collect();
+    if parts.len() != 6 { return None; }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<i64> = parts[4].split(':')
+        .map(|p| p.parse().ok()).collect::<Option<Vec<_>>>()?;
+    if hms.len() != 3 { return None; }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hms[0] * 3600 + hms[1] * 60 + hms[2])
+}
+fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+static SERVER_CLOCK_OFFSET: Mutex<Option<i64>> = Mutex::new(None);
+/// Remember the GitHub Date header from any response (no log
+/// line per response — logged once before a download).
+pub fn note_server_date(date: Option<&str>) {
+    if let Some(server) = date.and_then(parse_http_date_epoch) {
+        if let Ok(mut slot) = SERVER_CLOCK_OFFSET.lock() {
+            *slot = Some(now_epoch() - server);
+        }
+    }
+}
+/// Log clock skew vs the server Date header. Logging only —
+/// a skewed clock never blocks an update. Warns past 5 min.
+pub fn log_clock_skew(date: Option<&str>) {
+    note_server_date(date);
+    let offset = SERVER_CLOCK_OFFSET.lock().ok()
+        .and_then(|slot| *slot);
+    match offset {
+        Some(off) if off.abs() > 300 => crate::hap::tstat_log(
+            &format!("update preflight WARNING clock skew: \
+                      clock_offset_s={off} vs GitHub Date \
+                      header (>5 min — check the system \
+                      clock; proceeding)")),
+        Some(off) => crate::hap::tstat_log(&format!(
+            "update preflight: clock_offset_s={off} \
+             vs GitHub Date header")),
+        None => crate::hap::tstat_log(
+            "update preflight: clock_offset_s=unknown \
+             (no GitHub Date header seen yet)"),
+    }
+}
+/// Before an update download/install: free space on the
+/// target volume vs asset + margin (64 MiB + a quarter of
+/// the asset for installer staging), and clock skew.
+/// Warns only; the download still proceeds.
+pub fn log_update_preflight(asset_name: &str, asset_size: u64,
+                            target_dir: &std::path::Path) {
+    let mut dir = target_dir;
+    while !dir.exists() {
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
+    let need = asset_size + 64 * 1024 * 1024 + asset_size / 4;
+    match fs2::available_space(dir) {
+        Ok(free) if free < need => crate::hap::tstat_log(
+            &format!("update preflight WARNING disk space: \
+                      {asset_name} free_bytes={free} \
+                      need_bytes={need} (asset {asset_size} \
+                      + margin) — download/install may fail")),
+        Ok(free) => crate::hap::tstat_log(&format!(
+            "update preflight: {asset_name} free_bytes={free} \
+             need_bytes={need} (asset {asset_size} + margin)")),
+        Err(e) => crate::hap::tstat_log(&format!(
+            "update preflight: {asset_name} free space \
+             unknown ({e})")),
+    }
+    log_clock_skew(None);
+}
+
+/// UI freeze watchdog verdict (pure): a stall is a frame gap
+/// past 2 s while the window was on screen and active
+/// (cameras/drag/download keep frames coming), capped at
+/// 10 s — longer is sleep/hidden, already logged as such.
+/// Idle gaps are not freezes: timers repaint minutes apart.
+pub fn ui_stall_secs(gap_s: f32, on_screen: bool,
+                     active: bool) -> Option<f32> {
+    if !on_screen || !active || gap_s <= 2.0 || gap_s > 10.0 {
+        return None;
+    }
+    Some(gap_s)
+}
+static LAST_UI_STALL: Mutex<Option<std::time::Instant>> =
+    Mutex::new(None);
+fn ui_stall_deduped() -> bool {
+    let Ok(mut last) = LAST_UI_STALL.lock() else {
+        return true };
+    if last.map(|t| t.elapsed().as_secs() < 60)
+        .unwrap_or(false) {
+        return true;
+    }
+    *last = Some(std::time::Instant::now());
+    false
+}
+/// Log a UI stall once, deduped to one line per minute.
+pub fn log_ui_stall(gap_s: f32, on_screen: bool, active: bool) {
+    let Some(stall) = ui_stall_secs(gap_s, on_screen, active)
+    else { return };
+    if ui_stall_deduped() { return; }
+    crate::hap::tstat_log(&format!(
+        "ui stall: frame gap {stall:.1}s while on screen"));
+}
+/// A single ui()/logic() pass past 2 s is a freeze
+/// regardless of cadence; same dedupe.
+pub fn log_ui_pass_duration(dur: std::time::Duration) {
+    if dur.as_secs_f32() <= 2.0 || ui_stall_deduped() {
+        return;
+    }
+    crate::hap::tstat_log(&format!(
+        "ui stall: frame pass took {:.1}s", dur.as_secs_f32()));
+}
 
 fn report_dir() -> Option<PathBuf> {
     // Service mode: no interactive user's Downloads exists for
@@ -74,6 +275,9 @@ fn write_report_inner(kind: &str, detail: &str) -> Option<String> {
     let tail_lines: Vec<&str> = tail.lines().collect();
     let tail_start = tail_lines.len().saturating_sub(200);
     let mut body = String::new();
+    body.push_str(&health_line(recent_error_count(
+        tail_lines[tail_start..].iter().copied())));
+    body.push('\n');
     body.push_str("Homestead crash report\n");
     body.push_str(&format!("time: {}\n", now.format("%Y-%m-%d %H:%M:%S%.3f %:z")));
     body.push_str(&format!("version: {}\n", env!("CARGO_PKG_VERSION")));
@@ -159,6 +363,9 @@ pub fn export_diagnostics(reason: &str, automatic: bool)
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(500);
     let mut body = String::new();
+    body.push_str(&health_line(recent_error_count(
+        lines[start..].iter().copied())));
+    body.push('\n');
     body.push_str("Homestead diagnostics export\n");
     body.push_str(&format!("time: {}\n",
         now.format("%Y-%m-%d %H:%M:%S%.3f %:z")));
@@ -187,6 +394,7 @@ pub fn export_diagnostics(reason: &str, automatic: bool)
 /// Install the panic hook once, chaining the previous hook so
 /// stderr behaviour is unchanged.
 pub fn install() {
+    let _ = STARTED.set(std::time::Instant::now());
     if INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -211,6 +419,28 @@ pub fn install() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn health_line_and_http_date() {
+        let h = health_line_for("Homestead", "2.11.0",
+            "abc123", "windows-x86_64", Some(42),
+            "up-to-date (latest 2.11.0)", 3);
+        assert!(h.starts_with("health: app=Homestead \
+            version=2.11.0 build=abc123"), "{h}");
+        assert!(h.contains("uptime_s=42"), "{h}");
+        assert!(h.ends_with("errors_recent=3"), "{h}");
+        assert_eq!(parse_http_date_epoch(
+            "Wed, 30 Dec 2026 16:49:15 GMT"),
+            Some(1798649355));
+        assert_eq!(parse_http_date_epoch("junk"), None);
+    }
+    #[test]
+    fn ui_stall_only_on_screen_active() {
+        assert_eq!(ui_stall_secs(3.0, true, true), Some(3.0));
+        assert_eq!(ui_stall_secs(3.0, false, true), None);
+        assert_eq!(ui_stall_secs(3.0, true, false), None);
+        assert_eq!(ui_stall_secs(60.0, true, true), None);
+        assert_eq!(ui_stall_secs(1.0, true, true), None);
+    }
     #[test]
     fn unique_path_never_overwrites() {
         let dir = std::env::temp_dir()

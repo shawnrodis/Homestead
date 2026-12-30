@@ -35,8 +35,10 @@ fn issue_body(log_tail: &str, truncated: bool) -> String {
         ""
     };
     format!(
-        "What happened:\n\n\n---\nHomestead {} (build {})\nOS: {} {}\n\n\
+        "{}\n\nWhat happened:\n\n\n---\nHomestead {} (build {})\nOS: {} {}\n\n\
          Diagnostics log{note}:\n```\n{log_tail}\n```\n",
+        crate::crash::health_line(
+            crate::crash::recent_error_count(log_tail.lines())),
         env!("CARGO_PKG_VERSION"),
         crate::crash::BUILD_STAMP,
         std::env::consts::OS,
@@ -62,8 +64,18 @@ pub fn copy_diagnostics_text(
     let clean: Vec<String> = log.lines()
         .map(crate::hap::sanitize_log_line).collect();
     let total = clean.len();
+    // Error counts per suffix, precomputed once: the header
+    // is rebuilt at every kept-count step below.
+    let mut suffix_errors = vec![0usize; total + 1];
+    for i in (0..total).rev() {
+        suffix_errors[i] = suffix_errors[i + 1]
+            + crate::crash::recent_error_count(
+                std::iter::once(clean[i].as_str()));
+    }
     let header = |kept: usize| format!(
-        "Homestead diagnostics (copied {timestamp}, newest {kept} of {total} lines)");
+        "{}\nHomestead diagnostics (copied {timestamp}, newest {kept} of {total} lines)",
+        crate::crash::health_line(
+            suffix_errors[total.saturating_sub(kept.max(1))]));
     // Grow from the newest line backwards; header width moves
     // with the kept count's digits, so recompute each step.
     let mut kept = 0usize;
@@ -227,13 +239,14 @@ mod tests {
         assert!(kept < total && kept > 0);
         assert!(text.chars().count() <= COPY_MAX_CHARS,
             "copy is {} chars", text.chars().count());
-        assert!(text.starts_with(
+        assert!(text.starts_with("health: app=Homestead "), "{text}");
+        assert!(text.contains(
             "Homestead diagnostics (copied 2026-12-28 11:00:00, newest "));
         assert!(text.contains(&format!("newest {kept} of 2000 lines")));
         // Newest line in, oldest out, no partial lines.
         assert!(text.ends_with("event number 1999 with detail"));
         assert!(!text.contains("event number 0 with"));
-        for line in text.lines().skip(1) {
+        for line in text.lines().skip(2) {
             assert!(line.starts_with("12:00:00 event number "),
                 "partial line: {line}");
         }
