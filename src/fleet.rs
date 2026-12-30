@@ -11,12 +11,17 @@
 //! metadata only, never filesystem paths.
 //!
 //! Launching Reality (LR) contract, shared with the LR app:
-//! state at `<Documents>/Launching Reality/state.json`
-//! (schema 1), commands written atomically to
+//! state at `Launching Reality/state.json` (schema 1) —
+//! `~/Library/Application Support` on macOS, `<Documents>`
+//! on Windows — commands written atomically to
 //! `commands/<id>.json`, results read from
 //! `results/<id>.json`. Actions are an allowlist; there is
 //! no arbitrary-shell path anywhere in this module. Relay
 //! never carries logs/LR (see outside::relay_allowed).
+//! On macOS Documents is TCC-protected: once LR publishes
+//! state in Application Support, Homestead never even
+//! stats Documents for LR again (the Documents copy is
+//! only a pre-migration fallback).
 //!
 //! Serving process matters for profile resolution: the GUI
 //! reads its own profile; the SYSTEM service scans
@@ -260,9 +265,21 @@ fn registry_profile_roots() -> Vec<ProfileRoot> {
 #[cfg(not(target_os = "windows"))]
 fn registry_profile_roots() -> Vec<ProfileRoot> { Vec::new() }
 
+/// LR's macOS base under one profile: root.roaming is
+/// ~/Library/Application Support on Mac, so this is
+/// ~/Library/Application Support/Launching Reality.
+fn lr_app_support_base(root: &ProfileRoot) -> PathBuf {
+    root.roaming.join("Launching Reality")
+}
+
 /// Fixed candidate paths for one app under one profile.
 /// Every component is a literal from this table.
 fn candidate_paths(app: &FleetApp, root: &ProfileRoot) -> Vec<PathBuf> {
+    candidate_paths_for(app, root, cfg!(target_os = "macos"))
+}
+
+fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
+                       is_macos: bool) -> Vec<PathBuf> {
     let docs = |rel: &[&str]| -> Vec<PathBuf> {
         root.documents.iter().map(|d| {
             let mut p = d.clone();
@@ -275,6 +292,23 @@ fn candidate_paths(app: &FleetApp, root: &ProfileRoot) -> Vec<PathBuf> {
             .join("diagnostics.log")],
         "utilitycloset" => vec![root.roaming.join("UtilityCloset")
             .join("utilitycloset.log")],
+        "launching-reality" if is_macos => {
+            // Same preference as the LR base dir: once LR
+            // lives in Application Support (state.json or
+            // its log there), Documents is not even
+            // statted — that stat is what raises the TCC
+            // prompt. Documents is only the pre-migration
+            // fallback.
+            let base = lr_app_support_base(root);
+            let log = base.join("launching-reality.log");
+            if base.join("state.json").is_file()
+                || log.is_file() {
+                vec![log]
+            } else {
+                docs(&["Launching Reality",
+                    "launching-reality.log"])
+            }
+        }
         "launching-reality" => docs(&["Launching Reality",
             "launching-reality.log"]),
         "masteringreality" => docs(&["Mastering Reality",
@@ -401,50 +435,99 @@ pub fn crash_hint(tail: &str) -> Option<String> {
 
 // ---- Launching Reality state ----
 
-/// LR base dir candidates across profiles (Documents\
-/// Launching Reality), newest state.json first.
-fn lr_base_dirs(roots: &[ProfileRoot]) -> Vec<PathBuf> {
+/// LR base dir candidates across profiles, newest
+/// state.json first. Windows: Documents\Launching
+/// Reality. macOS: ~/Library/Application Support/
+/// Launching Reality preferred — Documents is only a
+/// pre-migration fallback, consulted only when no
+/// Application Support state.json exists, so a migrated
+/// Mac never stats Documents for LR (no TCC prompt).
+fn lr_base_dirs_for(roots: &[ProfileRoot], is_macos: bool)
+    -> Vec<PathBuf> {
     // A dir WITH state.json always outranks a merely
     // existing (possibly empty/stale) dir from another
     // profile or an old Documents location: ranking by dir
     // mtime alone let an empty newer folder shadow the
     // real, publishing one (2026-12-30 lr_not_found).
-    let mut dirs: Vec<(bool, SystemTime, PathBuf)> = Vec::new();
-    // LAUNCHING_REALITY_DIR overrides the Documents base
-    // (LR's own override). It names the dir holding
-    // state.json; absent/unreadable simply falls through
-    // to the profile scan — never an error, which matters
-    // for the SYSTEM service resolving another profile.
+    // Rank breaks ties toward Application Support on Mac
+    // (a migrated-but-not-yet-publishing LR still gets
+    // its commands there); off-Mac every rank is equal
+    // and the old ordering is unchanged.
+    let mut dirs: Vec<(bool, u8, SystemTime, PathBuf)> =
+        Vec::new();
+    let consider = |base: PathBuf, rank: u8,
+                        dirs: &mut Vec<(bool, u8,
+                                        SystemTime, PathBuf)>| {
+        if base.is_dir() {
+            let state_t = mtime(&base.join("state.json"));
+            let t = state_t
+                .or_else(|| std::fs::metadata(&base)
+                    .and_then(|m| m.modified()).ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            dirs.push((state_t.is_some(), rank, t, base));
+        }
+    };
+    // LAUNCHING_REALITY_DIR overrides the base (LR's own
+    // override). It names the dir holding state.json;
+    // absent/unreadable simply falls through to the
+    // profile scan — never an error, which matters for
+    // the SYSTEM service resolving another profile.
     if let Some(dir) = std::env::var_os("LAUNCHING_REALITY_DIR")
         .map(PathBuf::from).filter(|d| d.is_dir()) {
-        let state_t = mtime(&dir.join("state.json"));
-        let t = state_t
-            .or_else(|| std::fs::metadata(&dir)
-                .and_then(|m| m.modified()).ok())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        dirs.push((state_t.is_some(), t, dir));
+        consider(dir, if is_macos { 1 } else { 0 }, &mut dirs);
+    }
+    if is_macos {
+        for root in roots {
+            if !root.roaming.as_os_str().is_empty() {
+                consider(lr_app_support_base(root), 1,
+                         &mut dirs);
+            }
+        }
+        // Migrated LR publishing from Application Support
+        // (or an explicit override with state): Documents
+        // is never even statted.
+        if dirs.iter().any(|(has_state, ..)| *has_state) {
+            return finish_lr_base_dirs(dirs);
+        }
     }
     for root in roots {
         for d in &root.documents {
-            let base = d.join("Launching Reality");
-            if base.is_dir() {
-                let state_t = mtime(&base.join("state.json"));
-                let t = state_t
-                    .or_else(|| std::fs::metadata(&base)
-                        .and_then(|m| m.modified()).ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                dirs.push((state_t.is_some(), t, base));
+            consider(d.join("Launching Reality"), 0, &mut dirs);
+        }
+    }
+    finish_lr_base_dirs(dirs)
+}
+
+fn finish_lr_base_dirs(
+    mut dirs: Vec<(bool, u8, SystemTime, PathBuf)>,
+) -> Vec<PathBuf> {
+    dirs.sort_by(|a, b| b.0.cmp(&a.0)
+        .then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    dirs.dedup_by(|a, b| a.3 == b.3);
+    dirs.into_iter().map(|(_, _, _, p)| p).collect()
+}
+
+/// Is LR installed for any profile (per-user Programs
+/// install, Program Files, or the macOS app bundle in
+/// /Applications)? Fixed paths only.
+pub fn lr_exe_installed(roots: &[ProfileRoot]) -> bool {
+    lr_exe_installed_for(roots, cfg!(target_os = "macos"),
+        cfg!(target_os = "macos")
+            .then(|| Path::new("/Applications")))
+}
+
+fn lr_exe_installed_for(roots: &[ProfileRoot], is_macos: bool,
+                        applications: Option<&Path>) -> bool {
+    // macOS bundle: /Applications/Launching Reality.app.
+    // Checked first so a Mac never depends on the
+    // Windows-shaped paths below.
+    if is_macos {
+        if let Some(apps) = applications {
+            if apps.join("Launching Reality.app").is_dir() {
+                return true;
             }
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    dirs.dedup_by(|a, b| a.2 == b.2);
-    dirs.into_iter().map(|(_, _, p)| p).collect()
-}
-
-/// Is the LR exe installed for any profile (per-user
-/// Programs install, or Program Files)? Fixed paths only.
-pub fn lr_exe_installed(roots: &[ProfileRoot]) -> bool {
     let per_user = roots.iter().any(|r| r.local
         .join("Programs").join("Launching Reality")
         .join("Launching Reality.exe").is_file());
@@ -464,16 +547,33 @@ pub fn lr_exe_installed(roots: &[ProfileRoot]) -> bool {
 }
 
 /// The LR base dir to read/write: newest state.json dir,
-/// else newest existing dir, else — when the exe is
-/// installed but no state dir exists yet — the first
-/// profile's Documents base (commands create it; LR reads
-/// commands from exactly there). None only when LR truly
-/// is not installed on this computer.
+/// else newest existing dir, else — when LR is installed
+/// but no state dir exists yet — the base LR will read
+/// commands from (writing a command creates it):
+/// Application Support on macOS, the first profile's
+/// Documents on Windows. None only when LR truly is not
+/// installed on this computer.
 pub fn lr_base_dir(roots: &[ProfileRoot]) -> Option<PathBuf> {
-    if let Some(base) = lr_base_dirs(roots).into_iter().next() {
+    lr_base_dir_for(roots, cfg!(target_os = "macos"),
+        cfg!(target_os = "macos")
+            .then(|| Path::new("/Applications")))
+}
+
+fn lr_base_dir_for(roots: &[ProfileRoot], is_macos: bool,
+                   applications: Option<&Path>)
+    -> Option<PathBuf> {
+    if let Some(base) = lr_base_dirs_for(roots, is_macos)
+        .into_iter().next() {
         return Some(base);
     }
-    if lr_exe_installed(roots) {
+    if lr_exe_installed_for(roots, is_macos, applications) {
+        if is_macos {
+            if let Some(base) = roots.iter()
+                .find(|r| !r.roaming.as_os_str().is_empty())
+                .map(lr_app_support_base) {
+                return Some(base);
+            }
+        }
         return roots.iter()
             .find_map(|r| r.documents.first())
             .map(|d| d.join("Launching Reality"));
@@ -1191,23 +1291,23 @@ pub fn fetch_app_log_raw(app: &FleetApp, roots: &[ProfileRoot],
     let mut tail = read_tail_cached(&path, TAIL_BYTES)?;
     let _ = lines;
     if app.slug == "launching-reality" {
-        // Crash log beside the main log rides along as its
-        // own labeled section when LR wrote one.
+        // Crash log beside the found main log rides along
+        // as its own labeled section when LR wrote one.
+        // Beside the found log only — never a scan of the
+        // Documents roots (TCC on Mac, and the found log
+        // already says which base LR lives in).
         let mut crash: Option<(SystemTime, PathBuf)> = None;
-        for root in roots {
-            for d in &root.documents {
-                let dir = d.join("Launching Reality");
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for e in entries.flatten() {
-                        let n = e.file_name()
-                            .to_string_lossy().to_lowercase();
-                        if n.contains("crash") && n.ends_with(".log") {
-                            if let Some(t) = mtime(&e.path()) {
-                                if crash.as_ref()
-                                    .map(|(bt, _)| t > *bt)
-                                    .unwrap_or(true) {
-                                    crash = Some((t, e.path()));
-                                }
+        if let Some(dir) = path.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let n = e.file_name()
+                        .to_string_lossy().to_lowercase();
+                    if n.contains("crash") && n.ends_with(".log") {
+                        if let Some(t) = mtime(&e.path()) {
+                            if crash.as_ref()
+                                .map(|(bt, _)| t > *bt)
+                                .unwrap_or(true) {
+                                crash = Some((t, e.path()));
                             }
                         }
                     }
@@ -1552,6 +1652,106 @@ mod tests {
             PathBuf::from(r"C:\Users\someone\Documents"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn lr_macos_app_support_preferred_documents_fallback() {
+        // root.roaming stands in for ~/Library/Application
+        // Support, as own_profile_roots resolves it on Mac.
+        let (dir, root) = temp_root("lrmac");
+        let app_base = lr_app_support_base(&root);
+        let docs_base = root.documents[0]
+            .join("Launching Reality");
+        std::fs::create_dir_all(&app_base).unwrap();
+        std::fs::create_dir_all(&docs_base).unwrap();
+        // Both publish: Application Support wins even
+        // though the Documents copy is newer — Documents
+        // is not consulted at all once new state exists.
+        std::fs::write(app_base.join("state.json"), "{}")
+            .unwrap();
+        std::fs::write(docs_base.join("state.json"), "{}")
+            .unwrap();
+        assert_eq!(lr_base_dir_for(&[root.clone()], true, None),
+            Some(app_base.clone()));
+        // Log candidate follows the same preference.
+        let lr = fleet_app("launching-reality").unwrap();
+        assert_eq!(candidate_paths_for(lr, &root, true),
+            vec![app_base.join("launching-reality.log")]);
+        // Windows behavior unchanged: Documents wins,
+        // roaming is not an LR base.
+        assert_eq!(lr_base_dir_for(&[root.clone()], false, None),
+            Some(docs_base.clone()));
+        assert_eq!(candidate_paths_for(lr, &root, false),
+            vec![docs_base.join("launching-reality.log")]);
+
+        // Pre-migration: only Documents publishes, so the
+        // fallback finds it (empty Application Support dir
+        // does not shadow a publishing Documents base).
+        std::fs::remove_file(app_base.join("state.json"))
+            .unwrap();
+        assert_eq!(lr_base_dir_for(&[root.clone()], true, None),
+            Some(docs_base.clone()));
+        assert_eq!(candidate_paths_for(lr, &root, true),
+            vec![docs_base.join("launching-reality.log")]);
+
+        // Neither publishes but both dirs exist: commands
+        // go to Application Support, where migrated LR
+        // reads them.
+        std::fs::remove_file(docs_base.join("state.json"))
+            .unwrap();
+        assert_eq!(lr_base_dir_for(&[root.clone()], true, None),
+            Some(app_base.clone()));
+        // An Application Support log alone also pins the
+        // log candidate there.
+        std::fs::write(app_base.join("launching-reality.log"),
+            "mac log\n").unwrap();
+        assert_eq!(candidate_paths_for(lr, &root, true),
+            vec![app_base.join("launching-reality.log")]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Installed bundle, no base anywhere: exe check
+        // sees /Applications, and the command base is
+        // Application Support (write creates it).
+        let (dir2, root2) = temp_root("lrmacbundle");
+        let applications = dir2.join("Applications");
+        std::fs::create_dir_all(applications
+            .join("Launching Reality.app")).unwrap();
+        assert!(lr_exe_installed_for(&[root2.clone()], true,
+            Some(&applications)));
+        assert!(!lr_exe_installed_for(&[root2.clone()], true,
+            None));
+        assert!(!lr_exe_installed_for(&[root2.clone()], false,
+            Some(&applications)));
+        let base = lr_base_dir_for(&[root2.clone()], true,
+            Some(&applications)).unwrap();
+        assert_eq!(base, lr_app_support_base(&root2));
+        assert!(!base.exists());
+        let (state, _) = write_lr_command(&base, "cmd-mac",
+            "refresh", "launching-reality", false, 42).unwrap();
+        assert_eq!(state, "queued");
+        assert!(base.join("commands").join("cmd-mac.json")
+            .exists());
+        // Same install shape off-Mac: no bundle check, and
+        // no base without a Windows exe.
+        assert_eq!(lr_base_dir_for(&[root2], false,
+            Some(&applications)), None);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn lr_crash_log_beside_found_log() {
+        let (dir, root) = temp_root("lrcrash");
+        let base = root.documents[0].join("Launching Reality");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("launching-reality.log"),
+            "main log\n").unwrap();
+        std::fs::write(base.join("launching-reality-crash.log"),
+            "crash details\n").unwrap();
+        let lr = fleet_app("launching-reality").unwrap();
+        let raw = fetch_app_log_raw(lr, &[root], 50).unwrap();
+        assert!(raw.contains("main log"), "{raw}");
+        assert!(raw.contains("crash details"), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
