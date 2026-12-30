@@ -1241,7 +1241,12 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
     val verdict = if (phoneOnly)
         Fleet.phoneVerdict(phoneInstall, app.latestVersion)
     else Fleet.updateVerdict(app)
+    // Fixed height in every section: text slots are
+    // reserved (installed line always two lines) and a
+    // weighted spacer pins the primary action to the
+    // same baseline, so rows never come out uneven.
     Column(modifier
+        .height(196.dp)
         .clip(RoundedCornerShape(14.dp))
         .background(Card)
         .border(if (expanded) 1.5.dp else 1.dp,
@@ -1264,13 +1269,15 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             color = Txt, fontSize = 13.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
         Text(installedLine(app), color = Dim, fontSize = 10.sp,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+            minLines = 2, maxLines = 2,
+            overflow = TextOverflow.Ellipsis)
         Text("Patch ${Fleet.timeLabel(app.installedPatchAt ?: app.patchAt)}",
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
         Text("Updated ${Fleet.timeLabel(app.lastUpdatedAt)}",
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.weight(1f))
         // One primary action on the tile; everything else
         // is in the overflow panel (tap tile / ···).
         // Progress and crash detail live there too, so
