@@ -211,7 +211,12 @@ fn inventory_disk_cache_roundtrip_and_ttl() {
 #[test]
 fn sensor_catalog_flattens_basic_and_detail_generically() {
     let basic = json!({"sampled_ms": 1000, "cpu_pct": 42.0,
-        "cpu_temp_c": 58.0, "cpu_temp_source": "amd tctl",
+        "cpu_temp_c": 83.0, "cpu_package_temp_c": 83.0,
+        "cpu_core_temp_c": 82.0, "cpu_tjmax_c": 105.0,
+        "cpu_thermal_throttling": true,
+        "cpu_thermal_throttling_log": true,
+        "cpu_temp_source": "intel package dts msr (pawnio)",
+        "cpu_temp_sampled_ms": 990,
         "gpu_temp_c": 61.0,
         "watts": {"cpu": 59.0, "gpu": 128.0,
                   "source": "measured"}});
@@ -231,7 +236,23 @@ fn sensor_catalog_flattens_basic_and_detail_generically() {
         .find(|e| e["id"] == id).cloned();
     assert_eq!(by_id("cpu_temp_c").unwrap()["unit"], "°C");
     assert_eq!(by_id("cpu_temp_c").unwrap()["source"],
-        "amd tctl");
+        "intel package dts msr (pawnio)");
+    assert_eq!(by_id("cpu_package_temp_c").unwrap()["value"],
+        83.0);
+    assert_eq!(by_id("cpu_core_temp_c").unwrap()["value"],
+        82.0);
+    assert_eq!(by_id("cpu_tjmax_c").unwrap()["unit"], "°C");
+    assert_eq!(by_id("cpu_thermal_throttling").unwrap()
+        ["value"], 1.0);
+    assert_eq!(by_id("cpu_thermal_throttling_log").unwrap()
+        ["value"], 1.0);
+    // Unknown throttling ships no entry (never a fake 0).
+    let cat2 = sensor_catalog(
+        &json!({"sampled_ms": 1000,
+                "cpu_thermal_throttling": null}),
+        &json!({}));
+    assert!(cat2.as_array().unwrap().iter()
+        .all(|e| e["id"] != "cpu_thermal_throttling"));
     assert_eq!(by_id("watts.gpu").unwrap()["unit"], "W");
     assert_eq!(by_id("gpu.core_clock_mhz").unwrap()["unit"],
         "MHz");

@@ -884,6 +884,21 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
             sensor["cpu_temp_sampled_ms"].clone());
         merged = true;
     }
+    // Thermal detail (package/core/TjMax/throttling bits)
+    // merges on the same freshness rule, including when the
+    // GUI measured headline temp itself but cannot read the
+    // status MSRs unelevated.
+    if fresh(&sensor["cpu_temp_sampled_ms"]) {
+        for key in ["cpu_package_temp_c", "cpu_core_temp_c",
+                    "cpu_tjmax_c", "cpu_thermal_throttling",
+                    "cpu_thermal_throttling_log"] {
+            if o.get(key).map(|v| v.is_null()).unwrap_or(true)
+                && !sensor[key].is_null() {
+                o.insert(key.into(), sensor[key].clone());
+                merged = true;
+            }
+        }
+    }
     let cpu_w = sensor["watts"]["cpu"].as_f64();
     if o["watts"]["cpu"].is_null() && cpu_w.is_some()
         && fresh(&sensor["sampled_ms"]) {
@@ -1067,10 +1082,14 @@ fn fetch_sensor_stats(token: &str) -> Result<Value, String> {
                 Ok(sensor) => log_sensor_diag(
                     format!("sensor-fetch|ok|{}", sensor["build_stamp"]
                         .as_str().unwrap_or("unknown")),
-                    format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={}",
+                    format!("power: sensor probe ok service_build={} cpu_temp_present={} cpu_watts_present={} cpu_thermal_throttling={}",
                         sensor["build_stamp"].as_str().unwrap_or("unknown"),
                         sensor["cpu_temp_c"].is_number(),
-                        sensor["watts"]["cpu"].is_number())),
+                        sensor["watts"]["cpu"].is_number(),
+                        sensor["cpu_thermal_throttling"]
+                            .as_bool()
+                            .map(|b| b.to_string())
+                            .unwrap_or_else(|| "unknown".into()))),
                 Err(why) => log_sensor_diag(
                     format!("sensor-fetch|err|{why}"),
                     format!("power: sensor probe FAILED {why}")),
@@ -1167,8 +1186,15 @@ pub fn start_sensor_listener(
                     // the full 1.2 s when watts never prime pushed
                     // replies past the GUI read timeout
                     // (os error 10060, field 2026-12-28).
+                    // RAPL-unavailable CPUs (N100) never prime
+                    // watts: their source says so, don't burn
+                    // the whole wait on every probe.
+                    let watts_never = full["watts"]["source"]
+                        .as_str().unwrap_or("")
+                        .contains("rapl/package-energy msr unavailable");
                     if at > 0 && now_ms.saturating_sub(at) <= 10_000
                         && (full["watts"]["cpu"].is_number()
+                            || watts_never
                             || !full["cpu_temp_c"].is_number()) {
                         break;
                     }
@@ -1189,10 +1215,14 @@ pub fn start_sensor_listener(
                         .unwrap_or("no reading").to_string();
                     let watts_present =
                         full["watts"]["cpu"].is_number();
+                    let throttling = full["cpu_thermal_throttling"]
+                        .as_bool()
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "unknown".into());
                     log_sensor_diag(
-                        format!("sensor-port|present={present}|watts={watts_present}|{source}|{}",
+                        format!("sensor-port|present={present}|watts={watts_present}|throttling={throttling}|{source}|{}",
                             age_bucket(age)),
-                        format!("served_by=service sensor-port request build={} pid={} cpu_temp_present={present} cpu_watts_present={watts_present} source={source:?} sample_age_ms={}",
+                        format!("served_by=service sensor-port request build={} pid={} cpu_temp_present={present} cpu_watts_present={watts_present} cpu_thermal_throttling={throttling} source={source:?} sample_age_ms={}",
                             crate::crash::BUILD_STAMP,
                             std::process::id(),
                             age.map(|a| a.to_string())
@@ -1200,6 +1230,14 @@ pub fn start_sensor_listener(
                 }
                 reply(&mut stream, 200, &json!({
                     "cpu_temp_c": full["cpu_temp_c"],
+                    "cpu_package_temp_c":
+                        full["cpu_package_temp_c"],
+                    "cpu_core_temp_c": full["cpu_core_temp_c"],
+                    "cpu_tjmax_c": full["cpu_tjmax_c"],
+                    "cpu_thermal_throttling":
+                        full["cpu_thermal_throttling"],
+                    "cpu_thermal_throttling_log":
+                        full["cpu_thermal_throttling_log"],
                     "cpu_temp_source": full["cpu_temp_source"],
                     "cpu_temp_sampled_ms": full["cpu_temp_sampled_ms"],
                     "watts": full["watts"],
@@ -1824,14 +1862,19 @@ fn dispatch_inner(
                                   else { "desktop" }).to_string();
                     let present = o.get("cpu_temp_c")
                         .map(|v| v.is_number()).unwrap_or(false);
+                    let throttling = o
+                        .get("cpu_thermal_throttling")
+                        .and_then(|v| v.as_bool())
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "unknown".into());
                     let cpu_w = !o["watts"]["cpu"].is_null();
                     let reason = o.get("cpu_temp_missing_reason")
                         .and_then(|v| v.as_str()).unwrap_or("")
                         .to_string();
                     log_sensor_diag(
-                        format!("stats|{served}|via={via}|temp={present}|cpu_w={cpu_w}|{}|{reason}",
+                        format!("stats|{served}|via={via}|temp={present}|cpu_w={cpu_w}|throttling={throttling}|{}|{reason}",
                             age_bucket(age)),
-                        format!("served_by={served} cpu_sensor_via={via} cpu_temp_present={present} cpu_watts_present={cpu_w} sample_age_ms={}{}",
+                        format!("served_by={served} cpu_sensor_via={via} cpu_temp_present={present} cpu_watts_present={cpu_w} cpu_thermal_throttling={throttling} sample_age_ms={}{}",
                             age.map(|a| a.to_string())
                                 .unwrap_or_else(|| "none".into()),
                             if reason.is_empty() { String::new() }
@@ -2912,8 +2955,13 @@ mod tests {
             "served_by": "desktop",
         });
         let sensor = json!({
-            "cpu_temp_c": 61.5,
-            "cpu_temp_source": "amd zen tctl smn (pawnio)",
+            "cpu_temp_c": 83.0,
+            "cpu_package_temp_c": 83.0,
+            "cpu_core_temp_c": 82.0,
+            "cpu_tjmax_c": 105.0,
+            "cpu_thermal_throttling": true,
+            "cpu_thermal_throttling_log": true,
+            "cpu_temp_source": "intel package dts msr (pawnio)",
             "cpu_temp_sampled_ms": 9_000,
             "sampled_ms": 9_000,
             "watts": {"cpu": 55.0,
@@ -2921,7 +2969,12 @@ mod tests {
             "build_stamp": "1798489007-52c740a",
         });
         assert!(merge_sensor_stats(full.as_object_mut().unwrap(), &sensor, 10_000));
-        assert_eq!(full["cpu_temp_c"], 61.5);
+        assert_eq!(full["cpu_temp_c"], 83.0);
+        assert_eq!(full["cpu_package_temp_c"], 83.0);
+        assert_eq!(full["cpu_core_temp_c"], 82.0);
+        assert_eq!(full["cpu_tjmax_c"], 105.0);
+        assert_eq!(full["cpu_thermal_throttling"], true);
+        assert_eq!(full["cpu_thermal_throttling_log"], true);
         assert_eq!(full["watts"]["cpu"], 55.0);
         assert_eq!(full["watts"]["total"], 95.0);
         assert_eq!(full["served_by"], "desktop+service-sensors");
@@ -2933,11 +2986,15 @@ mod tests {
         assert!(!merge_sensor_stats(full2.as_object_mut().unwrap(), &sensor, 99_000));
         assert!(full2["cpu_temp_missing_reason"].as_str()
             .unwrap().contains("stale"));
-        // GUI's own reading wins over service.
+        // GUI's own headline temp wins, but thermal detail
+        // it cannot read unelevated still merges.
         let mut full3 = json!({"cpu_temp_c": 50.0,
             "watts": {"cpu": 30.0, "gpu": 10.0, "total": 40.0}});
-        assert!(!merge_sensor_stats(full3.as_object_mut().unwrap(), &sensor, 10_000));
+        assert!(merge_sensor_stats(full3.as_object_mut().unwrap(), &sensor, 10_000));
         assert_eq!(full3["cpu_temp_c"], 50.0);
+        assert_eq!(full3["cpu_thermal_throttling"], true);
+        assert_eq!(full3["served_by"],
+            "desktop+service-sensors");
     }
 
     #[test]

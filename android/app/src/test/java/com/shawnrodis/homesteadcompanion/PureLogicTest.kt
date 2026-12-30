@@ -28,6 +28,23 @@ class WolTest {
         assertNull(t3); assertNull(m3)
     }
 
+    @Test fun thermalWarningThrottlingAndHotPackage() {
+        // N100 field shape: package 83 C + throttling active.
+        assertEquals("CPU thermal throttling \u00b7 package 83\u00b0C",
+            Power.thermalWarning(83.0, 83.0, true))
+        // Hot package warns even without a throttling bit.
+        assertEquals("CPU package hot \u00b7 92\u00b0C",
+            Power.thermalWarning(92.0, null, false))
+        assertEquals("CPU package hot \u00b7 90\u00b0C",
+            Power.thermalWarning(null, 90.0, null))
+        // Normal / unknown never warns; no fabricated %.
+        assertNull(Power.thermalWarning(83.0, 83.0, false))
+        assertNull(Power.thermalWarning(83.0, 83.0, null))
+        assertNull(Power.thermalWarning(null, null, null))
+        assertEquals("CPU thermal throttling",
+            Power.thermalWarning(null, null, true))
+    }
+
     @Test fun versionHandshakeAndLogsErrors() {
         // Both ends named; older desktop reads unknown,
         // never blank (2026-12-28 handshake).

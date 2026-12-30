@@ -78,6 +78,15 @@ pub struct PcStats {
     /// A failed read clears the value (never stale-as-live);
     /// *_temp_sampled_ms lets Companion judge staleness.
     pub cpu_temp_c: Option<f64>,
+    /// Intel DTS detail (patched 2026-12-30): package/core
+    /// temps, TjMax, and IA32 thermal-status bits. None on
+    /// AMD/Mac/Linux or when the MSR read failed — unknown,
+    /// never dressed up as "no throttling" / "no sensor".
+    pub cpu_package_temp_c: Option<f64>,
+    pub cpu_core_temp_c: Option<f64>,
+    pub cpu_tjmax_c: Option<f64>,
+    pub cpu_thermal_throttling: Option<bool>,
+    pub cpu_thermal_throttling_log: Option<bool>,
     pub gpu_temp_c: Option<f64>,
     pub cpu_temp_source: Option<String>,
     pub gpu_temp_source: Option<String>,
@@ -155,6 +164,13 @@ impl PcStats {
                 "est_breakdown": est.as_ref().map(|e| e.breakdown_json()),
             },
             "cpu_temp_c": self.cpu_temp_c,
+            "cpu_package_temp_c": self.cpu_package_temp_c,
+            "cpu_core_temp_c": self.cpu_core_temp_c,
+            "cpu_tjmax_c": self.cpu_tjmax_c,
+            "cpu_thermal_throttling":
+                self.cpu_thermal_throttling,
+            "cpu_thermal_throttling_log":
+                self.cpu_thermal_throttling_log,
             "gpu_temp_c": self.gpu_temp_c,
             "cpu_temp_source": self.cpu_temp_source,
             "gpu_temp_source": self.gpu_temp_source,
@@ -332,13 +348,89 @@ pub fn valid_temp_c(t: f64) -> Option<f64> {
     (t.is_finite() && (0.0..=125.0).contains(&t)).then_some(t)
 }
 
+/// One CPU thermal sample: headline temp + source, plus
+/// Intel DTS detail when the MSRs read. Default = unknown.
+#[derive(Clone, Debug, Default)]
+pub struct CpuThermal {
+    pub temp_c: Option<f64>,
+    pub source: String,
+    pub package_temp_c: Option<f64>,
+    pub core_temp_c: Option<f64>,
+    pub tjmax_c: Option<f64>,
+    pub throttling: Option<bool>,
+    pub throttling_log: Option<bool>,
+}
+
+impl CpuThermal {
+    pub fn simple(temp_c: Option<f64>, source: String) -> Self {
+        CpuThermal { temp_c, source, ..Default::default() }
+    }
+}
+
+/// TjMax from MSR_TEMPERATURE_TARGET (0x1A2 bits 23:16).
+pub fn intel_tjmax_c(tjmax_msr: u64) -> Option<f64> {
+    let tjmax = ((tjmax_msr >> 16) & 0xFF) as f64;
+    (50.0..=120.0).contains(&tjmax).then_some(tjmax)
+}
+
+/// IA32_THERM_STATUS (0x19C) / IA32_PACKAGE_THERM_STATUS
+/// (0x1B1) status bits: bit 0 = thermal throttling active
+/// now, bit 1 = throttling log (latched since last clear).
+/// Pure; the % HWiNFO shows is its own duty estimate and is
+/// NOT derivable from these bits, so none is fabricated.
+pub fn intel_thermal_bits(therm_msr: u64) -> (bool, bool) {
+    (therm_msr & 0x1 != 0, therm_msr & 0x2 != 0)
+}
+
 /// Intel DTS: temp = TjMax (MSR 0x1A2 bits 23:16) minus the
 /// digital readout (package MSR 0x1B1 / core 0x19C bits 22:16).
 pub fn intel_dts_temp_c(tjmax_msr: u64, therm_msr: u64) -> Option<f64> {
-    let tjmax = ((tjmax_msr >> 16) & 0xFF) as f64;
+    let tjmax = intel_tjmax_c(tjmax_msr)?;
     let readout = ((therm_msr >> 16) & 0x7F) as f64;
-    if !(50.0..=120.0).contains(&tjmax) { return None; }
     valid_temp_c(tjmax - readout)
+}
+
+/// Full Intel thermal decode from the three MSRs (pure).
+/// Package readout wins for the headline temp, core is the
+/// fallback; throttling/log OR both status registers when
+/// both read, else whichever read. A register that read as
+/// zero is treated as absent (some parts return 0 for the
+/// package MSR), matching the pre-existing temp behaviour.
+pub fn intel_thermal(tjmax_msr: Option<u64>,
+                     package_msr: Option<u64>,
+                     core_msr: Option<u64>) -> CpuThermal {
+    let tjmax_c = tjmax_msr.and_then(intel_tjmax_c);
+    let pkg = package_msr.filter(|v| *v != 0);
+    let core = core_msr.filter(|v| *v != 0);
+    // Bit 31 = digital readout valid; without it the
+    // readout is meaningless (status bits still count).
+    let package_temp_c = match (tjmax_msr, pkg) {
+        (Some(tj), Some(th)) if th & (1 << 31) != 0 =>
+            intel_dts_temp_c(tj, th),
+        _ => None,
+    };
+    let core_temp_c = match (tjmax_msr, core) {
+        (Some(tj), Some(th)) if th & (1 << 31) != 0 =>
+            intel_dts_temp_c(tj, th),
+        _ => None,
+    };
+    let (temp_c, source) = if package_temp_c.is_some() {
+        (package_temp_c, "intel package dts msr (pawnio)")
+    } else if core_temp_c.is_some() {
+        (core_temp_c, "intel core dts msr (pawnio)")
+    } else {
+        (None, "intel dts implausible/unreadable (pawnio)")
+    };
+    let bits: Vec<(bool, bool)> = [pkg, core].into_iter()
+        .flatten().map(intel_thermal_bits).collect();
+    let throttling = (!bits.is_empty())
+        .then(|| bits.iter().any(|b| b.0));
+    let throttling_log = (!bits.is_empty())
+        .then(|| bits.iter().any(|b| b.1));
+    CpuThermal {
+        temp_c, source: source.into(), package_temp_c,
+        core_temp_c, tjmax_c, throttling, throttling_log,
+    }
 }
 
 /// AMD Zen Tctl: SMN THM_TCON_CUR_TMP (0x59800) bits 31:21
@@ -1927,6 +2019,11 @@ mod power {
         /// failure must not blank temp+watts for one sample
         /// (field 2026-12-28 desktop CPU -- while GPU showed).
         last_cpu_watts: Option<(f64, Instant)>,
+        /// Thermal read stashed before a PawnIO handle drop
+        /// (watts MSR failed): temp/throttling from that same
+        /// sample must not blank just because watts did.
+        #[allow(dead_code)] // Windows-only writer/reader
+        pending_thermal: Option<super::CpuThermal>,
     }
 
     impl PowerSampler {
@@ -1951,6 +2048,7 @@ mod power {
                 cpu_peak: 0.0,
                 total_peak: 0.0,
                 last_cpu_watts: None,
+                pending_thermal: None,
             }
         }
 
@@ -2015,11 +2113,29 @@ mod power {
                         + std::time::Duration::from_secs(60));
                 }
             }
+            let pawn_open = matches!(self.pawn, Some(Some(_)));
             if let Some(Some(msr)) = self.pawn.as_mut() {
-                let (w, source) = msr.sample();
-                if w.is_some() || source != "cpu sensor unavailable" {
-                    return (w, source);
+                if msr.rapl_available() {
+                    let (w, source) = msr.sample();
+                    if w.is_some()
+                        || source != "cpu sensor unavailable" {
+                        return (w, source);
+                    }
+                    // Stash temp/throttling before the drop
+                    // below: watts failing must not blank a
+                    // thermal reading this handle can still
+                    // take (N100 field case, 2026-12-30).
+                    self.pending_thermal =
+                        Some(msr.cpu_thermal());
+                } else {
+                    // PawnIO open for temp/throttling, but this
+                    // CPU exposes no readable RAPL/package-energy
+                    // MSR: watts fall through to WMI below, the
+                    // handle (and temp) stays. Temp used to be
+                    // gated on RAPL opening, so such a CPU showed
+                    // null temp despite a working DTS sensor.
                 }
+                if msr.rapl_available() {
                 // MSR read failing on a live handle (driver
                 // reset, sleep/hibernate, module evicted by
                 // another process): drop the handle and reopen
@@ -2032,11 +2148,16 @@ mod power {
                 self.sensor_retry_at = Some(Instant::now()
                     + std::time::Duration::from_secs(5));
                 return (None, "cpu sensor unavailable (reopening)");
+                }
             }
             // Fallback: Libre/OpenHardwareMonitor WMI if the
             // user runs one (pre-2.5.0 behaviour).
             if self.wmi_ok == Some(false) {
-                return (None, "cpu sensor unavailable");
+                return (None, if pawn_open {
+                    "cpu rapl/package-energy msr unavailable (pawnio temp only)"
+                } else {
+                    "cpu sensor unavailable"
+                });
             }
             if let Some((w, _, at)) = self.wmi_cache {
                 if at.elapsed() < std::time::Duration::from_secs(6) {
@@ -2069,11 +2190,18 @@ mod power {
                 }
                 _ => {
                     if self.wmi_ok.is_none() {
-                        crate::hap::tstat_log(
-                            "wattage: no PawnIO driver and no Libre/OpenHardwareMonitor WMI sensor; cpu watts hidden");
+                        crate::hap::tstat_log(if pawn_open {
+                            "wattage: PawnIO open (temp/throttling) but no RAPL/package-energy MSR and no Libre/OpenHardwareMonitor WMI watts; cpu watts hidden, temp unaffected"
+                        } else {
+                            "wattage: no PawnIO driver and no Libre/OpenHardwareMonitor WMI sensor; cpu watts hidden"
+                        });
                     }
                     self.wmi_ok = Some(false);
-                    (None, "cpu sensor unavailable")
+                    (None, if pawn_open {
+                        "cpu rapl/package-energy msr unavailable (pawnio temp only)"
+                    } else {
+                        "cpu sensor unavailable"
+                    })
                 }
             }
         }
@@ -2130,15 +2258,19 @@ mod power {
         }
 
         #[cfg(target_os = "windows")]
-        fn cpu_temp(&mut self) -> (Option<f64>, String) {
+        fn cpu_temp(&mut self) -> super::CpuThermal {
+            if let Some(t) = self.pending_thermal.take() {
+                return t;
+            }
             if let Some(Some(msr)) = self.pawn.as_mut() {
-                return msr.cpu_temp();
+                return msr.cpu_thermal();
             }
             // WMI fallback rides the watts probe cache: temp
             // was queried alongside package power.
             if let Some((_, t, at)) = self.wmi_cache {
                 if at.elapsed() < std::time::Duration::from_secs(6) {
-                    return (t, if t.is_some() {
+                    return super::CpuThermal::simple(t,
+                        if t.is_some() {
                         "libre/openhardwaremonitor wmi temperature"
                             .into()
                     } else {
@@ -2147,12 +2279,13 @@ mod power {
                     });
                 }
             }
-            (None, "pawnio unavailable and no wmi temp sensor"
+            super::CpuThermal::simple(None,
+                "pawnio unavailable in this process (unelevated GUI or driver absent; service owns it) and no wmi temp sensor"
                 .into())
         }
 
         #[cfg(target_os = "linux")]
-        fn cpu_temp(&mut self) -> (Option<f64>, String) {
+        fn cpu_temp(&mut self) -> super::CpuThermal {
             // hwmon package sensor (coretemp/k10temp/zenpower).
             if let Ok(dirs) = std::fs::read_dir("/sys/class/hwmon") {
                 for dir in dirs.flatten() {
@@ -2169,20 +2302,23 @@ mod power {
                         if let Ok(milli) = v.trim().parse::<f64>() {
                             if let Some(t) =
                                 super::valid_temp_c(milli / 1000.0) {
-                                return (Some(t),
+                                return super::CpuThermal::simple(
+                                    Some(t),
                                     format!("hwmon {name} temp1"));
                             }
                         }
                     }
                 }
             }
-            (None, "no hwmon cpu temperature sensor".into())
+            super::CpuThermal::simple(None,
+                "no hwmon cpu temperature sensor".into())
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "windows",
                       target_os = "macos")))]
-        fn cpu_temp(&mut self) -> (Option<f64>, String) {
-            (None, "cpu temperature unsupported on this os".into())
+        fn cpu_temp(&mut self) -> super::CpuThermal {
+            super::CpuThermal::simple(None,
+                "cpu temperature unsupported on this os".into())
         }
 
         pub fn sample(&mut self, stats: &mut super::PcStats) {
@@ -2209,6 +2345,13 @@ mod power {
                                 .into());
                     }
                 }
+                // IOReport carries no package/core/TjMax or
+                // throttling bits: unknown, not false.
+                stats.cpu_package_temp_c = None;
+                stats.cpu_core_temp_c = None;
+                stats.cpu_tjmax_c = None;
+                stats.cpu_thermal_throttling = None;
+                stats.cpu_thermal_throttling_log = None;
                 super::log_temp_state("cpu",
                     stats.cpu_temp_c.is_some(),
                     stats.cpu_temp_source.as_deref().unwrap_or(""));
@@ -2223,26 +2366,48 @@ mod power {
             #[cfg(not(target_os = "macos"))]
             let (cpu, gpu, source) = {
                 let (cpu, cpu_source) = self.cpu_measured();
-                let (t, src) = self.cpu_temp();
-                match t {
+                let therm = self.cpu_temp();
+                match therm.temp_c {
                     Some(t) => {
                         stats.cpu_temp_c = Some(t);
+                        stats.cpu_package_temp_c =
+                            therm.package_temp_c;
+                        stats.cpu_core_temp_c =
+                            therm.core_temp_c;
+                        stats.cpu_tjmax_c = therm.tjmax_c;
+                        stats.cpu_thermal_throttling =
+                            therm.throttling;
+                        stats.cpu_thermal_throttling_log =
+                            therm.throttling_log;
                         stats.cpu_temp_sampled_ms = super::now_ms();
-                        stats.cpu_temp_source = Some(src);
+                        stats.cpu_temp_source = Some(therm.source);
                     }
                     None => {
                         // Hold last measured temp up to 15 s
                         // (sampled_ms stays honest; Companion
                         // hides past 15 s) instead of blanking
-                        // on one transient read failure.
+                        // on one transient read failure. The
+                        // held package/core/throttling fields
+                        // ride the same honest timestamp.
                         let held = stats.cpu_temp_c.is_some()
                             && super::now_ms().saturating_sub(
                                 stats.cpu_temp_sampled_ms) <= 15_000;
                         if !held {
                             stats.cpu_temp_c = None;
+                            stats.cpu_package_temp_c = None;
+                            stats.cpu_core_temp_c = None;
+                            stats.cpu_tjmax_c = therm.tjmax_c;
+                            // Valid status bits survive a
+                            // temp-only failure, stamped fresh
+                            // so Companion can judge them.
+                            stats.cpu_thermal_throttling =
+                                therm.throttling;
+                            stats.cpu_thermal_throttling_log =
+                                therm.throttling_log;
                             stats.cpu_temp_sampled_ms =
                                 super::now_ms();
-                            stats.cpu_temp_source = Some(src);
+                            stats.cpu_temp_source =
+                                Some(therm.source);
                         }
                     }
                 }
@@ -2583,6 +2748,50 @@ mod tests {
         assert_eq!(amd_tctl_c(0), Some(0.0));
         assert_eq!(valid_temp_c(200.0), None);
         assert_eq!(valid_temp_c(f64::NAN), None);
+    }
+
+    #[test]
+    fn intel_thermal_decode_package_core_throttling() {
+        // N100 field shape (2026-12-30 HWiNFO): TjMax 105,
+        // package readout 22 -> 83 C, core readout 23 ->
+        // 82 C, thermal-status + log bits set on package.
+        let tj = 105u64 << 16;
+        let pkg = (1u64 << 31) | (22u64 << 16) | 0x3;
+        let core = (1u64 << 31) | (23u64 << 16);
+        let t = intel_thermal(Some(tj), Some(pkg), Some(core));
+        assert_eq!(t.temp_c, Some(83.0));
+        assert_eq!(t.package_temp_c, Some(83.0));
+        assert_eq!(t.core_temp_c, Some(82.0));
+        assert_eq!(t.tjmax_c, Some(105.0));
+        assert_eq!(t.throttling, Some(true));
+        assert_eq!(t.throttling_log, Some(true));
+        assert!(t.source.contains("package"));
+        // Core-only fallback labels itself core, bits clear
+        // read as false (measured), not unknown.
+        let t = intel_thermal(Some(tj), Some(0), Some(core));
+        assert_eq!(t.temp_c, Some(82.0));
+        assert_eq!(t.package_temp_c, None);
+        assert_eq!(t.throttling, Some(false));
+        assert_eq!(t.throttling_log, Some(false));
+        assert!(t.source.contains("core"));
+        // Log-only (latched, not active now) stays distinct.
+        assert_eq!(intel_thermal_bits(0x2), (false, true));
+        assert_eq!(intel_thermal_bits(0x1), (true, false));
+        // Nothing read: unknown across the board, never
+        // "no sensor" / "not throttling".
+        let t = intel_thermal(None, None, None);
+        assert_eq!(t.temp_c, None);
+        assert_eq!(t.throttling, None);
+        assert_eq!(t.throttling_log, None);
+        // Readout-valid bit clear: temp null, bits honest.
+        let t = intel_thermal(Some(tj), Some((22u64 << 16) | 0x1), None);
+        assert_eq!(t.temp_c, None);
+        assert_eq!(t.throttling, Some(true));
+        // Implausible TjMax: temps null, bits still honest.
+        let t = intel_thermal(Some(0), Some(pkg), None);
+        assert_eq!(t.temp_c, None);
+        assert_eq!(t.tjmax_c, None);
+        assert_eq!(t.throttling, Some(true));
     }
 
     #[test]

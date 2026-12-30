@@ -11,10 +11,14 @@
 //! github.com/namazso/PawnIO) and installs it with one admin
 //! prompt if absent. The two signed modules embedded below
 //! (PawnIO.Modules 0.2.11, LGPL-2.1, see assets/pawnio/COPYING)
-//! expose `ioctl_read_msr`; we only ever read the energy-unit
-//! and package-energy MSRs and difference the counter — a
-//! measured number, never an estimate. If the driver or module
-//! is unavailable the gauge hides and the log says why.
+//! expose `ioctl_read_msr`; we only ever read the energy-unit,
+//! package-energy, and Intel thermal-status MSRs (package
+//! 0x1B1 / core 0x19C / TjMax 0x1A2) — measured numbers, never
+//! estimates. Temp/throttling are NOT gated on the energy
+//! MSRs reading: a CPU with a working DTS but no readable
+//! RAPL (field 2026-12-30, Intel N100 server) still reports
+//! temp + throttling, watts alone hide. If the driver or
+//! module is unavailable the gauge hides and the log says why.
 
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE};
@@ -105,6 +109,9 @@ pub struct MsrEnergy {
     handle: HANDLE,
     vendor: Vendor,
     unit_joules: f64,
+    /// Energy MSRs read at open. False = temp/throttling
+    /// only; the handle stays open for DTS/SMN reads.
+    rapl_available: bool,
     prev: Option<(u32, Instant)>,
     last_watts: Option<f64>,
 }
@@ -197,15 +204,22 @@ impl MsrEnergy {
             handle,
             vendor,
             unit_joules: 0.0,
+            rapl_available: false,
             prev: None,
             last_watts: None,
         };
         let (unit_msr, energy_msr) = vendor.msrs();
         let (unit, unit_err) = msr.read_msr_err(unit_msr);
         let (energy, energy_err) = msr.read_msr_err(energy_msr);
+        // Decoupled (2026-12-30): energy-MSR failure hides
+        // watts only. Returning None here used to take CPU
+        // temp/throttling down with it, so a DTS-capable CPU
+        // without readable RAPL reported null temp forever
+        // while HWiNFO showed 82-83 C + throttling.
         match (unit, energy) {
             (Some(u), Some(_)) => {
                 msr.unit_joules = energy_unit_joules(u);
+                msr.rapl_available = true;
                 crate::hap::tstat_log(&format!(
                     "wattage: PawnIO driver open, {} module loaded, package-energy MSR readable",
                     match vendor {
@@ -213,15 +227,14 @@ impl MsrEnergy {
                         Vendor::Amd => "AMDFamily17",
                     }
                 ));
-                Some(msr)
             }
             _ => {
                 log_open_failure("msr-unreadable", format!(
-                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU (unit_msr={unit_msr:#x} ok={} win32_error={unit_err}, energy_msr={energy_msr:#x} ok={} win32_error={energy_err}); cpu watts hidden",
+                    "wattage: PawnIO open but package-energy MSR unreadable on this CPU (unit_msr={unit_msr:#x} ok={} win32_error={unit_err}, energy_msr={energy_msr:#x} ok={} win32_error={energy_err}); cpu watts hidden, cpu temp/throttling still read via PawnIO",
                     unit.is_some(), energy.is_some()));
-                None
             }
         }
+        Some(msr)
     }
 
     fn read_msr(&self, index: u32) -> Option<u64> {
@@ -264,54 +277,52 @@ impl MsrEnergy {
         }
     }
 
-    /// CPU temperature (patched 2026-12-28): Intel package
-    /// DTS (MSR 0x1B1, core 0x19C fallback, TjMax 0x1A2);
+    pub fn rapl_available(&self) -> bool {
+        self.rapl_available
+    }
+
+    /// CPU temperature + thermal throttling (patched
+    /// 2026-12-28 temp, 2026-12-30 throttling): Intel
+    /// package DTS (MSR 0x1B1) and core DTS (0x19C), TjMax
+    /// 0x1A2, status/log bits from both thermal registers;
     /// AMD Zen Tctl via SMN THM_TCON_CUR_TMP through the
-    /// signed module's ioctl_read_smn. None + reason when
-    /// the register read or value is implausible — the
-    /// caller logs the transition, value never fabricated.
-    pub fn cpu_temp(&self) -> (Option<f64>, String) {
+    /// signed module's ioctl_read_smn (no throttling bits
+    /// claimed there). Unknown stays unknown — a failed
+    /// read names its Win32 error, value never fabricated,
+    /// and "no sensor" is never claimed from a failed read.
+    pub fn cpu_thermal(&self) -> crate::stats::CpuThermal {
+        use crate::stats::CpuThermal;
         match self.vendor {
             Vendor::Intel => {
                 let (tjmax, tj_err) = self.read_msr_err(0x1A2);
                 let (pkg, pkg_err) = self.read_msr_err(0x1B1);
-                let (therm, th_err) = match pkg.filter(|v| *v != 0) {
-                    Some(v) => (Some(v), 0),
-                    None => {
-                        let (core, core_err) =
-                            self.read_msr_err(0x19C);
-                        (core, if core.is_some() { 0 }
-                         else { core_err.max(pkg_err) })
-                    }
-                };
-                match (tjmax, therm) {
-                    (Some(tj), Some(th)) => {
-                        match crate::stats::intel_dts_temp_c(tj, th) {
-                            Some(t) => (Some(t),
-                                "intel package dts msr (pawnio)"
-                                    .into()),
-                            None => (None, format!(
-                                "intel dts implausible (tjmax_msr={tj:#x} therm_msr={th:#x})")),
-                        }
-                    }
-                    _ => (None, format!(
-                        "intel dts msr unreadable (pawnio tjmax_ok={} win32_error={tj_err}, therm_ok={} win32_error={th_err})",
-                        tjmax.is_some(), therm.is_some())),
+                let (core, core_err) = self.read_msr_err(0x19C);
+                let mut t = crate::stats::intel_thermal(
+                    tjmax, pkg, core);
+                if t.temp_c.is_none() {
+                    t.source = format!(
+                        "intel dts msr unreadable/implausible (pawnio tjmax_ok={} win32_error={tj_err}, package_ok={} win32_error={pkg_err}, core_ok={} win32_error={core_err})",
+                        tjmax.is_some(), pkg.is_some(),
+                        core.is_some());
                 }
+                t
             }
             Vendor::Amd => {
                 match self.execute_err("ioctl_read_smn", 0x0005_9800) {
                     (Some(raw), _) if raw != 0 => {
                         match crate::stats::amd_tctl_c(raw) {
-                            Some(t) => (Some(t),
+                            Some(t) => CpuThermal::simple(
+                                Some(t),
                                 "amd zen tctl smn (pawnio)".into()),
-                            None => (None, format!(
+                            None => CpuThermal::simple(None,
+                                format!(
                                 "amd tctl implausible (smn={raw:#x})")),
                         }
                     }
-                    (Some(_), _) => (None,
+                    (Some(_), _) => CpuThermal::simple(None,
                         "amd tctl smn read zero (pawnio)".into()),
-                    (None, err) => (None, format!(
+                    (None, err) => CpuThermal::simple(None,
+                        format!(
                         "amd tctl smn unreadable (pawnio win32_error={err})")),
                 }
             }
@@ -319,6 +330,10 @@ impl MsrEnergy {
     }
 
     pub fn sample(&mut self) -> (Option<f64>, &'static str) {
+        if !self.rapl_available {
+            return (None,
+                "cpu rapl/package-energy msr unavailable (pawnio temp only)");
+        }
         let (_, energy_msr) = self.vendor.msrs();
         let Some(raw) = self.read_msr(energy_msr) else {
             return (None, "cpu sensor unavailable");

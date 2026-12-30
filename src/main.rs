@@ -571,6 +571,12 @@ struct Config {
     /// The one-time service install prompt has been offered.
     #[serde(default)]
     service_prompted: bool,
+    /// Build stamp of the last service-install offer. Server
+    /// mode may re-offer once per build when the service is
+    /// missing (GUI-served stats have null CPU temp/watts);
+    /// desktops are never re-nagged. See service_install_offer.
+    #[serde(default)]
+    service_prompted_build: String,
     /// Server mode (Windows): low-power tray behaviour only —
     /// at sign-in the GUI starts hidden in the tray, closing
     /// hides back to the tray, hidden background polling
@@ -9888,10 +9894,18 @@ impl App {
         // UAC on this launch — pre-login reboot/stats must not
         // depend on Server mode. Declining sets service_prompted
         // (saved before spawning) so it never nags; Settings ->
-        // Accounts keeps an Install/repair button.
+        // Accounts keeps an Install/repair button. Server mode
+        // exception (2026-12-30): each new build may offer once
+        // more, because a missing service on a server leaves
+        // Companion GUI-served with null CPU temp/watts.
         #[cfg(target_os = "windows")]
-        if app.cfg.service_enabled && !app.cfg.service_prompted {
+        if crate::service::service_install_offer(
+            app.cfg.service_enabled, app.cfg.service_prompted,
+            app.cfg.server_mode, &app.cfg.service_prompted_build,
+            crate::crash::BUILD_STAMP) {
             app.cfg.service_prompted = true;
+            app.cfg.service_prompted_build =
+                crate::crash::BUILD_STAMP.to_string();
             save_config(&app.cfg);
             let token = app.cfg.companion_token.clone();
             let stats_on = app.cfg.pc_stats_enabled;

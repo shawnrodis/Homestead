@@ -2385,7 +2385,10 @@ fun PcStatsCard(
                             "served_by=${st.servedBy ?: "?"})"
                     else -> "cpu temp hidden: stale " +
                         "age_ms=${(st.sampledMs ?: 0) - (st.cpuTempSampledMs ?: 0)}"
-                } + "; cpu watts " + (st.wattsCpu?.let {
+                } + "; throttling=" +
+                    (st.cpuThermalThrottling?.toString()
+                        ?: "unknown") +
+                    "; cpu watts " + (st.wattsCpu?.let {
                     "rendered %.0f W".format(it) }
                     ?: "hidden: payload null " +
                         "(served_by=${st.servedBy ?: "?"})")
@@ -2397,6 +2400,25 @@ fun PcStatsCard(
                     st.gpuTempSampledMs)
                 key("cpu", GaugeStability.displayKey(st.cpuPct, cpuTemp)) {
                     statRow("CPU", st.cpuPct, cpuTemp, "cpu")
+                }
+                // Thermal health warning (patched 2026-12-30):
+                // active throttling or package >= 90 C, fresh
+                // readings only — a stale throttling bit must
+                // not pose as live. Boolean only, no fake %.
+                val thermalFresh = cpuTemp.isNotEmpty() ||
+                    (st.cpuThermalThrottling != null &&
+                        st.sampledMs != null &&
+                        st.cpuTempSampledMs != null &&
+                        st.sampledMs - st.cpuTempSampledMs
+                            <= 15_000)
+                val thermalWarning = if (thermalFresh)
+                    Power.thermalWarning(st.cpuTempC,
+                        st.cpuPackageTempC,
+                        st.cpuThermalThrottling) else null
+                if (thermalWarning != null) {
+                    Text(thermalWarning, color = Orange,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold)
                 }
                 if (st.gpuPct != null)
                     key("gpu", GaugeStability.displayKey(st.gpuPct, gpuTemp)) {

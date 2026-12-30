@@ -191,6 +191,20 @@ at startup.
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
 
+Patched 2026-12-30 (desktop v2.11.0 + Companion v0.14.0):
+CPU temperature and thermal throttling no longer depend on
+package watts reading. A CPU with a working DTS sensor but
+no readable RAPL/package-energy MSR (the N100 server)
+reported null temp while HWiNFO showed 82-83 °C and
+throttling; the service now reads package/core DTS, TjMax,
+and the IA32 thermal-status/log bits through PawnIO
+regardless of RAPL, merges them into GUI-served stats, and
+Companion's Computers card warns on active throttling or
+package temperature at/above 90 °C (boolean only, no
+invented percentage). Server mode may re-offer the service
+install once per build when the service is missing, so a
+server does not stay GUI-served with null temps.
+
 Patched 2026-12-28 (desktop v2.11.0 Windows): I
 hardened Homestead against antivirus false positives
 after Defender quarantined a sibling app. Homestead.exe

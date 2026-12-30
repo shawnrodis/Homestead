@@ -268,6 +268,15 @@ object Power {
         // only, null hides; source names the sensor or the
         // null reason; sampledMs judges staleness.
         val cpuTempC: Double? = null,
+        // Intel DTS detail (patched 2026-12-30): package/core
+        // temps + thermal-throttling bits from the service.
+        // Null = unknown (older desktop / AMD / Mac), never
+        // read as "not throttling".
+        val cpuPackageTempC: Double? = null,
+        val cpuCoreTempC: Double? = null,
+        val cpuTjmaxC: Double? = null,
+        val cpuThermalThrottling: Boolean? = null,
+        val cpuThermalThrottlingLog: Boolean? = null,
         val gpuTempC: Double? = null,
         val cpuTempSource: String? = null,
         val gpuTempSource: String? = null,
@@ -1076,6 +1085,27 @@ object Power {
             (sampledMs - sensorAtMs).coerceAtLeast(0)
         else null
 
+    /** CPU thermal warning for the Computers card health
+     *  summary (pure, patched 2026-12-30): active thermal
+     *  throttling, or package temp at/above 90 C. No % is
+     *  shown — the MSR status/log bits are boolean; HWiNFO's
+     *  % is its own duty estimate. Log-bit alone (latched,
+     *  maybe historical) does not warn. */
+    fun thermalWarning(cpuTempC: Double?,
+                       packageTempC: Double?,
+                       throttling: Boolean?): String? {
+        val pkg = packageTempC ?: cpuTempC
+        val temp = pkg?.let { "%.0f\u00b0C".format(it) }
+        return when {
+            throttling == true ->
+                "CPU thermal throttling" +
+                    (temp?.let { " \u00b7 package $it" } ?: "")
+            pkg != null && pkg >= 90.0 ->
+                "CPU package hot \u00b7 $temp"
+            else -> null
+        }
+    }
+
     fun isStats404(e: Exception): Boolean =
         (e as? ApiException)?.status == 404 ||
             e.message?.contains("404") == true ||
@@ -1169,6 +1199,8 @@ object Power {
             }
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null
+        fun b(k: String) = if (o.has(k) && !o.isNull(k))
+            o.optBoolean(k) else null
         val (watts, wattsCpu, wattsGpu, wattsEst) = parseWatts(ctx, pc, o)
         val estBreakdown = o.optJSONObject("watts")
             ?.optJSONObject("est_breakdown")?.let { b ->
@@ -1209,7 +1241,9 @@ object Power {
         val missing = cleanStr(o, "cpu_temp_missing_reason")
         val desktopBuild = cleanStr(o, "desktop_build")
         val serviceBuild = cleanStr(o, "service_build")
+        val throttling = b("cpu_thermal_throttling")
         val tempsState = "served_by=$servedBy via=$via " +
+            "throttling=${throttling ?: "unknown"} " +
             "gui_build=${desktopBuild ?: "unknown"} " +
             "service_build=${serviceBuild ?: "unknown"} " +
             (missing?.let { "missing=($it) " } ?: "") +
@@ -1252,6 +1286,10 @@ object Power {
         fun catVal(id: String) = catalog.firstOrNull {
             it.id == id }?.value
         val cpuTempEff = cpuTemp ?: catVal("cpu_temp_c")
+        val cpuPkgEff = d("cpu_package_temp_c")
+            ?: catVal("cpu_package_temp_c")
+        val throttlingEff = throttling
+            ?: catVal("cpu_thermal_throttling")?.let { it != 0.0 }
         val wattsCpuEff = wattsCpu ?: catVal("watts.cpu")
         val catState = if (!o.has("sensors_catalog"))
             "absent (older desktop or basic poll)"
@@ -1304,7 +1342,18 @@ object Power {
                         b.getDouble("gpu_w") else null },
             wattsSource = o.optJSONObject("watts")
                 ?.optString("source")?.takeIf { it.isNotEmpty() },
-            cpuTempC = cpuTempEff, gpuTempC = gpuTemp,
+            cpuTempC = cpuTempEff,
+            cpuPackageTempC = cpuPkgEff,
+            cpuCoreTempC = d("cpu_core_temp_c")
+                ?: catVal("cpu_core_temp_c"),
+            cpuTjmaxC = d("cpu_tjmax_c")
+                ?: catVal("cpu_tjmax_c"),
+            cpuThermalThrottling = throttlingEff,
+            cpuThermalThrottlingLog =
+                b("cpu_thermal_throttling_log")
+                    ?: catVal("cpu_thermal_throttling_log")
+                        ?.let { it != 0.0 },
+            gpuTempC = gpuTemp,
             cpuTempSource = cpuTempSrc, gpuTempSource = gpuTempSrc,
             cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
                 .takeIf { it > 0 },
@@ -1462,6 +1511,14 @@ object Power {
         stats.wattsCpu?.let { o.put("watts_cpu", it) }
         stats.wattsGpu?.let { o.put("watts_gpu", it) }
         stats.cpuTempC?.let { o.put("cpu_temp_c", it) }
+        stats.cpuPackageTempC?.let {
+            o.put("cpu_package_temp_c", it) }
+        stats.cpuCoreTempC?.let { o.put("cpu_core_temp_c", it) }
+        stats.cpuTjmaxC?.let { o.put("cpu_tjmax_c", it) }
+        stats.cpuThermalThrottling?.let {
+            o.put("cpu_thermal_throttling", it) }
+        stats.cpuThermalThrottlingLog?.let {
+            o.put("cpu_thermal_throttling_log", it) }
         stats.gpuTempC?.let { o.put("gpu_temp_c", it) }
         stats.cpuTempSource?.let { o.put("cpu_temp_source", it) }
         stats.gpuTempSource?.let { o.put("gpu_temp_source", it) }
@@ -1529,6 +1586,18 @@ object Power {
                 d("watts_total"), d("watts_max"),
                 d("watts_cpu"), d("watts_gpu"),
                 cpuTempC = d("cpu_temp_c"),
+                cpuPackageTempC = d("cpu_package_temp_c"),
+                cpuCoreTempC = d("cpu_core_temp_c"),
+                cpuTjmaxC = d("cpu_tjmax_c"),
+                cpuThermalThrottling =
+                    if (o.has("cpu_thermal_throttling"))
+                        o.optBoolean("cpu_thermal_throttling")
+                    else null,
+                cpuThermalThrottlingLog =
+                    if (o.has("cpu_thermal_throttling_log"))
+                        o.optBoolean(
+                            "cpu_thermal_throttling_log")
+                    else null,
                 gpuTempC = d("gpu_temp_c"),
                 cpuTempSource = cleanStr(o, "cpu_temp_source"),
                 gpuTempSource = cleanStr(o, "gpu_temp_source"),

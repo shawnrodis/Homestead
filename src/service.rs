@@ -573,6 +573,22 @@ pub fn service_auto_install(enabled: bool, prompted: bool, state: ServiceState) 
         && matches!(state, ServiceState::NotInstalled | ServiceState::Stopped)
 }
 
+/// Whether this launch may offer the service install at all
+/// (pure). Normal installs: once ever, declining never nags.
+/// Server mode (patched 2026-12-30): a server whose service
+/// is missing/stopped serves Companion from the unelevated
+/// GUI with null CPU temp/watts, so each new build may offer
+/// once more — still bounded to one prompt per build, and
+/// the service toggle off always wins. State (missing vs
+/// running) is judged by service_auto_install in the thread.
+pub fn service_install_offer(
+    enabled: bool, prompted: bool, server_mode: bool,
+    prompted_build: &str, build: &str,
+) -> bool {
+    enabled && (!prompted
+        || (server_mode && prompted_build != build))
+}
+
 /// Config handed to the elevated installer via a temp file in
 /// the user's profile (deleted right after; never on a command
 /// line, where any process could read the token).
@@ -760,6 +776,14 @@ mod tests {
             "declined once = no nagging");
         assert!(!service_auto_install(false, false, ServiceState::NotInstalled),
             "explicit opt-out wins");
+        // Server mode re-offers once per build; a desktop
+        // that declined is never nagged again.
+        assert!(service_install_offer(true, false, false, "", "b1"));
+        assert!(!service_install_offer(true, true, false, "", "b1"));
+        assert!(service_install_offer(true, true, true, "b0", "b1"));
+        assert!(!service_install_offer(true, true, true, "b1", "b1"));
+        assert!(!service_install_offer(false, true, true, "b0", "b1"),
+            "service toggle off wins even in Server mode");
     }
     #[test]
     fn queryex_pid_and_stop_accepted_during_start() {
@@ -1007,12 +1031,15 @@ fn hard_restart_elevated() -> Result<String, String> {
                         crate::crash::BUILD_STAMP));
                 }
                 log(&format!(
-                    "service: sensor port verified build={svc_build} service_pid={} cpu_temp_present={} cpu_temp_source={:?} cpu_watts_present={} watts_source={:?}",
+                    "service: sensor port verified build={svc_build} service_pid={} cpu_temp_present={} cpu_temp_source={:?} cpu_watts_present={} watts_source={:?} cpu_thermal_throttling={}",
                     sensor["service_pid"],
                     sensor["cpu_temp_c"].is_number(),
                     sensor["cpu_temp_source"].as_str().unwrap_or("?"),
                     sensor["watts"]["cpu"].is_number(),
-                    sensor["watts"]["source"].as_str().unwrap_or("?")));
+                    sensor["watts"]["source"].as_str().unwrap_or("?"),
+                    sensor["cpu_thermal_throttling"].as_bool()
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "unknown".into())));
                 return Ok(format!(
                     "hard restart verified (new_pid={new_pid:?}, sensor build={svc_build}, cpu_temp_present={}, cpu_watts_present={})",
                     sensor["cpu_temp_c"].is_number(),

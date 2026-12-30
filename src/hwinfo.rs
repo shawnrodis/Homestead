@@ -239,6 +239,11 @@ pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
     let basic_defs: &[(&str, &str, &str, &str)] = &[
         ("cpu_pct", "CPU load", "cpu", "%"),
         ("cpu_temp_c", "CPU temperature", "cpu", "\u{b0}C"),
+        ("cpu_package_temp_c", "CPU package temperature",
+            "cpu", "\u{b0}C"),
+        ("cpu_core_temp_c", "CPU core temperature",
+            "cpu", "\u{b0}C"),
+        ("cpu_tjmax_c", "CPU TjMax", "cpu", "\u{b0}C"),
         ("gpu_pct", "GPU load", "gpu", "%"),
         ("gpu_temp_c", "GPU temperature", "gpu", "\u{b0}C"),
         ("gpu_mem_used_gb", "GPU memory used", "gpu", "GB"),
@@ -253,8 +258,10 @@ pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
     for (key, label, group, unit) in basic_defs {
         if let Some(v) = basic[key].as_f64() {
             let src = match *key {
-                "cpu_temp_c" => basic["cpu_temp_source"]
-                    .as_str().unwrap_or(""),
+                "cpu_temp_c" | "cpu_package_temp_c"
+                | "cpu_core_temp_c" | "cpu_tjmax_c" =>
+                    basic["cpu_temp_source"]
+                        .as_str().unwrap_or(""),
                 "gpu_temp_c" => basic["gpu_temp_source"]
                     .as_str().unwrap_or(""),
                 "gpu_pct" => basic["gpu_util_source"]
@@ -262,14 +269,32 @@ pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
                 _ => "basic stats",
             };
             let at = match *key {
-                "cpu_temp_c" => basic["cpu_temp_sampled_ms"]
-                    .as_u64().unwrap_or(sampled),
+                "cpu_temp_c" | "cpu_package_temp_c"
+                | "cpu_core_temp_c" | "cpu_tjmax_c" =>
+                    basic["cpu_temp_sampled_ms"]
+                        .as_u64().unwrap_or(sampled),
                 "gpu_temp_c" => basic["gpu_temp_sampled_ms"]
                     .as_u64().unwrap_or(sampled),
                 _ => sampled,
             };
             push(&mut out, key.to_string(), label.to_string(),
                 group, unit, v, src, at);
+        }
+    }
+    // Thermal throttling bits ship as 1/0 catalog entries
+    // (patched 2026-12-30) so generic rendering shows them;
+    // absent/null = unknown, no entry — never a fake 0.
+    for (key, label) in [
+        ("cpu_thermal_throttling", "CPU thermal throttling"),
+        ("cpu_thermal_throttling_log",
+            "CPU thermal throttling (log)"),
+    ] {
+        if let Some(b) = basic[key].as_bool() {
+            push(&mut out, key.to_string(), label.to_string(),
+                "cpu", "", if b { 1.0 } else { 0.0 },
+                basic["cpu_temp_source"].as_str().unwrap_or(""),
+                basic["cpu_temp_sampled_ms"].as_u64()
+                    .unwrap_or(sampled));
         }
     }
     if let Some(w) = basic["watts"].as_object() {
