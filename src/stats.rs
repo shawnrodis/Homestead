@@ -90,10 +90,24 @@ pub struct PcStats {
     pub gpu_temp_c: Option<f64>,
     /// GPU vendor slug: nvidia/amd/intel/apple/unknown.
     pub gpu_vendor: Option<String>,
+    pub gpu_discrete: bool,
+    /// Every adapter (multi-GPU): name/vendor/VRAM/temp+source.
+    pub gpus: Vec<GpuInfo>,
     pub cpu_temp_source: Option<String>,
     pub gpu_temp_source: Option<String>,
     pub cpu_temp_sampled_ms: u64,
     pub gpu_temp_sampled_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vendor: String,
+    pub discrete: bool,
+    pub primary: bool,
+    pub mem_total_gb: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub temp_source: Option<String>,
 }
 
 impl PcStats {
@@ -175,6 +189,14 @@ impl PcStats {
                 self.cpu_thermal_throttling_log,
             "gpu_temp_c": self.gpu_temp_c,
             "gpu_vendor": self.gpu_vendor,
+            "gpu_discrete": self.gpu_discrete,
+            "gpus": self.gpus.iter().map(|g| json!({
+                "name": g.name, "vendor": g.vendor,
+                "discrete": g.discrete, "primary": g.primary,
+                "mem_total_gb": g.mem_total_gb,
+                "temp_c": g.temp_c,
+                "temp_source": g.temp_source,
+            })).collect::<Vec<_>>(),
             "cpu_temp_source": self.cpu_temp_source,
             "gpu_temp_source": self.gpu_temp_source,
             "cpu_temp_sampled_ms": self.cpu_temp_sampled_ms,
@@ -562,7 +584,16 @@ pub fn igpu_proxy_temp(vendor: Option<&str>,
                        gpu_temp_c: Option<f64>,
                        package_temp_c: Option<f64>)
     -> Option<(f64, &'static str)> {
-    if gpu_temp_c.is_some() || vendor != Some("intel") {
+    igpu_proxy_temp_ex(vendor, false, gpu_temp_c,
+                       package_temp_c)
+}
+pub fn igpu_proxy_temp_ex(vendor: Option<&str>,
+                          discrete: bool,
+                          gpu_temp_c: Option<f64>,
+                          package_temp_c: Option<f64>)
+    -> Option<(f64, &'static str)> {
+    if gpu_temp_c.is_some() || vendor != Some("intel")
+        || discrete {
         return None;
     }
     package_temp_c.map(|t| (t,
@@ -598,6 +629,48 @@ pub fn gpu_temp_choice(vendor: &str, nvml: bool, smi: bool,
         "nvidia" => ("none",
             "nvidia gpu temp unavailable (nvml/smi/lhm absent)"),
         _ => ("none", "gpu vendor unknown, no temp source"),
+    }
+}
+/// Discrete vs integrated (pure): real dedicated VRAM, or
+/// a known discrete family name (Intel Arc, GeForce, RX).
+pub fn is_discrete_gpu(name: &str, dedicated_gb: f64) -> bool {
+    let n = name.to_ascii_lowercase();
+    dedicated_gb >= 0.5 || n.contains("arc ")
+        || n.contains("geforce") || n.contains("radeon rx")
+        || n.contains("quadro")
+}
+/// Primary GPU index (pure): most dedicated VRAM wins
+/// (dGPU over iGPU), first wins ties.
+pub fn gpu_primary_index(dedicated_gb: &[f64]) -> Option<usize> {
+    dedicated_gb.iter().enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.0.cmp(&a.0)))
+        .map(|(i, _)| i)
+}
+/// Honest unavailable reason per vendor/discrete (pure).
+/// Intel Arc discrete never gets the package-DTS proxy —
+/// it has its own die; ADL/IGCL presence is named when the
+/// driver DLL exists but no measured path read.
+pub fn gpu_temp_fallback(vendor: &str, discrete: bool,
+                         driver_dll: bool) -> String {
+    match (vendor, discrete) {
+        ("intel", true) => format!(
+            "intel arc/discrete gpu temp unavailable \
+             (igcl/level-zero not read{}, lhm/wmi absent; \
+             package-dts proxy not applicable to discrete)",
+            if driver_dll { ", igcl dll present" } else { "" }),
+        ("intel", false) =>
+            "intel igpu temp unavailable (lhm/wmi absent, \
+             package dts unreadable)".into(),
+        ("amd", _) => format!(
+            "amd gpu temp unavailable (adl{}; lhm/wmi absent)",
+            if driver_dll { " dll present, no reading" }
+            else { " dll absent" }),
+        ("nvidia", _) =>
+            "nvidia gpu temp unavailable (nvml/smi/lhm absent)"
+                .into(),
+        _ => "gpu vendor unknown, no temp source".into(),
     }
 }
 /// Parse LHM/OHM WMI GPU temperature probe output (pure):
@@ -1289,15 +1362,37 @@ fn finish_non_nvidia_gpu(stats: &mut PcStats,
     if let Some(t) = lhm {
         let (src, _) = gpu_temp_choice(&vendor,
             false, false, true, false);
+        for g in stats.gpus.iter_mut().filter(|g| g.primary) {
+            g.temp_c = Some(t);
+            g.temp_source = Some(src.into());
+        }
         set_gpu_temp(stats, Some(t), src);
         return;
     }
-    let (_, fallback) = gpu_temp_choice(&vendor,
-        false, false, false, vendor == "intel");
+    let driver_dll = gpu_driver_dll_present(&vendor);
+    let fallback = gpu_temp_fallback(&vendor,
+        stats.gpu_discrete, driver_dll);
     // Intel: source names the pending proxy so merge can
     // fill it; the value stays null until package DTS lands.
     set_gpu_temp(stats, None, &format!(
         "{fallback}; {nvidia_note}"));
+}
+
+/// Vendor driver DLL presence (ADL / IGCL) for fallback
+/// honesty; presence alone never fabricates a reading.
+fn gpu_driver_dll_present(vendor: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let names: &[&str] = match vendor {
+            "amd" => &["atiadlxx.dll", "atiadlxy.dll"],
+            "intel" => &["IntelControlLib.dll", "ze_loader.dll"],
+            _ => &[],
+        };
+        names.iter().any(|n| std::path::Path::new(
+            &format!(r"C:\Windows\System32\{n}")).exists())
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = vendor; false }
 }
 
 impl GpuSampler {
@@ -1439,6 +1534,7 @@ mod gpu_win {
         name: String,
         vendor_id: u32,
         total_gb: Option<f64>,
+        dedicated_gb: f64,
         luid: (u32, i32),
     }
 
@@ -1446,17 +1542,17 @@ mod gpu_win {
     /// Graphics 730"), total GPU memory (dedicated + shared — for
     /// integrated graphics the shared pool is the usable VRAM), and
     /// LUID to match performance-counter instances.
-    fn dxgi_adapter() -> Option<Adapter> {
+    fn dxgi_adapters() -> Vec<Adapter> {
         unsafe {
             let mut factory: *mut c_void = std::ptr::null_mut();
             if CreateDXGIFactory1(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
-                return None;
+                return Vec::new();
             }
             // IDXGIFactory1::EnumAdapters1 is vtable slot 12.
             type EnumAdapters1 =
                 unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
             let enum_adapters: EnumAdapters1 = vtable_fn(factory, 12);
-            let mut best: Option<(usize, Adapter)> = None;
+            let mut all: Vec<Adapter> = Vec::new();
             for i in 0..16u32 {
                 let mut adapter: *mut c_void = std::ptr::null_mut();
                 if enum_adapters(factory, i, &mut adapter) < 0 || adapter.is_null() {
@@ -1501,20 +1597,17 @@ mod gpu_win {
                     desc.dedicated_video_memory + desc.shared_system_memory;
                 let cand = Adapter {
                     vendor_id: desc.vendor_id,
+                    dedicated_gb: desc.dedicated_video_memory
+                        as f64 / 1_073_741_824.0,
                     name,
                     total_gb: (total_bytes > 0)
                         .then(|| total_bytes as f64 / 1_073_741_824.0),
                     luid: (desc.adapter_luid.low, desc.adapter_luid.high),
                 };
-                // Prefer the adapter with the most dedicated VRAM
-                // (a real dGPU over the iGPU when both exist).
-                let score = desc.dedicated_video_memory;
-                if best.as_ref().map_or(true, |(s, _)| score > *s) {
-                    best = Some((score, cand));
-                }
+                all.push(cand);
             }
             release(factory);
-            best.map(|(_, a)| a)
+            all
         }
     }
 
@@ -1625,11 +1718,34 @@ mod gpu_win {
         }
 
         pub fn sample(&mut self, stats: &mut super::PcStats) {
-            let adapter = dxgi_adapter();
-            if let Some(a) = &adapter {
+            let adapters = dxgi_adapters();
+            let dedicated: Vec<f64> = adapters.iter()
+                .map(|a| a.dedicated_gb).collect();
+            let primary = super::gpu_primary_index(&dedicated);
+            stats.gpus = adapters.iter().enumerate()
+                .map(|(i, a)| {
+                    let vendor = super::gpu_vendor_from_pci_id(
+                        a.vendor_id).to_string();
+                    let discrete = super::is_discrete_gpu(
+                        &a.name, a.dedicated_gb);
+                    super::GpuInfo {
+                        name: a.name.clone(),
+                        temp_source: Some(
+                            super::gpu_temp_fallback(
+                                &vendor, discrete, false)),
+                        vendor, discrete,
+                        primary: Some(i) == primary,
+                        mem_total_gb: a.total_gb,
+                        temp_c: None,
+                    }
+                }).collect();
+            let adapter = primary.and_then(|i| adapters.get(i));
+            if let Some(a) = adapter {
                 stats.gpu_vendor = Some(
                     super::gpu_vendor_from_pci_id(a.vendor_id)
                         .to_string());
+                stats.gpu_discrete = super::is_discrete_gpu(
+                    &a.name, a.dedicated_gb);
                 stats.gpu_name = Some(a.name.clone());
                 stats.gpu_mem_total_gb = a.total_gb;
             }
@@ -1641,7 +1757,7 @@ mod gpu_win {
                     return;
                 }
             }
-            let luid = adapter.as_ref().map(|a| a.luid);
+            let luid = adapter.map(|a| a.luid);
             let engine = self.counter_items(self.engine);
             if let Some(pct) = super::aggregate_engine_util(&engine, luid) {
                 stats.gpu_pct = Some(pct);
@@ -2133,6 +2249,10 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
                         slot.gpu_name = gpu.gpu_name;
                         slot.gpu_vendor = gpu.gpu_vendor;
+                        slot.gpu_discrete = gpu.gpu_discrete;
+                        if !gpu.gpus.is_empty() {
+                            slot.gpus = gpu.gpus;
+                        }
                         slot.gpu_util_source = gpu.gpu_util_source;
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
@@ -2222,6 +2342,10 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
                 stats.gpu_name = slot.gpu_name.clone();
                 stats.gpu_vendor = slot.gpu_vendor.clone();
+                stats.gpu_discrete = slot.gpu_discrete;
+                if !slot.gpus.is_empty() {
+                    stats.gpus = slot.gpus.clone();
+                }
                 stats.gpu_util_source = slot.gpu_util_source.clone();
                 stats.gpu_watts = slot.gpu_watts;
                 stats.gpu_watts_limit = slot.gpu_watts_limit;
@@ -2237,8 +2361,9 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_temp_sampled_ms;
                 }
                 // Intel iGPU proxy: package DTS, labeled.
-                if let Some((t, src)) = igpu_proxy_temp(
+                if let Some((t, src)) = igpu_proxy_temp_ex(
                     stats.gpu_vendor.as_deref(),
+                    stats.gpu_discrete,
                     stats.gpu_temp_c,
                     stats.cpu_package_temp_c.or(stats.cpu_temp_c)
                         .filter(|_| stats.cpu_temp_source
@@ -2248,6 +2373,11 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     stats.gpu_temp_source = Some(src.into());
                     stats.gpu_temp_sampled_ms =
                         stats.cpu_temp_sampled_ms;
+                    for g in stats.gpus.iter_mut()
+                        .filter(|g| g.primary) {
+                        g.temp_c = Some(t);
+                        g.temp_source = Some(src.into());
+                    }
                     log_gpu_thermal("intel", Some(t), src,
                         "no measured igpu sensor");
                 }
@@ -3153,6 +3283,17 @@ mod tests {
         assert_eq!(parse_lhm_gpu_temp("81"), Some(81.0));
         assert_eq!(parse_lhm_gpu_temp(""), None);
         assert_eq!(parse_lhm_gpu_temp("999"), None);
+        // Multi-GPU primary + discrete/Arc honesty.
+        assert_eq!(gpu_primary_index(&[0.0, 8.0, 0.5]), Some(1));
+        assert_eq!(gpu_primary_index(&[]), None);
+        assert!(is_discrete_gpu("Intel(R) Arc(TM) A770", 16.0));
+        assert!(!is_discrete_gpu("Intel(R) UHD Graphics", 0.0));
+        assert_eq!(igpu_proxy_temp_ex(Some("intel"), true,
+            None, Some(83.0)), None);
+        assert!(gpu_temp_fallback("intel", true, false)
+            .contains("proxy not applicable"));
+        assert!(gpu_temp_fallback("amd", true, true)
+            .contains("adl dll present"));
     }
 
     #[test]

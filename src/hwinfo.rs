@@ -297,6 +297,27 @@ pub fn sensor_catalog(basic: &Value, detail: &Value) -> Value {
                     .unwrap_or(sampled));
         }
     }
+    // Per-GPU entries (multi-GPU): temp/VRAM per adapter,
+    // source-labeled; unavailable temp ships no value entry.
+    if let Some(gpus) = basic["gpus"].as_array() {
+        for (i, g) in gpus.iter().enumerate() {
+            let name = g["name"].as_str().unwrap_or("GPU");
+            let vendor = g["vendor"].as_str().unwrap_or("unknown");
+            let src = g["temp_source"].as_str().unwrap_or("");
+            if let Some(t) = g["temp_c"].as_f64() {
+                push(&mut out, format!("gpu{i}.temp_c"),
+                    format!("{name} ({vendor}) temperature"),
+                    "gpu", "\u{b0}C", t, src,
+                    basic["gpu_temp_sampled_ms"].as_u64()
+                        .unwrap_or(sampled));
+            }
+            if let Some(m) = g["mem_total_gb"].as_f64() {
+                push(&mut out, format!("gpu{i}.mem_total_gb"),
+                    format!("{name} ({vendor}) memory total"),
+                    "gpu", "GB", m, "dxgi adapter", sampled);
+            }
+        }
+    }
     if let Some(w) = basic["watts"].as_object() {
         for (key, label) in [("cpu", "CPU power"),
             ("gpu", "GPU power"), ("gpu_limit", "GPU power limit"),

@@ -2425,6 +2425,9 @@ fun PcStatsCard(
                     key("gpu", GaugeStability.displayKey(st.gpuPct, gpuTemp)) {
                         statRow("GPU core", st.gpuPct, gpuTemp, "gpu")
                     }
+                    st.gpuSummary?.let { summary ->
+                        Text(summary, color = Dim, fontSize = 11.sp)
+                    }
                     Power.gpuTempSourceLabel(st.gpuVendor,
                         st.gpuTempSource)?.let { label ->
                         if (gpuTemp.isNotEmpty()) Text(label,

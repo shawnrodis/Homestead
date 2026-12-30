@@ -214,7 +214,12 @@ AMD/Intel via LibreHardwareMonitor/WMI when running, and
 Intel iGPU falls back to package DTS labeled
 "intel-igpu/package-dts (proxy, not measured iGPU)" in
 payload, catalog, card, log, and health line; AMD without
-LHM stays null with the fallback reason logged.
+LHM stays null with the fallback reason logged. All
+adapters enumerate via DXGI (name/vendor/VRAM, primary =
+most dedicated VRAM) with per-GPU catalog entries and a
+multi-GPU card summary; Intel Arc/discrete never gets the
+package proxy, and ADL/IGCL DLL presence is named in the
+fallback reason when no measured path reads.
 
 Patched 2026-12-28 (desktop v2.11.0 Windows): I
 hardened Homestead against antivirus false positives

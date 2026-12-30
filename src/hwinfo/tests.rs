@@ -253,6 +253,22 @@ fn sensor_catalog_flattens_basic_and_detail_generically() {
         &json!({}));
     assert!(cat2.as_array().unwrap().iter()
         .all(|e| e["id"] != "cpu_thermal_throttling"));
+    // Per-GPU catalog entries (multi-GPU).
+    let cat3 = sensor_catalog(&json!({"sampled_ms": 1000,
+        "gpu_temp_sampled_ms": 990,
+        "gpus": [
+            {"name": "Intel UHD", "vendor": "intel",
+             "temp_c": 83.0, "mem_total_gb": 8.0,
+             "temp_source": "intel-igpu/package-dts (proxy)"},
+            {"name": "Intel Arc A770", "vendor": "intel",
+             "temp_c": null, "mem_total_gb": 16.0,
+             "temp_source": "unavailable"}]}),
+        &json!({}));
+    let ids: Vec<&str> = cat3.as_array().unwrap().iter()
+        .filter_map(|e| e["id"].as_str()).collect();
+    assert!(ids.contains(&"gpu0.temp_c"), "{ids:?}");
+    assert!(ids.contains(&"gpu1.mem_total_gb"), "{ids:?}");
+    assert!(!ids.contains(&"gpu1.temp_c"), "{ids:?}");
     assert_eq!(by_id("watts.gpu").unwrap()["unit"], "W");
     assert_eq!(by_id("gpu.core_clock_mhz").unwrap()["unit"],
         "MHz");

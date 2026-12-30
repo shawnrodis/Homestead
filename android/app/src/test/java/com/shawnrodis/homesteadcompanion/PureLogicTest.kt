@@ -61,6 +61,16 @@ class WolTest {
         assertNull(Power.gpuTempSourceLabel(null, null))
     }
 
+    @Test fun gpuSummaryMultiGpu() {
+        assertNull(Power.gpuSummaryLines(
+            listOf(Triple("UHD", "intel", 83.0))))
+        val lines = Power.gpuSummaryLines(listOf(
+            Triple("Intel UHD", "intel", 83.0),
+            Triple("Intel Arc A770", "intel", null)))!!
+        assertTrue(lines.contains("83\u00b0C"))
+        assertTrue(lines.contains("temp unavailable"))
+    }
+
     @Test fun versionHandshakeAndLogsErrors() {
         // Both ends named; older desktop reads unknown,
         // never blank (2026-12-28 handshake).

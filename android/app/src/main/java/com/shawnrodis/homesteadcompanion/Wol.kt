@@ -279,6 +279,7 @@ object Power {
         val cpuThermalThrottlingLog: Boolean? = null,
         val gpuTempC: Double? = null,
         val gpuVendor: String? = null,
+        val gpuSummary: String? = null,
         val cpuTempSource: String? = null,
         val gpuTempSource: String? = null,
         val cpuTempSampledMs: Long? = null,
@@ -1124,6 +1125,17 @@ object Power {
         }
     }
 
+    /** Multi-GPU summary lines (pure): name (vendor) temp
+     *  or unavailable; null when fewer than two GPUs. */
+    fun gpuSummaryLines(
+        gpus: List<Triple<String, String, Double?>>): String? {
+        if (gpus.size < 2) return null
+        return gpus.joinToString("\n") { (name, vendor, temp) ->
+            "$name ($vendor) " + (temp?.let {
+                "%.0f\u00b0C".format(it) } ?: "temp unavailable")
+        }
+    }
+
     fun isStats404(e: Exception): Boolean =
         (e as? ApiException)?.status == 404 ||
             e.message?.contains("404") == true ||
@@ -1373,6 +1385,17 @@ object Power {
                         ?.let { it != 0.0 },
             gpuTempC = gpuTemp,
             gpuVendor = cleanStr(o, "gpu_vendor"),
+            gpuSummary = gpuSummaryLines(
+                o.optJSONArray("gpus")?.let { arr ->
+                    (0 until arr.length()).map { i ->
+                        val g = arr.optJSONObject(i)
+                        Triple(g?.optString("name") ?: "GPU",
+                            g?.optString("vendor") ?: "unknown",
+                            if (g?.has("temp_c") == true &&
+                                !g.isNull("temp_c"))
+                                g.getDouble("temp_c") else null)
+                    }
+                } ?: emptyList()),
             cpuTempSource = cpuTempSrc, gpuTempSource = gpuTempSrc,
             cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
                 .takeIf { it > 0 },
@@ -1540,6 +1563,7 @@ object Power {
             o.put("cpu_thermal_throttling_log", it) }
         stats.gpuTempC?.let { o.put("gpu_temp_c", it) }
         stats.gpuVendor?.let { o.put("gpu_vendor", it) }
+        stats.gpuSummary?.let { o.put("gpu_summary", it) }
         stats.cpuTempSource?.let { o.put("cpu_temp_source", it) }
         stats.gpuTempSource?.let { o.put("gpu_temp_source", it) }
         stats.cpuTempSampledMs?.let { o.put("cpu_temp_sampled_ms", it) }
@@ -1620,6 +1644,18 @@ object Power {
                     else null,
                 gpuTempC = d("gpu_temp_c"),
                 gpuVendor = cleanStr(o, "gpu_vendor"),
+                gpuSummary = cleanStr(o, "gpu_summary"),
+            gpuSummary = gpuSummaryLines(
+                o.optJSONArray("gpus")?.let { arr ->
+                    (0 until arr.length()).map { i ->
+                        val g = arr.optJSONObject(i)
+                        Triple(g?.optString("name") ?: "GPU",
+                            g?.optString("vendor") ?: "unknown",
+                            if (g?.has("temp_c") == true &&
+                                !g.isNull("temp_c"))
+                                g.getDouble("temp_c") else null)
+                    }
+                } ?: emptyList()),
                 cpuTempSource = cleanStr(o, "cpu_temp_source"),
                 gpuTempSource = cleanStr(o, "gpu_temp_source"),
                 cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
