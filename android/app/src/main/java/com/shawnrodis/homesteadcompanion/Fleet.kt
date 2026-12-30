@@ -776,6 +776,45 @@ object Fleet {
                 pending = false)
         else incoming
 
+    /** Catalog re-check threshold: the desktop marks a
+     *  catalog stale past one hour (or when its age is
+     *  unknown / LR names a stale reason); Companion uses
+     *  the same line to decide whether opening Apps or
+     *  pulling down should ask Launching Reality to
+     *  re-check, instead of a manual Refresh catalog
+     *  button. A fresh catalog is left alone so tab opens
+     *  do not burn GitHub rate limit, and a catalog LR
+     *  already says is rate-limited is not asked again
+     *  until that window passes. Pure. */
+    const val CATALOG_RECHECK_AGE_SECS = 3600L
+
+    data class CatalogRecheck(val ask: Boolean,
+                              val reason: String)
+
+    fun catalogRecheck(c: Catalog?,
+                       nowMs: Long): CatalogRecheck {
+        if (c == null)
+            return CatalogRecheck(false, "unreachable")
+        if (!c.lrInstalled)
+            return CatalogRecheck(false, "lr-not-installed")
+        val rateUntilMs = c.rateLimitUntil?.toLongOrNull()
+            ?.let { if (it > 1_000_000_000_000L) it
+                    else it * 1000 }
+        if (rateUntilMs != null && rateUntilMs > nowMs)
+            return CatalogRecheck(false, "rate-limited")
+        val age = c.catalogAgeSecs
+        return when {
+            age == null -> CatalogRecheck(true,
+                "catalog-age-unknown")
+            age > CATALOG_RECHECK_AGE_SECS ->
+                CatalogRecheck(true,
+                    "catalog-age-over-threshold")
+            c.catalogStale -> CatalogRecheck(true,
+                "catalog-stale")
+            else -> CatalogRecheck(false, "catalog-fresh")
+        }
+    }
+
     /** Per-computer verdict counts for one log line (pure),
      *  so a refresh log shows the outcome per computer
      *  without a screenshot of the tiles. */

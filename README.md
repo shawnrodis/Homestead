@@ -202,14 +202,16 @@ not). The log names the trigger, source, and each card's
 age.
 
 Patched 2026-12-30 (Companion v0.14.0): the Apps tab has
-no Refresh button. Opening the tab or pulling down
-refreshes it — cached fleet data shows instantly with its
-age, each computer updates as it answers, and a pull
-during a refresh joins that refresh instead of starting
-another. Refresh catalog stays: that one asks Launching
-Reality on the chosen computer to re-check its catalog.
-The log names the trigger, each computer's cache age,
-fetch time, and update verdicts.
+no Refresh or Refresh catalog button. Opening the tab or
+pulling down refreshes it — cached fleet data shows
+instantly with its age, each computer updates as it
+answers, and a pull during a refresh joins that refresh
+instead of starting another. A stale catalog (or one over
+an hour old) asks Launching Reality on that computer to
+re-check itself, then the fleet re-fetches; a fresh or
+rate-limited catalog is left alone. The log names the
+trigger, each computer's cache and catalog age, the
+re-check decision and reason, fetch time, and verdicts.
 
 Patched 2026-12-30 (desktop v2.11.0 + Companion v0.14.0):
 CPU temperature and thermal throttling no longer depend on

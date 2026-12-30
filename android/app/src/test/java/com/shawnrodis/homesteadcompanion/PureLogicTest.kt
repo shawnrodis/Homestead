@@ -1037,6 +1037,48 @@ class FleetRefreshSpeedTest {
             Fleet.verdictSummary(null))
     }
 
+    @Test fun catalogRecheckOnlyWhenStaleOrOld() {
+        val now = 1_800_000_000_000L
+        // Fresh catalog: tab open / pull-down must not
+        // re-ask LR (GitHub rate limit).
+        assertEquals(false,
+            Fleet.catalogRecheck(catalog(), now).ask)
+        assertEquals("catalog-fresh",
+            Fleet.catalogRecheck(catalog(), now).reason)
+        // Past the one-hour threshold: ask.
+        val old = catalog().copy(catalogAgeSecs = 3601)
+        assertTrue(Fleet.catalogRecheck(old, now).ask)
+        assertEquals("catalog-age-over-threshold",
+            Fleet.catalogRecheck(old, now).reason)
+        // Exactly at the threshold is not past it.
+        assertEquals(false, Fleet.catalogRecheck(
+            catalog().copy(catalogAgeSecs = 3600), now).ask)
+        // Stale flag / unknown age: ask.
+        assertTrue(Fleet.catalogRecheck(
+            catalog().copy(catalogStale = true), now).ask)
+        assertEquals("catalog-age-unknown",
+            Fleet.catalogRecheck(
+                catalog().copy(catalogAgeSecs = null),
+                now).reason)
+        // Rate-limited window still open: do not ask again
+        // even though the catalog is old; once it passes,
+        // ask.
+        val limited = old.copy(
+            rateLimitUntil = "${now / 1000 + 600}")
+        assertEquals("rate-limited",
+            Fleet.catalogRecheck(limited, now).reason)
+        assertEquals(false,
+            Fleet.catalogRecheck(limited, now).ask)
+        assertTrue(Fleet.catalogRecheck(
+            limited, now + 601_000).ask)
+        // Nothing to ask: unreachable or no LR there.
+        assertEquals("unreachable",
+            Fleet.catalogRecheck(null, now).reason)
+        assertEquals("lr-not-installed",
+            Fleet.catalogRecheck(
+                old.copy(lrInstalled = false), now).reason)
+    }
+
     @Test fun cachedLabelAlwaysNamesAge() {
         assertTrue(Fleet.cachedLabel(0L, 300_000L)
             .contains("5m old"))

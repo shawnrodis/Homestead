@@ -169,6 +169,62 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     var fallbackLogs by remember { mutableStateOf(false) }
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
+    fun queueAction(pc: PairedPc, action: String,
+                    app: Fleet.FleetApp?, confirm: Boolean = false,
+                    onDone: (Fleet.LrStatus) -> Unit = {})
+        : Boolean {
+        // Per-computer key: an automatic catalog re-check
+        // on one computer must not lock out another's.
+        val key = pc.id + "|" + (app?.id ?: "(catalog)")
+        if (!actionLock.tryAcquire(key)) {
+            DiagLog.log(ctx, "lr-action ${pc.name}: double-press " +
+                "ignored action=$action app=$key (locked until terminal)")
+            return false
+        }
+        busyApps[key] = true
+        val label = if (app == null && action == "refresh")
+            "catalog re-check" else action
+        progress[key] = "$label queued…"
+        Thread {
+            try {
+                val queued = Fleet.lrAction(ctx, pc, action,
+                    app?.id ?: "", confirm)
+                val done = Fleet.awaitAction(ctx, pc, queued.id) {
+                    st ->
+                    android.os.Handler(
+                        android.os.Looper.getMainLooper()).post {
+                        progress[key] = "$label: ${st.state}" +
+                            (st.detail?.let { " — $it" } ?: "")
+                    }
+                }
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post {
+                        actionLock.release(key)
+                        busyApps[key] = false
+                        progress[key] = "$label: ${done.state}" +
+                            (done.detail?.let { " — $it" } ?: "") +
+                            if (done.relaunch == true)
+                                " (relaunched)" else ""
+                        actionMsg = "${app?.label ?: "Catalog"} " +
+                            "$label on ${pc.name}: ${done.state}" +
+                            (done.detail?.let { " — $it" } ?: "")
+                        onDone(done)
+                    }
+            } catch (e: Exception) {
+                android.os.Handler(android.os.Looper.getMainLooper())
+                    .post {
+                        actionLock.release(key)
+                        busyApps[key] = false
+                        progress[key] = "$label failed: ${e.message}"
+                        actionMsg = e.message
+                        onDone(Fleet.LrStatus("", "failed",
+                            e.message, null))
+                    }
+            }
+        }.apply { isDaemon = true }.start()
+        return true
+    }
+
     // Every trigger (tab open, pull-down, an action landing)
     // runs this same cache-first progressive path: cached
     // catalogs stay on screen labeled with their age, each
@@ -176,6 +232,13 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // that arrives mid-refresh joins the in-flight fetch
     // instead of starting a second one. The trigger source
     // is logged so a log alone shows why a refresh ran.
+    // Tab-open / pull-down also refresh the catalog itself
+    // as needed: when a computer's catalog lands stale or
+    // past the age threshold, Launching Reality there is
+    // asked to re-check (the old Refresh catalog button),
+    // then the fleet re-fetches. Fresh catalogs are not
+    // re-asked. The decision is logged either way with
+    // trigger, reason, and catalog age.
     fun refresh(source: String) {
         if (loading) {
             DiagLog.log(ctx, "fleet fetch: refresh " +
@@ -234,6 +297,38 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             existing, incoming)
                         else existing
                     }
+                    if (source == "tab-open" ||
+                        source == "pull-down") {
+                        val c = incoming.catalog
+                        val verdict = Fleet.catalogRecheck(
+                            c, System.currentTimeMillis())
+                        DiagLog.log(ctx,
+                            "fleet catalog-auto ${pcs[i].name}: " +
+                            "trigger=$source " +
+                            "ask=${verdict.ask} " +
+                            "reason=${verdict.reason} " +
+                            "catalog_age_s=" +
+                            "${c?.catalogAgeSecs ?: "unknown"} " +
+                            "threshold_s=" +
+                            "${Fleet.CATALOG_RECHECK_AGE_SECS} " +
+                            "catalog_stale=" +
+                            "${c?.catalogStale ?: "unknown"} " +
+                            "stale_reason=" +
+                            "${c?.catalogStaleReason ?: "none"} " +
+                            "rate_limit_until=" +
+                            "${c?.rateLimitUntil ?: "none"}")
+                        if (verdict.ask) {
+                            val queued = queueAction(
+                                pcs[i], "refresh", null) {
+                                refresh("catalog-auto") }
+                            if (!queued) DiagLog.log(ctx,
+                                "fleet catalog-auto " +
+                                "${pcs[i].name}: re-check " +
+                                "already in flight " +
+                                "(trigger=$source) — its " +
+                                "landing refresh covers this")
+                        }
+                    }
                     val key = "$gen|${pcs[i].id}"
                     if (renderLogged.add(key)) {
                         // Next main-loop turn: recomposition
@@ -277,58 +372,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             pcs.indexOfFirst { it.id == sel.id }) }
     val catalog = selectedFleet?.catalog
 
-    fun queueAction(pc: PairedPc, action: String,
-                    app: Fleet.FleetApp?, confirm: Boolean = false,
-                    onDone: (Fleet.LrStatus) -> Unit = {}) {
-        val key = app?.id ?: "(catalog)"
-        if (!actionLock.tryAcquire(key)) {
-            DiagLog.log(ctx, "lr-action ${pc.name}: double-press " +
-                "ignored action=$action app=$key (locked until terminal)")
-            return
-        }
-        busyApps[key] = true
-        progress[key] = "$action queued…"
-        Thread {
-            try {
-                val queued = Fleet.lrAction(ctx, pc, action,
-                    app?.id ?: "", confirm)
-                val done = Fleet.awaitAction(ctx, pc, queued.id) {
-                    st ->
-                    android.os.Handler(
-                        android.os.Looper.getMainLooper()).post {
-                        progress[key] = "$action: ${st.state}" +
-                            (st.detail?.let { " — $it" } ?: "")
-                    }
-                }
-                android.os.Handler(android.os.Looper.getMainLooper())
-                    .post {
-                        actionLock.release(key)
-                        busyApps[key] = false
-                        progress[key] = "$action: ${done.state}" +
-                            (done.detail?.let { " — $it" } ?: "") +
-                            if (done.relaunch == true)
-                                " (relaunched)" else ""
-                        actionMsg = "${app?.label ?: "Catalog"} " +
-                            "$action on ${pc.name}: ${done.state}" +
-                            (done.detail?.let { " — $it" } ?: "")
-                        onDone(done)
-                    }
-            } catch (e: Exception) {
-                android.os.Handler(android.os.Looper.getMainLooper())
-                    .post {
-                        actionLock.release(key)
-                        busyApps[key] = false
-                        progress[key] = "$action failed: ${e.message} — tap to retry"
-                        actionMsg = e.message
-                        onDone(Fleet.LrStatus("", "failed",
-                            e.message, null))
-                    }
-            }
-        }.apply { isDaemon = true }.start()
-    }
-
-    // No Refresh button: opening the tab and pulling down
-    // both refresh; the header only names the state.
+    // No Refresh / Refresh catalog buttons: opening the
+    // tab and pulling down both refresh, and a stale
+    // catalog re-checks itself; the header only names
+    // the state.
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Apps", fontSize = 20.sp, fontWeight = FontWeight.Bold,
             color = Txt, modifier = Modifier.weight(1f))
@@ -507,10 +554,6 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         @OptIn(ExperimentalLayoutApi::class)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ActionChip(if (busyApps["(catalog)"] == true) "Refreshing catalog…" else "Refresh catalog", enabled = busyApps["(catalog)"] != true) {
-                queueAction(selected, "refresh", null) {
-                    refresh("catalog-action") }
-            }
             val owed = catalog.apps.filter {
                 Fleet.updateVerdict(it) == "Update owed" }
             ActionChip(
@@ -518,7 +561,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 else "Update all (${owed.size})",
                 filled = owed.isNotEmpty(),
                 enabled = owed.isNotEmpty() &&
-                    owed.none { busyApps[it.id] == true }) {
+                    owed.none { busyApps[selected.id + "|" + it.id] == true }) {
                 // Sequential per-app queue with a landed
                 // confirmation per app (LR sequences the
                 // installs; Companion confirms each result).
@@ -551,7 +594,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 }.apply { isDaemon = true }.start()
             }
         }
-        progress["(catalog)"]?.let {
+        progress[selected.id + "|(catalog)"]?.let {
             Text(it, color = Dim, fontSize = 11.sp) }
     }
 
@@ -573,8 +616,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         key(app.id) {
                             AppTile(selected, app,
                                 expanded = expandedId == app.id,
-                                busy = busyApps[app.id] == true,
-                                progress = progress[app.id],
+                                busy = busyApps[selected.id + "|" + app.id] == true,
+                                progress = progress[selected.id + "|" + app.id],
                                 modifier = Modifier.weight(1f)) {
                                 expandedId =
                                     if (expandedId == app.id) null
@@ -598,7 +641,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     (catalog.apps + companionTile())
         .firstOrNull { it.id == expandedId }?.let { app ->
         val verdict = Fleet.updateVerdict(app)
-        val appBusy = busyApps[app.id] == true
+        val appBusy = busyApps[selected.id + "|" + app.id] == true
         val phoneOnly = app.logState == "phone_web_only"
         CardBox(borderColor = Accent) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -630,7 +673,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     (app.crashHint?.let { ": $it" } ?: ""),
                     color = Orange, fontSize = 11.sp)
             }
-            progress[app.id]?.let {
+            progress[selected.id + "|" + app.id]?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
             if (phoneOnly) {
                 Text(if (app.id == "companion")
