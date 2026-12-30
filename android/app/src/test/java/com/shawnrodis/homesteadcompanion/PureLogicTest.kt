@@ -457,7 +457,9 @@ class SendLogIssueUrlTest {
         assertEquals(1, health.drift.size)
         assertTrue(health.drift[0].contains("DESKTOP v1.3.0"))
         assertTrue(health.drift[0].contains("SERVER v1.4.0"))
-        assertTrue(health.staleWarnings.any {
+        // State 60 s old is fresh (heartbeat 60 s): no
+        // stale warning despite the flag.
+        assertTrue(health.staleWarnings.none {
             it.contains("SERVER") })
         // Unknown is never "Current".
         assertEquals("Unknown", Fleet.updateVerdict(
@@ -472,6 +474,30 @@ class SendLogIssueUrlTest {
                 .copy(updateState = "current")))
         assertEquals("Update owed", Fleet.updateVerdict(
             app("picket", "1.3.0", "1.4.0")))
+    }
+
+    @Test fun fleetDriftIgnoresCrossOsPatchStamps() {
+        fun app(patch: String, installedPatch: String) =
+            Fleet.FleetApp("homestead", "Homestead",
+                "available", true, "2.11.0", "2.11.0",
+                patch, null, "current", false,
+                installedPatchAt = installedPatch)
+        fun catalog(os: String, a: Fleet.FleetApp) =
+            Fleet.Catalog("PC", "2.11.0", "b", "service",
+                true, "0.1.0", 26, false, null, 26,
+                "999999", null, listOf(a),
+                catalogStale = true,
+                catalogStaleReason = "rate limited", os = os)
+        val health = Fleet.health(listOf(
+            Fleet.PcFleet("DESKTOP",
+                catalog("windows", app("100", "100"))),
+            Fleet.PcFleet("MAC",
+                catalog("macos", app("200", "200"))),
+        ))
+        // Same version current on both OSes: no drift, and
+        // a 26 s-old rate-limited catalog is not a warning.
+        assertEquals(0, health.drift.size)
+        assertEquals(0, health.staleWarnings.size)
     }
 
     @Test fun fleetErrorWordingAndRelayExclusion() {

@@ -1286,6 +1286,7 @@ fn fleet_dispatch(
     let envelope = |extra: Value| -> Value {
         let mut o = json!({
             "computer": hostname(),
+            "os": std::env::consts::OS,
             "version": env!("CARGO_PKG_VERSION"),
             "build_stamp": crate::crash::BUILD_STAMP,
             "served_by": served_by,

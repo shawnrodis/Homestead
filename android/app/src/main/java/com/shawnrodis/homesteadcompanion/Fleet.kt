@@ -72,6 +72,7 @@ object Fleet {
         // defaults, so positional constructors keep working.
         val catalogStale: Boolean = false,
         val catalogStaleReason: String? = null,
+        val os: String? = null,
     )
 
     data class AppLogs(
@@ -243,6 +244,7 @@ object Fleet {
             catalogStale = lr?.optBoolean(
                 "catalog_stale", false) ?: false,
             catalogStaleReason = str(catalog, "stale_reason"),
+            os = str(o, "os"),
             catalogAgeSecs = longOrNull(catalog, "age_secs"),
             rateLimitUntil = if (catalog == null
                 || catalog.isNull("rate_limit_until")) null
@@ -440,43 +442,65 @@ object Fleet {
             if (!c.lrInstalled) {
                 stale += "${pc.pcName}: Launching Reality not " +
                     "installed / never run — versions unknown"
-            } else if (c.lrStale) {
+            } else if (c.lrStale &&
+                (c.lrAgeSecs == null || c.lrAgeSecs > 600)) {
+                // Heartbeat is 60 s; a seconds-old state is
+                // fresh whatever a stale flag says.
                 stale += "${pc.pcName}: Launching Reality state " +
                     "stale (${ageLabel(c.lrAgeSecs)})" +
                     (c.lrStaleReason?.let { " — $it" } ?: "")
-            } else if (c.catalogStale) {
+            } else if (c.catalogStale &&
+                (c.catalogAgeSecs == null ||
+                    c.catalogAgeSecs > 3600)) {
+                // Rate-limited but recently successful is
+                // normal operation, not an orange warning.
                 stale += "${pc.pcName}: catalog stale " +
                     "(${ageLabel(c.catalogAgeSecs)})" +
                     (c.catalogStaleReason?.let { " — $it" } ?: "")
             }
-            if (c.rateLimitUntil != null) {
+            if (c.rateLimitUntil != null &&
+                (c.catalogAgeSecs == null ||
+                    c.catalogAgeSecs > 3600)) {
                 stale += "${pc.pcName}: catalog rate-limited " +
                     "until ${timeLabel(c.rateLimitUntil)}"
             }
         }
         val drift = mutableListOf<String>()
-        val byApp = mutableMapOf<String, MutableList<Pair<String, FleetApp>>>()
+        // (pc, os, app). Patch/build stamps are per-platform
+        // asset timestamps: a Mac DMG and a Windows Setup of
+        // the same version always differ, so comparing raw
+        // stamps across OS flagged every current app as
+        // drift (2026-12-30). Version compares everywhere;
+        // installed patch stamps only within the same OS.
+        val byApp = mutableMapOf<String,
+            MutableList<Triple<String, String?, FleetApp>>>()
         for (pc in pcs) {
             val c = pc.catalog ?: continue
             for (app in c.apps) {
                 if (app.installedVersion != null) {
                     byApp.getOrPut(app.id) { mutableListOf() } +=
-                        pc.pcName to app
+                        Triple(pc.pcName, c.os, app)
                 }
             }
         }
         for ((_, entries) in byApp.toSortedMap()) {
+            if (entries.size < 2) continue
             val versions = entries.map {
-                it.second.installedVersion +
-                    (it.second.patchAt?.let { p -> " (patch $p)" } ?: "")
-            }.distinct()
-            if (entries.size > 1 && versions.size > 1) {
-                val label = entries.first().second.label
-                drift += "$label differs: " + entries.joinToString(
-                    ", ") { (pc, app) ->
-                    "$pc v${app.installedVersion}" +
-                        (app.installedPatchAt?.let { " patch $it" } ?: "")
+                it.third.installedVersion }.distinct()
+            val patchDrift = entries.groupBy { it.second }
+                .values.any { sameOs ->
+                    sameOs.size > 1 && sameOs.map {
+                        it.third.installedPatchAt
+                    }.filterNotNull().distinct().size > 1 &&
+                    sameOs.any {
+                        it.third.updateState == "owed" ||
+                        it.third.updateState == "update-owed" }
                 }
+            if (versions.size > 1 || patchDrift) {
+                val label = entries.first().third.label
+                drift += "$label differs: " + entries.joinToString(
+                    ", ") { (pc, _, app) ->
+                    "$pc v${app.installedVersion}" }
             }
         }
         return Health(reachable, pcs.size, owed, stale, drift,

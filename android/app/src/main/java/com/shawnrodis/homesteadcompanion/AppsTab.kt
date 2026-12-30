@@ -336,8 +336,12 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             Text("${Fleet.versionLabel(catalog.lrVersion)} · " +
                 "state ${Fleet.ageLabel(catalog.lrAgeSecs)} · " +
                 "catalog ${Fleet.ageLabel(catalog.catalogAgeSecs)}" +
-                if (catalog.lrStale) " · STALE" else "",
-                color = if (catalog.lrStale) Orange else Dim,
+                if (catalog.lrStale &&
+                    (catalog.lrAgeSecs == null ||
+                        catalog.lrAgeSecs > 600)) " · STALE" else "",
+                color = if (catalog.lrStale &&
+                    (catalog.lrAgeSecs == null ||
+                        catalog.lrAgeSecs > 600)) Orange else Dim,
                 fontSize = 12.sp)
             catalog.lrStaleReason?.let {
                 Text(it, color = Orange, fontSize = 11.sp) }
