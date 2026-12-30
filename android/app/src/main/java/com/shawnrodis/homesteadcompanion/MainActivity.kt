@@ -3984,18 +3984,10 @@ fun FindPhoneCard(run: (String, () -> Unit) -> Unit) {
                 FindPhone.openOverlaySettings(ctx)
             }
         }
-        val notificationsOn = FindPhone.notificationsEnabled(ctx) &&
-            FindPhone.postNotificationsGranted(ctx)
-        Text(
-            if (notificationsOn) "● Notifications allowed"
-            else "○ Notifications off — the ring alert cannot show",
-            color = if (notificationsOn) Green else Orange, fontSize = 12.sp,
-        )
-        if (!notificationsOn) {
-            ActionChip("Allow notifications") {
-                FindPhone.openNotificationSettings(ctx)
-            }
-        }
+        // No notifications status row: the listening channel is
+        // meant to stay muted, and the ring alert is the
+        // full-screen Stop screen, not a banner. Notification
+        // state is still recorded in diagnostics.
         // Location for desktop pulls, including with the app
         // closed: while-in-use permission alone makes Android
         // return no fix to the background listener (the false
