@@ -149,12 +149,19 @@ fn demanded_mask() -> u32 {
     mask
 }
 
+/// Detail-probe process spawns (PowerShell on Windows,
+/// system_profiler/sysctl/df on Mac): the before/after
+/// proof for batching — samples above vs spawns here.
+pub static PROBE_SPAWNS: AtomicU64 = AtomicU64::new(0);
+
 pub fn counters_line() -> String {
-    GROUPS.iter().enumerate()
-        .map(|(i, g)| format!(
-            "{g}={}", GROUP_SAMPLES[i].load(Ordering::Relaxed)))
-        .collect::<Vec<_>>()
-        .join(" ")
+    format!("{} probe_spawns={}",
+        GROUPS.iter().enumerate()
+            .map(|(i, g)| format!(
+                "{g}={}", GROUP_SAMPLES[i].load(Ordering::Relaxed)))
+            .collect::<Vec<_>>()
+            .join(" "),
+        PROBE_SPAWNS.load(Ordering::Relaxed))
 }
 
 /// Last sampled JSON per group + when. Payload reads only
@@ -436,6 +443,7 @@ fn flatten_group(out: &mut Vec<Value>,
 }
 
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
+    PROBE_SPAWNS.fetch_add(1, Ordering::Relaxed);
     let mut c = std::process::Command::new(cmd);
     c.args(args);
     let arg_strings: Vec<String> =
@@ -481,6 +489,28 @@ impl DetailSampler {
                 return v.clone();
             }
         }
+        // Windows: one PowerShell spawn fills every stale
+        // inventory group, so the hourly inventory burst is
+        // one process instead of four (patched 2026-12-30).
+        #[cfg(target_os = "windows")]
+        let v = {
+            let stale: Vec<&'static str> =
+                ["cpu", "memory", "disk", "system"]
+                    .into_iter()
+                    .filter(|g| self.static_cache.get(g)
+                        .map(|(_, at)| at.elapsed()
+                            >= Duration::from_secs(3600))
+                        .unwrap_or(true))
+                    .collect();
+            for (g, value) in platform::statics_batch(&stale) {
+                self.static_cache
+                    .insert(g, (value, Instant::now()));
+            }
+            self.static_cache.get(group)
+                .map(|(v, _)| v.clone())
+                .unwrap_or_else(|| json!({}))
+        };
+        #[cfg(not(target_os = "windows"))]
         let v = platform::static_inventory(group);
         self.static_cache
             .insert(group, (v.clone(), Instant::now()));
@@ -489,7 +519,7 @@ impl DetailSampler {
 
     fn sample(&mut self, group: &'static str,
               stats: &Arc<RwLock<crate::stats::PcStats>>) -> Value {
-        let mut value = match group {
+        let value = match group {
             // GPU detail rides the existing 1 s GPU thread
             // (NVML/nvidia-smi already warm there); this
             // thread only republishes what it measured.
@@ -504,13 +534,20 @@ impl DetailSampler {
                     _ => platform::dynamic(self, group),
                 }
             }
-            "network" => {
-                let mut v = platform::dynamic(self, group);
-                self.add_throughput(&mut v);
-                v
-            }
             _ => platform::dynamic(self, group),
         };
+        self.sample_with_dynamic(group, value)
+    }
+
+    /// Finish a sampled group: throughput deltas, cached
+    /// static inventory merged under dynamic values, empty
+    /// readings hidden. The dynamic value may come from a
+    /// batched read (one spawn for every due group).
+    fn sample_with_dynamic(&mut self, group: &'static str,
+                           mut value: Value) -> Value {
+        if group == "network" {
+            self.add_throughput(&mut value);
+        }
         // Merge cached static inventory under dynamic values.
         let statics = self.statics(group);
         if let (Some(dst), Some(src)) =
@@ -596,21 +633,43 @@ pub fn start_detail_sampler(
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
-            for (i, group) in GROUPS.iter().enumerate() {
-                if mask & (1 << i) == 0 {
-                    continue;
-                }
-                let due = last_sampled.get(group)
-                    .map(|at| at.elapsed()
-                        >= Duration::from_millis(
-                            GROUP_CADENCE_MS[i]))
-                    .unwrap_or(true);
-                if !due {
-                    continue;
-                }
+            // Every due group in one batched read (Windows:
+            // one PowerShell spawn for all of them instead
+            // of one per group). GPU rides its own thread
+            // and stays on the single-group path.
+            let due: Vec<(usize, &'static str)> = GROUPS
+                .iter().enumerate()
+                .filter(|(i, group)| {
+                    mask & (1 << i) != 0
+                        && last_sampled.get(group)
+                            .map(|at| at.elapsed()
+                                >= Duration::from_millis(
+                                    GROUP_CADENCE_MS[*i]))
+                            .unwrap_or(true)
+                })
+                .map(|(i, group)| (i, *group))
+                .collect();
+            for (i, group) in &due {
                 last_sampled.insert(group, Instant::now());
-                GROUP_SAMPLES[i].fetch_add(1, Ordering::Relaxed);
-                let value = sampler.sample(group, &stats);
+                GROUP_SAMPLES[*i].fetch_add(1, Ordering::Relaxed);
+            }
+            let batch_groups: Vec<&'static str> = due.iter()
+                .map(|(_, g)| *g)
+                .filter(|g| *g != "gpu")
+                .collect();
+            let mut dynamics: std::collections::HashMap<
+                &'static str, Value> =
+                platform::dynamic_batch(&mut sampler, &batch_groups)
+                    .into_iter().collect();
+            for (_, group) in &due {
+                let value = if *group == "gpu" {
+                    sampler.sample(group, &stats)
+                } else {
+                    sampler.sample_with_dynamic(
+                        group,
+                        dynamics.remove(group)
+                            .unwrap_or_else(|| json!({})))
+                };
                 if let Ok(mut cache) = detail_cache().write() {
                     cache.insert(group, (value, now_ms()));
                 }

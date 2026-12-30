@@ -29,6 +29,37 @@ pub fn static_inventory(group: &str) -> Value {
     }
 }
 
+/// Static inventory for several groups at once. Windows
+/// reads them in one PowerShell spawn; other platforms
+/// read per group (their sources are separate tools).
+pub fn statics_batch(groups: &[&'static str])
+    -> Vec<(&'static str, Value)>
+{
+    #[cfg(target_os = "windows")]
+    return win::statics_batch(groups);
+    #[cfg(not(target_os = "windows"))]
+    return groups.iter()
+        .map(|g| (*g, static_inventory(g))).collect();
+}
+
+/// Dynamic values for several due groups at once. Windows
+/// reads them in one PowerShell spawn (patched 2026-12-30);
+/// other platforms read per group. Same values, same
+/// cadences — fewer processes.
+pub fn dynamic_batch(
+    sampler: &mut DetailSampler,
+    groups: &[&'static str],
+) -> Vec<(&'static str, Value)> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = sampler;
+        return win::dynamic_batch(groups);
+    }
+    #[cfg(not(target_os = "windows"))]
+    return groups.iter()
+        .map(|g| (*g, dynamic(sampler, g))).collect();
+}
+
 /// Dynamic values per group at the group's cadence.
 pub fn dynamic(sampler: &mut DetailSampler, group: &str) -> Value {
     #[cfg(target_os = "windows")]
@@ -88,119 +119,240 @@ use serde_json::json;
 
     const PRE: &str = "$ErrorActionPreference='SilentlyContinue';";
 
-    pub fn statics(group: &str) -> Value {
-        let script = match group {
-            "cpu" => format!("{PRE}$p=Get-CimInstance Win32_Processor|Select-Object -First 1;\
-                @{{model=$p.Name;manufacturer=$p.Manufacturer;cores=$p.NumberOfCores;\
+    // Each group read is a PowerShell expression producing a
+    // hashtable. Due groups run in ONE PowerShell spawn
+    // (patched 2026-12-30): a spawn per group meant up to
+    // ~80 powershell.exe launches a minute with every group
+    // demanded (network alone every 2 s), each paying full
+    // interpreter + CIM startup. Cadences and values are
+    // unchanged; only the process count drops. A group that
+    // throws yields {} for that group, never the batch.
+    fn statics_expr(group: &str) -> Option<String> {
+        Some(match group {
+            "cpu" => "$p=Get-CimInstance Win32_Processor|Select-Object -First 1;\
+                @{model=$p.Name;manufacturer=$p.Manufacturer;cores=$p.NumberOfCores;\
                 threads=$p.NumberOfLogicalProcessors;max_clock_mhz=$p.MaxClockSpeed;\
                 socket=$p.SocketDesignation;l2_cache_kb=$p.L2CacheSize;\
-                l3_cache_kb=$p.L3CacheSize}}|ConvertTo-Json -Compress"),
-            "memory" => format!("{PRE}$m=@(Get-CimInstance Win32_PhysicalMemory|ForEach-Object{{\
-                @{{capacity_gb=[math]::Round($_.Capacity/1GB,1);speed_mhz=$_.Speed;\
+                l3_cache_kb=$p.L3CacheSize}".into(),
+            "memory" => "$m=@(Get-CimInstance Win32_PhysicalMemory|ForEach-Object{\
+                @{capacity_gb=[math]::Round($_.Capacity/1GB,1);speed_mhz=$_.Speed;\
                 configured_speed_mhz=$_.ConfiguredClockSpeed;manufacturer=$_.Manufacturer;\
-                part=$_.PartNumber;slot=$_.DeviceLocator}}}});\
-                @{{modules=$m;module_count=$m.Count}}|ConvertTo-Json -Compress -Depth 4"),
-            "disk" => format!("{PRE}$d=@(Get-PhysicalDisk|ForEach-Object{{\
-                @{{model=$_.FriendlyName;media=$_.MediaType;bus=$_.BusType;\
+                part=$_.PartNumber;slot=$_.DeviceLocator}});\
+                @{modules=$m;module_count=$m.Count}".into(),
+            "disk" => "$d=@(Get-PhysicalDisk|ForEach-Object{\
+                @{model=$_.FriendlyName;media=$_.MediaType;bus=$_.BusType;\
                 size_gb=[math]::Round($_.Size/1GB,1);health=$_.HealthStatus;\
-                operational=$_.OperationalStatus}}}});\
-                @{{physical_disks=$d}}|ConvertTo-Json -Compress -Depth 4"),
-            "system" => format!("{PRE}$cs=Get-CimInstance Win32_ComputerSystem;\
+                operational=$_.OperationalStatus}});\
+                @{physical_disks=$d}".into(),
+            "system" => "$cs=Get-CimInstance Win32_ComputerSystem;\
                 $bb=Get-CimInstance Win32_BaseBoard;$bios=Get-CimInstance Win32_BIOS;\
                 $os=Get-CimInstance Win32_OperatingSystem;\
                 $enc=Get-CimInstance Win32_SystemEnclosure|Select-Object -First 1;\
                 $bat=@(Get-CimInstance Win32_Battery).Count;\
-                @{{system_model=$cs.Model;manufacturer=$cs.Manufacturer;\
+                @{system_model=$cs.Model;manufacturer=$cs.Manufacturer;\
                 chassis_types=@($enc.ChassisTypes);battery_present=($bat -gt 0);\
                 motherboard=($bb.Manufacturer+' '+$bb.Product);\
                 bios_version=$bios.SMBIOSBIOSVersion;\
                 os_name=$os.Caption;os_build=$os.BuildNumber;\
-                os_version=$os.Version}}|ConvertTo-Json -Compress"),
-            _ => return json!({}),
-        };
-        powershell_json(&script).unwrap_or_else(|| json!({}))
+                os_version=$os.Version}".into(),
+            _ => return None,
+        })
     }
 
-    pub fn dynamic(group: &str) -> Value {
-        let script = match group {
-            "cpu" => format!("{PRE}$p=Get-CimInstance Win32_Processor|Select-Object -First 1;\
+    fn dynamic_expr(group: &str) -> Option<String> {
+        Some(match group {
+            "cpu" => "$p=Get-CimInstance Win32_Processor|Select-Object -First 1;\
                 $cores=@(Get-Counter '\\Processor(*)\\% Processor Time' -SampleInterval 1 -MaxSamples 2|\
                 Select-Object -Last 1 -ExpandProperty CounterSamples|\
-                Where-Object{{$_.InstanceName -match '^\\d+$'}}|\
-                Sort-Object{{[int]$_.InstanceName}}|\
-                ForEach-Object{{[math]::Round($_.CookedValue,1)}});\
-                @{{load_pct=$p.LoadPercentage;current_clock_mhz=$p.CurrentClockSpeed;\
-                per_core_pct=$cores}}|ConvertTo-Json -Compress"),
-            "memory" => format!("{PRE}$os=Get-CimInstance Win32_OperatingSystem;\
+                Where-Object{$_.InstanceName -match '^\\d+$'}|\
+                Sort-Object{[int]$_.InstanceName}|\
+                ForEach-Object{[math]::Round($_.CookedValue,1)});\
+                @{load_pct=$p.LoadPercentage;current_clock_mhz=$p.CurrentClockSpeed;\
+                per_core_pct=$cores}".into(),
+            "memory" => "$os=Get-CimInstance Win32_OperatingSystem;\
                 $pf=Get-CimInstance Win32_PageFileUsage|Select-Object -First 1;\
-                @{{total_gb=[math]::Round($os.TotalVisibleMemorySize/1MB,2);\
+                @{total_gb=[math]::Round($os.TotalVisibleMemorySize/1MB,2);\
                 free_gb=[math]::Round($os.FreePhysicalMemory/1MB,2);\
-                swap_total_gb=if($pf){{[math]::Round($pf.AllocatedBaseSize/1KB,2)}};\
-                swap_used_gb=if($pf){{[math]::Round($pf.CurrentUsage/1KB,2)}}}}|\
-                ConvertTo-Json -Compress"),
-            "disk" => format!("{PRE}$v=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|\
-                ForEach-Object{{@{{name=$_.DeviceID;label=$_.VolumeName;\
+                swap_total_gb=if($pf){[math]::Round($pf.AllocatedBaseSize/1KB,2)};\
+                swap_used_gb=if($pf){[math]::Round($pf.CurrentUsage/1KB,2)}}".into(),
+            "disk" => "$v=@(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|\
+                ForEach-Object{@{name=$_.DeviceID;label=$_.VolumeName;\
                 filesystem=$_.FileSystem;size_gb=[math]::Round($_.Size/1GB,1);\
-                free_gb=[math]::Round($_.FreeSpace/1GB,1)}}}});\
-                @{{volumes=$v}}|ConvertTo-Json -Compress -Depth 4"),
-            "network" => format!("{PRE}$a=@(Get-NetAdapter -Physical|\
-                Where-Object{{$_.Status -eq 'Up'}}|ForEach-Object{{\
+                free_gb=[math]::Round($_.FreeSpace/1GB,1)}});\
+                @{volumes=$v}".into(),
+            "network" => "$a=@(Get-NetAdapter -Physical|\
+                Where-Object{$_.Status -eq 'Up'}|ForEach-Object{\
                 $s=Get-NetAdapterStatistics -Name $_.Name;\
                 $ip=Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4|\
                 Select-Object -First 1;\
-                @{{name=$_.Name;description=$_.InterfaceDescription;\
+                @{name=$_.Name;description=$_.InterfaceDescription;\
                 link_mbps=[math]::Round($_.LinkSpeed/1MB,0);\
                 rx_bytes=$s.ReceivedBytes;tx_bytes=$s.SentBytes;\
-                ipv4=$ip.IPAddress;mac=$_.MacAddress}}}});\
-                @{{adapters=$a}}|ConvertTo-Json -Compress -Depth 4"),
-            "system" => format!("{PRE}$os=Get-CimInstance Win32_OperatingSystem;\
-                @{{uptime_secs=[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds;\
+                ipv4=$ip.IPAddress;mac=$_.MacAddress}});\
+                @{adapters=$a}".into(),
+            "system" => "$os=Get-CimInstance Win32_OperatingSystem;\
+                @{uptime_secs=[int]((Get-Date)-$os.LastBootUpTime).TotalSeconds;\
                 process_count=@(Get-Process).Count;\
-                thread_count=@(Get-Process|ForEach-Object{{$_.Threads.Count}}|\
-                Measure-Object -Sum).Sum}}|ConvertTo-Json -Compress"),
+                thread_count=@(Get-Process|ForEach-Object{$_.Threads.Count}|\
+                Measure-Object -Sum).Sum}".into(),
             // Libre/OpenHardwareMonitor WMI when the user runs
             // one: every temperature/fan/voltage/power sensor.
-            // When absent or failing, back off 5 minutes so we
+            // Absent/failing backs off 5 minutes (below) so we
             // don't churn PowerShell spawns on machines without
             // LHM/OHM installed.
-            "sensors" => {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static ABSENT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                if now_ms < ABSENT_UNTIL_MS.load(Ordering::Relaxed) {
-                    return json!({});
-                }
-                let script = format!("{PRE}$out=@();\
-                    foreach($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor'){{\
-                    try{{$s=Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop|\
-                    Where-Object{{$_.SensorType -in 'Temperature','Fan','Voltage','Power','Clock','Load'}};\
-                    if($s){{$out=@($s|ForEach-Object{{@{{name=$_.Name;type=$_.SensorType;\
-                    value=[math]::Round($_.Value,2);hardware=$_.Parent}}}});break}}}}catch{{}}}};\
-                    @{{sensors=$out}}|ConvertTo-Json -Compress -Depth 4");
-                let v = powershell_json(&script).unwrap_or_else(|| json!({}));
-                let has_sensors = v["sensors"].as_array()
-                    .map(|a| !a.is_empty()).unwrap_or(false);
-                if has_sensors {
-                    ABSENT_UNTIL_MS.store(0, Ordering::Relaxed);
-                } else {
-                    ABSENT_UNTIL_MS.store(now_ms.saturating_add(300_000), Ordering::Relaxed);
-                }
-                return v;
-            }
-            "battery" => format!("{PRE}$b=Get-CimInstance Win32_Battery|Select-Object -First 1;\
-                if(-not $b){{'{{}}';exit}};\
+            "sensors" => "$out=@();\
+                foreach($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor'){\
+                try{$s=Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop|\
+                Where-Object{$_.SensorType -in 'Temperature','Fan','Voltage','Power','Clock','Load'};\
+                if($s){$out=@($s|ForEach-Object{@{name=$_.Name;type=$_.SensorType;\
+                value=[math]::Round($_.Value,2);hardware=$_.Parent}});break}}catch{}};\
+                @{sensors=$out}".into(),
+            "battery" => "$b=Get-CimInstance Win32_Battery|Select-Object -First 1;\
+                if(-not $b){@{}}else{\
                 $cyc=(Get-CimInstance -Namespace root\\wmi -ClassName BatteryCycleCount|\
                 Select-Object -First 1).CycleCount;\
-                @{{percent=$b.EstimatedChargeRemaining;status=$b.BatteryStatus;\
+                @{percent=$b.EstimatedChargeRemaining;status=$b.BatteryStatus;\
                 charging=($b.BatteryStatus -eq 2 -or $b.BatteryStatus -eq 6);\
                 cycle_count=$cyc;name=$b.Name;\
-                runtime_min=$b.EstimatedRunTime}}|ConvertTo-Json -Compress"),
-            _ => return json!({}),
+                runtime_min=$b.EstimatedRunTime}}".into(),
+            _ => return None,
+        })
+    }
+
+    /// One script for every requested group: each group in
+    /// its own try/catch, one JSON object out. Pure.
+    fn batch_script(
+        groups: &[&'static str],
+        expr: fn(&str) -> Option<String>,
+    ) -> String {
+        let mut script = format!("{PRE}$o=@{{}};");
+        for group in groups {
+            if let Some(e) = expr(group) {
+                script += &format!(
+                    "try{{$o['{group}']=$({e})}}catch{{$o['{group}']=@{{}}}};");
+            }
+        }
+        script += "$o|ConvertTo-Json -Compress -Depth 6";
+        script
+    }
+
+    fn run_batch(
+        groups: &[&'static str],
+        expr: fn(&str) -> Option<String>,
+    ) -> Vec<(&'static str, Value)> {
+        let runnable: Vec<&'static str> = groups.iter()
+            .copied().filter(|g| expr(g).is_some()).collect();
+        let out = if runnable.is_empty() {
+            json!({})
+        } else {
+            powershell_json(&batch_script(&runnable, expr))
+                .unwrap_or_else(|| json!({}))
         };
-        powershell_json(&script).unwrap_or_else(|| json!({}))
+        groups.iter().map(|g| {
+            let v = out.get(g).cloned()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            (*g, v)
+        }).collect()
+    }
+
+    pub fn statics(group: &str) -> Value {
+        // Single-group callers share the batch path.
+        let groups: [&'static str; 1] =
+            [match group {
+                "cpu" => "cpu", "memory" => "memory",
+                "disk" => "disk", "system" => "system",
+                _ => return json!({}),
+            }];
+        statics_batch(&groups).pop()
+            .map(|(_, v)| v).unwrap_or_else(|| json!({}))
+    }
+
+    pub fn statics_batch(groups: &[&'static str])
+        -> Vec<(&'static str, Value)>
+    {
+        run_batch(groups, statics_expr)
+    }
+
+    pub fn dynamic(group: &str) -> Value {
+        let groups: [&'static str; 1] =
+            [match group {
+                "cpu" => "cpu", "gpu" => "gpu",
+                "memory" => "memory", "disk" => "disk",
+                "network" => "network", "system" => "system",
+                "sensors" => "sensors", "battery" => "battery",
+                _ => return json!({}),
+            }];
+        dynamic_batch(&groups).pop()
+            .map(|(_, v)| v).unwrap_or_else(|| json!({}))
+    }
+
+    pub fn dynamic_batch(groups: &[&'static str])
+        -> Vec<(&'static str, Value)>
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SENSORS_ABSENT_UNTIL_MS: AtomicU64 =
+            AtomicU64::new(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        // Sensors absent: leave it out of the spawn entirely
+        // (its value is {} either way) until the backoff ends.
+        let sensors_absent = groups.contains(&"sensors")
+            && now_ms < SENSORS_ABSENT_UNTIL_MS
+                .load(Ordering::Relaxed);
+        let runnable: Vec<&'static str> = groups.iter()
+            .copied()
+            .filter(|g| !(sensors_absent && *g == "sensors"))
+            .collect();
+        let mut results = run_batch(&runnable, dynamic_expr);
+        if groups.contains(&"sensors") && !sensors_absent {
+            let has_sensors = results.iter()
+                .find(|(g, _)| *g == "sensors")
+                .and_then(|(_, v)| v["sensors"].as_array())
+                .map(|a| !a.is_empty()).unwrap_or(false);
+            SENSORS_ABSENT_UNTIL_MS.store(
+                if has_sensors { 0 }
+                else { now_ms.saturating_add(300_000) },
+                Ordering::Relaxed);
+        }
+        if sensors_absent {
+            results.push(("sensors", json!({})));
+        }
+        results
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn batch_script_one_spawn_all_groups() {
+            let script = batch_script(
+                &["cpu", "memory", "network", "sensors"],
+                dynamic_expr);
+            // One JSON conversion for the whole batch, each
+            // group isolated in its own try/catch.
+            assert_eq!(script.matches("ConvertTo-Json").count(), 1);
+            for g in ["cpu", "memory", "network", "sensors"] {
+                assert!(script.contains(
+                    &format!("try{{$o['{g}']=$(")), "{g}");
+                assert!(script.contains(
+                    &format!("catch{{$o['{g}']=@{{}}}}")), "{g}");
+            }
+            // Unknown groups add nothing to the script.
+            let empty = batch_script(&["gpu"], dynamic_expr);
+            assert!(!empty.contains("$o['gpu']"));
+            // Statics batch covers the inventory groups.
+            let statics = batch_script(
+                &["cpu", "memory", "disk", "system"],
+                statics_expr);
+            assert_eq!(
+                statics.matches("ConvertTo-Json").count(), 1);
+            assert!(statics.contains("Win32_PhysicalMemory"));
+            assert!(statics.contains("Get-PhysicalDisk"));
+        }
     }
 }
 
