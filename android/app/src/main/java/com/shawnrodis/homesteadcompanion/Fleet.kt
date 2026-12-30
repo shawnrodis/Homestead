@@ -55,15 +55,16 @@ object Fleet {
         val lrAgeSecs: Long?,
         val lrStale: Boolean,
         val lrStaleReason: String?,
-        // Catalog staleness is separate from state/heartbeat
-        // staleness: a rate-limited catalog must not mark a
-        // live, heartbeating launcher stale.
-        val catalogStale: Boolean = false,
-        val catalogStaleReason: String? = null,
         val catalogAgeSecs: Long?,
         val rateLimitUntil: String?,
         val nextCheckAt: String?,
         val apps: List<FleetApp>,
+        // Catalog staleness is separate from state/heartbeat
+        // staleness: a rate-limited catalog must not mark a
+        // live, heartbeating launcher stale. Last, with
+        // defaults, so positional constructors keep working.
+        val catalogStale: Boolean = false,
+        val catalogStaleReason: String? = null,
     )
 
     data class AppLogs(
