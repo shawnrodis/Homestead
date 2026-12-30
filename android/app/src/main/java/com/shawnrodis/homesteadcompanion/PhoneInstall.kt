@@ -53,11 +53,58 @@ object PhoneInstall {
             kind == "web" && repo in setOf("Toolbox", "Lumpiacraft") ->
                 url.startsWith(
                     "https://shawnrodis.github.io/$repo/")
+            // Reverse manage from desktop Launching Reality:
+            // open/uninstall prompt on this phone first;
+            // status is a read-only fleet report.
+            kind in setOf("open", "uninstall") ->
+                repo in packages
+            kind == "status" ->
+                repo in packages || repo == "Lumpiacraft"
             else -> false
         }
     }
 
-    /** Authenticated command in: store + prompt, never act. */
+    /** Installed fleet apps on this phone (read-only,
+     *  <queries> packages only). Lumpiacraft is web-only. */
+    fun statusApps(ctx: Context): org.json.JSONArray {
+        val pm = ctx.packageManager
+        val out = org.json.JSONArray()
+        for ((repo, pkg) in packages) {
+            val row = JSONObject().put("repo", repo)
+                .put("package", pkg)
+            try {
+                val info = if (Build.VERSION.SDK_INT >= 33)
+                    pm.getPackageInfo(pkg,
+                        PackageManager.PackageInfoFlags.of(0))
+                else @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0)
+                row.put("installed", true)
+                    .put("version", info.versionName ?: "")
+                    .put("build",
+                        if (Build.VERSION.SDK_INT >= 28)
+                            info.longVersionCode
+                        else @Suppress("DEPRECATION")
+                            info.versionCode.toLong())
+                    .put("launchable",
+                        pm.getLaunchIntentForPackage(pkg)
+                            != null)
+            } catch (e: Exception) {
+                row.put("installed", false)
+                    .put("version", "").put("build", 0)
+                    .put("launchable", false)
+            }
+            out.put(row)
+        }
+        out.put(JSONObject().put("repo", "Lumpiacraft")
+            .put("package", "").put("installed", false)
+            .put("version", "").put("build", 0)
+            .put("launchable", false)
+            .put("web_only", true))
+        return out
+    }
+
+    /** Authenticated command in: store + prompt, never act
+     *  (status answers read-only, no prompt). */
     fun receive(ctx: Context, cmd: JSONObject): Pair<Int, JSONObject> {
         if (!valid(cmd)) {
             DiagLog.log(ctx, "phone-install: REFUSED invalid " +
@@ -65,6 +112,20 @@ object PhoneInstall {
                 "kind=${cmd.optString("kind")}")
             return 400 to JSONObject().put("error",
                 "not an allowlisted verified phone app")
+        }
+        if (cmd.optString("kind") == "status") {
+            val apps = statusApps(ctx)
+            DiagLog.log(ctx, "phone-manage: status report " +
+                "for paired desktop: " +
+                (0 until apps.length()).joinToString(", ") {
+                    val r = apps.optJSONObject(it)
+                    "${r?.optString("repo")}=" +
+                    if (r?.optBoolean("installed") == true)
+                        "v${r.optString("version")}" +
+                        " build ${r.optLong("build")}"
+                    else "not installed" })
+            return 200 to JSONObject().put("ok", true)
+                .put("apps", apps)
         }
         Store(ctx).put(KEY, cmd.toString())
         DiagLog.log(ctx, "phone-install: prompt stored " +
@@ -132,9 +193,14 @@ object PhoneInstall {
         DiagLog.log(ctx, "phone-install: user confirmed " +
             "${cmd.optString("repo")} " +
             "v${cmd.optString("version")}")
+        val kind = cmd.optString("kind")
+        if (kind == "open" || kind == "uninstall") {
+            confirmManage(ctx, cmd, kind)
+            return
+        }
         report(ctx, cmd, "confirmed",
             "confirmed on the phone; downloading")
-        if (cmd.optString("kind") == "web") {
+        if (kind == "web") {
             ctx.startActivity(Intent(Intent.ACTION_VIEW,
                 Uri.parse(cmd.optString("url")))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -151,6 +217,63 @@ object PhoneInstall {
                 report(ctx, cmd, "failed",
                     e.message ?: "download failed")
             }
+        }
+    }
+
+    /** Open/uninstall confirmed on this phone. Open uses
+     *  the launch intent; uninstall goes through
+     *  PackageInstaller so Android confirms and the result
+     *  is reported. Unsupported/not-installed is honest. */
+    private fun confirmManage(ctx: Context,
+                              cmd: JSONObject, kind: String) {
+        val repo = cmd.optString("repo")
+        val pkg = packages[repo]
+        if (pkg == null) {
+            report(ctx, cmd, "failed",
+                "unsupported: $repo has no Android app")
+            return
+        }
+        DiagLog.log(ctx, "phone-manage: user confirmed " +
+            "$kind $repo ($pkg) on this phone")
+        try {
+            if (kind == "open") {
+                val intent = ctx.packageManager
+                    .getLaunchIntentForPackage(pkg)
+                    ?: throw ApiException(
+                        "$repo is not installed or has " +
+                        "no launchable screen on this phone")
+                intent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+                DiagLog.log(ctx, "phone-manage: opened " +
+                    "$repo on this phone")
+                report(ctx, cmd, "opened",
+                    "opened on the phone")
+            } else {
+                Store(ctx).put("phone_install_inflight",
+                    cmd.toString())
+                val intent = Intent(ctx,
+                    PhoneInstallReceiver::class.java)
+                    .setAction("com.shawnrodis." +
+                        "homesteadcompanion.PHONE_INSTALL")
+                val pending = PendingIntent.getBroadcast(
+                    ctx, pkg.hashCode(), intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        PendingIntent.FLAG_MUTABLE)
+                ctx.packageManager.packageInstaller
+                    .uninstall(pkg, pending.intentSender)
+                DiagLog.log(ctx, "phone-manage: uninstall " +
+                    "$repo waiting for Android " +
+                    "confirmation on this phone")
+                report(ctx, cmd, "uninstall-prompted",
+                    "Android uninstall confirmation " +
+                    "shown on the phone")
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "phone-manage: $kind $repo " +
+                "FAILED: ${e.message}")
+            report(ctx, cmd, "failed",
+                e.message ?: "$kind failed on the phone")
         }
     }
 
@@ -290,13 +413,19 @@ object PhoneInstall {
                 PendingIntent.FLAG_IMMUTABLE)
         val name = cmd.optString("name")
             .ifEmpty { cmd.optString("repo") }
+        val verb = when (cmd.optString("kind")) {
+            "open" -> "Open"
+            "uninstall" -> "Uninstall"
+            else -> if (cmd.optString("action") ==
+                "reinstall") "Reinstall" else "Install"
+        }
         val notif = NotificationCompat.Builder(
             ctx, "phone_install")
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Install $name on this phone?")
-            .setContentText("Your paired computer sent " +
-                "v${cmd.optString("version")}. Tap to confirm " +
-                "or decline — nothing installs without you.")
+            .setContentTitle("$verb $name on this phone?")
+            .setContentText("Your paired computer asked. " +
+                "Tap to confirm or decline — nothing " +
+                "happens without you.")
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
@@ -347,9 +476,16 @@ class PhoneInstallReceiver : BroadcastReceiver() {
                 DiagLog.log(context, "phone-install: install " +
                     "succeeded ${cmd?.optString("repo")}")
                 Store(context).put("phone_install_inflight", null)
-                if (cmd != null) PhoneInstall.report(context,
-                    cmd, "installed",
-                    "installed on the phone")
+                if (cmd != null) {
+                    val uninstalling =
+                        cmd.optString("kind") == "uninstall"
+                    PhoneInstall.report(context, cmd,
+                        if (uninstalling) "uninstalled"
+                        else "installed",
+                        if (uninstalling)
+                            "uninstalled from the phone"
+                        else "installed on the phone")
+                }
             }
             else -> {
                 val msg = intent.getStringExtra(

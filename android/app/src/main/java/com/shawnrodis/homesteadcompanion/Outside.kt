@@ -2379,7 +2379,7 @@ object Routes {
                         rungCooldownMs["${pc.id}|$rung"] =
                             5 * 60_000L
                         val retry = Regex(
-                            "retry_after=(\d+)s")
+                            "retry_after=([0-9]+)s")
                             .find(e.message ?: "")
                             ?.groupValues?.get(1)?.toLongOrNull()
                         val gateMs = MailboxBackoff.note429(

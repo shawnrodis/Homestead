@@ -2500,6 +2500,11 @@ pub fn valid_phone_command(cmd: &Value) -> bool {
         ("Toolbox" | "Lumpiacraft", "web") =>
             url.starts_with(&format!(
                 "https://shawnrodis.github.io/{repo}/")),
+        // Reverse manage: open/uninstall prompt on the
+        // phone; status is a read-only fleet report.
+        ("Toolbox" | "PhotoCraftExpress" | "Homestead",
+         "open" | "uninstall" | "status") => true,
+        ("Lumpiacraft", "status") => true,
         _ => false,
     }
 }
@@ -2510,7 +2515,9 @@ pub fn valid_phone_result(id: &str, repo: &str, state: &str)
         && matches!(repo, "Toolbox" | "PhotoCraftExpress"
             | "Homestead" | "Lumpiacraft")
         && matches!(state, "prompted" | "confirmed"
-            | "declined" | "installed" | "failed" | "unpaired")
+            | "declined" | "installed" | "failed" | "unpaired"
+            | "opened" | "uninstalled"
+            | "uninstall-prompted" | "status")
 }
 
 fn lr_phone_base() -> Option<PathBuf> {
@@ -2523,6 +2530,18 @@ pub fn write_phone_result(body: &Value) -> Result<(), String> {
     let dir = base.join("phone-results");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let id = body["id"].as_str().unwrap_or("phone");
+    // Status reports carry the phone fleet rows; pass
+    // only the allowlisted fields, capped.
+    let apps: Vec<Value> = body["apps"].as_array()
+        .map(|rows| rows.iter().take(8).map(|r| json!({
+            "repo": clean_str_n(&r["repo"], 40),
+            "package": clean_str_n(&r["package"], 80),
+            "installed": r["installed"].as_bool(),
+            "version": clean_str_n(&r["version"], 40),
+            "build": r["build"].as_u64(),
+            "launchable": r["launchable"].as_bool(),
+            "web_only": r["web_only"].as_bool(),
+        })).collect()).unwrap_or_default();
     let clean = json!({
         "id": id,
         "repo": body["repo"].as_str().unwrap_or(""),
@@ -2530,6 +2549,7 @@ pub fn write_phone_result(body: &Value) -> Result<(), String> {
         "detail": body["detail"].as_str().unwrap_or("")
             .chars().filter(|c| !c.is_control())
             .take(300).collect::<String>(),
+        "apps": apps,
     });
     std::fs::write(dir.join(format!("{id}.json")),
         clean.to_string()).map_err(|e| e.to_string())
@@ -2601,16 +2621,40 @@ pub fn spawn_phone_command_watcher(
                 }
                 let tok = token.read()
                     .map(|t| t.clone()).unwrap_or_default();
+                let kind = cmd["kind"].as_str()
+                    .unwrap_or("").to_string();
                 match crate::power::send_app_to_phone(
                     &phone, &tok, &cmd) {
-                    Ok(detail) => {
+                    Ok((detail, body)) => {
                         unpaired_logged = false;
                         crate::hap::tstat_log(&format!(
-                            "phone-send: {repo} {detail}"));
+                            "phone-send: {repo} kind={kind} {detail}"));
+                        let detail = if kind == "status" {
+                            body["apps"].as_array().map(|rows|
+                                rows.iter().map(|r| format!(
+                                    "{}={}",
+                                    r["repo"].as_str()
+                                        .unwrap_or("?"),
+                                    if r["installed"].as_bool()
+                                        == Some(true) {
+                                        format!("v{} build {}",
+                                            r["version"].as_str()
+                                                .unwrap_or("?"),
+                                            r["build"].as_u64()
+                                                .unwrap_or(0))
+                                    } else {
+                                        "not installed".into()
+                                    }))
+                                    .collect::<Vec<_>>()
+                                    .join(", "))
+                                .unwrap_or(detail)
+                        } else { detail };
                         let _ = write_phone_result(&json!({
                             "id": id, "repo": repo,
-                            "state": "prompted",
-                            "detail": detail}));
+                            "state": if kind == "status" {
+                                "status" } else { "prompted" },
+                            "detail": detail,
+                            "apps": body["apps"].clone()}));
                     }
                     Err(detail) => {
                         let unpaired =

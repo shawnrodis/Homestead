@@ -146,24 +146,43 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     phonePrompt?.let { cmd ->
         val name = cmd.optString("name")
             .ifEmpty { cmd.optString("repo") }
+        val kind = cmd.optString("kind")
+        val verb = when (kind) {
+            "open" -> "Open"
+            "uninstall" -> "Uninstall"
+            else -> if (cmd.optString("action") ==
+                "reinstall") "Reinstall" else "Install"
+        }
         AlertDialog(
             onDismissRequest = {
                 PhoneInstall.decline(ctx); phonePrompt = null },
             containerColor = Card,
-            title = { Text("Install $name on this phone?",
+            title = { Text("$verb $name on this phone?",
                 color = Txt) },
-            text = { Text(
-                "Your paired computer sent $name " +
-                "v${cmd.optString("version")}. Confirming " +
-                "downloads the verified release and Android " +
-                "asks again before installing. Nothing " +
-                "installs silently.",
-                color = Dim, fontSize = 13.sp) },
+            text = { Text(when (kind) {
+                "open" -> "Your paired computer asked to " +
+                    "open $name here. Nothing opens " +
+                    "unless you confirm."
+                "uninstall" -> "Your paired computer " +
+                    "asked to uninstall $name from " +
+                    "this phone. Android asks again " +
+                    "before removing it."
+                else -> "Your paired computer sent $name " +
+                    "v${cmd.optString("version")}. " +
+                    "Confirming downloads the verified " +
+                    "release and Android asks again " +
+                    "before installing. Nothing " +
+                    "installs silently."
+                }, color = Dim, fontSize = 13.sp) },
             confirmButton = {
                 TextButton(onClick = {
                     PhoneInstall.confirm(ctx)
                     phonePrompt = null }) {
-                    Text("Download and install") } },
+                    Text(when (kind) {
+                        "open" -> "Open"
+                        "uninstall" -> "Uninstall"
+                        else -> "Download and install"
+                    }) } },
             dismissButton = {
                 TextButton(onClick = {
                     PhoneInstall.decline(ctx)

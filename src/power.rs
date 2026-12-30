@@ -3502,7 +3502,8 @@ fn phone_request_body(phone: &PhoneAddr, token: &str, method: &str,
 /// phone only prompts; nothing installs without the user
 /// confirming there. Err detail is honest (unpaired etc).
 pub fn send_app_to_phone(phone: &PhoneAddr, token: &str,
-                         cmd: &Value) -> Result<String, String> {
+                         cmd: &Value)
+    -> Result<(String, Value), String> {
     refresh_phone_registration(phone);
     let registered = phone.read().ok()
         .and_then(|s| s.clone()).is_some();
@@ -3515,8 +3516,9 @@ pub fn send_app_to_phone(phone: &PhoneAddr, token: &str,
     if outside_first() {
         match crate::outside::find_outside_body(
             "POST", "/find/app-install", cmd) {
-            Ok((200, _)) => return Ok(
-                "phone prompted (outside route); confirm on the phone".into()),
+            Ok((200, body)) => return Ok((
+                "phone prompted (outside route); confirm on the phone".into(),
+                body)),
             Ok((401, _)) => return Err(
                 "unpaired: phone refused the pairing — pair again in Companion".into()),
             Ok((other, body)) => return Err(body["error"]
@@ -3529,8 +3531,10 @@ pub fn send_app_to_phone(phone: &PhoneAddr, token: &str,
     match phone_request_body(phone, token, "POST",
         "/find/app-install", Some(cmd),
         Duration::from_secs(8)) {
-        Ok((200, _)) => { note_phone_route(PhoneRoute::LanFirst);
-            Ok("phone prompted; confirm on the phone".into()) }
+        Ok((200, body)) => { note_phone_route(PhoneRoute::LanFirst);
+            let v: Value = serde_json::from_str(&body)
+                .unwrap_or(Value::Null);
+            Ok(("phone prompted; confirm on the phone".into(), v)) }
         Ok((401, _)) => Err(
             "unpaired: phone refused the token — pair again in Companion".into()),
         Ok((404, _)) => Err(
