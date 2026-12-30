@@ -1354,6 +1354,7 @@ fun HomeTab(
             }
         }
         if (thermoPuzzle) {
+            val effMode = draftMode ?: thermo?.mode ?: 0
             val summary = listOfNotNull(
                 draftMode?.let { "mode ${listOf("Off", "Heat", "Cool", "Auto")[it]}" },
                 if (effMode == 3) draftHeat?.let { "heat to %.0f°F".format(it) } else null,
