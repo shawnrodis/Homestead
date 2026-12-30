@@ -2341,6 +2341,11 @@ fun PcStatsCard(
             ctx.getSharedPreferences("companion", 0)
                 .getLong("lastSeen-${thisPc?.id}", 0L))
     }
+    // lastSeen persists at most every 30 s (patched
+    // 2026-12-30): it is a restart-survival timestamp, not
+    // a per-poll write. In-memory value stays exact.
+    var lastSeenWrittenMs by remember(thisPc?.id) {
+        mutableStateOf(0L) }
     var topMetric by remember(thisPc?.id) { mutableStateOf<String?>(null) }
     var wakeOpen by remember(thisPc?.id) { mutableStateOf(false) }
     var sensorsOpen by remember(thisPc?.id) { mutableStateOf(false) }
@@ -2424,9 +2429,12 @@ fun PcStatsCard(
                 stats = result.first
                 error = null
                 lastSeenMs = System.currentTimeMillis()
-                ctx.getSharedPreferences("companion", 0).edit()
-                    .putLong("lastSeen-${thisPc?.id}", lastSeenMs)
-                    .apply()
+                if (lastSeenMs - lastSeenWrittenMs >= 30_000L) {
+                    lastSeenWrittenMs = lastSeenMs
+                    ctx.getSharedPreferences("companion", 0).edit()
+                        .putLong("lastSeen-${thisPc?.id}", lastSeenMs)
+                        .apply()
+                }
             } else {
                 // No stale stats once a fresh poll fails.
                 stats = null

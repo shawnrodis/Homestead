@@ -65,12 +65,23 @@ object Wol {
         return packet
     }
 
+    // Parsed-targets cache keyed by the stored JSON, same
+    // reason as Pcs.list: polling re-parsed it every second.
+    @Volatile private var cachedTargetsRaw: String? = null
+    @Volatile private var cachedTargets: List<WolTarget>? = null
+
     fun targets(ctx: Context): List<WolTarget> {
         val raw = Store(ctx).get("wol_targets") ?: return emptyList()
+        if (raw == cachedTargetsRaw)
+            cachedTargets?.let { return it }
         return try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).map { WolTarget.fromJson(arr.getJSONObject(it)) }
+            val parsed = (0 until arr.length())
+                .map { WolTarget.fromJson(arr.getJSONObject(it)) }
                 .filter { it.id.isNotEmpty() }
+            cachedTargetsRaw = raw
+            cachedTargets = parsed
+            parsed
         } catch (e: Exception) { emptyList() }
     }
 
@@ -625,11 +636,13 @@ object Power {
     } catch (e: Exception) { false }
 
     fun recordAwake(ctx: Context, targetId: String, awake: Boolean) {
-        Store(ctx).put("wol_awake_$targetId", if (awake) "awake|${System.currentTimeMillis()}" else "asleep|${System.currentTimeMillis()}")
+        // Batched: written every stats poll, read back
+        // through getBatched so pending values are visible.
+        Store(ctx).putBatched("wol_awake_$targetId", if (awake) "awake|${System.currentTimeMillis()}" else "asleep|${System.currentTimeMillis()}")
     }
 
     fun lastAwake(ctx: Context, targetId: String): Boolean? {
-        val raw = Store(ctx).get("wol_awake_$targetId") ?: return null
+        val raw = Store(ctx).getBatched("wol_awake_$targetId") ?: return null
         return when {
             raw.startsWith("awake|") -> true
             raw.startsWith("asleep|") -> false
@@ -648,7 +661,7 @@ object Power {
      *  widget can resurrect a stale reading afterwards. */
     fun recordReachable(ctx: Context, pc: PairedPc?, reachable: Boolean) {
         val target = pc ?: Pcs.selected(ctx) ?: return
-        Store(ctx).put(
+        Store(ctx).putBatched(
             "pc_reachable_${target.id}",
             if (reachable) "reachable|${System.currentTimeMillis()}"
             else "unreachable|${System.currentTimeMillis()}",
@@ -660,12 +673,12 @@ object Power {
      *  null if never. Capture-all waits for a timestamp newer
      *  than the tab switch so no card is still "Checking". */
     fun lastReachableMs(ctx: Context, pc: PairedPc): Long? =
-        Store(ctx).get("pc_reachable_${pc.id}")
+        Store(ctx).getBatched("pc_reachable_${pc.id}")
             ?.substringAfter('|', "")?.toLongOrNull()
 
     fun lastReachable(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Boolean? {
         val target = pc ?: return null
-        val raw = Store(ctx).get("pc_reachable_${target.id}") ?: return null
+        val raw = Store(ctx).getBatched("pc_reachable_${target.id}") ?: return null
         return when {
             raw.startsWith("reachable|") -> true
             raw.startsWith("unreachable|") -> false
@@ -1601,21 +1614,21 @@ object Power {
             }
         }
         if (pc == null || pc.id == Pcs.selected(ctx)?.id)
-            Store(ctx).put("pc_stats_json", o.toString())
+            Store(ctx).putBatched("pc_stats_json", o.toString())
         // A fresh answer proves reachability for tiles/widgets.
         recordReachable(ctx, pc, true)
     }
 
     fun clearCachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)) {
         val target = pc ?: Pcs.selected(ctx)
-        if (target != null) Store(ctx).put("pc_stats_json_${target.id}", null)
+        if (target != null) Store(ctx).putBatched("pc_stats_json_${target.id}", null)
         if (target == null || target.id == Pcs.selected(ctx)?.id)
-            Store(ctx).put("pc_stats_json", null)
+            Store(ctx).putBatched("pc_stats_json", null)
     }
 
     fun cachedStats(ctx: Context, pc: PairedPc? = Pcs.selected(ctx)): Pair<Stats, Long>? {
         val raw = (pc?.let { Store(ctx).getBatched("pc_stats_json_${it.id}") })
-            ?: Store(ctx).get("pc_stats_json") ?: return null
+            ?: Store(ctx).getBatched("pc_stats_json") ?: return null
         return try {
             val o = org.json.JSONObject(raw)
             fun d(k: String) = if (o.has(k)) o.getDouble(k) else null

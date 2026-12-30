@@ -102,6 +102,13 @@ fun isRealName(name: String): Boolean {
 
 object Pcs {
     @Volatile private var lastParseFailLogMs = 0L
+    // Parsed-list cache keyed by the stored JSON (patched
+    // 2026-12-30): stats polling called list() several
+    // times a second per computer, re-parsing the same
+    // JSON every time. Any save changes the stored string
+    // and the next read re-parses.
+    @Volatile private var cachedRaw: String? = null
+    @Volatile private var cachedList: List<PairedPc>? = null
 
     /** Canonical computer order: alphabetical by display name,
      *  ignoring case. Host and id only break exact-name ties so
@@ -120,6 +127,7 @@ object Pcs {
         val store = Store(ctx)
         val raw = store.get("paired_pcs")
         if (raw != null) {
+            if (raw == cachedRaw) cachedList?.let { return it }
             return try {
                 val arr = JSONArray(raw)
                 val parsed = sorted((0 until arr.length())
@@ -137,6 +145,9 @@ object Pcs {
                     save(ctx, parsed)
                     DiagLog.log(ctx, "pcs: outside-network access always on; " +
                         "migrated $legacyOff stored off value(s) to on")
+                } else {
+                    cachedRaw = raw
+                    cachedList = parsed
                 }
                 parsed
             } catch (e: Exception) {
@@ -428,11 +439,11 @@ object Pcs {
                     Store(ctx).putSecret("power_token_${winner.id}", token(ctx, loser))
                 Store(ctx).putSecret("power_token_${loser.id}", null)
                 // Cached stats: keep whichever exists, winner first.
-                if (Store(ctx).get("pc_stats_json_${winner.id}") == null)
-                    Store(ctx).get("pc_stats_json_${loser.id}")?.let {
-                        Store(ctx).put("pc_stats_json_${winner.id}", it)
+                if (Store(ctx).getBatched("pc_stats_json_${winner.id}") == null)
+                    Store(ctx).getBatched("pc_stats_json_${loser.id}")?.let {
+                        Store(ctx).putBatched("pc_stats_json_${winner.id}", it)
                     }
-                Store(ctx).put("pc_stats_json_${loser.id}", null)
+                Store(ctx).putBatched("pc_stats_json_${loser.id}", null)
                 val loserActive = Store(ctx).get("pc_last_active_${loser.id}")
                     ?.toLongOrNull() ?: 0L
                 val winnerActive = Store(ctx).get("pc_last_active_${winner.id}")
@@ -468,7 +479,7 @@ object Pcs {
             (if (pc.machineId.isNotEmpty()) 2 else 0) +
             (if (pc.fallbackHost.isNotEmpty()) 2 else 0) +
             (if (pc.statsEnabled) 1 else 0) +
-            (if (Store(ctx).get("pc_stats_json_${pc.id}") != null) 1 else 0) +
+            (if (Store(ctx).getBatched("pc_stats_json_${pc.id}") != null) 1 else 0) +
             (if (Store(ctx).get("power_selected_id") == pc.id) 1 else 0)
 
     fun remove(ctx: Context, id: String) {
@@ -480,8 +491,8 @@ object Pcs {
             Wol.targets(ctx), id, removed?.host ?: ""))
         val list = list(ctx).filter { it.id != id }
         Store(ctx).putSecret("power_token_$id", null)
-        Store(ctx).put("pc_stats_json_$id", null)
-        Store(ctx).put("pc_reachable_$id", null)
+        Store(ctx).putBatched("pc_stats_json_$id", null)
+        Store(ctx).putBatched("pc_reachable_$id", null)
         Store(ctx).put("pc_last_active_$id", null)
         Store(ctx).put("presence_$id", null)
         save(ctx, list)
@@ -640,8 +651,14 @@ object Pcs {
     }
 
     fun setStatsEnabled(ctx: Context, id: String, on: Boolean) {
-        val list = list(ctx).map { if (it.id == id) it.copy(statsEnabled = on) else it }
-        save(ctx, list)
+        // Called on every stats poll: unchanged is a no-op.
+        // Saving anyway re-serialized the whole list and
+        // re-encrypted the legacy token once a second.
+        val current = list(ctx)
+        if (current.none { it.id == id && it.statsEnabled != on })
+            return
+        save(ctx, current.map {
+            if (it.id == id) it.copy(statsEnabled = on) else it })
     }
 
     fun setPlug(ctx: Context, id: String, plugId: String,
