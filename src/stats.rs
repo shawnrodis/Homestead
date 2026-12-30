@@ -88,6 +88,8 @@ pub struct PcStats {
     pub cpu_thermal_throttling: Option<bool>,
     pub cpu_thermal_throttling_log: Option<bool>,
     pub gpu_temp_c: Option<f64>,
+    /// GPU vendor slug: nvidia/amd/intel/apple/unknown.
+    pub gpu_vendor: Option<String>,
     pub cpu_temp_source: Option<String>,
     pub gpu_temp_source: Option<String>,
     pub cpu_temp_sampled_ms: u64,
@@ -172,6 +174,7 @@ impl PcStats {
             "cpu_thermal_throttling_log":
                 self.cpu_thermal_throttling_log,
             "gpu_temp_c": self.gpu_temp_c,
+            "gpu_vendor": self.gpu_vendor,
             "cpu_temp_source": self.cpu_temp_source,
             "gpu_temp_source": self.gpu_temp_source,
             "cpu_temp_sampled_ms": self.cpu_temp_sampled_ms,
@@ -530,6 +533,110 @@ pub fn log_cpu_thermal(t: &CpuThermal) {
     }
 }
 
+/// GPU vendor from PCI vendor id (pure).
+pub fn gpu_vendor_from_pci_id(id: u32) -> &'static str {
+    match id {
+        0x10DE => "nvidia",
+        0x1002 | 0x1022 => "amd",
+        0x8086 => "intel",
+        0x106B => "apple",
+        _ => "unknown",
+    }
+}
+/// GPU vendor from adapter name (pure fallback).
+pub fn gpu_vendor_from_name(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    if n.contains("nvidia") || n.contains("geforce")
+        || n.contains("quadro") { "nvidia" }
+    else if n.contains("amd") || n.contains("radeon")
+        || n.contains("ati ") { "amd" }
+    else if n.contains("intel") || n.contains("uhd graphics")
+        || n.contains("iris") || n.contains("arc") { "intel" }
+    else if n.contains("apple") { "apple" }
+    else { "unknown" }
+}
+/// Intel iGPU proxy (pure): package DTS stands in ONLY when
+/// no measured GPU temp exists, labeled as a proxy — never
+/// presented as a measured iGPU sensor.
+pub fn igpu_proxy_temp(vendor: Option<&str>,
+                       gpu_temp_c: Option<f64>,
+                       package_temp_c: Option<f64>)
+    -> Option<(f64, &'static str)> {
+    if gpu_temp_c.is_some() || vendor != Some("intel") {
+        return None;
+    }
+    package_temp_c.map(|t| (t,
+        "intel-igpu/package-dts (proxy, not measured iGPU)"))
+}
+/// Vendor-generic GPU temp source choice (pure): returns
+/// (source label, fallback reason). Measured paths win;
+/// Intel falls to the labeled package-DTS proxy; AMD has no
+/// ADL here, so LHM/WMI or an honest null.
+pub fn gpu_temp_choice(vendor: &str, nvml: bool, smi: bool,
+                       lhm: bool, package_dts: bool)
+    -> (&'static str, &'static str) {
+    match vendor {
+        "nvidia" if nvml => ("nvml temperature.gpu", "none"),
+        "nvidia" if smi => ("nvidia-smi temperature.gpu", "none"),
+        "nvidia" if lhm =>
+            ("libre/openhardwaremonitor wmi gpu temperature",
+             "nvml/nvidia-smi unavailable"),
+        "amd" if lhm =>
+            ("libre/openhardwaremonitor wmi gpu temperature",
+             "none"),
+        "intel" if lhm =>
+            ("libre/openhardwaremonitor wmi gpu temperature",
+             "none"),
+        "intel" if package_dts => (
+            "intel-igpu/package-dts (proxy, not measured iGPU)",
+            "no measured igpu sensor (lhm/wmi unavailable)"),
+        "amd" => ("none",
+            "amd gpu temp unavailable (no adl; lhm/wmi absent)"),
+        "intel" => ("none",
+            "intel igpu temp unavailable (lhm/wmi absent, \
+             package dts unreadable)"),
+        "nvidia" => ("none",
+            "nvidia gpu temp unavailable (nvml/smi/lhm absent)"),
+        _ => ("none", "gpu vendor unknown, no temp source"),
+    }
+}
+/// Parse LHM/OHM WMI GPU temperature probe output (pure):
+/// a bare number, anything else is no reading.
+pub fn parse_lhm_gpu_temp(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().and_then(valid_temp_c)
+}
+/// Log GPU vendor/source/fallback (transition + 5-min
+/// failing heartbeat) and mirror into the health line.
+pub fn log_gpu_thermal(vendor: &str, temp_c: Option<f64>,
+                       source: &str, fallback: &str) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(String, u64)>> = Mutex::new(None);
+    crate::crash::set_gpu_thermal_status(
+        vendor, temp_c, source, fallback);
+    let key = format!("vendor={vendor} present={} source={source}",
+        temp_c.is_some());
+    let now = now_ms() / 1000;
+    let due = match LAST.lock() {
+        Ok(mut last) => {
+            let due = thermal_log_due(
+                last.as_ref().map(|(k, _)| k.as_str()), &key,
+                last.as_ref().map(|(_, at)| now.saturating_sub(*at))
+                    .unwrap_or(0),
+                temp_c.is_none());
+            if due { *last = Some((key, now)); }
+            due
+        }
+        Err(_) => false,
+    };
+    if due {
+        crate::hap::tstat_log(&format!(
+            "gpu-thermal: vendor={vendor} gpu_temp_c={} \
+             source={source:?} fallback={fallback:?}",
+            temp_c.map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "null".into())));
+    }
+}
+
 /// AMD Zen Tctl: SMN THM_TCON_CUR_TMP (0x59800) bits 31:21
 /// in 0.125 C steps; bit 19 range-select shifts by -49 C.
 pub fn amd_tctl_c(smn: u64) -> Option<f64> {
@@ -735,6 +842,10 @@ pub struct GpuSampler {
     /// exists but fails keeps the 3x/10-min gate above (a
     /// driver could recover); absence cannot.
     smi_absent: bool,
+    /// LHM/OHM WMI GPU temp cache + probe gate (AMD/Intel):
+    /// PowerShell spawn at most every 30 s, absent = 10 min.
+    lhm_cache: Option<(f64, std::time::Instant)>,
+    lhm_retry_at: Option<std::time::Instant>,
 }
 
 impl GpuSampler {
@@ -746,6 +857,8 @@ impl GpuSampler {
             smi_failures: 0,
             smi_retry_at: None,
             smi_absent: false,
+            lhm_cache: None,
+            lhm_retry_at: None,
         }
     }
 }
@@ -982,6 +1095,13 @@ fn set_gpu_temp(stats: &mut PcStats, temp_c: Option<f64>, source: &str) {
     }
     log_temp_state("gpu", stats.gpu_temp_c.is_some(),
         stats.gpu_temp_source.as_deref().unwrap_or(""));
+    let vendor = stats.gpu_vendor.clone().unwrap_or_else(||
+        stats.gpu_name.as_deref().map(gpu_vendor_from_name)
+            .unwrap_or("unknown").to_string());
+    stats.gpu_vendor = Some(vendor.clone());
+    let src = stats.gpu_temp_source.clone().unwrap_or_default();
+    log_gpu_thermal(&vendor, stats.gpu_temp_c, &src,
+        if stats.gpu_temp_c.is_some() { "none" } else { &src });
 }
 
 fn log_temp_state(which: &str, present: bool, source: &str) {
@@ -1047,6 +1167,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
             stats.gpu_mem_total_gb = Some(total);
             stats.gpu_watts = watts;
             stats.gpu_watts_limit = limit;
+            stats.gpu_vendor = Some("nvidia".into());
             stats.gpu_util_source = Some("nvml utilization.gpu".into());
             set_gpu_temp(stats, temp_c, "nvml temperature.gpu");
             if crate::hwinfo::group_demanded("gpu") {
@@ -1070,11 +1191,8 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
         stats.gpu_util_source = None;
         stats.gpu_watts = None;
         stats.gpu_watts_limit = None;
-        #[cfg(not(target_os = "macos"))]
-        set_gpu_temp(stats, None,
-            "no nvidia gpu (nvidia-smi absent/failing, gated)");
-        #[cfg(target_os = "windows")]
-        sampler.win.sample(stats);
+        finish_non_nvidia_gpu(stats, sampler,
+            "nvidia-smi absent/failing, gated");
         return;
     }
     if sampler.smi_failures >= 3 {
@@ -1115,6 +1233,7 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
                 stats.gpu_watts = watts;
                 stats.gpu_watts_limit = limit;
                 sampler.smi_failures = 0;
+                stats.gpu_vendor = Some("nvidia".into());
                 stats.gpu_util_source = Some("nvidia-smi utilization.gpu".into());
                 set_gpu_temp(stats, temp_c, "nvidia-smi temperature.gpu");
                 if detail {
@@ -1143,15 +1262,81 @@ fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
     stats.gpu_util_source = None;
     stats.gpu_watts = None;
     stats.gpu_watts_limit = None;
-    // Integrated/AMD via counters has no temp sensor here;
-    // Mac IOReport temp arrives via the power sampler.
-    #[cfg(not(target_os = "macos"))]
-    set_gpu_temp(stats, None,
-        "no nvidia gpu (integrated/amd counters expose no temp)");
+    finish_non_nvidia_gpu(stats, sampler,
+        "nvidia path failed this sample");
+}
+
+/// Non-NVIDIA GPU finish (vendor-generic, 2026-12-30):
+/// Windows counters/DXGI name the adapter + vendor, then
+/// LHM/OHM WMI measured temp if running; Intel iGPU falls
+/// to the labeled package-DTS proxy at merge time (the GPU
+/// thread has no CPU temp), AMD/unknown stay honest null
+/// with the fallback reason in gpu_temp_source + log.
+fn finish_non_nvidia_gpu(stats: &mut PcStats,
+                         sampler: &mut GpuSampler,
+                         nvidia_note: &str) {
     #[cfg(target_os = "windows")]
     sampler.win.sample(stats);
+    let vendor = stats.gpu_vendor.clone().unwrap_or_else(||
+        stats.gpu_name.as_deref().map(gpu_vendor_from_name)
+            .unwrap_or("unknown").to_string());
+    stats.gpu_vendor = Some(vendor.clone());
+    #[cfg(target_os = "windows")]
+    let lhm = sampler.lhm_gpu_temp();
     #[cfg(not(target_os = "windows"))]
+    let lhm: Option<f64> = None;
     let _ = sampler;
+    if let Some(t) = lhm {
+        let (src, _) = gpu_temp_choice(&vendor,
+            false, false, true, false);
+        set_gpu_temp(stats, Some(t), src);
+        return;
+    }
+    let (_, fallback) = gpu_temp_choice(&vendor,
+        false, false, false, vendor == "intel");
+    // Intel: source names the pending proxy so merge can
+    // fill it; the value stays null until package DTS lands.
+    set_gpu_temp(stats, None, &format!(
+        "{fallback}; {nvidia_note}"));
+}
+
+impl GpuSampler {
+    /// LHM/OHM WMI GPU temperature (Windows): cached 30 s,
+    /// absent/failing gated to one probe per 10 min.
+    #[cfg(target_os = "windows")]
+    fn lhm_gpu_temp(&mut self) -> Option<f64> {
+        if let Some((t, at)) = self.lhm_cache {
+            if at.elapsed() < Duration::from_secs(30) {
+                return Some(t);
+            }
+        }
+        if self.lhm_retry_at
+            .map(|t| std::time::Instant::now() < t)
+            .unwrap_or(false) {
+            return None;
+        }
+        let script = "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') { try { $s = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction Stop | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'GPU' } | Select-Object -First 1; if ($s) { [Console]::Out.Write($s.Value); exit 0 } } catch {} }";
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", script]);
+        let out = crate::output_logged("gpu-lhm-wmi",
+            "powershell", &["-NoProfile".into()], &mut cmd).ok();
+        let temp = out.filter(|o| o.status.success())
+            .and_then(|o| parse_lhm_gpu_temp(
+                &String::from_utf8_lossy(&o.stdout)));
+        match temp {
+            Some(t) => {
+                self.lhm_cache =
+                    Some((t, std::time::Instant::now()));
+                Some(t)
+            }
+            None => {
+                self.lhm_retry_at = Some(
+                    std::time::Instant::now()
+                        + Duration::from_secs(600));
+                None
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1252,6 +1437,7 @@ mod gpu_win {
 
     pub struct Adapter {
         name: String,
+        vendor_id: u32,
         total_gb: Option<f64>,
         luid: (u32, i32),
     }
@@ -1314,6 +1500,7 @@ mod gpu_win {
                 let total_bytes =
                     desc.dedicated_video_memory + desc.shared_system_memory;
                 let cand = Adapter {
+                    vendor_id: desc.vendor_id,
                     name,
                     total_gb: (total_bytes > 0)
                         .then(|| total_bytes as f64 / 1_073_741_824.0),
@@ -1440,6 +1627,9 @@ mod gpu_win {
         pub fn sample(&mut self, stats: &mut super::PcStats) {
             let adapter = dxgi_adapter();
             if let Some(a) = &adapter {
+                stats.gpu_vendor = Some(
+                    super::gpu_vendor_from_pci_id(a.vendor_id)
+                        .to_string());
                 stats.gpu_name = Some(a.name.clone());
                 stats.gpu_mem_total_gb = a.total_gb;
             }
@@ -1942,6 +2132,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_mem_used_gb = gpu.gpu_mem_used_gb;
                         slot.gpu_mem_total_gb = gpu.gpu_mem_total_gb;
                         slot.gpu_name = gpu.gpu_name;
+                        slot.gpu_vendor = gpu.gpu_vendor;
                         slot.gpu_util_source = gpu.gpu_util_source;
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
@@ -2030,6 +2221,7 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                 stats.gpu_mem_used_gb = slot.gpu_mem_used_gb;
                 stats.gpu_mem_total_gb = slot.gpu_mem_total_gb;
                 stats.gpu_name = slot.gpu_name.clone();
+                stats.gpu_vendor = slot.gpu_vendor.clone();
                 stats.gpu_util_source = slot.gpu_util_source.clone();
                 stats.gpu_watts = slot.gpu_watts;
                 stats.gpu_watts_limit = slot.gpu_watts_limit;
@@ -2043,6 +2235,21 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_temp_source.clone();
                     stats.gpu_temp_sampled_ms =
                         slot.gpu_temp_sampled_ms;
+                }
+                // Intel iGPU proxy: package DTS, labeled.
+                if let Some((t, src)) = igpu_proxy_temp(
+                    stats.gpu_vendor.as_deref(),
+                    stats.gpu_temp_c,
+                    stats.cpu_package_temp_c.or(stats.cpu_temp_c)
+                        .filter(|_| stats.cpu_temp_source
+                            .as_deref().map(|s| s.contains("dts"))
+                            .unwrap_or(false))) {
+                    stats.gpu_temp_c = Some(t);
+                    stats.gpu_temp_source = Some(src.into());
+                    stats.gpu_temp_sampled_ms =
+                        stats.cpu_temp_sampled_ms;
+                    log_gpu_thermal("intel", Some(t), src,
+                        "no measured igpu sensor");
                 }
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
@@ -2913,6 +3120,39 @@ mod tests {
         assert_eq!(t.temp_c, None);
         assert_eq!(t.tjmax_c, None);
         assert_eq!(t.throttling, Some(true));
+    }
+
+    #[test]
+    fn gpu_vendor_and_temp_source_selection() {
+        assert_eq!(gpu_vendor_from_pci_id(0x10DE), "nvidia");
+        assert_eq!(gpu_vendor_from_pci_id(0x1002), "amd");
+        assert_eq!(gpu_vendor_from_pci_id(0x8086), "intel");
+        assert_eq!(gpu_vendor_from_pci_id(0x1234), "unknown");
+        assert_eq!(gpu_vendor_from_name(
+            "Intel(R) UHD Graphics"), "intel");
+        assert_eq!(gpu_vendor_from_name(
+            "AMD Radeon RX 7800 XT"), "amd");
+        assert_eq!(gpu_vendor_from_name(
+            "NVIDIA GeForce RTX 3080 Ti"), "nvidia");
+        // Measured wins; Intel proxy labeled; AMD honest null.
+        assert_eq!(gpu_temp_choice("nvidia", true, false,
+            false, false).0, "nvml temperature.gpu");
+        assert!(gpu_temp_choice("intel", false, false,
+            false, true).0.contains("proxy"));
+        assert!(gpu_temp_choice("amd", false, false,
+            false, false).1.contains("no adl"));
+        assert_eq!(gpu_temp_choice("amd", false, false,
+            true, false).1, "none");
+        // Proxy only for Intel with no measured temp.
+        assert_eq!(igpu_proxy_temp(Some("intel"), None,
+            Some(83.0)).map(|(t, _)| t), Some(83.0));
+        assert_eq!(igpu_proxy_temp(Some("intel"), Some(81.0),
+            Some(83.0)), None);
+        assert_eq!(igpu_proxy_temp(Some("amd"), None,
+            Some(83.0)), None);
+        assert_eq!(parse_lhm_gpu_temp("81"), Some(81.0));
+        assert_eq!(parse_lhm_gpu_temp(""), None);
+        assert_eq!(parse_lhm_gpu_temp("999"), None);
     }
 
     #[test]

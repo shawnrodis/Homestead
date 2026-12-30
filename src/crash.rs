@@ -40,6 +40,26 @@ pub fn set_thermal_status(temp_c: Option<f64>,
         health_slug(fallback));
     if let Ok(mut slot) = THERMAL_STATUS.lock() { *slot = line; }
 }
+static GPU_THERMAL_STATUS: Mutex<String> = Mutex::new(String::new());
+pub fn set_gpu_thermal_status(vendor: &str, temp_c: Option<f64>,
+                              source: &str, fallback: &str) {
+    let line = format!(
+        "gpu_vendor={} gpu_temp_c={} gpu_source={} gpu_fallback={}",
+        health_slug(vendor),
+        temp_c.map(|t| format!("{t:.0}"))
+            .unwrap_or_else(|| "null".into()),
+        health_slug(source), health_slug(fallback));
+    if let Ok(mut slot) = GPU_THERMAL_STATUS.lock() {
+        *slot = line;
+    }
+}
+fn gpu_thermal_status() -> String {
+    GPU_THERMAL_STATUS.lock().ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.clone())
+        .unwrap_or_else(|| "gpu_vendor=unknown gpu_temp_c=unknown \
+            gpu_source=unknown gpu_fallback=unknown".into())
+}
 fn thermal_status() -> String {
     THERMAL_STATUS.lock().ok()
         .filter(|s| !s.trim().is_empty())
@@ -96,7 +116,8 @@ pub fn health_line(errors_recent: usize) -> String {
         &format!("{}-{}", std::env::consts::OS,
                  std::env::consts::ARCH),
         Some(uptime_secs()), &update_status(), errors_recent,
-        &thermal_status())
+        &format!("{} {}", thermal_status(),
+                 gpu_thermal_status()))
 }
 pub fn health_line_for(app: &str, version: &str, build: &str,
                        os: &str, uptime_s: Option<u64>,

@@ -208,7 +208,13 @@ diagnostics log service state, sensor-port probe result,
 per-MSR read outcome (error codes, TjMax, DTS delta,
 computed temp), fallback reason, and throttling on first
 failure/transitions plus a 5-minute failing heartbeat;
-temp/throttling/fallback ride the log health line.
+temp/throttling/fallback ride the log health line. GPU
+temperature is vendor-generic: NVIDIA NVML/nvidia-smi,
+AMD/Intel via LibreHardwareMonitor/WMI when running, and
+Intel iGPU falls back to package DTS labeled
+"intel-igpu/package-dts (proxy, not measured iGPU)" in
+payload, catalog, card, log, and health line; AMD without
+LHM stays null with the fallback reason logged.
 
 Patched 2026-12-28 (desktop v2.11.0 Windows): I
 hardened Homestead against antivirus false positives

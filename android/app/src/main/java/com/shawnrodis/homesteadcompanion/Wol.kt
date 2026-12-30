@@ -278,6 +278,7 @@ object Power {
         val cpuThermalThrottling: Boolean? = null,
         val cpuThermalThrottlingLog: Boolean? = null,
         val gpuTempC: Double? = null,
+        val gpuVendor: String? = null,
         val cpuTempSource: String? = null,
         val gpuTempSource: String? = null,
         val cpuTempSampledMs: Long? = null,
@@ -1106,6 +1107,23 @@ object Power {
         }
     }
 
+    /** GPU temp source label for the card (pure): proxy and
+     *  WMI sources are named honestly, measured NVML/smi
+     *  needs no caption. */
+    fun gpuTempSourceLabel(vendor: String?,
+                           source: String?): String? {
+        val src = source ?: return null
+        return when {
+            src.contains("proxy") ->
+                "GPU temp: Intel package DTS proxy " +
+                    "(not measured iGPU)"
+            src.contains("libre") || src.contains("wmi") ->
+                "GPU temp: LibreHardwareMonitor/WMI" +
+                    (vendor?.let { " ($it)" } ?: "")
+            else -> null
+        }
+    }
+
     fun isStats404(e: Exception): Boolean =
         (e as? ApiException)?.status == 404 ||
             e.message?.contains("404") == true ||
@@ -1354,6 +1372,7 @@ object Power {
                     ?: catVal("cpu_thermal_throttling_log")
                         ?.let { it != 0.0 },
             gpuTempC = gpuTemp,
+            gpuVendor = cleanStr(o, "gpu_vendor"),
             cpuTempSource = cpuTempSrc, gpuTempSource = gpuTempSrc,
             cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")
                 .takeIf { it > 0 },
@@ -1520,6 +1539,7 @@ object Power {
         stats.cpuThermalThrottlingLog?.let {
             o.put("cpu_thermal_throttling_log", it) }
         stats.gpuTempC?.let { o.put("gpu_temp_c", it) }
+        stats.gpuVendor?.let { o.put("gpu_vendor", it) }
         stats.cpuTempSource?.let { o.put("cpu_temp_source", it) }
         stats.gpuTempSource?.let { o.put("gpu_temp_source", it) }
         stats.cpuTempSampledMs?.let { o.put("cpu_temp_sampled_ms", it) }
@@ -1599,6 +1619,7 @@ object Power {
                             "cpu_thermal_throttling_log")
                     else null,
                 gpuTempC = d("gpu_temp_c"),
+                gpuVendor = cleanStr(o, "gpu_vendor"),
                 cpuTempSource = cleanStr(o, "cpu_temp_source"),
                 gpuTempSource = cleanStr(o, "gpu_temp_source"),
                 cpuTempSampledMs = o.optLong("cpu_temp_sampled_ms")

@@ -917,6 +917,33 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
             }
         }
     }
+    // GPU temp/vendor from service when GUI has none, then
+    // Intel iGPU package-DTS proxy (labeled) as last resort.
+    if o.get("gpu_temp_c").map(|v| v.is_null()).unwrap_or(true)
+        && sensor["gpu_temp_c"].is_number()
+        && fresh(&sensor["gpu_temp_sampled_ms"]) {
+        for key in ["gpu_temp_c", "gpu_vendor",
+                    "gpu_temp_source", "gpu_temp_sampled_ms"] {
+            o.insert(key.into(), sensor[key].clone());
+        }
+        merged = true;
+    }
+    if o.get("gpu_vendor").map(|v| v.is_null()).unwrap_or(true)
+        && !sensor["gpu_vendor"].is_null() {
+        o.insert("gpu_vendor".into(),
+                 sensor["gpu_vendor"].clone());
+    }
+    if let Some((t, src)) = crate::stats::igpu_proxy_temp(
+        o.get("gpu_vendor").and_then(|v| v.as_str()),
+        o.get("gpu_temp_c").and_then(|v| v.as_f64()),
+        o.get("cpu_package_temp_c").and_then(|v| v.as_f64())) {
+        o.insert("gpu_temp_c".into(), json!(t));
+        o.insert("gpu_temp_source".into(), json!(src));
+        if let Some(at) = o.get("cpu_temp_sampled_ms").cloned() {
+            o.insert("gpu_temp_sampled_ms".into(), at);
+        }
+        merged = true;
+    }
     let cpu_w = sensor["watts"]["cpu"].as_f64();
     if o["watts"]["cpu"].is_null() && cpu_w.is_some()
         && fresh(&sensor["sampled_ms"]) {
@@ -1275,6 +1302,11 @@ pub fn start_sensor_listener(
                     "cpu_thermal_throttling_log":
                         full["cpu_thermal_throttling_log"],
                     "cpu_temp_source": full["cpu_temp_source"],
+                    "gpu_temp_c": full["gpu_temp_c"],
+                    "gpu_vendor": full["gpu_vendor"],
+                    "gpu_temp_source": full["gpu_temp_source"],
+                    "gpu_temp_sampled_ms":
+                        full["gpu_temp_sampled_ms"],
                     "cpu_temp_sampled_ms": full["cpu_temp_sampled_ms"],
                     "watts": full["watts"],
                     "sampled_ms": full["sampled_ms"],

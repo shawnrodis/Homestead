@@ -2425,6 +2425,11 @@ fun PcStatsCard(
                     key("gpu", GaugeStability.displayKey(st.gpuPct, gpuTemp)) {
                         statRow("GPU core", st.gpuPct, gpuTemp, "gpu")
                     }
+                    Power.gpuTempSourceLabel(st.gpuVendor,
+                        st.gpuTempSource)?.let { label ->
+                        if (gpuTemp.isNotEmpty()) Text(label,
+                            color = Dim, fontSize = 11.sp)
+                    }
                 if (st.gpuMemUsedGb != null && st.gpuMemTotalGb != null && st.gpuMemTotalGb > 0) {
                     val vramPct = st.gpuMemUsedGb / st.gpuMemTotalGb * 100
                     val vramDetail = " \u00b7 %.1f/%.0f GB"

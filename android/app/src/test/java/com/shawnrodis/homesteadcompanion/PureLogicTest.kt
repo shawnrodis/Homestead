@@ -45,6 +45,22 @@ class WolTest {
             Power.thermalWarning(null, null, true))
     }
 
+    @Test fun gpuTempSourceLabelHonestProxy() {
+        assertEquals(
+            "GPU temp: Intel package DTS proxy " +
+                "(not measured iGPU)",
+            Power.gpuTempSourceLabel("intel",
+                "intel-igpu/package-dts (proxy, " +
+                    "not measured iGPU)"))
+        assertEquals(
+            "GPU temp: LibreHardwareMonitor/WMI (amd)",
+            Power.gpuTempSourceLabel("amd",
+                "libre/openhardwaremonitor wmi gpu temperature"))
+        assertNull(Power.gpuTempSourceLabel("nvidia",
+            "nvml temperature.gpu"))
+        assertNull(Power.gpuTempSourceLabel(null, null))
+    }
+
     @Test fun versionHandshakeAndLogsErrors() {
         // Both ends named; older desktop reads unknown,
         // never blank (2026-12-28 handshake).
