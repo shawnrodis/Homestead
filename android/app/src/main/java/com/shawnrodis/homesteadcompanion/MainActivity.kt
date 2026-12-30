@@ -1934,9 +1934,33 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
             onCancel = { removePuzzleFor = null },
             onConfirm = {
                 removePuzzleFor = null
-                Pcs.remove(ctx, pc.id)
-                pcs = Pcs.list(ctx); activeId = Pcs.active(ctx)?.id
-                Widgets.updateAll(ctx); run("Removed ${pc.name}.") {}
+                // Tell the computer first so it rotates
+                // its token (this phone unpaired there,
+                // reverse commands stop targeting it);
+                // honest outcome either way, local
+                // removal happens regardless.
+                Thread {
+                    val outcome = try {
+                        Power.unpair(ctx, pc)
+                        "unpaired there too"
+                    } catch (e: Exception) {
+                        DiagLog.log(ctx,
+                            "pair: unpair ${pc.name} failed: " +
+                                "${e.message} — removed " +
+                                "locally only; replace/unpair " +
+                                "on that desktop to finish")
+                        "could not reach it to unpair there — replace/unpair on that desktop to finish"
+                    }
+                    android.os.Handler(
+                        android.os.Looper.getMainLooper())
+                        .post {
+                            Pcs.remove(ctx, pc.id)
+                            pcs = Pcs.list(ctx)
+                            activeId = Pcs.active(ctx)?.id
+                            Widgets.updateAll(ctx)
+                            run("Removed ${pc.name} ($outcome).") {}
+                        }
+                }.start()
             },
         )
     }
@@ -3106,7 +3130,7 @@ fun RemovePcPuzzleDialog(pc: PairedPc, onCancel: () -> Unit, onConfirm: () -> Un
     PuzzleDialog(
         label = "Remove",
         vehicle = pc.name,
-        detail = "This unpairs ${pc.name} from Companion — its stats, " +
+        detail = "This unpairs ${pc.name} from Companion (the computer rotates its token, so this phone stops working there) — its stats, " +
             "Wake/Hibernate/Reboot controls go with it. " +
             "Getting it back means pairing again from desktop Homestead. " +
             "Solve the puzzle to confirm — deliberate friction against " +

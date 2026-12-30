@@ -590,6 +590,18 @@ object Power {
         return Routes.call(ctx, target, method, path, body, timeoutMs, urgency)
     }
 
+    /** Unpair this phone from one computer: the desktop
+     *  rotates its token, so this phone stops working
+     *  there and reverse commands no longer target it.
+     *  Blocking; throws with the honest reason. */
+    fun unpair(ctx: Context, pc: PairedPc) {
+        call(ctx, "POST", "/power/unpair", timeoutMs = 8000,
+            pc = pc, body = org.json.JSONObject()
+                .put("confirm", true))
+        DiagLog.log(ctx, "pair: unpaired from ${pc.name} " +
+            "(desktop rotated its token)")
+    }
+
     // Shared stats sampler: Computers card (1 s), Home card,
     // Home activity check (5 s) and the widget all subscribe
     // through one coalescer per computer — one in-flight
@@ -646,7 +658,7 @@ object Power {
         when (r.status) {
             200 -> Unit
             401 -> throw ApiException(
-                "refused the power token (a different PC, or re-pair)")
+                "unpaired: this computer refused the pairing token — it was paired with another phone, or the token was reset there. Pair again from that desktop to reconnect.")
             404 -> throw ApiException(
                 "answered without identity — update desktop Homestead")
             else -> throw ApiException("HTTP ${r.status}")

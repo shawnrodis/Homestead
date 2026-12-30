@@ -9278,6 +9278,9 @@ struct App {
     pairing_sent: Vec<(bool, String)>,
     pairing_popup: Option<(bool, Vec<(bool, String)>)>,
     pairing_popup_shown: bool,
+    // Armed destructive pairing action awaiting its
+    // explicit confirmation: "replace" | "unpair".
+    pairing_confirm: Option<&'static str>,
     /// Live companion power token, shared with the LAN server so a
     /// Settings reset takes effect immediately.
     power_token: Arc<std::sync::RwLock<String>>,
@@ -9670,6 +9673,7 @@ impl App {
             pairing_sent: Vec::new(),
             pairing_popup: None,
             pairing_popup_shown: false,
+            pairing_confirm: None,
             power_token: Arc::new(std::sync::RwLock::new(String::new())),
             pc_stats_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             phone_addr: Arc::new(std::sync::RwLock::new(None)),
@@ -18232,7 +18236,48 @@ impl App {
     /// access arming, service sync) without the window itself,
     /// so a pairing that finishes while hidden in the tray
     /// still lands; the popup shows on reopen.
+    /// One paired phone at a time: rotating the token is
+    /// what unpairs the old phone (its token stops
+    /// working here; reverse commands only target the
+    /// currently registered phone). Used by replace and
+    /// unpair, both behind explicit confirmation.
+    fn rotate_pairing_token(&mut self, reason: &str) {
+        let old_token = self.cfg.companion_token.clone();
+        self.cfg.companion_token =
+            crate::power::fresh_token();
+        if let Ok(mut t) = self.power_token.write() {
+            *t = self.cfg.companion_token.clone();
+        }
+        save_config(&self.cfg);
+        crate::power::clear_phone_registration(
+            &self.phone_addr);
+        self.outside_state.set_paired(false);
+        crate::hap::tstat_log(&format!(
+            "pair: token rotated ({reason}) — previous phone is unpaired from this computer; repeat on each fleet computer to unpair it there too"));
+        let new_token = self.cfg.companion_token.clone();
+        let stats_on = self.cfg.pc_stats_enabled;
+        let mode = self.outside_state.mode();
+        std::thread::spawn(move || {
+            crate::service::sync_service_config_outside(
+                &old_token, Some(&new_token), stats_on,
+                mode, Some(false));
+        });
+    }
+
     fn poll_pairing_outcome(&mut self) {
+        // Phone-initiated unpair rotates the live token;
+        // persist it so a restart cannot resurrect the
+        // old pairing.
+        if let Ok(t) = self.power_token.read() {
+            if !t.is_empty()
+                && *t != self.cfg.companion_token {
+                self.cfg.companion_token = t.clone();
+                save_config(&self.cfg);
+                self.outside_state.set_paired(false);
+                crate::hap::tstat_log(
+                    "pair: adopted rotated token from phone unpair; previous phone unpaired here");
+            }
+        }
         if !self.pairing_popup_shown {
             if let Some(session) = &self.pairing {
                 if let Some(ok) = session.outcome() {
@@ -21213,11 +21258,33 @@ impl App {
                 }
             }
             let pairing_active = self.pairing.as_ref().map(|p| !p.done()).unwrap_or(false);
+            // One paired phone at a time. When a phone is
+            // already paired, pairing a new one REPLACES
+            // it (token rotates, old phone unpaired here)
+            // and only after explicit confirmation —
+            // broken-phone recovery from this desktop.
+            let phone_paired = self.outside_state.paired()
+                || self.phone_addr.read()
+                    .map(|slot| slot.is_some())
+                    .unwrap_or(false);
             if !pairing_active {
-                if ui.add(Button::new("Pair phone")).clicked() {
-                    self.pairing_sent = companion_pairing_lines(&self.cfg);
-                    self.pairing_popup = None;
-                    self.pairing_popup_shown = false;
+                match self.pairing_confirm {
+                    Some(action) => {
+                        ui.label(RichText::new(if action == "replace" {
+                            "Replace the paired phone? The current phone will be unpaired from this computer and stop working here. Repeat on each other fleet computer to unpair it there too."
+                        } else {
+                            "Unpair the phone from this computer? It will stop working here until it pairs again. Repeat on each other fleet computer to unpair it there too."
+                        }).size(12.0).color(DANGER));
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new(if action == "replace" {
+                                "Replace paired phone"
+                            } else { "Unpair phone" })).clicked() {
+                                self.pairing_confirm = None;
+                                self.rotate_pairing_token(action);
+                                if action == "replace" {
+                                    self.pairing_sent = companion_pairing_lines(&self.cfg);
+                                    self.pairing_popup = None;
+                                    self.pairing_popup_shown = false;
                     match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
                         Ok(session) => {
                             self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
@@ -21245,24 +21312,71 @@ impl App {
                     }
                 }
             }
-            ui.add_space(6.0);
-            self.settings_details(ui, &pal, "phone_power_help", "Phone power control: the paired phone can see whether this computer is awake and put it to sleep/hibernate from its Wake-on-LAN widget. Resetting the token unpairs that until the phone pairs again.");
-            if ui.add(Button::new("Reset phone power token")).clicked() {
-                let old_token = self.cfg.companion_token.clone();
-                self.cfg.companion_token = crate::power::fresh_token();
-                if let Ok(mut t) = self.power_token.write() {
-                    *t = self.cfg.companion_token.clone();
+                                } else {
+                                    self.toast("Phone unpaired from this computer", false);
+                                }
+                            }
+                            if ui.add(Button::new("Cancel")).clicked() {
+                                self.pairing_confirm = None;
+                                crate::hap::tstat_log(
+                                    "pair: replace/unpair cancelled at confirmation");
+                            }
+                        });
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new(if phone_paired {
+                                "Replace paired phone\u{2026}"
+                            } else { "Pair phone" })).clicked() {
+                                if phone_paired {
+                                    self.pairing_confirm =
+                                        Some("replace");
+                                } else {
+                                    self.pairing_sent = companion_pairing_lines(&self.cfg);
+                                    self.pairing_popup = None;
+                                    self.pairing_popup_shown = false;
+                    match crate::pairing::start_pairing(companion_payload(&self.cfg)) {
+                        Ok(session) => {
+                            self.pairing_qr = crate::pairing::qr_matrix(&session.qr_text)
+                                .map(|m| {
+                                    let size = m.len();
+                                    let mut pixels = Vec::with_capacity(size * size);
+                                    for row in &m {
+                                        for dark in row {
+                                            pixels.push(if *dark {
+                                                Color32::from_rgb(10, 10, 16)
+                                            } else {
+                                                Color32::WHITE
+                                            });
+                                        }
+                                    }
+                                    ui.ctx().load_texture(
+                                        "pairing-qr",
+                                        egui::ColorImage { size: [size, size], pixels, source_size: vec2(size as f32, size as f32) },
+                                        egui::TextureOptions::NEAREST,
+                                    )
+                                });
+                            self.pairing = Some(session);
+                        }
+                        Err(e) => self.toast(e, true),
+                    }
                 }
-                save_config(&self.cfg);
-                self.toast("Phone power token reset — pair the phone again", false);
-                let new_token = self.cfg.companion_token.clone();
-                let stats_on = self.cfg.pc_stats_enabled;
-                let mode = self.outside_state.mode();
-                std::thread::spawn(move || {
-                    crate::service::sync_service_config_outside(
-                        &old_token, Some(&new_token), stats_on, mode, None);
-                });
             }
+                                }
+                            }
+                            if phone_paired
+                                && ui.add(Button::new(
+                                    "Unpair phone\u{2026}"))
+                                    .clicked() {
+                                self.pairing_confirm =
+                                    Some("unpair");
+                            }
+                        });
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            self.settings_details(ui, &pal, "phone_power_help", "One paired phone at a time per computer. Replacing or unpairing rotates the token: the old phone stops working on this computer (it sees an unpaired/replaced reason), and reverse commands only go to the current paired phone. Other fleet computers keep their own pairing until you replace/unpair there too, or unpair from the phone.");
             ui.add_space(10.0);
             ui.label(RichText::new("Find My Phone").size(14.0).strong());
             ui.label(RichText::new(
