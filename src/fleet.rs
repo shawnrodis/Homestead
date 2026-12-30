@@ -1818,7 +1818,8 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(real.join("state.json"), "{}").unwrap();
         root.documents.push(real_docs);
-        assert_eq!(lr_base_dir(&[root.clone()]), Some(real));
+        assert_eq!(lr_base_dir_for(&[root.clone()], false, None),
+            Some(real));
         // No state dir anywhere but exe installed: base is
         // the Documents base, installed=true, state missing.
         let (dir2, root2) = temp_root("lrexe");
@@ -1827,8 +1828,10 @@ mod tests {
         std::fs::create_dir_all(&exe_dir).unwrap();
         std::fs::write(
             exe_dir.join("Launching Reality.exe"), b"MZ").unwrap();
-        assert!(lr_exe_installed(&[root2.clone()]));
-        let base = lr_base_dir(&[root2]).unwrap();
+        assert!(lr_exe_installed_for(&[root2.clone()],
+            false, None));
+        let base = lr_base_dir_for(&[root2], false, None)
+            .unwrap();
         let lr = read_lr_state_ex(Some(&base), 1_000_000, true);
         assert_eq!(lr["installed"], true);
         assert_eq!(lr["state_present"], false);
@@ -1985,7 +1988,11 @@ mod tests {
     #[test]
     fn lr_crash_log_beside_found_log() {
         let (dir, root) = temp_root("lrcrash");
-        let base = root.documents[0].join("Launching Reality");
+        let base = if cfg!(target_os = "macos") {
+            lr_app_support_base(&root)
+        } else {
+            root.documents[0].join("Launching Reality")
+        };
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("launching-reality.log"),
             "main log\n").unwrap();
@@ -2194,7 +2201,12 @@ mod tests {
         // Mac shape: no LR state, File Namer AI bundle in
         // ~/Applications + log present; Leveling Reality
         // log only. Neither may read not-installed.
-        let (dir, root) = temp_root("presence");
+        let (dir, mut root) = temp_root("presence");
+        // Mac-shaped roaming so ~/Applications derives
+        // from Application Support on a Mac host too.
+        root.roaming = dir.join("Library")
+            .join("Application Support");
+        std::fs::create_dir_all(&root.roaming).unwrap();
         let apps = dir.join("Applications");
         std::fs::create_dir_all(
             apps.join("FileNamerAI.app")).unwrap();
@@ -2203,10 +2215,14 @@ mod tests {
         std::fs::create_dir_all(&fn_dir).unwrap();
         std::fs::write(fn_dir.join("filenamer_diagnostics.log"),
             "ran\n").unwrap();
-        let lr_dir = root.documents[0].join("Leveling Reality");
-        std::fs::create_dir_all(&lr_dir).unwrap();
-        std::fs::write(lr_dir.join("leveling-reality.log"),
-            "ran\n").unwrap();
+        for lr_dir in [
+            root.documents[0].join("Leveling Reality"),
+            root.roaming.join("Leveling Reality"),
+        ] {
+            std::fs::create_dir_all(&lr_dir).unwrap();
+            std::fs::write(lr_dir.join("leveling-reality.log"),
+                "ran\n").unwrap();
+        }
         // Windows exe evidence for Picket.
         let picket_exe = root.local.join("Programs")
             .join("Picket");
