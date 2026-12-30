@@ -37,7 +37,19 @@ data class PairedPc(
      *  power-on-after-AC-loss boots it when plug returns. */
     val plugId: String = "",
     val plugName: String = "",
+    /** Last proven OS/arch from stats (e.g. macos/aarch64).
+     *  Persisted so Apple Silicon detection survives sleep,
+     *  when fresh stats are exactly what is unavailable. */
+    val os: String = "",
+    val arch: String = "",
+    /** Opt-in: while Companion is foreground and this Apple
+     *  Silicon Mac is unreachable/stale, send one rate-limited
+     *  Wake-on-LAN magic packet. Default OFF. */
+    val autoWakeMac: Boolean = false,
 ) {
+    val isAppleSilicon: Boolean
+        get() = os.equals("macos", true) &&
+            arch.lowercase() in setOf("aarch64", "arm64")
     /** A name that actually identifies the machine, vs the
      *  generic placeholders a desktop reports when it cannot
      *  read its own hostname. Generic names never match PCs
@@ -62,6 +74,9 @@ data class PairedPc(
         if (machineId.isNotEmpty()) put("machine_id", machineId)
         if (ipv6.isNotEmpty()) put("ipv6", org.json.JSONArray(ipv6))
         if (plugId.isNotEmpty()) { put("plug_id", plugId); put("plug_name", plugName) }
+        if (os.isNotEmpty()) put("os", os)
+        if (arch.isNotEmpty()) put("arch", arch)
+        if (autoWakeMac) put("auto_wake_mac", true)
     }
 
     companion object {
@@ -86,6 +101,9 @@ data class PairedPc(
             // access is always on once paired (2026-12-30).
             plugId = o.optString("plug_id").takeIf { it.isNotEmpty() && it != "null" } ?: "",
             plugName = o.optString("plug_name").takeIf { it != "null" } ?: "",
+            os = o.optString("os").takeIf { it.isNotEmpty() && it != "null" } ?: "",
+            arch = o.optString("arch").takeIf { it.isNotEmpty() && it != "null" } ?: "",
+            autoWakeMac = o.optBoolean("auto_wake_mac"),
             // Legacy "plug_pending" keys are ignored: the phone's
             // choice was always the one that counted.
         )
@@ -431,6 +449,9 @@ object Pcs {
                     ipv6 = winner.ipv6.ifEmpty { loser.ipv6 },
                     plugId = winner.plugId.ifEmpty { loser.plugId },
                     plugName = if (winner.plugId.isNotEmpty()) winner.plugName else loser.plugName,
+                    os = winner.os.ifEmpty { loser.os },
+                    arch = winner.arch.ifEmpty { loser.arch },
+                    autoWakeMac = winner.autoWakeMac || loser.autoWakeMac,
                 )
                 DiagLog.log(ctx, "pcs: merging duplicate ${loser.name} " +
                     "(${loser.host}) into ${merged.name} (${merged.host})")
@@ -670,6 +691,40 @@ object Pcs {
         DiagLog.log(ctx, "plug: ${list.firstOrNull { it.id == id }?.name ?: id} " +
             "associated plug " +
             if (plugId.isEmpty()) "cleared" else plugName)
+    }
+
+    /** Record proven OS/arch; logs Apple Silicon detection
+     *  once per transition. No-op when unchanged (stats poll). */
+    fun notePlatform(ctx: Context, id: String, os: String?,
+                     arch: String?, gpuVendor: String?) {
+        val cleanOs = os?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        // Older desktops send no arch; an Apple GPU on macOS is
+        // Apple Silicon (Intel Macs report intel/amd/nvidia).
+        val cleanArch = arch?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: if (cleanOs == "macos" &&
+                gpuVendor.equals("apple", true)) "aarch64" else ""
+        val current = list(ctx)
+        val pc = current.firstOrNull { it.id == id } ?: return
+        if (pc.os == cleanOs && (cleanArch.isEmpty() || pc.arch == cleanArch))
+            return
+        val updated = pc.copy(os = cleanOs,
+            arch = cleanArch.ifEmpty { pc.arch })
+        save(ctx, current.map { if (it.id == id) updated else it })
+        DiagLog.log(ctx, "mac-wake: detected ${updated.name} " +
+            "os=${updated.os} arch=${updated.arch.ifEmpty { "unknown" }} " +
+            "apple_silicon=${updated.isAppleSilicon} " +
+            "auto_wake=${if (updated.autoWakeMac) "on" else "off"}")
+    }
+
+    fun setAutoWakeMac(ctx: Context, id: String, on: Boolean) {
+        val current = list(ctx)
+        val pc = current.firstOrNull { it.id == id } ?: return
+        if (pc.autoWakeMac == on) return
+        save(ctx, current.map {
+            if (it.id == id) it.copy(autoWakeMac = on) else it })
+        DiagLog.log(ctx, "mac-wake: toggle ${pc.name} " +
+            "auto_wake=${if (on) "on" else "off"} " +
+            "apple_silicon=${pc.isAppleSilicon}")
     }
 
     /** Keep the old single-PC keys mirroring the most recently

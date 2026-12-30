@@ -210,6 +210,7 @@ class MainActivity : ComponentActivity() {
             else "")
         foregroundSinceMs = nowMs
         backgroundSinceMs = 0L
+        AppForeground.isForeground = true
         val snap = OpenVpn.snapshot(this)
         val consent = if (snap.hasProfile)
             OpenVpn.permissionIntent(this) else null
@@ -230,6 +231,7 @@ class MainActivity : ComponentActivity() {
             else "")
         backgroundSinceMs = nowMs
         foregroundSinceMs = 0L
+        AppForeground.isForeground = false
         // Flush batched activity/cache writes before background.
         Store.flushBatched()
         OpenVpn.appBackground(this)
@@ -2093,6 +2095,34 @@ fun PcControls(
             Text("Last wake: $label", color = if (ok) Dim else Danger, fontSize = 11.sp)
         }
     }
+    // Apple Silicon only: opt-in wake for fresh stats while
+    // Companion is foreground. Default off. Detection comes
+    // from proven stats (persisted), cached stats as backstop.
+    val cached = remember(pc.id) { Power.cachedStats(ctx, pc)?.first }
+    val appleSilicon = pc.isAppleSilicon ||
+        (cached?.os.equals("macos", true) &&
+            (cached?.arch?.lowercase() in setOf("aarch64", "arm64") ||
+                cached?.gpuVendor.equals("apple", true)))
+    if (appleSilicon) {
+        var autoWake by remember(pc.id) {
+            mutableStateOf(pc.autoWakeMac) }
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Wake for fresh stats",
+                    color = Txt, fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium)
+                Text("Apple Silicon · while Companion is open, " +
+                    "one wake attempt if unreachable. macOS may " +
+                    "still ignore it lid-closed/on battery.",
+                    color = Dim, fontSize = 11.sp)
+            }
+            Switch(checked = autoWake, onCheckedChange = { on ->
+                autoWake = on
+                Pcs.setAutoWakeMac(ctx, pc.id, on)
+            })
+        }
+    }
 }
 
 
@@ -2450,6 +2480,10 @@ fun PcStatsCard(
                     "${if (lastSeenMs > 0) (System.currentTimeMillis() - lastSeenMs) / 1000 else -1} " +
                     "failure=${result.third?.take(120)}")
             awake = result.second
+            // Opt-in Apple Silicon auto-wake: foreground only,
+            // stale/unreachable only, rate-limited inside.
+            thisPc?.let { MacAutoWake.onPoll(ctx, it,
+                reachable = result.second, lastSeenMs = lastSeenMs) }
             if (result.first != null) onActivityChange?.invoke()
             // Offline/asleep computers back off instead of
             // paying the full route ladder (relay included) at

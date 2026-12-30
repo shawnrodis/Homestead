@@ -117,6 +117,7 @@ impl PcStats {
             "awake": true,
             "hostname": crate::power::hostname(),
             "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
             "cpu_pct": self.cpu_pct,
             "ram_pct": self.ram_pct,
             "ram_used_gb": self.ram_used_gb,

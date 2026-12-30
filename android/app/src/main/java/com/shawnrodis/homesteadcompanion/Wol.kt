@@ -213,6 +213,114 @@ object Wol {
     }
 }
 
+/** Companion foreground state, set by MainActivity. Auto-wake
+ *  must never fire from background polling/widgets. */
+object AppForeground {
+    @Volatile var isForeground: Boolean = false
+}
+
+/** Opt-in Apple Silicon Mac wake for fresh stats.
+ *
+ *  Platform honesty: macOS "Wake for network access" (womp)
+ *  wakes briefly for shared services / magic packet where the
+ *  hardware and power source allow it; Apple does not promise
+ *  lid-closed wake, and on battery it may be set to Never.
+ *  Power Nap/dark wake are system-scheduled, not app-triggered.
+ *  So this sends the supported magic packet once, rate-limited,
+ *  and logs whether fresh stats actually returned — it never
+ *  cycles a plug and never repeats in a loop. */
+object MacAutoWake {
+    const val STALE_MS = 60_000L
+    const val COOLDOWN_MS = 15 * 60_000L
+    const val OUTCOME_MS = 90_000L
+
+    /** Pure decision; [reason] explains every no for the log. */
+    fun decide(enabled: Boolean, appleSilicon: Boolean,
+               foreground: Boolean, unreachable: Boolean,
+               lastSeenMs: Long, lastAttemptMs: Long,
+               nowMs: Long): Pair<Boolean, String> = when {
+        !enabled -> false to "opt-in-off"
+        !appleSilicon -> false to "not-apple-silicon"
+        !foreground -> false to "companion-background"
+        !unreachable -> false to "already-reachable"
+        lastSeenMs > 0 && nowMs - lastSeenMs < STALE_MS ->
+            false to "stats-not-stale"
+        lastAttemptMs > 0 && nowMs - lastAttemptMs < COOLDOWN_MS ->
+            false to "cooldown"
+        else -> true to "foreground-stale-unreachable"
+    }
+
+    private val attempts =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val pendingOutcome =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lastSkipReason =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Called from a foreground stats card after a poll.
+     *  Blocking packet send happens on a daemon thread. */
+    fun onPoll(ctx: Context, pc: PairedPc, reachable: Boolean,
+               lastSeenMs: Long) {
+        val now = System.currentTimeMillis()
+        if (reachable) {
+            pendingOutcome.remove(pc.id)?.let { at ->
+                DiagLog.log(ctx, "mac-wake: outcome ${pc.name} " +
+                    "recovered after ${(now - at) / 1000}s " +
+                    "(fresh stats returned)")
+            }
+            return
+        }
+        pendingOutcome[pc.id]?.let { at ->
+            if (now - at >= OUTCOME_MS) {
+                pendingOutcome.remove(pc.id)
+                DiagLog.log(ctx, "mac-wake: outcome ${pc.name} " +
+                    "no-answer after ${(now - at) / 1000}s — macOS " +
+                    "may ignore network wake with the lid closed " +
+                    "or on battery; check Wake for network access " +
+                    "(Battery > Options), AC power helps")
+            }
+        }
+        val (go, reason) = decide(pc.autoWakeMac, pc.isAppleSilicon,
+            AppForeground.isForeground, true, lastSeenMs,
+            attempts[pc.id] ?: 0L, now)
+        if (!go) {
+            // Log skip transitions only, and only when the
+            // feature is on — off/not-a-Mac stays silent.
+            if (pc.autoWakeMac && pc.isAppleSilicon &&
+                lastSkipReason.put(pc.id, reason) != reason)
+                DiagLog.log(ctx, "mac-wake: skip ${pc.name} " +
+                    "reason=$reason foreground=" +
+                    "${AppForeground.isForeground}")
+            return
+        }
+        val target = Wol.targets(ctx).firstOrNull {
+            it.pcId == pc.id || (it.host.isNotEmpty() && it.host == pc.host)
+        }
+        if (target == null) {
+            attempts[pc.id] = now
+            DiagLog.log(ctx, "mac-wake: attempt ${pc.name} " +
+                "result=no-wol-target (pair again so the Mac " +
+                "sends its MAC address)")
+            return
+        }
+        attempts[pc.id] = now
+        pendingOutcome[pc.id] = now
+        lastSkipReason.remove(pc.id)
+        DiagLog.log(ctx, "mac-wake: attempt ${pc.name} " +
+            "trigger=$reason last_seen_age_s=" +
+            "${if (lastSeenMs > 0) (now - lastSeenMs) / 1000 else -1} " +
+            "method=magic-packet plug_cycle=false")
+        Thread {
+            val err = Wol.wake(ctx, target)
+            Wol.recordResult(ctx, target.id, err)
+            DiagLog.log(ctx, "mac-wake: packet ${pc.name} " +
+                if (err == null) "sent, waiting for fresh stats"
+                else "send-failed error=$err")
+            if (err != null) pendingOutcome.remove(pc.id)
+        }.apply { isDaemon = true }.start()
+    }
+}
+
 /** Paired desktop power endpoint (from QR pairing): awake status,
  *  CPU/GPU/RAM stats, sleep/hibernate. Token-authorized; the token
  *  lives in the Keystore-encrypted secret store. */
@@ -250,6 +358,7 @@ object Power {
         val diskActivePct: Double? = null,
         val diskDrives: List<Drive> = emptyList(),
         val os: String? = null,
+        val arch: String? = null,
         val userIdleSecs: Long? = null,
         val wakeAssertions: List<WakeAssertion>? = null,
         // Wattage (v0.8.0): measured CPU package + GPU board
@@ -1367,6 +1476,7 @@ object Power {
             diskActivePct = d("disk_active_pct"),
             diskDrives = parseDrives(o),
             os = cleanStr(o, "os"),
+            arch = cleanStr(o, "arch"),
             userIdleSecs = if (o.has("user_idle_secs") &&
                 !o.isNull("user_idle_secs")) o.optLong("user_idle_secs") else null,
             wakeAssertions = parseWakeAssertions(o, "wake_assertions"),
@@ -1592,6 +1702,9 @@ object Power {
             o.put("disk_drives", arr)
         }
         stats.os?.let { o.put("os", it) }
+        stats.arch?.let { o.put("arch", it) }
+        if (pc != null) Pcs.notePlatform(ctx, pc.id, stats.os,
+            stats.arch, stats.gpuVendor)
         stats.userIdleSecs?.let { o.put("user_idle_secs", it) }
         stats.wakeAssertions?.let { assertions ->
             val arr = org.json.JSONArray()
@@ -1639,6 +1752,7 @@ object Power {
                 o.optLong("sampled_ms").takeIf { it > 0 },
                 d("disk_read"), d("disk_write"), d("disk_active"),
                 parseDrives(o), cleanStr(o, "os"),
+                cleanStr(o, "arch"),
                 if (o.has("user_idle_secs") && !o.isNull("user_idle_secs"))
                     o.optLong("user_idle_secs") else null,
                 parseWakeAssertions(o, "wake_assertions"),

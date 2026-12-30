@@ -426,6 +426,38 @@ class CarStaleWakeTest {
     }
 }
 
+class MacAutoWakeTest {
+    @Test fun defaultOffAndGates() {
+        val now = 10_000_000L
+        // Default off: never wakes.
+        assertEquals(false to "opt-in-off", MacAutoWake.decide(
+            false, true, true, true, 0L, 0L, now))
+        assertEquals(false to "not-apple-silicon", MacAutoWake.decide(
+            true, false, true, true, 0L, 0L, now))
+        assertEquals(false to "companion-background", MacAutoWake.decide(
+            true, true, false, true, 0L, 0L, now))
+        assertEquals(false to "already-reachable", MacAutoWake.decide(
+            true, true, true, false, 0L, 0L, now))
+        assertEquals(false to "stats-not-stale", MacAutoWake.decide(
+            true, true, true, true, now - 30_000L, 0L, now))
+        assertEquals(false to "cooldown", MacAutoWake.decide(
+            true, true, true, true, 0L, now - 60_000L, now))
+        assertTrue(MacAutoWake.decide(
+            true, true, true, true, now - 120_000L, 0L, now).first)
+        assertTrue(MacAutoWake.decide(true, true, true, true,
+            0L, now - MacAutoWake.COOLDOWN_MS, now).first)
+    }
+    @Test fun appleSiliconDetection() {
+        assertTrue(PairedPc("m", "Mac", "h", os = "macos",
+            arch = "aarch64").isAppleSilicon)
+        assertTrue(PairedPc("m", "Mac", "h", os = "macos",
+            arch = "arm64").isAppleSilicon)
+        assertTrue(!PairedPc("m", "Mac", "h", os = "macos",
+            arch = "x86_64").isAppleSilicon)
+        assertTrue(!PairedPc("m", "Mac", "h").autoWakeMac)
+    }
+}
+
 class PcRemovalTest {
     @Test fun removalDeletesLinkedTargetKeepsManual() {
         val linked = WolTarget("a", "SERVER", "AA:BB:CC:DD:EE:FF",
