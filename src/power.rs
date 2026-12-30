@@ -1542,6 +1542,16 @@ fn fleet_dispatch(
             return (400, json!({ "error": "unknown_app",
                 "app": app }), None);
         }
+        if let Some(reason) =
+            platform_reject(action, app, &lr) {
+            crate::hap::tstat_log(&format!(
+                "power: lr-action REFUSED platform-incompatible action={action} app={app} reason={reason} peer={}",
+                peer_identity_label(body)));
+            return (400, json!({
+                "error": "platform_incompatible",
+                "action": action, "app": app,
+                "detail": reason }), None);
+        }
         if lr_action_needs_confirm(action) && !confirm {
             return (400, json!({ "error": "confirm_required",
                 "action": action, "app": app,

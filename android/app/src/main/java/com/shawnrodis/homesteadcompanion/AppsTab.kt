@@ -893,7 +893,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!phoneOnly && Fleet.presenceVerdict(app) == true) {
+                if (!phoneOnly && app.platformSupported != false &&
+                    Fleet.presenceVerdict(app) == true) {
                     if (verdict == "Update owed") {
                         ActionChip("Open", enabled = !appBusy) {
                             queueAction(selected, "open", app) }
@@ -916,7 +917,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         enabled = !appBusy) {
                         confirmFor = "uninstall" to app }
                 }
-                if (!phoneOnly) {
+                if (!phoneOnly &&
+                    app.platformSupported != false) {
                     app.autoUpdate?.let { on ->
                         ActionChip(
                             "Automatic updates: " +

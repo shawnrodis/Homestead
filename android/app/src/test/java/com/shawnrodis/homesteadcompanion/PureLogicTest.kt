@@ -774,6 +774,13 @@ class SendLogIssueUrlTest {
             Fleet.primaryAction(app(true, "owed")))
         assertEquals("open",
             Fleet.primaryAction(app(true, "current")))
+        // Windows-only on a Mac: no Install, reason verdict.
+        val winOnly = app(false, "current").copy(
+            platformSupported = false,
+            platformReason = "Windows only")
+        assertEquals(null, Fleet.primaryAction(winOnly))
+        assertEquals("Windows only",
+            Fleet.updateVerdict(winOnly))
         assertEquals(null, Fleet.primaryAction(
             app(true, "current", "phone_web_only")))
     }

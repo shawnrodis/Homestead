@@ -96,6 +96,34 @@ pub fn lr_action_needs_confirm(action: &str) -> bool {
              | "reinstall" | "close" | "always-force-on")
 }
 
+/// Server-side platform gate: install-class actions on
+/// an app with no build for this computer (Picket on a
+/// Mac) are refused at the broker with LR's reason,
+/// even if a client still shows Install. Read-only /
+/// catalog actions (check-updates, refresh) pass.
+/// Unknown verdict (old LR) passes — LR re-checks.
+pub fn platform_reject(action: &str, app: &str,
+                       lr: &Value) -> Option<String> {
+    if !matches!(action, "install" | "update" | "force"
+        | "reinstall" | "open" | "close" | "uninstall"
+        | "rollback" | "auto-update-on"
+        | "auto-update-off") {
+        return None;
+    }
+    let entry = fleet_app(app)
+        .and_then(|fa| lr_entry(fa, lr))
+        .or_else(|| lr["apps"].as_array().and_then(|apps| {
+            apps.iter().find(|a| {
+                a["id"].as_str() == Some(app) }) }))?;
+    if entry["platform_supported"].as_bool() == Some(false) {
+        return Some(clean_str_n(
+            &entry["platform_reason"], 120)
+            .unwrap_or_else(|| {
+                "no build for this computer".into() }));
+    }
+    None
+}
+
 /// A user profile's roots. Documents has several candidates
 /// (known folder, plain Documents, OneDrive\Documents).
 #[derive(Clone, Debug)]
@@ -832,6 +860,12 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         "android_digest":
             clean_str_n(&v["android_digest"], 80),
         "download_size": v["download_size"].clone(),
+        // Platform verdict on this computer (Picket on a
+        // Mac): Companion hides install, broker refuses.
+        "platform_supported": v["platform_supported"]
+            .as_bool(),
+        "platform_reason":
+            clean_str_n(&v["platform_reason"], 120),
     })
 }
 
@@ -1280,6 +1314,11 @@ pub fn catalog_json_with_base(
             "download_size": entry
                 .map(|e| e["download_size"].clone())
                 .unwrap_or(Value::Null),
+            "platform_supported": entry
+                .and_then(|e| e["platform_supported"]
+                    .as_bool()),
+            "platform_reason": entry.and_then(|e|
+                clean_str_n(&e["platform_reason"], 120)),
         })
     }).collect()
 }
@@ -2174,6 +2213,7 @@ mod tests {
             ("photocraft", "PhotoCraftExpress"),
             ("toolbox", "Toolbox"),
             ("lumpiacraft", "Lumpiacraft"),
+            ("companion", "HomesteadCompanion"),
         ]);
         for app in FLEET_APPS {
             assert_eq!(lr_command_app(app.slug, &lr), app.lr_id,
@@ -2409,6 +2449,23 @@ mod tests {
             Value::Null, "current");
         no_entry["apps"] = json!([]);
         assert!(lr_catalog_authority(&no_entry, now).is_none());
+    }
+
+    #[test]
+    #[test]
+    fn platform_reject_refuses_incompatible() {
+        let lr = json!({"apps": [{
+            "id": "Picket", "label": "Picket",
+            "platform_supported": false,
+            "platform_reason": "Windows only"}]});
+        assert_eq!(platform_reject("install", "picket", &lr)
+            .as_deref(), Some("Windows only"));
+        assert!(platform_reject("check-updates",
+            "picket", &lr).is_none());
+        let lr2 = json!({"apps": [{
+            "id": "Picket", "label": "Picket"}]});
+        assert!(platform_reject("install", "picket", &lr2)
+            .is_none());
     }
 
     #[test]

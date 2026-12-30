@@ -71,6 +71,11 @@ object Fleet {
         val androidUrl: String? = null,
         val androidSize: Long? = null,
         val androidDigest: String? = null,
+        // Platform verdict on that computer (false =
+        // Windows-only app on a Mac, etc.; null on old
+        // desktops). Install actions hide, reason shows.
+        val platformSupported: Boolean? = null,
+        val platformReason: String? = null,
     )
 
     data class Catalog(
@@ -207,6 +212,9 @@ object Fleet {
      *  LR explicitly says current); missing proof is
      *  unknown, never current. */
     fun updateVerdict(app: FleetApp): String {
+        if (app.platformSupported == false)
+            return app.platformReason
+                ?: "No build for this computer"
         if (app.logState == "phone_web_only")
             return "Phone/web only"
         val state = (app.updateState ?: "").lowercase()
@@ -357,6 +365,10 @@ object Fleet {
                 androidUrl = str(a, "android_url"),
                 androidSize = longOrNull(a, "android_size"),
                 androidDigest = str(a, "android_digest"),
+                platformSupported =
+                    boolOrNull(a, "platform_supported"),
+                platformReason =
+                    str(a, "platform_reason"),
             )
         }
         return Catalog(
@@ -1247,6 +1259,7 @@ object Fleet {
      *  Update when owed, Open when installed/current,
      *  null for phone/web (its panel has the links). */
     fun primaryAction(app: FleetApp): String? = when {
+        app.platformSupported == false -> null
         app.logState == "phone_web_only" -> null
         // LR explicitly says not installed (a leftover
         // log alone must not hide Install).
