@@ -279,8 +279,13 @@ object DiagLog {
         val name = writeToDownloads(
             ctx, "Homestead-Companion-crash-$stamp", body)
         if (name != null) {
+            val frames = error.stackTrace.take(6)
+                .joinToString(" <- ") {
+                    "${it.className.substringAfterLast('.')}" +
+                        ".${it.methodName}:${it.lineNumber}" }
             log(ctx, "crash: uncaught ${error.javaClass.simpleName} on " +
-                "thread ${thread.name} — report written to Downloads/$name")
+                "thread ${thread.name}: ${error.message} " +
+                "at $frames — report written to Downloads/$name")
         }
     }
 

@@ -17,7 +17,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -672,11 +671,33 @@ fun AppIcon(pc: PairedPc, app: Fleet.FleetApp,
         }.apply { isDaemon = true }.start()
     }
     val loaded = bmp
-    if (app.id == "companion") {
-        // Companion's own tile: the real launcher icon,
-        // not an "HC" initial tile.
-        Image(painterResource(R.mipmap.ic_launcher),
-            app.label,
+    // Companion's own tile: render the adaptive launcher
+    // icon drawable to a bitmap. painterResource() on an
+    // adaptive-icon mipmap throws IllegalArgumentException
+    // ("Only VectorDrawables and rasterized asset types
+    // are supported") and crashed the Apps tab on every
+    // refresh (2026-12-30). Guarded: any failure falls
+    // back to the initial tile below.
+    val ownIcon = remember(app.id) {
+        if (app.id != "companion") null else try {
+            val d = androidx.core.content.ContextCompat
+                .getDrawable(ctx, R.mipmap.ic_launcher)
+            if (d == null) null else {
+                val px = 192
+                val b = Bitmap.createBitmap(px, px,
+                    Bitmap.Config.ARGB_8888)
+                val c = android.graphics.Canvas(b)
+                d.setBounds(0, 0, px, px); d.draw(c); b
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "apps icon: companion launcher " +
+                "icon render failed ${e.javaClass.simpleName}: " +
+                "${e.message} — initial tile fallback")
+            null
+        }
+    }
+    if (ownIcon != null) {
+        Image(ownIcon.asImageBitmap(), app.label,
             Modifier.size(size)
                 .clip(RoundedCornerShape(12.dp)))
     } else if (loaded != null) {
