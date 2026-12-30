@@ -754,43 +754,116 @@ pub fn gpu_temp_fallback(vendor: &str, discrete: bool,
 pub fn parse_lhm_gpu_temp(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().and_then(valid_temp_c)
 }
+/// Flip-flop detector (pure): >=4 gpu-thermal state
+/// transitions inside 60 s means a source is unstable
+/// (measured flickering against the proxy, DTS dropping
+/// past the hold, or a second writer creeping back).
+/// One detection line per 10 min, never per transition.
+pub fn gpu_flip_flop_due(transitions_in_60s: usize,
+                         secs_since_warn: Option<u64>) -> bool {
+    transitions_in_60s >= 4
+        && secs_since_warn.map(|s| s >= 600).unwrap_or(true)
+}
+
 /// Log GPU vendor/source/fallback (transition + 5-min
 /// failing heartbeat) and mirror into the health line.
+/// Every line names the source transition (prev -> source)
+/// and the sample age, so a stale or flip-flopping source
+/// is provable from the log alone; flip-flops also get a
+/// single detection line (see gpu_flip_flop_due).
 pub fn log_gpu_thermal(vendor: &str, temp_c: Option<f64>,
-                       source: &str, fallback: &str) {
+                       source: &str, fallback: &str,
+                       sampled_ms: u64) {
     use std::sync::Mutex;
-    static LAST: Mutex<Option<(String, u64, Option<u64>)>> =
-        Mutex::new(None);
+    struct State {
+        key: String,
+        source: String,
+        logged_at: u64,
+        missing_since: Option<u64>,
+        transitions: Vec<u64>,
+        flip_warned_at: Option<u64>,
+    }
+    static LAST: Mutex<Option<State>> = Mutex::new(None);
     crate::crash::set_gpu_thermal_status(
         vendor, temp_c, source, fallback);
     let key = format!("vendor={vendor} present={} source={source}",
         temp_c.is_some());
     let now = now_ms() / 1000;
-    let (due, recovered) = match LAST.lock() {
+    let age_ms = (sampled_ms > 0)
+        .then(|| now_ms().saturating_sub(sampled_ms));
+    let (due, recovered, prev_source, kind, flip) =
+        match LAST.lock() {
         Ok(mut last) => {
+            let prev_key = last.as_ref().map(|st| st.key.clone());
+            let prev_source = last.as_ref()
+                .map(|st| st.source.clone());
+            let changed = prev_key.as_deref() != Some(&key);
             let due = thermal_log_due(
-                last.as_ref().map(|(k, _, _)| k.as_str()), &key,
-                last.as_ref().map(|(_, at, _)| now.saturating_sub(*at))
+                prev_key.as_deref(), &key,
+                last.as_ref()
+                    .map(|st| now.saturating_sub(st.logged_at))
                     .unwrap_or(0),
                 temp_c.is_none());
             let (missing, recovered) = absence_recovery(
-                last.as_ref().and_then(|(_, _, m)| *m),
+                last.as_ref().and_then(|st| st.missing_since),
                 temp_c.is_some(), now);
-            let at = if due { now }
-                else { last.as_ref().map(|(_, at, _)| *at).unwrap_or(now) };
-            *last = Some((key, at, missing));
-            (due, recovered)
+            let mut transitions = last.as_ref()
+                .map(|st| st.transitions.clone())
+                .unwrap_or_default();
+            let mut flip_warned_at = last.as_ref()
+                .and_then(|st| st.flip_warned_at);
+            let mut flip = None;
+            if changed && prev_key.is_some() {
+                transitions.push(now);
+                transitions.retain(
+                    |at| now.saturating_sub(*at) <= 60);
+                if gpu_flip_flop_due(transitions.len(),
+                    flip_warned_at
+                        .map(|at| now.saturating_sub(at))) {
+                    flip = Some(transitions.len());
+                    flip_warned_at = Some(now);
+                }
+            }
+            let kind = if prev_key.is_none() { "first" }
+                else if changed { "state-change" }
+                else { "heartbeat" };
+            let logged_at = if due { now } else {
+                last.as_ref().map(|st| st.logged_at)
+                    .unwrap_or(now)
+            };
+            *last = Some(State {
+                key, source: source.to_string(), logged_at,
+                missing_since: missing, transitions,
+                flip_warned_at,
+            });
+            (due, recovered, prev_source, kind, flip)
         }
-        Err(_) => (false, None),
+        Err(_) => (false, None, None, "heartbeat", None),
     };
     if due {
         crate::hap::tstat_log(&format!(
             "gpu-thermal: vendor={vendor} gpu_temp_c={} \
-             source={source:?} fallback={fallback:?}{}",
+             source={source:?} prev_source={:?} \
+             transition={kind} sample_age_ms={} \
+             fallback={fallback:?}{}",
             temp_c.map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "null".into()),
+            prev_source.as_deref().unwrap_or("none"),
+            age_ms.map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".into()),
             recovered.map(|s| format!(" recovered_after_s={s}"))
                 .unwrap_or_default()));
+    }
+    if let Some(n) = flip {
+        crate::hap::tstat_log(&format!(
+            "gpu-thermal flip-flop detected: \
+             transitions={n} window_s=60 vendor={vendor} \
+             source={source:?} prev_source={:?} \
+             sample_age_ms={} (source unstable; \
+             logging stays transition+heartbeat)",
+            prev_source.as_deref().unwrap_or("none"),
+            age_ms.map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".into())));
     }
 }
 
@@ -1266,7 +1339,8 @@ fn set_gpu_temp(stats: &mut PcStats, temp_c: Option<f64>, source: &str) {
         stats.gpu_temp_source.as_deref().unwrap_or(""));
     let src = stats.gpu_temp_source.clone().unwrap_or_default();
     log_gpu_thermal(&vendor, stats.gpu_temp_c, &src,
-        if stats.gpu_temp_c.is_some() { "none" } else { &src });
+        if stats.gpu_temp_c.is_some() { "none" } else { &src },
+        stats.gpu_temp_sampled_ms);
 }
 
 fn log_temp_state(which: &str, present: bool, source: &str) {
@@ -2543,7 +2617,8 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     }
                     log_temp_state("gpu", true, src);
                     log_gpu_thermal("intel", Some(t), src,
-                        "no measured igpu sensor");
+                        "no measured igpu sensor",
+                        stats.gpu_temp_sampled_ms);
                     if prev_age_ms > 15_000 {
                         crate::hap::tstat_log(&format!(
                             "gpu-thermal proxy refresh: \
@@ -2570,6 +2645,15 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     // dedupe key stays stable across cycles —
                     // the GPU thread's varying null note never
                     // reaches the log.
+                    // Stale-proxy transition only: keep the
+                    // proxy stamp so the line's sample age
+                    // names how long DTS had been gone.
+                    let prev_sampled_ms =
+                        if stats.gpu_temp_source.as_deref()
+                            .map(|s| s.contains("proxy"))
+                            .unwrap_or(false) {
+                            stats.gpu_temp_sampled_ms
+                        } else { 0 };
                     let fallback =
                         gpu_temp_fallback("intel", false, false);
                     stats.gpu_temp_c = None;
@@ -2583,7 +2667,12 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     }
                     log_temp_state("gpu", false, &fallback);
                     log_gpu_thermal("intel", None,
-                        &fallback, &fallback);
+                        &fallback, &fallback,
+                        // Stale-proxy transition: age names
+                        // how long DTS had been gone.
+                        if prev_sampled_ms > 0 {
+                            prev_sampled_ms
+                        } else { stats.sampled_ms });
                 }
                 // Total/max must match the freshened GPU watts,
                 // not the clone power.sample saw.
@@ -3575,6 +3664,12 @@ mod tests {
         assert!(!igpu_proxy_held(Some(72.0),
             Some("lhm wmi"), 1_000, 4_000));
         assert!(!igpu_proxy_held(None, src, 1_000, 4_000));
+        // Flip-flop detector: 4 transitions/60 s warns
+        // once, then stays quiet for 10 min.
+        assert!(!gpu_flip_flop_due(3, None));
+        assert!(gpu_flip_flop_due(4, None));
+        assert!(!gpu_flip_flop_due(9, Some(599)));
+        assert!(gpu_flip_flop_due(9, Some(600)));
     }
 
     #[test]
