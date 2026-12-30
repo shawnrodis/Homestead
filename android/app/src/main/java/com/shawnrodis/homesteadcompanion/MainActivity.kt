@@ -691,9 +691,14 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
     // Pull-to-refresh refreshes everything on the current tab.
     // Every item is attempted even if another fails (a DroneMobile
     // error must not skip the thermostat); failures are collected
-    // and shown together. Cached car status only — pull never
-    // wakes the car. A PC that doesn't answer is simply asleep,
-    // not an error banner; a refused token still is.
+    // and shown together. On Home the pull is the manual refresh
+    // the removed thermostat/car Refresh buttons used to be:
+    // thermostat forced, car woken for a fresh report (skipped
+    // inside Drone.wake when the report is under 2 minutes old).
+    // Pulling on other tabs stays cached-car only, never a wake.
+    // A PC that doesn't answer is simply asleep, not an error
+    // banner; a refused token still is. Refreshing never hits
+    // the thermostat math gate — only setting changes do.
     fun pullRefresh() {
         if (capturing) return
         val origin = tab
@@ -732,9 +737,21 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                     errors += e.message ?: "Refresh failed."
                 }
             }
-            fun refreshAccounts() {
-                if (Repo.droneSignedIn(ctx)) attempt { Repo.refreshCar(ctx, force = true) }
-                if (Repo.resideoSignedIn(ctx)) attempt { Repo.refreshThermo(ctx, force = true) }
+            fun refreshAccounts(homePull: Boolean = false) {
+                // Thermostat first: the car wake can wait up
+                // to a minute for a fresh report, and the
+                // thermostat reading should land meanwhile.
+                if (Repo.resideoSignedIn(ctx)) attempt {
+                    Repo.refreshThermo(ctx,
+                        force = HomeRefresh.force(
+                            HomeRefresh.PULL_DOWN),
+                        trigger = HomeRefresh.PULL_DOWN) }
+                if (Repo.droneSignedIn(ctx)) attempt {
+                    Repo.refreshCar(ctx,
+                        wake = homePull && HomeRefresh.wakeCar(
+                            HomeRefresh.PULL_DOWN),
+                        force = true,
+                        trigger = HomeRefresh.PULL_DOWN) }
             }
             fun refreshPc(pc: PairedPc) {
                 try {
@@ -780,7 +797,14 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 // jump-start warning), every Computer's activity
                 // so Home can follow the most recently used one.
                 0 -> {
-                    refreshAccounts()
+                    val store = Store(ctx)
+                    DiagLog.log(ctx, HomeRefresh.startLine(
+                        HomeRefresh.PULL_DOWN,
+                        System.currentTimeMillis(),
+                        store.thermo?.fetchedMs,
+                        store.car?.updatedMs, store.car?.fetchedMs,
+                        thermoInterval, carInterval))
+                    refreshAccounts(homePull = true)
                     attempt { CarWeather.refresh(ctx, force = true) }
                     Pcs.list(ctx).forEach { refreshPc(it) }
                 }
@@ -867,12 +891,9 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                     .post { refreshTick++ }
             }
         }.start()
-        // Cached refresh on open (never wakes the car).
-        async({
-            if (Repo.droneSignedIn(ctx)) try { Repo.refreshCar(ctx) } catch (e: Exception) {}
-            if (Repo.resideoSignedIn(ctx)) try { Repo.refreshThermo(ctx) } catch (e: Exception) {}
-            null
-        }) { refreshTick++ }
+        // Thermostat/car cached refresh on open lives in the
+        // tab effect below (Home is the opening tab), so app
+        // open and returning to Home share one logged path.
         // Every app opening checks for an update, with no
         // throttle, and shows the banner if one is available.
         // If GitHub cannot be reached, fall back to the last
@@ -902,6 +923,69 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
         if (tab != CompanionTabs.APPS) {
             appsRefreshing = false; appsPullActive = false
         }
+        // Opening Home (including app open, Home first)
+        // refreshes thermostat + car from cache — never a
+        // car wake, and Repo's min-gap gates keep tab-hopping
+        // from hammering either account; the log names the
+        // trigger, source, ages, and any gate that skipped.
+        // No remount unless a reading actually changed, so a
+        // staged thermostat draft is not wiped by a no-op
+        // refresh landing under it. Capture-all switches
+        // tabs itself and must not trigger this.
+        if (tab == 0 && !capturing) {
+            val store = Store(ctx)
+            DiagLog.log(ctx, HomeRefresh.startLine(
+                HomeRefresh.TAB_OPEN,
+                System.currentTimeMillis(),
+                store.thermo?.fetchedMs,
+                store.car?.updatedMs, store.car?.fetchedMs,
+                thermoInterval, carInterval))
+            // Compare readings, not fetch stamps: a successful
+            // fetch of the same reading is not a change worth
+            // remounting (and wiping a staged draft) for.
+            val beforeThermo =
+                store.thermo?.copy(fetchedMs = null)?.toJson()
+            val beforeCar =
+                store.car?.copy(fetchedMs = null)?.toJson()
+            async({
+                if (Repo.resideoSignedIn(ctx)) try {
+                    Repo.refreshThermo(ctx,
+                        trigger = HomeRefresh.TAB_OPEN)
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "home refresh: " +
+                        "trigger=tab-open source=resideo " +
+                        "failed: ${e.message}")
+                }
+                if (Repo.droneSignedIn(ctx)) try {
+                    Repo.refreshCar(ctx,
+                        trigger = HomeRefresh.TAB_OPEN)
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "home refresh: " +
+                        "trigger=tab-open " +
+                        "source=dronemobile-cache " +
+                        "failed: ${e.message}")
+                }
+                null
+            }) {
+                val after = Store(ctx)
+                val changed = after.thermo
+                        ?.copy(fetchedMs = null)?.toJson() !=
+                        beforeThermo ||
+                    after.car?.copy(fetchedMs = null)
+                        ?.toJson() != beforeCar
+                DiagLog.log(ctx, "home refresh: " +
+                    "trigger=tab-open source=home " +
+                    "changed=$changed thermo_age=" +
+                    HomeRefresh.ageLabel(
+                        System.currentTimeMillis(),
+                        after.thermo?.fetchedMs) +
+                    " car_data_age=" +
+                    HomeRefresh.ageLabel(
+                        System.currentTimeMillis(),
+                        after.car?.updatedMs))
+                if (changed) refreshTick++
+            }
+        }
         if (tab == 0) Thread {
             val found = try { Updater.check(ctx, force = false, trigger = "home-tab") }
                 catch (e: Exception) { Updater.cached(ctx) }
@@ -919,7 +1003,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
         while (true) {
             delay(carInterval * 60_000L)
             if (Repo.droneSignedIn(ctx)) async({
-                try { Repo.refreshCar(ctx) } catch (e: Exception) {}
+                try { Repo.refreshCar(ctx, trigger = "interval") }
+                catch (e: Exception) {}
                 null
             }) { refreshTick++ }
         }
@@ -930,7 +1015,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
         while (true) {
             delay(thermoInterval * 60_000L)
             if (Repo.resideoSignedIn(ctx)) async({
-                try { Repo.refreshThermo(ctx) } catch (e: Exception) {}
+                try { Repo.refreshThermo(ctx, trigger = "interval") }
+                catch (e: Exception) {}
                 null
             }) { refreshTick++ }
         }
@@ -1271,7 +1357,7 @@ fun HomeTab(
             Text("Not connected — sign in in Accounts.", color = Dim, fontSize = 13.sp)
             ActionChip("Open Accounts", filled = true, onClick = goAccounts)
         } else if (thermo == null) {
-            Text("No reading yet — press Refresh.", color = Dim, fontSize = 13.sp)
+            Text("No reading yet — pull down to refresh.", color = Dim, fontSize = 13.sp)
         } else {
             val statusLine = when {
                 !thermo.online -> "Offline"
@@ -1443,22 +1529,25 @@ fun HomeTab(
             )
         }
         store.get("thermo_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
-        ActionChip("↻ Refresh") { run("Refreshing thermostat…") { Repo.refreshThermo(ctx, force = true) } }
+        // No Refresh button (2026-12-30): opening Home or
+        // pulling down refreshes; the frequency dropdown in
+        // the header above stays. Refresh is math-gate exempt.
     }
 
     // Car card — same layout/data as the desktop tile.
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Car", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt, modifier = Modifier.weight(1f))
+        // No Refresh button (2026-12-30): opening Home
+        // refreshes from cache, pulling down wakes the car
+        // for a fresh report; the frequency dropdown stays.
         IntervalDropdown(carInterval, onCarInterval)
-        Spacer(Modifier.width(8.dp))
-        ActionChip("↻ Refresh") { run("Waking car…") { Repo.refreshCar(ctx, wake = true) } }
     }
     CardBox {
         if (!Repo.droneSignedIn(ctx)) {
             Text("Not connected — sign in in Accounts.", color = Dim, fontSize = 13.sp)
             ActionChip("Open Accounts", filled = true, onClick = goAccounts)
         } else if (car == null) {
-            Text("No reading yet — press ↻ Refresh.", color = Dim, fontSize = 13.sp)
+            Text("No reading yet — pull down to refresh.", color = Dim, fontSize = 13.sp)
         } else {
             // Title gets the full row; the (long) data-age label
             // sits below it, right-aligned — sharing a row squeezed
@@ -3054,7 +3143,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                                 store.put("drone_block_count", null)
                                 store.put("drone_backoff_until", null)
                                 store.put("car_error", null)
-                                Repo.refreshCar(ctx, force = true)
+                                Repo.refreshCar(ctx, force = true, trigger = "sign-in")
                             }
                             is Drone.SignIn.Mfa -> android.os.Handler(android.os.Looper.getMainLooper())
                                 .post { mfa = r }
@@ -3082,7 +3171,7 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             store.put("drone_backoff_until", null)
                             store.put("car_error", null)
                             android.os.Handler(android.os.Looper.getMainLooper()).post { mfa = null }
-                            Repo.refreshCar(ctx, force = true)
+                            Repo.refreshCar(ctx, force = true, trigger = "sign-in")
                         }
                     }
             }
@@ -3123,7 +3212,8 @@ fun AccountsTab(run: (String, () -> Unit) -> Unit) {
                             if (session.email.isNotEmpty()) store.put("resideo_email", session.email)
                             store.putSecret("resideo_refresh", out.refreshToken)
                             store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
-                            store.thermo = out.state
+                            store.thermo = out.state.copy(
+                                fetchedMs = System.currentTimeMillis())
                             Widgets.updateAll(ctx)
                         }
                 }

@@ -35,6 +35,52 @@ object CarStaleWake {
     }
 }
 
+/** Home thermostat/car refresh policy (pure; 2026-12-30
+ *  cleanup). Home has no thermostat/car Refresh buttons:
+ *  opening the tab refreshes both from cache (never wakes
+ *  the car, min-gap gates still apply so tab-hopping cannot
+ *  hammer DroneMobile/Resideo), and pulling down on Home is
+ *  the manual refresh the buttons used to be — thermostat
+ *  forced, car woken for a fresh report (Drone.wake itself
+ *  skips the wake when the report is under 2 minutes old).
+ *  The refresh-frequency dropdowns are untouched: they still
+ *  drive the interval refreshes. Refreshing is exempt from
+ *  the thermostat math gate; only setting changes are gated. */
+object HomeRefresh {
+    const val TAB_OPEN = "tab-open"
+    const val PULL_DOWN = "pull-down"
+
+    /** Only the deliberate pull wakes the car / forces past
+     *  the min-gap gates; tab-open is cached-only. */
+    fun wakeCar(trigger: String): Boolean = trigger == PULL_DOWN
+    fun force(trigger: String): Boolean = trigger == PULL_DOWN
+
+    fun ageSec(nowMs: Long, thenMs: Long?): Long? =
+        thenMs?.takeIf { it > 0L }
+            ?.let { ((nowMs - it) / 1000L).coerceAtLeast(0L) }
+
+    fun ageLabel(nowMs: Long, thenMs: Long?): String =
+        ageSec(nowMs, thenMs)?.let { "${it}s" } ?: "unknown"
+
+    /** One start line naming trigger, source, and the age of
+     *  what is on screen, so a pasted log alone shows why a
+     *  refresh ran and how stale the cards were. Intervals
+     *  ride along to prove the dropdown choices in effect. */
+    fun startLine(trigger: String, nowMs: Long,
+                  thermoFetchedMs: Long?,
+                  carUpdatedMs: Long?, carFetchedMs: Long?,
+                  thermoIntervalMin: Int,
+                  carIntervalMin: Int): String =
+        "home refresh: trigger=$trigger source=home " +
+            "thermo_age=${ageLabel(nowMs, thermoFetchedMs)} " +
+            "car_data_age=${ageLabel(nowMs, carUpdatedMs)} " +
+            "car_fetched_age=${ageLabel(nowMs, carFetchedMs)} " +
+            "thermo_interval_min=$thermoIntervalMin " +
+            "car_interval_min=$carIntervalMin " +
+            "wake_car=${wakeCar(trigger)} " +
+            "force=${force(trigger)}"
+}
+
 /** Single-flight operations (Resideo refresh rotation + DroneMobile
  *  allowance both want serialization), cache + widget updates. */
 object Repo {
@@ -93,10 +139,28 @@ object Repo {
     }
 
     /** force = pull-to-refresh / manual / just signed in: bypasses
-     *  the min-gap and backoff gates (still single-flight). */
-    fun refreshCar(ctx: Context, wake: Boolean = false, force: Boolean = false): CarState {
+     *  the min-gap and backoff gates (still single-flight).
+     *  trigger names why this ran (tab-open, pull-down,
+     *  interval, worker, widget, sign-in) for the log. */
+    fun refreshCar(ctx: Context, wake: Boolean = false,
+                   force: Boolean = false,
+                   trigger: String = "unspecified"): CarState {
         val store = Store(ctx)
+        val source = if (wake) "dronemobile-wake"
+            else "dronemobile-cache"
+        fun ages(): String {
+            val nowMs = System.currentTimeMillis()
+            val car = store.car
+            return "car_data_age=" +
+                "${HomeRefresh.ageLabel(nowMs, car?.updatedMs)} " +
+                "car_fetched_age=" +
+                HomeRefresh.ageLabel(nowMs, car?.fetchedMs)
+        }
+        DiagLog.log(ctx, "car refresh: trigger=$trigger " +
+            "source=$source wake=$wake force=$force ${ages()}")
         if (droneNeedsAttention(store)) {
+            DiagLog.log(ctx, "car refresh: trigger=$trigger " +
+                "source=$source skipped=needs-attention ${ages()}")
             store.put("car_error", NEEDS_ATTENTION)
             return store.car ?: throw ApiException(NEEDS_ATTENTION, needsSignIn = true)
         }
@@ -104,6 +168,8 @@ object Repo {
         if (!wake && !force) {
             val until = store.get("drone_backoff_until")?.toLongOrNull() ?: 0L
             if (now < until) {
+                DiagLog.log(ctx, "car refresh: trigger=$trigger " +
+                    "source=$source skipped=backoff ${ages()}")
                 // No network, no updateAll: retries deepen the block
                 // and updateAll re-triggers widget onUpdate.
                 store.put(
@@ -117,9 +183,13 @@ object Repo {
             }
             val last = store.get("drone_last_attempt_ms")?.toLongOrNull() ?: 0L
             if (now - last < MIN_GAP_MS) {
+                DiagLog.log(ctx, "car refresh: trigger=$trigger " +
+                    "source=$source skipped=min-gap ${ages()}")
                 store.car?.let { return it }
             }
             if (!carInFlight.compareAndSet(false, true)) {
+                DiagLog.log(ctx, "car refresh: trigger=$trigger " +
+                    "source=$source skipped=in-flight ${ages()}")
                 store.car?.let { return it }
             }
         }
@@ -276,25 +346,37 @@ object Repo {
         }
     }
 
-    fun refreshThermo(ctx: Context, force: Boolean = false): ThermoState {
+    fun refreshThermo(ctx: Context, force: Boolean = false,
+                      trigger: String = "unspecified"): ThermoState {
         val store0 = Store(ctx)
+        fun age(): String = "thermo_age=" + HomeRefresh.ageLabel(
+            System.currentTimeMillis(), store0.thermo?.fetchedMs)
+        DiagLog.log(ctx, "thermostat refresh: trigger=$trigger " +
+            "source=resideo force=$force ${age()}")
         if (!force) {
             val last = store0.get("thermo_last_attempt_ms")?.toLongOrNull() ?: 0L
             if (System.currentTimeMillis() - last < MIN_GAP_MS) {
+                DiagLog.log(ctx, "thermostat refresh: " +
+                    "trigger=$trigger source=resideo " +
+                    "skipped=min-gap ${age()}")
                 store0.thermo?.let { return it }
             }
             if (!thermoInFlight.compareAndSet(false, true)) {
+                DiagLog.log(ctx, "thermostat refresh: " +
+                    "trigger=$trigger source=resideo " +
+                    "skipped=in-flight ${age()}")
                 store0.thermo?.let { return it }
             }
         }
         try {
-            return synchronized(lock) { refreshThermoLocked(ctx) }
+            return synchronized(lock) { refreshThermoLocked(ctx, trigger) }
         } finally {
             if (!force) thermoInFlight.set(false)
         }
     }
 
-    private fun refreshThermoLocked(ctx: Context): ThermoState {
+    private fun refreshThermoLocked(ctx: Context,
+                                    trigger: String): ThermoState {
         val store = Store(ctx)
         val token = store.secret("resideo_refresh")
             ?: throw ApiException("Not signed in to Resideo Connect. Sign in in Accounts.", needsSignIn = true)
@@ -303,11 +385,18 @@ object Repo {
             val out = Resideo.fetch(token, store.get("resideo_mac") ?: "", store.get("resideo_name") ?: "")
             store.putSecret("resideo_refresh", out.refreshToken)
             store.put("resideo_mac", out.mac); store.put("resideo_name", out.name)
-            store.thermo = out.state
+            val stamped = out.state.copy(
+                fetchedMs = System.currentTimeMillis())
+            store.thermo = stamped
             store.put("thermo_error", null)
+            DiagLog.log(ctx, "thermostat refresh: " +
+                "trigger=$trigger source=resideo ok " +
+                "thermo_age=0s online=${stamped.online}")
             Widgets.updateAll(ctx)
-            out.state
+            stamped
         } catch (e: ApiException) {
+            DiagLog.log(ctx, "thermostat refresh: " +
+                "trigger=$trigger source=resideo failed: ${e.message}")
             store.put("thermo_error", e.message)
             Widgets.updateAll(ctx)
             throw e
@@ -336,7 +425,8 @@ object Repo {
                 mode = mode, heatF = heat, coolF = cool, fanOn = fanOn,
             )
             store.putSecret("resideo_refresh", out.refreshToken)
-            store.thermo = out.state
+            store.thermo = out.state.copy(
+                fetchedMs = System.currentTimeMillis())
             store.put("thermo_error", null)
             Widgets.updateAll(ctx)
             out.state
@@ -385,17 +475,17 @@ class RefreshWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params
     override fun doWork(): Result {
         when (inputData.getString("kind")) {
             "car" -> if (Repo.droneSignedIn(applicationContext)) {
-                try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                try { Repo.refreshCar(applicationContext, trigger = "worker") } catch (e: Exception) { /* keep cache */ }
             }
             "thermo" -> if (Repo.resideoSignedIn(applicationContext)) {
-                try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                try { Repo.refreshThermo(applicationContext, trigger = "worker") } catch (e: Exception) { /* keep cache */ }
             }
             else -> { // legacy combined work, if any survives
                 if (Repo.droneSignedIn(applicationContext)) {
-                    try { Repo.refreshCar(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                    try { Repo.refreshCar(applicationContext, trigger = "worker") } catch (e: Exception) { /* keep cache */ }
                 }
                 if (Repo.resideoSignedIn(applicationContext)) {
-                    try { Repo.refreshThermo(applicationContext) } catch (e: Exception) { /* keep cache */ }
+                    try { Repo.refreshThermo(applicationContext, trigger = "worker") } catch (e: Exception) { /* keep cache */ }
                 }
             }
         }

@@ -585,8 +585,8 @@ abstract class BaseWidget(private val layout: Int, private val car: Boolean) : A
         // Opportunistic cached refresh when a widget is placed/updated.
         Thread {
             try {
-                if (car && Repo.droneSignedIn(ctx)) Repo.refreshCar(ctx)
-                if (!car && Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx)
+                if (car && Repo.droneSignedIn(ctx)) Repo.refreshCar(ctx, trigger = "widget")
+                if (!car && Repo.resideoSignedIn(ctx)) Repo.refreshThermo(ctx, trigger = "widget")
             } catch (e: Exception) { /* cache already shown */ }
         }.start()
     }
@@ -630,8 +630,9 @@ class WidgetActionReceiver : BroadcastReceiver() {
                 when (val a = intent.action ?: "") {
                     // Widget refresh button is a manual refresh:
                     // wake the car for a fresh report, same as
-                    // the in-app Refresh chip.
-                    "refresh_car" -> Repo.refreshCar(ctx, wake = true)
+                    // pulling down on Home.
+                    "refresh_car" -> Repo.refreshCar(ctx, wake = true,
+                        trigger = "widget-refresh")
                     "wol_wake" -> {
                         val widgetId = intent.getIntExtra("widget_id", -1)
                         val target = Wol.targetForWidget(ctx, widgetId)

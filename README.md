@@ -191,6 +191,16 @@ at startup.
 Companion v0.14.0 carries the Apps tab, fleet logs, and
 Copy all logs above.
 
+Patched 2026-12-30 (Companion v0.14.0): Home has no
+thermostat or car Refresh buttons. Opening Home refreshes
+both from cache (never wakes the car); pulling down is the
+manual refresh — thermostat forced, car woken for a fresh
+report unless it reported in the last 2 minutes. The
+refresh-frequency dropdowns stay, and refreshing is exempt
+from the thermostat math gate (setting changes still are
+not). The log names the trigger, source, and each card's
+age.
+
 Patched 2026-12-30 (Companion v0.14.0): the Apps tab has
 no Refresh button. Opening the tab or pulling down
 refreshes it — cached fleet data shows instantly with its

@@ -304,6 +304,64 @@ class RefreshAndThermoTest {
     }
 }
 
+class HomeRefreshTest {
+    @Test fun onlyPullDownWakesAndForces() {
+        // Opening Home is cached-only (never a car wake, gates
+        // apply); the pull is the manual refresh the removed
+        // thermostat/car Refresh buttons used to be.
+        assertEquals(false, HomeRefresh.wakeCar(HomeRefresh.TAB_OPEN))
+        assertEquals(false, HomeRefresh.force(HomeRefresh.TAB_OPEN))
+        assertTrue(HomeRefresh.wakeCar(HomeRefresh.PULL_DOWN))
+        assertTrue(HomeRefresh.force(HomeRefresh.PULL_DOWN))
+        assertEquals(false, HomeRefresh.wakeCar("interval"))
+        assertEquals(false, HomeRefresh.wakeCar("worker"))
+    }
+
+    @Test fun ageLabelNamesAgeOrUnknown() {
+        val now = 1_000_000L
+        assertEquals("90s", HomeRefresh.ageLabel(now, now - 90_000L))
+        assertEquals("0s", HomeRefresh.ageLabel(now, now + 5_000L))
+        assertEquals("unknown", HomeRefresh.ageLabel(now, null))
+        assertEquals("unknown", HomeRefresh.ageLabel(now, 0L))
+    }
+
+    @Test fun startLineNamesTriggerSourceAgesIntervals() {
+        val now = 10_000_000L
+        val line = HomeRefresh.startLine(
+            HomeRefresh.PULL_DOWN, now,
+            thermoFetchedMs = now - 300_000L,
+            carUpdatedMs = now - 3_600_000L,
+            carFetchedMs = now - 60_000L,
+            thermoIntervalMin = 15, carIntervalMin = 30)
+        assertTrue(line, line.contains("trigger=pull-down"))
+        assertTrue(line, line.contains("source=home"))
+        assertTrue(line, line.contains("thermo_age=300s"))
+        assertTrue(line, line.contains("car_data_age=3600s"))
+        assertTrue(line, line.contains("car_fetched_age=60s"))
+        assertTrue(line, line.contains("thermo_interval_min=15"))
+        assertTrue(line, line.contains("car_interval_min=30"))
+        assertTrue(line, line.contains("wake_car=true"))
+        val open = HomeRefresh.startLine(
+            HomeRefresh.TAB_OPEN, now, null, null, null, 5, 5)
+        assertTrue(open, open.contains("trigger=tab-open"))
+        assertTrue(open, open.contains("thermo_age=unknown"))
+        assertTrue(open, open.contains("wake_car=false"))
+    }
+
+    @Test fun thermoFetchedMsRoundTripsAndOldCacheParses() {
+        val stamped = ThermoState(mode = 2, coolF = 72.0,
+            fetchedMs = 123_456L)
+        assertEquals(123_456L,
+            ThermoState.fromJson(stamped.toJson())?.fetchedMs)
+        // Cache written before fetchedMs existed: age unknown,
+        // reading itself still parses.
+        val old = ThermoState.fromJson(
+            "{\"mode\":1,\"heat\":68.0}")
+        assertEquals(1, old?.mode)
+        assertNull(old?.fetchedMs)
+    }
+}
+
 class UpdaterLogicTest {
     @Test fun changelogSnippet() {
         assertEquals("Automatic updates everywhere",

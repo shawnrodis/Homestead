@@ -84,6 +84,10 @@ data class ThermoState(
     val hold: String? = null,
     val fan: String? = null,
     val operation: String? = null,
+    // When this reading was fetched (stamped by Repo, like
+    // CarState.fetchedMs) so refresh logs can name its age.
+    // Null for readings cached before this field existed.
+    val fetchedMs: Long? = null,
 ) {
     val activeSetpoint: Double? get() = if (mode == 2) coolF ?: heatF else heatF ?: coolF
     val modeLabel: String get() = listOf("Off", "Heat", "Cool", "Auto")[mode.coerceIn(0, 3)]
@@ -94,6 +98,7 @@ data class ThermoState(
         heatF?.let { put("heat", it) }; coolF?.let { put("cool", it) }
         hold?.let { put("hold", it) }; fan?.let { put("fan", it) }
         operation?.let { put("operation", it) }
+        fetchedMs?.let { put("fetched", it) }
     }.toString()
 
     companion object {
@@ -110,6 +115,7 @@ data class ThermoState(
                     hold = o.optString("hold").ifEmpty { null },
                     fan = o.optString("fan").ifEmpty { null },
                     operation = o.optString("operation").ifEmpty { null },
+                    fetchedMs = if (o.has("fetched")) o.getLong("fetched") else null,
                 )
             } catch (e: Exception) { null }
         }
