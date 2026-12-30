@@ -3547,8 +3547,9 @@ pub fn send_app_to_phone(phone: &PhoneAddr, token: &str,
             note_phone_route(PhoneRoute::OutsideFirst);
             match crate::outside::find_outside_body(
                 "POST", "/find/app-install", cmd) {
-                Ok((200, _)) => Ok(
-                    "phone prompted (outside route); confirm on the phone".into()),
+                Ok((200, body)) => Ok((
+                    "phone prompted (outside route); confirm on the phone".into(),
+                    body)),
                 Ok((401, _)) => Err(
                     "unpaired: phone refused the pairing — pair again in Companion".into()),
                 Ok((other, body)) => Err(body["error"]
