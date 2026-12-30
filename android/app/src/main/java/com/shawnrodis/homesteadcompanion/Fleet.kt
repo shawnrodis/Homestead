@@ -1127,7 +1127,10 @@ object Fleet {
      *  null for phone/web (its panel has the links). */
     fun primaryAction(app: FleetApp): String? = when {
         app.logState == "phone_web_only" -> null
-        presenceVerdict(app) == false -> "install"
+        // LR explicitly says not installed (a leftover
+        // log alone must not hide Install).
+        app.installed == false ||
+            presenceVerdict(app) == false -> "install"
         updateVerdict(app) == "Update owed" -> "update"
         presenceVerdict(app) == true -> "open"
         else -> null
