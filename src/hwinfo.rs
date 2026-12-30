@@ -236,8 +236,8 @@ pub fn sensor_catalog(
     let mut seen = std::collections::HashSet::new();
     // Map indexing panics on a missing key (Value's does
     // not); read through get() with a Null fallback.
-    let b = |k: &str| basic.get(k).unwrap_or(&Value::Null);
-    let sampled = b("sampled_ms").as_u64().unwrap_or(0);
+    let getb = |k: &str| basic.get(k).unwrap_or(&Value::Null);
+    let sampled = getb("sampled_ms").as_u64().unwrap_or(0);
     let mut push = |out: &mut Vec<Value>, id: String,
                     label: String, group: &str, unit: &str,
                     value: f64, source: &str, at: u64| {
@@ -268,24 +268,24 @@ pub fn sensor_catalog(
         ("disk_active_pct", "Disk active", "disk", "%"),
     ];
     for (key, label, group, unit) in basic_defs {
-        if let Some(v) = b(key).as_f64() {
+        if let Some(v) = getb(key).as_f64() {
             let src = match *key {
                 "cpu_temp_c" | "cpu_package_temp_c"
                 | "cpu_core_temp_c" | "cpu_tjmax_c" =>
-                    b("cpu_temp_source")
+                    getb("cpu_temp_source")
                         .as_str().unwrap_or(""),
-                "gpu_temp_c" => b("gpu_temp_source")
+                "gpu_temp_c" => getb("gpu_temp_source")
                     .as_str().unwrap_or(""),
-                "gpu_pct" => b("gpu_util_source")
+                "gpu_pct" => getb("gpu_util_source")
                     .as_str().unwrap_or(""),
                 _ => "basic stats",
             };
             let at = match *key {
                 "cpu_temp_c" | "cpu_package_temp_c"
                 | "cpu_core_temp_c" | "cpu_tjmax_c" =>
-                    b("cpu_temp_sampled_ms")
+                    getb("cpu_temp_sampled_ms")
                         .as_u64().unwrap_or(sampled),
-                "gpu_temp_c" => b("gpu_temp_sampled_ms")
+                "gpu_temp_c" => getb("gpu_temp_sampled_ms")
                     .as_u64().unwrap_or(sampled),
                 _ => sampled,
             };
@@ -301,17 +301,17 @@ pub fn sensor_catalog(
         ("cpu_thermal_throttling_log",
             "CPU thermal throttling (log)"),
     ] {
-        if let Some(b) = b(key).as_bool() {
+        if let Some(b) = getb(key).as_bool() {
             push(&mut out, key.to_string(), label.to_string(),
                 "cpu", "", if b { 1.0 } else { 0.0 },
-                b("cpu_temp_source").as_str().unwrap_or(""),
-                b("cpu_temp_sampled_ms").as_u64()
+                getb("cpu_temp_source").as_str().unwrap_or(""),
+                getb("cpu_temp_sampled_ms").as_u64()
                     .unwrap_or(sampled));
         }
     }
     // Per-GPU entries (multi-GPU): temp/VRAM per adapter,
     // source-labeled; unavailable temp ships no value entry.
-    if let Some(gpus) = b("gpus").as_array() {
+    if let Some(gpus) = getb("gpus").as_array() {
         for (i, g) in gpus.iter().enumerate() {
             let name = g["name"].as_str().unwrap_or("GPU");
             let vendor = g["vendor"].as_str().unwrap_or("unknown");
@@ -320,7 +320,7 @@ pub fn sensor_catalog(
                 push(&mut out, format!("gpu{i}.temp_c"),
                     format!("{name} ({vendor}) temperature"),
                     "gpu", "\u{b0}C", t, src,
-                    b("gpu_temp_sampled_ms").as_u64()
+                    getb("gpu_temp_sampled_ms").as_u64()
                         .unwrap_or(sampled));
             }
             if let Some(m) = g["mem_total_gb"].as_f64() {
@@ -330,7 +330,7 @@ pub fn sensor_catalog(
             }
         }
     }
-    if let Some(w) = b("watts").as_object() {
+    if let Some(w) = getb("watts").as_object() {
         for (key, label) in [("cpu", "CPU power"),
             ("gpu", "GPU power"), ("gpu_limit", "GPU power limit"),
             ("total", "CPU+GPU power"),
