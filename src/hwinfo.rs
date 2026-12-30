@@ -265,7 +265,7 @@ pub fn sensor_catalog(
         ("disk_active_pct", "Disk active", "disk", "%"),
     ];
     for (key, label, group, unit) in basic_defs {
-        if let Some(v) = basic[key].as_f64() {
+        if let Some(v) = basic[*key].as_f64() {
             let src = match *key {
                 "cpu_temp_c" | "cpu_package_temp_c"
                 | "cpu_core_temp_c" | "cpu_tjmax_c" =>
@@ -643,7 +643,7 @@ pub fn start_detail_sampler(
                 .iter().enumerate()
                 .filter(|(i, group)| {
                     mask & (1 << i) != 0
-                        && last_sampled.get(group)
+                        && last_sampled.get(*group)
                             .map(|at| at.elapsed()
                                 >= Duration::from_millis(
                                     GROUP_CADENCE_MS[*i]))
