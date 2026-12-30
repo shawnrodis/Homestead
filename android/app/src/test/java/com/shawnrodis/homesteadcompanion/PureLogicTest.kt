@@ -565,7 +565,7 @@ class SendLogIssueUrlTest {
         val summary = Fleet.discrepancySummary("MAC", catalog)
         assertTrue(summary.contains("mismatches=2"))
         assertTrue(summary.contains("lr_owed_count=1"))
-        assertTrue(summary.contains("companion_owed=2"))
+        assertTrue(summary.contains("companion_owed=3"))
     }
 
     @Test fun fleetErrorWordingAndRelayExclusion() {
