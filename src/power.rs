@@ -797,18 +797,6 @@ pub fn refresh_phone_registration(phone: &PhoneAddr) {
     }
 }
 
-/// Forget the registered phone (unpair/replace): slot
-/// and registration files, so reverse commands stop
-/// targeting the old phone immediately.
-pub fn clear_phone_registration(phone: &PhoneAddr) {
-    if let Ok(mut slot) = phone.write() { *slot = None; }
-    for path in phone_candidates() {
-        let _ = std::fs::remove_file(&path);
-    }
-    crate::hap::tstat_log(
-        "pair: phone registration cleared (unpair/replace)");
-}
-
 /// Request-id dedupe: a retransmitted request (HS1 retry, or a
 /// ladder rung retrying after a timeout) must not fire twice —
 /// reboot above all. Keyed by the client-generated id, kept
@@ -2135,45 +2123,6 @@ fn dispatch_inner(
                 Ok(()) => (200, json!({"ok": true}), None),
                 Err(e) => (500, json!({"error": e}), None),
             }
-        }
-        ("POST", "/power/unpair") => {
-            // The paired phone unpairs itself (fleet-wide
-            // unpair from Companion, or handing over to a
-            // replacement). One paired phone at a time:
-            // rotating the token is what unpairs — the old
-            // token stops working everywhere on this
-            // computer, and reverse commands only ever go
-            // to the currently registered phone.
-            if body["confirm"].as_bool() != Some(true) {
-                return (400, json!({
-                    "error": "confirm_required",
-                    "detail": "unpair needs explicit confirmation"}),
-                    None);
-            }
-            let new_token = fresh_token();
-            let mut rotated = false;
-            if let Some(tok) = &ctx.token {
-                if let Ok(mut t) = tok.write() {
-                    *t = new_token.clone();
-                    rotated = true;
-                }
-            }
-            if ctx.service {
-                if let Some(f) = &ctx.on_service_config {
-                    let _ = f(&json!({
-                        "token": new_token,
-                        "stats_enabled": true,
-                        "outside_mode": "auto",
-                        "paired": false }));
-                    rotated = true;
-                }
-            }
-            clear_phone_registration(phone);
-            ctx.outside.set_paired(false);
-            crate::hap::tstat_log(&format!(
-                "pair: UNPAIRED by phone request (token rotated={rotated}); old phone token no longer works on this computer"));
-            (200, json!({"ok": true, "unpaired": true,
-                "hostname": hostname()}), None)
         }
         ("POST", "/power/register-phone") => {
             // Companion tells us where its Find My Phone listener
