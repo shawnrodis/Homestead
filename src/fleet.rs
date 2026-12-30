@@ -18,10 +18,14 @@
 //! `results/<id>.json`. Actions are an allowlist; there is
 //! no arbitrary-shell path anywhere in this module. Relay
 //! never carries logs/LR (see outside::relay_allowed).
-//! On macOS Documents is TCC-protected: once LR publishes
-//! state in Application Support, Homestead never even
-//! stats Documents for LR again (the Documents copy is
-//! only a pre-migration fallback).
+//! On macOS Documents is TCC-protected and Homestead
+//! never touches it at all: no stat/read/write/scan of
+//! ~/Documents for LR, Mastering Reality, Leveling
+//! Reality, or any other fleet app, and no pre-migration
+//! fallback. Application Support is the only macOS home
+//! for fleet state/logs; a legacy Documents location is
+//! logged by name/purpose only (pure string logic) and
+//! never probed.
 //!
 //! Serving process matters for profile resolution: the GUI
 //! reads its own profile; the SYSTEM service scans
@@ -148,18 +152,55 @@ pub fn profile_roots(service: bool) -> Vec<ProfileRoot> {
 }
 
 fn own_profile_roots() -> Vec<ProfileRoot> {
+    own_profile_roots_for(cfg!(target_os = "macos"))
+}
+
+/// Pure string check: does this path sit in a Documents
+/// folder? Never touches the filesystem.
+pub fn is_documents_path(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "Documents")
+}
+
+/// Log the legacy-Documents decision once per process,
+/// by name and purpose only. Pure string logic: the
+/// legacy path is never statted/read/written/scanned.
+fn log_legacy_documents_skipped(purpose: &str) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        crate::hap::tstat_log(&format!(
+            "fleet: macOS legacy path ~/Documents skipped for {purpose}: TCC-protected, never statted/read/written/scanned; ~/Library/Application Support is used instead"));
+    });
+}
+
+fn own_profile_roots_for(is_macos: bool) -> Vec<ProfileRoot> {
     let roaming = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(dirs::config_dir)
         .unwrap_or_default();
+    // macOS: Documents candidates are not even
+    // constructed. Every downstream consumer (LR base,
+    // fleet log candidates, presence) then has no
+    // Documents path it could stat, so no TCC prompt
+    // can come from a fleet scan (2026-12-30: the
+    // Mastering/Leveling log candidates under Documents
+    // prompted even after LR itself had moved).
     let mut documents: Vec<PathBuf> = Vec::new();
-    if let Some(d) = dirs::document_dir() { documents.push(d); }
-    if let Some(home) = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from).or_else(dirs::home_dir) {
-        documents.push(home.join("Documents"));
-        documents.push(home.join("OneDrive").join("Documents"));
+    if is_macos {
+        log_legacy_documents_skipped(
+            "fleet/LR state and app-log discovery");
+    } else {
+        if let Some(d) = dirs::document_dir() {
+            documents.push(d);
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from).or_else(dirs::home_dir) {
+            documents.push(home.join("Documents"));
+            documents.push(home.join("OneDrive")
+                .join("Documents"));
+        }
+        documents.dedup();
     }
-    documents.dedup();
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(dirs::data_local_dir)
@@ -280,7 +321,11 @@ fn candidate_paths(app: &FleetApp, root: &ProfileRoot) -> Vec<PathBuf> {
 
 fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
                        is_macos: bool) -> Vec<PathBuf> {
+    // Belt and braces: on macOS a Documents candidate
+    // is never constructed, even if a caller handed us
+    // a root that still lists one (tests, stale shape).
     let docs = |rel: &[&str]| -> Vec<PathBuf> {
+        if is_macos { return Vec::new(); }
         root.documents.iter().map(|d| {
             let mut p = d.clone();
             for c in rel { p.push(c); }
@@ -293,24 +338,23 @@ fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
         "utilitycloset" => vec![root.roaming.join("UtilityCloset")
             .join("utilitycloset.log")],
         "launching-reality" if is_macos => {
-            // Same preference as the LR base dir: once LR
-            // lives in Application Support (state.json or
-            // its log there), Documents is not even
-            // statted — that stat is what raises the TCC
-            // prompt. Documents is only the pre-migration
-            // fallback.
-            let base = lr_app_support_base(root);
-            let log = base.join("launching-reality.log");
-            if base.join("state.json").is_file()
-                || log.is_file() {
-                vec![log]
-            } else {
-                docs(&["Launching Reality",
-                    "launching-reality.log"])
-            }
+            // Application Support only, unconditionally:
+            // no state/log probe decides a fallback, and
+            // Documents is never statted (that stat is
+            // what raises the TCC prompt).
+            vec![lr_app_support_base(root)
+                .join("launching-reality.log")]
         }
         "launching-reality" => docs(&["Launching Reality",
             "launching-reality.log"]),
+        // Mastering Reality's macOS log lives in
+        // Application Support with its presets; the
+        // old Documents candidate here was statted on
+        // every Apps pull/refresh and prompted.
+        "masteringreality" if is_macos => {
+            vec![root.roaming.join("Mastering Reality")
+                .join("mastering-reality.log")]
+        }
         "masteringreality" => docs(&["Mastering Reality",
             "mastering-reality.log"]),
         "papertrail" => vec![root.roaming.join("com.example")
@@ -319,6 +363,12 @@ fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
         "filenamerai" => vec![root.roaming.join("com.example")
             .join("filenamer_flutter")
             .join("filenamer_diagnostics.log")],
+        "levelingreality" if is_macos => {
+            // Application Support only on macOS (roaming
+            // is ~/Library/Application Support there).
+            vec![root.roaming.join("Leveling Reality")
+                .join("leveling-reality.log")]
+        }
         "levelingreality" => {
             let mut v = docs(&["Leveling Reality",
                 "leveling-reality.log"]);
@@ -438,10 +488,9 @@ pub fn crash_hint(tail: &str) -> Option<String> {
 /// LR base dir candidates across profiles, newest
 /// state.json first. Windows: Documents\Launching
 /// Reality. macOS: ~/Library/Application Support/
-/// Launching Reality preferred — Documents is only a
-/// pre-migration fallback, consulted only when no
-/// Application Support state.json exists, so a migrated
-/// Mac never stats Documents for LR (no TCC prompt).
+/// Launching Reality only — there is no Documents
+/// fallback, pre-migration or otherwise, so a Mac
+/// never stats Documents for LR (no TCC prompt).
 fn lr_base_dirs_for(roots: &[ProfileRoot], is_macos: bool)
     -> Vec<PathBuf> {
     // A dir WITH state.json always outranks a merely
@@ -473,8 +522,18 @@ fn lr_base_dirs_for(roots: &[ProfileRoot], is_macos: bool)
     // profile scan — never an error, which matters for
     // the SYSTEM service resolving another profile.
     if let Some(dir) = std::env::var_os("LAUNCHING_REALITY_DIR")
-        .map(PathBuf::from).filter(|d| d.is_dir()) {
-        consider(dir, if is_macos { 1 } else { 0 }, &mut dirs);
+        .map(PathBuf::from) {
+        // A Documents override on macOS is refused by
+        // pure string logic, before any stat: honouring
+        // it would raise the TCC prompt this exists to
+        // avoid. Logged by purpose, never probed.
+        if is_macos && is_documents_path(&dir) {
+            log_legacy_documents_skipped(
+                "LAUNCHING_REALITY_DIR override");
+        } else if dir.is_dir() {
+            consider(dir, if is_macos { 1 } else { 0 },
+                     &mut dirs);
+        }
     }
     if is_macos {
         for root in roots {
@@ -483,12 +542,10 @@ fn lr_base_dirs_for(roots: &[ProfileRoot], is_macos: bool)
                          &mut dirs);
             }
         }
-        // Migrated LR publishing from Application Support
-        // (or an explicit override with state): Documents
-        // is never even statted.
-        if dirs.iter().any(|(has_state, ..)| *has_state) {
-            return finish_lr_base_dirs(dirs);
-        }
+        // Application Support (plus a non-Documents
+        // override) is the whole macOS search. The
+        // Documents loop below is Windows-only.
+        return finish_lr_base_dirs(dirs);
     }
     for root in roots {
         for d in &root.documents {
@@ -553,6 +610,76 @@ fn lr_exe_installed_for(roots: &[ProfileRoot], is_macos: bool,
 /// Application Support on macOS, the first profile's
 /// Documents on Windows. None only when LR truly is not
 /// installed on this computer.
+/// Source label for a chosen LR base (pure string logic).
+fn lr_base_source(base: Option<&Path>, is_macos: bool)
+    -> &'static str {
+    match base {
+        None => "none",
+        Some(p) if is_documents_path(p) => "documents",
+        Some(p) if p.components().any(|c|
+            c.as_os_str() == "Application Support") =>
+            "application_support",
+        Some(_) if is_macos => "override_or_other",
+        Some(_) => "documents_or_override",
+    }
+}
+
+/// Age bucket for stale-transition logging (pure).
+fn lr_state_age_bucket(age_secs: Option<u64>) -> &'static str {
+    match age_secs {
+        None => "absent",
+        Some(a) if a <= 20 * 60 => "fresh",
+        Some(a) if a <= 3600 => "aging",
+        Some(_) => "stale",
+    }
+}
+
+/// Log the chosen LR base source + state age on every
+/// selection change (source, base, or age bucket), and
+/// warn when the state crosses into stale. No spam:
+/// an unchanged selection logs nothing. The path is
+/// sanitized (username redacted) before logging.
+fn log_lr_base_selection(base: Option<&Path>, is_macos: bool) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(String, &'static str)>> =
+        Mutex::new(None);
+    let age_secs = base.and_then(|b| mtime(&b.join("state.json")))
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs());
+    let bucket = lr_state_age_bucket(age_secs);
+    let key = format!("{}|{}",
+        base.map(|b| b.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        lr_base_source(base, is_macos));
+    let changed = LAST.lock().map(|mut last| {
+        let changed = last.as_ref()
+            .map(|(k, b)| k != &key || *b != bucket)
+            .unwrap_or(true);
+        if changed { *last = Some((key, bucket)); }
+        changed
+    }).unwrap_or(false);
+    if !changed { return; }
+    let path = base.map(|b| crate::hap::sanitize_log_line(
+        &b.join("state.json").to_string_lossy()))
+        .unwrap_or_else(|| "none".to_string());
+    let age = age_secs.map(|a| format!("{a}s"))
+        .unwrap_or_else(|| "absent".to_string());
+    if bucket == "stale" || bucket == "absent" {
+        crate::hap::tstat_log(&format!(
+            "fleet: LR state selection source={} path={path} state_age={age} bucket={bucket} purpose=lr-state/catalog/commands stale_reason={} (macOS never falls back to ~/Documents)",
+            lr_base_source(base, is_macos),
+            if bucket == "absent" {
+                "no state.json in the chosen base; LR not publishing there yet"
+            } else {
+                "state.json older than 3600s; LR heartbeat/catalog not refreshing it"
+            }));
+    } else {
+        crate::hap::tstat_log(&format!(
+            "fleet: LR state selection source={} path={path} state_age={age} bucket={bucket} purpose=lr-state/catalog/commands",
+            lr_base_source(base, is_macos)));
+    }
+}
+
 pub fn lr_base_dir(roots: &[ProfileRoot]) -> Option<PathBuf> {
     lr_base_dir_for(roots, cfg!(target_os = "macos"),
         cfg!(target_os = "macos")
@@ -564,6 +691,7 @@ fn lr_base_dir_for(roots: &[ProfileRoot], is_macos: bool,
     -> Option<PathBuf> {
     if let Some(base) = lr_base_dirs_for(roots, is_macos)
         .into_iter().next() {
+        log_lr_base_selection(Some(&base), is_macos);
         return Some(base);
     }
     if lr_exe_installed_for(roots, is_macos, applications) {
@@ -571,13 +699,24 @@ fn lr_base_dir_for(roots: &[ProfileRoot], is_macos: bool,
             if let Some(base) = roots.iter()
                 .find(|r| !r.roaming.as_os_str().is_empty())
                 .map(lr_app_support_base) {
+                log_lr_base_selection(Some(&base), is_macos);
                 return Some(base);
             }
         }
-        return roots.iter()
+        if is_macos {
+            // No Documents command base on macOS, ever:
+            // commands go to Application Support (above)
+            // or nowhere.
+            log_lr_base_selection(None, is_macos);
+            return None;
+        }
+        let base = roots.iter()
             .find_map(|r| r.documents.first())
             .map(|d| d.join("Launching Reality"));
+        log_lr_base_selection(base.as_deref(), is_macos);
+        return base;
     }
+    log_lr_base_selection(None, is_macos);
     None
 }
 
@@ -834,17 +973,31 @@ pub fn app_versions(slug: &str, lr: &Value)
 pub fn app_presence_evidence(app: &FleetApp,
                              roots: &[ProfileRoot])
     -> Option<&'static str> {
+    app_presence_evidence_for(app, roots,
+        cfg!(target_os = "macos"))
+}
+
+fn app_presence_evidence_for(app: &FleetApp,
+                             roots: &[ProfileRoot],
+                             is_macos: bool)
+    -> Option<&'static str> {
     let names = [app.label, app.lr_id];
     // macOS bundles: /Applications plus each profile's
-    // ~/Applications (derived from its Documents parent,
-    // which also keeps this testable off-Mac).
+    // ~/Applications, derived from the Application
+    // Support root below — never from a Documents
+    // parent on macOS. Off-Mac the Documents-parent
+    // derivation stays (it keeps this testable there
+    // and matches the Windows profile shape).
     let mut app_dirs: Vec<PathBuf> = Vec::new();
-    #[cfg(target_os = "macos")]
-    app_dirs.push(PathBuf::from("/Applications"));
+    if is_macos {
+        app_dirs.push(PathBuf::from("/Applications"));
+    }
     for root in roots {
-        for d in &root.documents {
-            if let Some(home) = d.parent() {
-                app_dirs.push(home.join("Applications"));
+        if !is_macos {
+            for d in &root.documents {
+                if let Some(home) = d.parent() {
+                    app_dirs.push(home.join("Applications"));
+                }
             }
         }
         // ~/Library/Application Support -> home is two up.
@@ -1689,7 +1842,7 @@ mod tests {
     }
 
     #[test]
-    fn lr_macos_app_support_preferred_documents_fallback() {
+    fn lr_macos_app_support_only_never_documents() {
         // root.roaming stands in for ~/Library/Application
         // Support, as own_profile_roots resolves it on Mac.
         let (dir, root) = temp_root("lrmac");
@@ -1718,15 +1871,16 @@ mod tests {
         assert_eq!(candidate_paths_for(lr, &root, false),
             vec![docs_base.join("launching-reality.log")]);
 
-        // Pre-migration: only Documents publishes, so the
-        // fallback finds it (empty Application Support dir
-        // does not shadow a publishing Documents base).
+        // Only Documents publishes (pre-migration shape):
+        // macOS still never looks there. The existing
+        // Application Support dir is the base, and the
+        // log candidate stays in Application Support.
         std::fs::remove_file(app_base.join("state.json"))
             .unwrap();
         assert_eq!(lr_base_dir_for(&[root.clone()], true, None),
-            Some(docs_base.clone()));
+            Some(app_base.clone()));
         assert_eq!(candidate_paths_for(lr, &root, true),
-            vec![docs_base.join("launching-reality.log")]);
+            vec![app_base.join("launching-reality.log")]);
 
         // Neither publishes but both dirs exist: commands
         // go to Application Support, where migrated LR
@@ -1770,6 +1924,62 @@ mod tests {
         assert_eq!(lr_base_dir_for(&[root2], false,
             Some(&applications)), None);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn macos_never_constructs_documents_paths() {
+        // Guard (2026-12-30 TCC prompt): no macOS fleet
+        // path decision may construct a Documents path,
+        // for any registry app, even when the root still
+        // lists a Documents candidate.
+        let (dir, root) = temp_root("macguard");
+        assert!(own_profile_roots_for(true).iter()
+            .all(|r| r.documents.is_empty()));
+        for app in FLEET_APPS {
+            for path in candidate_paths_for(app, &root, true) {
+                assert!(!is_documents_path(&path),
+                    "{} macOS candidate is a Documents path: {}",
+                    app.slug, path.display());
+            }
+        }
+        // Mastering/Leveling macOS logs are Application
+        // Support, matching where those apps now write.
+        let mastering = fleet_app("masteringreality").unwrap();
+        assert_eq!(candidate_paths_for(mastering, &root, true),
+            vec![root.roaming.join("Mastering Reality")
+                .join("mastering-reality.log")]);
+        let leveling = fleet_app("levelingreality").unwrap();
+        assert_eq!(candidate_paths_for(leveling, &root, true),
+            vec![root.roaming.join("Leveling Reality")
+                .join("leveling-reality.log")]);
+        // Only a Documents LR base exists: macOS finds
+        // no base at all rather than statting it.
+        let docs_base = root.documents[0]
+            .join("Launching Reality");
+        std::fs::create_dir_all(&docs_base).unwrap();
+        std::fs::write(docs_base.join("state.json"), "{}")
+            .unwrap();
+        assert!(lr_base_dirs_for(&[root.clone()], true)
+            .iter().all(|p| !is_documents_path(p)));
+        assert_eq!(lr_base_dir_for(&[root.clone()], true, None),
+            None);
+        // Selection logging labels: source + age bucket
+        // are pure and name the stale/absent transition.
+        assert_eq!(lr_base_source(
+            Some(Path::new(
+                "/Users/x/Library/Application Support/Launching Reality")),
+            true), "application_support");
+        assert_eq!(lr_base_source(
+            Some(Path::new("/Users/x/Documents/Launching Reality")),
+            true), "documents");
+        assert_eq!(lr_state_age_bucket(None), "absent");
+        assert_eq!(lr_state_age_bucket(Some(60)), "fresh");
+        assert_eq!(lr_state_age_bucket(Some(3 * 3600)), "stale");
+        // Presence on macOS derives ~/Applications from
+        // Application Support, not a Documents parent.
+        assert_eq!(app_presence_evidence_for(
+            mastering, &[root], true), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

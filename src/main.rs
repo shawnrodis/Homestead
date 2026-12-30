@@ -10483,7 +10483,7 @@ impl App {
                 // its own profile (+ LAUNCHING_REALITY_DIR);
                 // the SYSTEM service's profile scan lives in
                 // fleet::profile_roots(true) for lr-state,
-                // and an unreadable Documents here simply
+                // and no LR state here simply
                 // means standalone, never an error.
                 if now_ms() < self.update_lr_defer_until_ms {
                     ctx.request_repaint_after(Duration::from_millis(
