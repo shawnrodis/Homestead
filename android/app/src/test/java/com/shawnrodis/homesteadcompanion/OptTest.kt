@@ -497,3 +497,14 @@ class RouteBudgetTest {
         assertEquals("none", maskHost(""))
     }
 }
+
+class BroadcastDiscoveryTest {
+    @Test fun targetsFromPhoneLan() {
+        assertEquals(
+            listOf("192.168.1.255", "255.255.255.255"),
+            broadcastTargets("192.168.1.44"))
+        assertEquals(emptyList<String>(), broadcastTargets(""))
+        assertEquals(emptyList<String>(),
+            broadcastTargets("not-an-ip"))
+    }
+}

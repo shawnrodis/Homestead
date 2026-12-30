@@ -815,3 +815,14 @@ fun rungBudgetMs(capMs: Long, remainingMs: Long,
     return minOf(capMs, maxOf(800L, remainingMs - reserve))
         .coerceAtMost(remainingMs)
 }
+
+/** Broadcast discovery targets for a phone LAN address:
+ *  subnet broadcast (assumes /24, the home norm) plus the
+ *  limited broadcast. Empty when not on a LAN. Pure. */
+fun broadcastTargets(phoneLanHost: String): List<String> {
+    val o = phoneLanHost.split(".")
+    if (o.size != 4 || o.any { it.toIntOrNull() !in 0..255 })
+        return emptyList()
+    return listOf("${o[0]}.${o[1]}.${o[2]}.255",
+        "255.255.255.255").distinct()
+}

@@ -839,6 +839,8 @@ object UdpEndpoint {
             }
         }
         val s = DatagramSocket()
+        // LAN broadcast discovery hellos ride this socket.
+        try { s.broadcast = true } catch (e: Exception) {}
         boundNetwork = UnderlyingNetwork.bindUdp(ctx, s)
         socket = s
         thread(name = "hs1-udp-recv") { recvLoop(s) }
@@ -897,6 +899,15 @@ object UdpEndpoint {
         }
         DiagLog.log(ctx, "outside: punching toward ${targets.size} candidate(s) for ${pc.name}")
         while (System.currentTimeMillis() < deadline) {
+            // Broadcast discovery: the session forms with the
+            // desktop's real address, not the broadcast
+            // target knocked on.
+            sessions.values.firstOrNull { it.pcId == pc.id }?.let {
+                DiagLog.log(ctx, "outside: punch/discovery session " +
+                    "established with ${pc.name} at " +
+                    maskHost(it.peer.address?.hostAddress ?: ""))
+                return it
+            }
             for (target in targets) {
                 sessions[target]?.let {
                     if (it.pcId == pc.id) {
@@ -1023,18 +1034,39 @@ object UdpEndpoint {
     }
 
     private fun handleAck(ctx: Context, peer: InetSocketAddress, payload: ByteArray) {
-        val pending = pendingInit[peer] ?: return
-        if (System.currentTimeMillis() > pending.expiryMs) return
-        val pc = Pcs.list(ctx).firstOrNull { it.id == pending.pcId } ?: return
-        val token = Pcs.token(ctx, pc) ?: return
-        val keys = Hs1Keys(token)
-        val (serverNonce, _) = Hs1.parseAck(keys, payload,
-            pending.clientNonce, pending.expectMachineId) ?: return
-        val sk = keys.sessionKeys(pending.clientNonce, serverNonce)
-        val confirm = Hs1.makeConfirm(sk, serverNonce, nowSecs())
+        // Exact target first; broadcast discovery acks come
+        // from the desktop's real address, which was never a
+        // knock target — match any live pending hello whose
+        // AEAD ack verifies instead.
+        val candidates = listOfNotNull(pendingInit[peer]) +
+            pendingInit.values.filter {
+                System.currentTimeMillis() <= it.expiryMs }
+        var matched: PendingInit? = null
+        var serverNonce: ByteArray? = null
+        var matchedPc: PairedPc? = null
+        var matchedKeys: Hs1Keys? = null
+        for (pending in candidates.distinct()) {
+            if (System.currentTimeMillis() > pending.expiryMs) continue
+            val pc = Pcs.list(ctx)
+                .firstOrNull { it.id == pending.pcId } ?: continue
+            val token = Pcs.token(ctx, pc) ?: continue
+            val keys = Hs1Keys(token)
+            val parsed = Hs1.parseAck(keys, payload,
+                pending.clientNonce, pending.expectMachineId)
+                ?: continue
+            matched = pending; serverNonce = parsed.first
+            matchedPc = pc; matchedKeys = keys
+            break
+        }
+        val pending = matched ?: return
+        val pc = matchedPc ?: return
+        val keys = matchedKeys ?: return
+        val serverNonceValue = serverNonce ?: return
+        val sk = keys.sessionKeys(pending.clientNonce, serverNonceValue)
+        val confirm = Hs1.makeConfirm(sk, serverNonceValue, nowSecs())
         val confirmPacket = packet(Hs1.T_CONFIRM, sk.sessionId, 0, 0, 1, confirm)
         repeat(3) { sendRaw(confirmPacket, peer) }
-        pendingInit.remove(peer)
+        pendingInit.entries.removeAll { it.value == pending }
         establish(ctx, peer, sk, weInitiated = true, pcId = pending.pcId)
     }
 
@@ -1430,6 +1462,12 @@ object Routes {
     private fun noteRoute(ctx: Context, pc: PairedPc, rung: Rung) {
         val previous = lastRoute.put(pc.id, rung)
         lastRouteAt[pc.id] = System.currentTimeMillis()
+        // Persist the proven route: after an app restart the
+        // ladder otherwise re-pays every dead rung before
+        // the one that worked minutes ago.
+        if (previous != rung)
+            Store(ctx).put("last_route_${pc.id}",
+                "${rung.label}|${System.currentTimeMillis()}")
         if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
             OpenVpn.homeProofSucceeded(ctx, pc.name, "lan")
@@ -1611,8 +1649,10 @@ object Routes {
                 // desktop is awake (2026-12-30).
                 val advertised = persistedPresence(ctx, pc)
                     ?.first?.lanHost ?: ""
-                val targets = lanTargets(pc.host, advertised)
-                    .filter { isPrivateHost(it) }
+                val targets = (lanTargets(pc.host, advertised) +
+                    listOf(pc.fallbackHost))
+                    .filter { it.isNotEmpty() && isPrivateHost(it) }
+                    .distinct()
                 if (targets.isEmpty()) {
                     OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
                     throw RouteFailure(rung, "paired address is not a LAN address")
@@ -1654,6 +1694,45 @@ object Routes {
                         throw e // definitive answer (401 etc.)
                     } catch (e: Exception) {
                         lastErr = e
+                    }
+                }
+                // Broadcast discovery (manual/test calls):
+                // every known address failed, so knock on the
+                // subnet broadcast — the desktop answers from
+                // wherever DHCP put it. Authenticated HS1
+                // hello, machine-pinned; only this desktop
+                // can ack. Source logged for recovery proof.
+                val phoneLan = FindPhone.lanIp()
+                val discoveryLeft = timeoutMs -
+                    (System.currentTimeMillis() - rungStart).toInt()
+                if (explicitTest || discoveryLeft >= 800) {
+                    val bTargets = broadcastTargets(phoneLan ?: "")
+                        .map { InetSocketAddress(
+                            InetAddress.getByName(it), pc.port) }
+                    if (bTargets.isNotEmpty()) {
+                        DiagLog.log(ctx, "routes: ${pc.name} LAN " +
+                            "discovery broadcast " +
+                            "(known addresses failed; phone_lan=" +
+                            "${maskHost(phoneLan ?: "")})")
+                        val session = UdpEndpoint.punch(ctx, pc, token,
+                            bTargets,
+                            maxOf(discoveryLeft, 800).toLong()
+                                .coerceAtMost(4_000))
+                        if (session != null) {
+                            val foundHost = session.peer.address
+                                ?.hostAddress ?: ""
+                            DiagLog.log(ctx, "routes: ${pc.name} " +
+                                "found by broadcast discovery at " +
+                                maskHost(foundHost))
+                            if (foundHost.isNotEmpty())
+                                Pcs.adoptHost(ctx, pc, foundHost,
+                                    pc.port)
+                            return hs1Request(pc, session, method,
+                                path, body, requestId,
+                                maxOf(timeoutMs, 3_000))
+                        }
+                        DiagLog.log(ctx, "routes: ${pc.name} LAN " +
+                            "discovery broadcast unanswered")
                     }
                 }
                 OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
@@ -2082,6 +2161,23 @@ object Routes {
             // Prefer non-LAN routes for 2 min (not 15 min) so a
             // momentary Wi-Fi blip does not pin traffic to MAPPED/
             // PUNCH long after LAN recovers.
+            // Restore the persisted proven route once.
+            if (lastRoute[pc.id] == null) {
+                val saved = Store(ctx).get("last_route_${pc.id}")
+                    ?.split("|")
+                val savedRung = saved?.firstOrNull()?.let { label ->
+                    Rung.values().firstOrNull { it.label == label } }
+                val savedAt = saved?.getOrNull(1)?.toLongOrNull() ?: 0
+                if (savedRung != null &&
+                    System.currentTimeMillis() - savedAt <
+                        24 * 3600_000L) {
+                    lastRoute[pc.id] = savedRung
+                    lastRouteAt[pc.id] = savedAt
+                    DiagLog.log(ctx, "routes: ${pc.name} restored " +
+                        "proven route ${savedRung.label} " +
+                        "(${((System.currentTimeMillis() - savedAt) / 1000)}s old)")
+                }
+            }
             val preferred = lastRoute[pc.id]?.takeIf { rung ->
                 val maxAgeMs = if (rung == Rung.LAN) 15 * 60_000L
                     else 2 * 60_000L
@@ -2137,7 +2233,11 @@ object Routes {
                     continue
                 }
                 val cap = when (rung) {
-                    Rung.LAN -> minOf(timeoutMs, 2500)
+                    // Room for known addresses + broadcast
+                    // discovery on manual calls.
+                    Rung.LAN -> if (urgency == RouteUrgency.MANUAL)
+                        minOf(timeoutMs, 6000)
+                    else minOf(timeoutMs, 2500)
                     // Room for a tunnel that is already connecting
                     // (auto-connect on open) to finish.
                     Rung.VPN -> maxOf(timeoutMs, 10_000)
@@ -2614,8 +2714,11 @@ object OutsideMailbox {
  * 5-second reconnect loop.
  */
 fun reverseReconnectDelayMs(failures: Int, jitter01: Double): Long {
+    // Faster recovery (2026-12-30): 2 s doubling to a
+    // 2-minute cap. Direct TCP only, no mailbox cost, and
+    // an awake desktop should be back in seconds.
     val shift = (failures - 1).coerceIn(0, 6)
-    val base = minOf(5_000L shl shift, 300_000L)
+    val base = minOf(2_000L shl shift, 120_000L)
     val j = jitter01.coerceIn(0.0, 1.0)
     return (base * (0.5 + 0.5 * j)).toLong().coerceAtLeast(1_000L)
 }
@@ -2698,9 +2801,12 @@ object ReverseChannel {
             DiagLog.log(ctx, "outside: reverse channel to ${pc.name} up " +
                 "via $connectedKind " +
                 "(desktop can push find requests; no mailbox needed)")
+            var keepalives = 0
+            var lastRttMs = -1L
             try {
                 while (running.containsKey(pcId) && !session.isClosed()) {
                     if (!running.containsKey(pcId)) break
+                    val kaStart = System.currentTimeMillis()
                     val (_, respBody) = session.request(
                         UUID.randomUUID().toString(),
                         "GET", "/power/status",
@@ -2708,8 +2814,18 @@ object ReverseChannel {
                             .put("reverse_channel", true)
                             .put("_peer", Power.peerJson()),
                         10_000)
+                    lastRttMs = System.currentTimeMillis() - kaStart
+                    keepalives++
+                    if (lastRttMs > 2_000)
+                        DiagLog.log(ctx, "outside: reverse channel " +
+                            "to ${pc.name} via $connectedKind " +
+                            "keepalive slow rtt=${lastRttMs}ms " +
+                            "(#$keepalives)")
                     Routes.cacheCandidates(ctx, pc, respBody)
-                    sleepQuiet(45_000)
+                    // 20 s keepalive (was 45): a dead channel
+                    // is noticed and rebuilt in seconds, and
+                    // NAT state stays warm.
+                    sleepQuiet(20_000)
                 }
             } catch (e: InterruptedException) {
                 // Kick (network change) interrupts the
@@ -2724,7 +2840,8 @@ object ReverseChannel {
                 DiagLog.log(ctx, "outside: reverse channel to ${pc.name} " +
                     "via $connectedKind dropped " +
                     "(${e.javaClass.simpleName}) after " +
-                    "${(System.currentTimeMillis() - connectedAt) / 1000}s; " +
+                    "${(System.currentTimeMillis() - connectedAt) / 1000}s " +
+                    "keepalives=$keepalives last_rtt=${lastRttMs}ms; " +
                     "reconnecting")
             } finally {
                 sessions.remove(pcId, session)
@@ -2737,7 +2854,9 @@ object ReverseChannel {
             // every 5 s (patched 2026-12-25).
             if (System.currentTimeMillis() - connectedAt >= 60_000) {
                 failures = 0
-                sleepQuiet(5_000)
+                // Proven route dropped: rebuild in ~1 s, not
+                // after a backoff — recovery in seconds.
+                sleepQuiet(1_000)
             } else {
                 failures++
                 if (sleepQuiet(reverseReconnectDelayMs(

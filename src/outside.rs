@@ -1930,6 +1930,31 @@ pub fn try_map(internal: Ipv4Addr) -> Result<Mapping, String> {
     }
 }
 
+/// Ask the router whether our mapping still points at us.
+/// Some(true/false) only when the protocol can answer
+/// (UPnP); None = cannot tell (PCP/NAT-PMP, query refused).
+pub fn verify_mapping(m: &Mapping) -> Option<bool> {
+    if m.method != "UPnP" {
+        return None;
+    }
+    let control = m.upnp_control.as_ref()?;
+    let entry = upnp_call_typed(control, &m.upnp_service,
+        "GetSpecificPortMappingEntry", &[
+            ("NewRemoteHost", String::new()),
+            ("NewExternalPort", m.tcp_port.to_string()),
+            ("NewProtocol", "TCP".into()),
+        ]).ok()?;
+    let owner = xml_tag(&entry, "NewInternalClient")
+        .unwrap_or_default();
+    let inner = xml_tag(&entry, "NewInternalPort")
+        .unwrap_or_default();
+    let enabled = xml_tag(&entry, "NewEnabled")
+        .unwrap_or_default();
+    Some(owner == m.internal.to_string()
+        && inner == crate::power::POWER_PORT.to_string()
+        && (enabled == "1" || enabled.eq_ignore_ascii_case("true")))
+}
+
 /// Delete a mapping (toggle off / shutdown): PCP/NAT-PMP with
 /// lifetime 0, UPnP DeletePortMapping. Best-effort.
 pub fn delete_mapping(m: &Mapping) {
@@ -2194,6 +2219,8 @@ fn manager_loop(manager: Arc<Manager>) {
     // its age instead of inferred from phone timeouts.
     let mut last_lan: Option<String> = None;
     let mut mapping_since: Option<Instant> = None;
+    let mut mapping_verify_due = Instant::now()
+        + Duration::from_secs(300);
     // Stagger desktops sharing one public IP (ntfy limits are
     // per-IP): first presence waits a machine-derived offset.
     let stagger = manager.machine_id.bytes()
@@ -2284,15 +2311,25 @@ fn manager_loop(manager: Arc<Manager>) {
                             crate::power::POWER_PORT, m.lease_secs,
                             mapping_since.map(|t| t.elapsed().as_secs())
                                 .unwrap_or(0),
-                            (m.lease_secs as u64 / 2).max(60),
+                            (m.lease_secs as u64 / 3).clamp(60, 1200),
                             mask_host(&m.external_host)
                         ));
                         mapping_since = Some(Instant::now());
                         cand.mapped = Some((m.external_host.clone(), m.tcp_port));
                         cand.mapped_udp_port = Some(m.udp_port);
                         *manager.mapping_error.lock().unwrap() = String::new();
+                        // Refresh at a third of the lease
+                        // (was half): routers expire entries
+                        // early / reboot and drop them, and a
+                        // mapped route that dies between
+                        // renewals reads as an awake machine
+                        // vanishing (2026-12-30).
                         mapping_due = Instant::now()
-                            + Duration::from_secs((m.lease_secs as u64 / 2).max(60));
+                            + Duration::from_secs(
+                                (m.lease_secs as u64 / 3)
+                                    .clamp(60, 1200));
+                        mapping_verify_due = Instant::now()
+                            + Duration::from_secs(300);
                         let old = manager.mapping.lock().unwrap().replace(m);
                         if let Some(old) = old {
                             // Renewal landed elsewhere; drop the stale one.
@@ -2322,6 +2359,26 @@ fn manager_loop(manager: Arc<Manager>) {
                 None => {
                     mapping_due = Instant::now() + Duration::from_secs(60);
                 }
+            }
+        }
+        // Verify the router still holds our mapping every
+        // 5 min (UPnP can answer this; PCP/NAT-PMP rely on
+        // the early refresh above). A vanished/wrong entry
+        // remaps now instead of at lease renewal.
+        if Instant::now() >= mapping_verify_due {
+            mapping_verify_due = Instant::now()
+                + Duration::from_secs(300);
+            let verify = manager.mapping.lock().unwrap()
+                .as_ref().map(|m| (verify_mapping(m),
+                    mapping_since.map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0), m.lease_secs));
+            if let Some((Some(false), age, lease)) = verify {
+                log(&format!(
+                    "outside: router mapping GONE/wrong on verify (registration age {age}s of {lease}s lease) — remapping now"));
+                mapping_due = Instant::now();
+            } else if let Some((Some(true), age, lease)) = verify {
+                log(&format!(
+                    "outside: router mapping verified (registration age {age}s of {lease}s lease)"));
             }
         }
         if Instant::now() >= stun_due {
@@ -3606,6 +3663,14 @@ impl UdpEndpoint {
         else {
             return; // silent: invalid, wrong pairing, wrong machine
         };
+        // Discovery/punch hello acked: name the source class
+        // so a broadcast-discovery recovery is provable from
+        // this log alone (masked, transition-frequency only
+        // because retransmits take the resend path above).
+        log(&format!(
+            "outside: HS1/UDP hello acked from {} peer {} (discovery/punch)",
+            format!("{:?}", classify(peer.ip())).to_lowercase(),
+            mask_host(&peer.ip().to_string())));
         self.seen_nonces
             .lock()
             .unwrap()
