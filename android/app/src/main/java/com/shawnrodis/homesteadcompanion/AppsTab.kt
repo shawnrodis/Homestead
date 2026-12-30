@@ -678,7 +678,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         val columns = (maxWidth / 170.dp).toInt()
             .coerceIn(2, 4)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            (catalog.apps + companionTile()).chunked(columns)
+            tileApps(catalog.apps).chunked(columns)
                 .forEach { rowApps ->
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()) {
@@ -752,7 +752,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         }
     }
 
-    (catalog.apps + companionTile())
+    tileApps(catalog.apps)
         .firstOrNull { it.id == expandedId }?.let { app ->
         val verdict = Fleet.updateVerdict(app)
         val appBusy = busyApps[selected.id + "|" + app.id] == true
@@ -1266,6 +1266,22 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
 }
 
 /** Companion itself as a phone tile in the grid. */
+/** Catalog apps with the Companion tile merged in: the
+ *  catalog now carries companion latest (HomesteadCompanion
+ *  track); the synthesized tile is only the fallback for
+ *  old desktops, so latest is never Unknown when the
+ *  catalog knows it. Installed version is this phone's. */
+fun tileApps(apps: List<Fleet.FleetApp>):
+    List<Fleet.FleetApp> {
+    val fromCatalog = apps.firstOrNull { it.id == "companion" }
+    val rest = apps.filter { it.id != "companion" }
+    val tile = fromCatalog?.copy(
+        installed = true,
+        installedVersion = Updater.VERSION,
+        logState = "phone_web_only") ?: companionTile()
+    return rest + tile
+}
+
 fun companionTile(): Fleet.FleetApp = Fleet.FleetApp(
     id = "companion", label = "Homestead Companion",
     logState = "phone_web_only", installed = true,

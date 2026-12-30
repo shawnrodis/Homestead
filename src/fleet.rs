@@ -66,6 +66,10 @@ pub const FLEET_APPS: &[FleetApp] = &[
     FleetApp { slug: "photocraft", label: "PhotoCraft", lr_id: "PhotoCraftExpress", kind: "phone_web_only" },
     FleetApp { slug: "toolbox", label: "Toolbox", lr_id: "Toolbox", kind: "phone_web_only" },
     FleetApp { slug: "lumpiacraft", label: "Lumpiacraft", lr_id: "Lumpiacraft", kind: "phone_web_only" },
+    // Companion itself: LR catalogs the companion-v* track
+    // as HomesteadCompanion, so the phone tile gets a real
+    // catalog latest instead of Unknown (2026-12-30).
+    FleetApp { slug: "companion", label: "Homestead Companion", lr_id: "HomesteadCompanion", kind: "phone_web_only" },
 ];
 
 pub fn fleet_app(slug: &str) -> Option<&'static FleetApp> {
@@ -481,12 +485,31 @@ pub fn crash_hint(tail: &str) -> Option<String> {
     let start = lines.len().saturating_sub(20);
     for line in &lines[start..] {
         let low = line.to_lowercase();
+        // Mentions of crash handling are not crashes.
+        if low.contains("crash report")
+            || low.contains("no crash")
+            || low.contains("crash log") {
+            continue;
+        }
         if MARKERS.iter().any(|m| low.contains(m)) {
             return Some(crate::hap::sanitize_log_line(line)
                 .chars().take(200).collect());
         }
     }
     None
+}
+
+/// Crash badge only for a recently-written log: an old
+/// error in the tail of a rarely-run app (Mastering
+/// Reality, field 2026-12-30) is history, not a current
+/// crash. 24 h window on log mtime. Pure.
+pub fn crash_hint_fresh(tail: &str, log_mtime: Option<u64>,
+                        now: u64) -> Option<String> {
+    let mt = log_mtime?;
+    if now.saturating_sub(mt) > 24 * 3600 {
+        return None;
+    }
+    crash_hint(tail)
 }
 
 // ---- Launching Reality state ----
@@ -1175,8 +1198,13 @@ pub fn catalog_json_with_base(
                                 SystemTime::UNIX_EPOCH).ok())
                             .map(|d| d.as_secs());
                         let size = meta.map(|m| m.len());
+                        let now = SystemTime::now()
+                            .duration_since(
+                                SystemTime::UNIX_EPOCH)
+                            .map(|d| d.as_secs()).unwrap_or(0);
                         let crash = read_tail_cached(&path, CRASH_SCAN_BYTES)
-                            .and_then(|t| crash_hint(&t));
+                            .and_then(|t|
+                                crash_hint_fresh(&t, mt, now));
                         ("available", mt, size, crash)
                     }
                     None => ("not_found", None, None, None),
@@ -1800,6 +1828,15 @@ mod tests {
         let mut lines = vec!["panic: old".to_string()];
         lines.extend((0..30).map(|i| format!("clean {i}")));
         assert!(crash_hint(&lines.join("\n")).is_none());
+        // Old log tail: history, not a current crash.
+        assert!(crash_hint_fresh("panic: old", Some(1000),
+                                 1000 + 25 * 3600).is_none());
+        assert!(crash_hint_fresh("panic: now", Some(1000),
+                                 1000 + 3600).is_some());
+        assert!(crash_hint_fresh("panic: ?", None, 1000)
+            .is_none());
+        assert!(crash_hint(
+            "crash reports go to Downloads").is_none());
     }
 
     #[test]

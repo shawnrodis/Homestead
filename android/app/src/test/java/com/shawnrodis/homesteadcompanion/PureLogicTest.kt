@@ -778,6 +778,33 @@ class SendLogIssueUrlTest {
             app(true, "current", "phone_web_only")))
     }
 
+    @Test fun mailboxBackoffExponentialRetryAfter() {
+        assertEquals(60_000L,
+            MailboxBackoff.delayMs(1, null))
+        assertEquals(120_000L,
+            MailboxBackoff.delayMs(2, null))
+        assertEquals(15 * 60_000L,
+            MailboxBackoff.delayMs(9, null))
+        // Retry-After wins, capped at 15 min.
+        assertEquals(600_000L,
+            MailboxBackoff.delayMs(1, 600))
+        assertEquals(15 * 60_000L,
+            MailboxBackoff.delayMs(1, 3600))
+        MailboxBackoff.noteSuccess()
+        val d = MailboxBackoff.note429(1_000_000, null)
+        assertEquals(60_000L, d)
+        assertEquals(60_000L,
+            MailboxBackoff.remainingMs(1_000_000))
+        // Inside the window: no re-arm, no new strike.
+        MailboxBackoff.note429(1_010_000, null)
+        assertEquals(1, MailboxBackoff.strikes)
+        assertEquals(50_000L,
+            MailboxBackoff.remainingMs(1_010_000))
+        MailboxBackoff.noteSuccess()
+        assertEquals(0L,
+            MailboxBackoff.remainingMs(1_010_000))
+    }
+
     @Test fun phoneVerdictCurrentOwedAbsentWeb() {
         fun inst(v: String?) = Fleet.PhoneInstall(
             "com.shawnrodis.toolbox", v != null, v,

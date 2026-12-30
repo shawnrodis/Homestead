@@ -31,6 +31,51 @@ enum class RouteUrgency { MANUAL, POLL_FOREGROUND, POLL_BACKGROUND }
  *  worked. The last-proven rung also always tries.
  *  Returns seconds left when the rung should be skipped,
  *  else 0. */
+/** Global mailbox (ntfy) 429 backoff. The quota is per
+ *  phone/IP, not per computer or rung: a Punch 429 means
+ *  Relay, presence polls, and the find subscription will
+ *  429 too, and every extra attempt extends the limit
+ *  (field 2026-12-30: punch/relay burning attempts while
+ *  LAN had already recovered). One gate for all mailbox
+ *  traffic: exponential 60 s -> 15 min cap per consecutive
+ *  429, Retry-After honored up to the cap. Direct rungs
+ *  (LAN/VPN/IPv6/Mapped) never consult it. Explicit Test
+ *  routes bypasses it (one deliberate probe). */
+object MailboxBackoff {
+    @Volatile var strikes: Int = 0
+        private set
+    @Volatile var untilMs: Long = 0L
+        private set
+
+    /** Delay for the [strike]-th consecutive 429 (pure). */
+    fun delayMs(strike: Int, retryAfterSecs: Long?): Long {
+        var d = 60_000L
+        repeat((strike - 1).coerceIn(0, 4)) {
+            d = minOf(d * 2, 15 * 60_000L) }
+        val retry = (retryAfterSecs ?: 0L) * 1000
+        return minOf(15 * 60_000L, maxOf(d, retry))
+    }
+
+    /** Arm/extend on a 429; returns the delay now in
+     *  force. A 429 inside an active window does not
+     *  re-arm (no attempt should have been made). */
+    @Synchronized
+    fun note429(nowMs: Long, retryAfterSecs: Long?): Long {
+        if (nowMs < untilMs) return untilMs - nowMs
+        strikes++
+        val delay = delayMs(strikes, retryAfterSecs)
+        untilMs = nowMs + delay
+        return delay
+    }
+
+    fun remainingMs(nowMs: Long): Long =
+        maxOf(0L, untilMs - nowMs)
+
+    /** A proven mailbox round trip ends the streak. */
+    @Synchronized
+    fun noteSuccess() { strikes = 0; untilMs = 0L }
+}
+
 fun rungCooldownSkipSecs(
     urgency: RouteUrgency, isLastRoute: Boolean,
     isRelay: Boolean, failedAtMs: Long, cooldownMs: Long,

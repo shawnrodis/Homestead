@@ -1566,6 +1566,16 @@ object Routes {
             if (cached != null) return cached
             if (fetched != 0L) return null
         }
+        val mailboxWait = MailboxBackoff
+            .remainingMs(now)
+        if (mailboxWait > 0 && !force) {
+            logThrottled(ctx, "mailbox-gate-${pc.id}",
+                "routes: presence poll for ${pc.name} " +
+                    "skipped — mailbox rate-limited, " +
+                    "backoff ${mailboxWait / 1000}s left " +
+                    "(not burning an attempt)")
+            return cached ?: presenceCache[pc.id]
+        }
         presenceFetchedAt[pc.id] = now
         val keys = Hs1Keys(token)
         // Desktop presence heartbeat is 6 h (change-driven
@@ -1580,9 +1590,15 @@ object Routes {
                 maxOf(60_000L, (outcome.retryAfterSecs ?: 300) * 1000))
             presenceFetchedAt[pc.id] =
                 now + waitMs - 10 * 60_000L
-            logThrottled(ctx, "presence-429-${pc.id}",
-                "routes: presence poll for ${pc.name} rate-limited " +
-                    "(HTTP 429); backing off ${waitMs / 1000}s")
+            val gateMs = MailboxBackoff.note429(
+                System.currentTimeMillis(),
+                outcome.retryAfterSecs)
+            DiagLog.log(ctx,
+                "routes: mailbox rate-limited (HTTP 429) " +
+                    "presence ${pc.name}; global mailbox " +
+                    "backoff ${gateMs / 1000}s " +
+                    "strikes=${MailboxBackoff.strikes} " +
+                    "retry_after=${outcome.retryAfterSecs}")
         }
         val messages = outcome.messages
         var best: Pair<Candidates, Long>? = null
@@ -1866,7 +1882,8 @@ object Routes {
                         (pubRetry?.let { " retry_after=${it}s" } ?: ""))
                     throw RouteFailure(rung, when (pubStatus) {
                         429 -> "punch offer mailbox rate-limited " +
-                            "(HTTP 429); desktop never got the knock"
+                            "(HTTP 429) retry_after=${pubRetry ?: 0}s; " +
+                            "desktop never got the knock"
                         null -> "could not reach the rendezvous mailbox"
                         else -> "punch offer mailbox publish failed " +
                             "(HTTP $pubStatus)"
@@ -2006,7 +2023,8 @@ object Routes {
                     publishRetryAfter * 1000))
         if (publishStatus == null || publishStatus !in 200..299)
             throw RouteFailure(Rung.RELAY, when (publishStatus) {
-                429 -> "relay mailbox rate-limited (HTTP 429) — relay is " +
+                429 -> "relay mailbox rate-limited (HTTP 429) " +
+                    "retry_after=${publishRetryAfter ?: 0}s — relay is " +
                     "the last resort and depends on ntfy availability/" +
                     "rate limits; backing off before trying again"
                 null -> "could not reach the relay mailbox — relay is the " +
@@ -2276,6 +2294,27 @@ object Routes {
                             "left=${skipSecs}s")
                     continue
                 }
+                // Mailbox gate: Punch/Relay publish to
+                // ntfy. Inside a 429 window they are
+                // skipped outright — even on manual
+                // fetches — so attempts stop burning the
+                // quota that direct rungs don't need.
+                if (rung == Rung.PUNCH || rung == Rung.RELAY) {
+                    val waitMs = MailboxBackoff
+                        .remainingMs(System.currentTimeMillis())
+                    if (waitMs > 0) {
+                        outcomes[rung] = "skipped (mailbox " +
+                            "rate-limited, backoff " +
+                            "${waitMs / 1000}s left)"
+                        logThrottled(ctx,
+                            "mailbox-gate-${pc.id}-${rung.label}",
+                            "routes: decision ${pc.name} skip " +
+                                "${rung.label} reason=" +
+                                "mailbox-429-backoff " +
+                                "left=${waitMs / 1000}s")
+                        continue
+                    }
+                }
                 val cap = when (rung) {
                     // Room for known addresses + broadcast
                     // discovery on manual calls.
@@ -2314,6 +2353,9 @@ object Routes {
                         }
                     rungTimings[rung] =
                         System.currentTimeMillis() - rungStartMs
+                    if (rung == Rung.PUNCH ||
+                        rung == Rung.RELAY)
+                        MailboxBackoff.noteSuccess()
                     noteRoute(ctx, pc, rung)
                     cacheCandidates(ctx, pc, result)
                     val ladderMs = System.currentTimeMillis() -
@@ -2333,9 +2375,26 @@ object Routes {
                     // cooldown: retrying every minute only keeps
                     // ntfy rate-limiting us. Other failures keep
                     // the normal per-rung cooldown above.
-                    if (e.message?.contains("429") == true)
-                        rungCooldownMs["${pc.id}|$rung"] = 5 * 60_000L
-                    else rungCooldownMs.remove("${pc.id}|$rung")
+                    if (e.message?.contains("429") == true) {
+                        rungCooldownMs["${pc.id}|$rung"] =
+                            5 * 60_000L
+                        val retry = Regex(
+                            "retry_after=(\d+)s")
+                            .find(e.message ?: "")
+                            ?.groupValues?.get(1)?.toLongOrNull()
+                        val gateMs = MailboxBackoff.note429(
+                            System.currentTimeMillis(), retry)
+                        DiagLog.log(ctx,
+                            "routes: mailbox rate-limited " +
+                                "(HTTP 429) ${pc.name} " +
+                                "${rung.label}; global " +
+                                "mailbox backoff " +
+                                "${gateMs / 1000}s strikes=" +
+                                "${MailboxBackoff.strikes} " +
+                                "retry_after=$retry — " +
+                                "punch/relay/presence paused, " +
+                                "direct routes unaffected")
+                    } else rungCooldownMs.remove("${pc.id}|$rung")
                     outcomes[rung] = e.message ?: "failed"
                     logThrottled(ctx, "rung-${pc.id}-${rung.label}",
                         "routes: ${pc.name} ${rung.label} failed — ${e.message}")
@@ -2512,6 +2571,16 @@ object OutsideMailbox {
                 continue
             }
             val keys = Hs1Keys(token)
+            val gateWait = MailboxBackoff
+                .remainingMs(System.currentTimeMillis())
+            if (gateWait > 0) {
+                Routes.logThrottled(ctx, "mailbox-gate-$pcId",
+                    "outside: mailbox poll for ${pc.name} " +
+                        "paused — rate-limited, backoff " +
+                        "${gateWait / 1000}s left")
+                Thread.sleep(minOf(gateWait, 60_000L))
+                continue
+            }
             try {
                 val conn = URL("https://ntfy.sh/${keys.topic(toDesktop = false)}/json?since=$since")
                     .openConnection() as HttpURLConnection
@@ -2525,8 +2594,9 @@ object OutsideMailbox {
                     // 1 min -> 2 min -> 4 min -> 5 min cap.
                     val backoff = if (httpStatus == 429) {
                         rateLimitStreak++
-                        minOf(300_000L,
-                            60_000L shl minOf(rateLimitStreak - 1, 3))
+                        MailboxBackoff.note429(
+                            System.currentTimeMillis(),
+                            Mailbox.retryAfterSecs(conn))
                     } else {
                         failureStreak++
                         minOf(120_000L,
