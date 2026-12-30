@@ -1604,7 +1604,12 @@ mod gpu_win {
                         .then(|| total_bytes as f64 / 1_073_741_824.0),
                     luid: (desc.adapter_luid.low, desc.adapter_luid.high),
                 };
-                all.push(cand);
+                // Same adapter can enumerate twice (mirror /
+                // duplicate LUID, field 2026-12-30 server):
+                // one GPU, one line.
+                if !all.iter().any(|a: &Adapter| a.luid == cand.luid) {
+                    all.push(cand);
+                }
             }
             release(factory);
             all
@@ -2251,12 +2256,38 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                         slot.gpu_vendor = gpu.gpu_vendor;
                         slot.gpu_discrete = gpu.gpu_discrete;
                         if !gpu.gpus.is_empty() {
+                            // Preserve the iGPU package-DTS
+                            // proxy the 3 s sampler set: this
+                            // 1 s thread has no CPU temp and
+                            // would null it every second
+                            // (field 2026-12-30 server).
+                            let proxy = slot.gpu_temp_source
+                                .as_deref()
+                                .filter(|s| s.contains("proxy"))
+                                .and_then(|s| slot.gpu_temp_c
+                                    .map(|t| (t, s.to_string())));
                             slot.gpus = gpu.gpus;
+                            if let Some((t, src)) = proxy {
+                                for g in slot.gpus.iter_mut()
+                                    .filter(|g| g.primary) {
+                                    if g.temp_c.is_none() {
+                                        g.temp_c = Some(t);
+                                        g.temp_source = Some(src.clone());
+                                    }
+                                }
+                            }
                         }
                         slot.gpu_util_source = gpu.gpu_util_source;
                         slot.gpu_watts = gpu.gpu_watts;
                         slot.gpu_watts_limit = gpu.gpu_watts_limit;
-                        if gpu.gpu_temp_sampled_ms > 0 {
+                        // A null from this thread must not
+                        // clobber the labeled iGPU proxy.
+                        let keep_proxy = gpu.gpu_temp_c.is_none()
+                            && slot.gpu_temp_c.is_some()
+                            && slot.gpu_temp_source.as_deref()
+                                .map(|s| s.contains("proxy"))
+                                .unwrap_or(false);
+                        if gpu.gpu_temp_sampled_ms > 0 && !keep_proxy {
                             slot.gpu_temp_c = gpu.gpu_temp_c;
                             slot.gpu_temp_source = gpu.gpu_temp_source;
                             slot.gpu_temp_sampled_ms =
@@ -2365,10 +2396,13 @@ pub fn start_sampler(enabled: Arc<AtomicBool>) -> Arc<RwLock<PcStats>> {
                     stats.gpu_vendor.as_deref(),
                     stats.gpu_discrete,
                     stats.gpu_temp_c,
-                    stats.cpu_package_temp_c.or(stats.cpu_temp_c)
-                        .filter(|_| stats.cpu_temp_source
-                            .as_deref().map(|s| s.contains("dts"))
-                            .unwrap_or(false))) {
+                    // Measured package DTS directly; headline
+                    // temp only when its source is DTS.
+                    stats.cpu_package_temp_c.or_else(||
+                        stats.cpu_temp_c.filter(|_| stats
+                            .cpu_temp_source.as_deref()
+                            .map(|s| s.contains("dts"))
+                            .unwrap_or(false)))) {
                     stats.gpu_temp_c = Some(t);
                     stats.gpu_temp_source = Some(src.into());
                     stats.gpu_temp_sampled_ms =

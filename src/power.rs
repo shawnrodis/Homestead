@@ -933,10 +933,19 @@ pub fn merge_sensor_stats(o: &mut serde_json::Map<String, Value>, sensor: &Value
         o.insert("gpu_vendor".into(),
                  sensor["gpu_vendor"].clone());
     }
+    // Package DTS, else headline temp when DTS-sourced
+    // (package field can be null while CPU DTS measured).
+    let package_dts = o.get("cpu_package_temp_c")
+        .and_then(|v| v.as_f64())
+        .or_else(|| o.get("cpu_temp_source")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.contains("dts"))
+            .and_then(|_| o.get("cpu_temp_c")
+                .and_then(|v| v.as_f64())));
     if let Some((t, src)) = crate::stats::igpu_proxy_temp(
         o.get("gpu_vendor").and_then(|v| v.as_str()),
         o.get("gpu_temp_c").and_then(|v| v.as_f64()),
-        o.get("cpu_package_temp_c").and_then(|v| v.as_f64())) {
+        package_dts) {
         o.insert("gpu_temp_c".into(), json!(t));
         o.insert("gpu_temp_source".into(), json!(src));
         if let Some(at) = o.get("cpu_temp_sampled_ms").cloned() {
@@ -3063,6 +3072,22 @@ mod tests {
         assert_eq!(full3["cpu_thermal_throttling"], true);
         assert_eq!(full3["served_by"],
             "desktop+service-sensors");
+        // iGPU proxy from headline DTS when package field
+        // is null (field 2026-12-30 server).
+        let mut full4 = json!({
+            "cpu_temp_c": 79.0, "cpu_package_temp_c": null,
+            "cpu_temp_source": "intel package dts msr (pawnio)",
+            "cpu_temp_sampled_ms": 9_000,
+            "gpu_vendor": "intel", "gpu_temp_c": null,
+            "watts": {"cpu": 5.0}});
+        let mut sensor4 = sensor.clone();
+        sensor4["cpu_temp_c"] = json!(79.0);
+        sensor4["cpu_package_temp_c"] = Value::Null;
+        merge_sensor_stats(full4.as_object_mut().unwrap(),
+            &sensor4, 10_000);
+        assert_eq!(full4["gpu_temp_c"], 79.0);
+        assert!(full4["gpu_temp_source"].as_str().unwrap()
+            .contains("proxy"));
     }
 
     #[test]

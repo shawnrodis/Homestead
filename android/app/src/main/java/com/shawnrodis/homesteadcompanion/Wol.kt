@@ -1129,8 +1129,10 @@ object Power {
      *  or unavailable; null when fewer than two GPUs. */
     fun gpuSummaryLines(
         gpus: List<Triple<String, String, Double?>>): String? {
-        if (gpus.size < 2) return null
-        return gpus.joinToString("\n") { (name, vendor, temp) ->
+        // Same adapter can arrive twice; one line each.
+        val distinct = gpus.distinctBy { it.first to it.second }
+        if (distinct.size < 2) return null
+        return distinct.joinToString("\n") { (name, vendor, temp) ->
             "$name ($vendor) " + (temp?.let {
                 "%.0f\u00b0C".format(it) } ?: "temp unavailable")
         }
