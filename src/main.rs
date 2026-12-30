@@ -7246,6 +7246,17 @@ struct CarConfirm {
     error: Option<String>,
 }
 
+/// Math gate for thermostat changes (Shawn, 2026-12-30): same
+/// puzzle as plug power-cycle / car commands. Changes stage
+/// here — nothing paints or sends until the answer is right.
+/// Refresh stays exempt.
+struct TstatConfirm {
+    changes: crate::hap::ThermostatChanges,
+    puzzle: CommandPuzzle,
+    input: String,
+    error: Option<String>,
+}
+
 /// Results from DroneMobile background threads. Status is read-only;
 /// the only command ever sent is DEVICE_STATUS (wake for a fresh
 /// report, v2.0.10). These results carry sign-in state and vehicle
@@ -9141,6 +9152,7 @@ struct App {
     /// last-write-wins per field, sent by
     /// `drain_tstat_pending_set` as soon as the channel is free.
     tstat_pending_set: Option<crate::hap::ThermostatChanges>,
+    tstat_confirm: Option<TstatConfirm>,
     /// Set-failure revert guard (v2.0.1): true from a SetFailed
     /// result until the prompt re-fetch it triggers resolves. While
     /// set, a Fetched/FetchFailed result reverts the tile's state
@@ -9577,6 +9589,7 @@ impl App {
             tstat_busy: false,
             tstat_set_busy: false,
             tstat_pending_set: None,
+            tstat_confirm: None,
             tstat_revert_pending: false,
             tstat_fetch_busy: false,
             tstat_state: None,
@@ -9724,6 +9737,8 @@ impl App {
         // Computer stats are always shared with paired devices now
         // (no toggle; unpair to stop). A stored off is overridden.
         app.cfg.pc_stats_enabled = true;
+        // Outside-network access is always on once paired now
+        // (no toggle); a stored off migrates to on.
         app.cfg.outside_enabled = None;
         app.pc_stats_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
         // Outside-network access (v2.2.0): mode from config
@@ -14266,6 +14281,69 @@ impl App {
     /// the patch when it arrives, and a real failure with no
     /// queued tap reverts it via re-fetch.
     fn tstat_tap(&mut self, changes: crate::hap::ThermostatChanges) {
+        // Math gate: stage, don't paint or send. Taps while the
+        // dialog is open merge into the staged change.
+        if let Some(confirm) = self.tstat_confirm.as_mut() {
+            confirm.changes = Self::merge_tstat_pending(
+                std::mem::take(&mut confirm.changes), changes);
+            return;
+        }
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x2545f4914f6cdd1d);
+        self.tstat_confirm = Some(TstatConfirm {
+            changes,
+            puzzle: CommandPuzzle::from_seed(seed),
+            input: String::new(),
+            error: None,
+        });
+    }
+
+    fn tstat_change_summary(changes: &crate::hap::ThermostatChanges) -> String {
+        let mut parts = Vec::new();
+        if let Some(m) = changes.target_mode {
+            parts.push(format!("mode {}", ["Off", "Heat", "Cool", "Auto"]
+                .get(m as usize).copied().unwrap_or("?")));
+        }
+        if let Some(t) = changes.target_temp_c {
+            parts.push(format!("setpoint {:.0}°F", crate::hap::c_to_f(t)));
+        }
+        if let Some(t) = changes.heat_to_c {
+            parts.push(format!("heat to {:.0}°F", crate::hap::c_to_f(t)));
+        }
+        if let Some(t) = changes.cool_to_c {
+            parts.push(format!("cool to {:.0}°F", crate::hap::c_to_f(t)));
+        }
+        if let Some(f) = changes.fan_on {
+            parts.push(if f { "fan on".into() } else { "fan auto".into() });
+        }
+        if parts.is_empty() { "thermostat change".into() } else { parts.join(", ") }
+    }
+
+    /// Confirm the staged thermostat change. Wrong answer logs
+    /// result only, regenerates, changes nothing.
+    fn confirm_tstat_puzzle(&mut self) -> bool {
+        let Some(mut confirm) = self.tstat_confirm.take() else { return false };
+        if confirm.puzzle.check(&confirm.input) {
+            crate::hap::tstat_log("thermostat puzzle: correct answer");
+            self.tstat_apply_tap(confirm.changes);
+            true
+        } else {
+            crate::hap::tstat_log("thermostat puzzle: wrong answer, nothing changed");
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x2545f4914f6cdd1d);
+            confirm.puzzle = CommandPuzzle::from_seed(seed ^ 0x9e3779b9);
+            confirm.input.clear();
+            confirm.error = Some("Wrong answer — new puzzle, nothing changed.".into());
+            self.tstat_confirm = Some(confirm);
+            false
+        }
+    }
+
+    fn tstat_apply_tap(&mut self, changes: crate::hap::ThermostatChanges) {
         if let Some(st) = self.tstat_state.as_mut() {
             crate::hap::apply_changes_to_state(st, &changes);
         }
@@ -18221,6 +18299,66 @@ impl App {
     /// Confirm disabled until the arithmetic answer is right;
     /// Enter with a wrong answer regenerates the puzzle and
     /// sends nothing. Cancel is always available.
+    fn tstat_confirm_window(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.tstat_confirm.take() else { return };
+        let pal = self.pal();
+        let mut action: Option<&str> = None;
+        egui::Window::new("Are you sure?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(RichText::new("Change thermostat settings?")
+                    .size(15.0).strong());
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!(
+                    "Change: {}. Solve the puzzle to confirm — deliberate friction against accidental presses. Nothing changes until the answer is right.",
+                    Self::tstat_change_summary(&confirm.changes)))
+                    .size(12.5).color(pal.dim));
+                ui.add_space(10.0);
+                ui.label(RichText::new(confirm.puzzle.question()).size(14.0).strong());
+                ui.add_space(4.0);
+                let resp = ui.add(TextEdit::singleline(&mut confirm.input)
+                    .desired_width(120.0).hint_text("Answer"));
+                let correct = confirm.puzzle.check(&confirm.input);
+                if resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !confirm.input.trim().is_empty() && !correct
+                {
+                    action = Some("wrong");
+                }
+                if let Some(e) = &confirm.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e.clone()).size(12.5).color(DANGER));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Cancel")).clicked() {
+                        action = Some("cancel");
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(correct,
+                            Button::new(RichText::new("Apply").color(Color32::WHITE))
+                                .fill(DANGER)).clicked()
+                        {
+                            action = Some("confirm");
+                        }
+                    });
+                });
+            });
+        match action {
+            Some("confirm") | Some("wrong") => {
+                self.tstat_confirm = Some(confirm);
+                self.confirm_tstat_puzzle();
+            }
+            Some("cancel") => {
+                crate::hap::tstat_log("thermostat puzzle: cancelled, nothing changed");
+            }
+            _ => { self.tstat_confirm = Some(confirm); }
+        }
+    }
+
     fn car_confirm_window(&mut self, ctx: &egui::Context) {
         let Some(mut confirm) = self.car_confirm.take() else { return };
         let pal = self.pal();
@@ -20778,7 +20916,7 @@ impl App {
             ui.label(RichText::new(
                 "On once a phone is paired; nothing is exposed before pairing."
             ).size(11.5).color(pal.dim));
-            self.settings_details(ui, &pal, "outside_help", "Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network. To turn it off for a computer, use Companion's per-computer outside-access switch.");
+            self.settings_details(ui, &pal, "outside_help", "Companion tries your home network first, then IPv6, an automatic router port mapping, NAT hole-punching, and any manual address — every outside route is authenticated and encrypted with keys derived from the pairing token, which itself never leaves your network.");
             {
                 // Status from whoever owns 18781
                 // (service manager pre-login, else
@@ -24278,6 +24416,9 @@ impl eframe::App for App {
         if self.car_confirm.is_some() {
             self.car_confirm_window(ui.ctx());
         }
+        if self.tstat_confirm.is_some() {
+            self.tstat_confirm_window(ui.ctx());
+        }
         self.pairing_popup_window(ui.ctx());
         self.drag_ghost(ui.ctx());
         self.show_toasts(ui.ctx());
@@ -26859,7 +27000,7 @@ mod tests {
             ..Default::default()
         });
         app.tstat_set_busy = true;
-        app.tstat_tap(crate::hap::ThermostatChanges {
+        app.tstat_apply_tap(crate::hap::ThermostatChanges {
             target_mode: Some(2),
             ..Default::default()
         });
@@ -26882,11 +27023,11 @@ mod tests {
             ..Default::default()
         });
         app.tstat_set_busy = true;
-        app.tstat_tap(crate::hap::ThermostatChanges {
+        app.tstat_apply_tap(crate::hap::ThermostatChanges {
             target_mode: Some(2),
             ..Default::default()
         });
-        app.tstat_tap(crate::hap::ThermostatChanges {
+        app.tstat_apply_tap(crate::hap::ThermostatChanges {
             target_temp_c: Some(26.0),
             ..Default::default()
         });
@@ -26895,7 +27036,7 @@ mod tests {
         assert_eq!(pending.target_temp_c, Some(26.0));
         assert_eq!(app.tstat_state.as_ref().unwrap().target_mode, 2);
         assert_eq!(app.tstat_state.as_ref().unwrap().target_temp_c, 26.0);
-        app.tstat_tap(crate::hap::ThermostatChanges {
+        app.tstat_apply_tap(crate::hap::ThermostatChanges {
             target_mode: Some(1),
             ..Default::default()
         });
@@ -26956,6 +27097,33 @@ mod tests {
         );
         assert!(!app.tstat_revert_pending, "queued tap supersedes revert");
         assert!(app.tstat_pending_set.is_none(), "queued tap drained");
+    }
+
+    #[test]
+    fn thermostat_tap_gated_by_math_puzzle() {
+        let mut app = gate_app();
+        app.tstat_state = Some(crate::hap::ThermostatState {
+            target_mode: 0, target_temp_c: 25.0, ..Default::default()
+        });
+        app.tstat_tap(crate::hap::ThermostatChanges {
+            target_mode: Some(2), ..Default::default()
+        });
+        assert_eq!(app.tstat_state.as_ref().unwrap().target_mode, 0,
+            "nothing paints before puzzle");
+        assert!(app.tstat_pending_set.is_none());
+        // Wrong answer: nothing changes, fresh puzzle.
+        app.tstat_confirm.as_mut().unwrap().input = "999".into();
+        assert!(!app.confirm_tstat_puzzle());
+        assert_eq!(app.tstat_state.as_ref().unwrap().target_mode, 0);
+        assert!(app.tstat_confirm.is_some());
+        // Correct answer applies (busy channel queues it).
+        app.tstat_set_busy = true;
+        let ans = app.tstat_confirm.as_ref().unwrap().puzzle.answer();
+        app.tstat_confirm.as_mut().unwrap().input = ans.to_string();
+        assert!(app.confirm_tstat_puzzle());
+        assert!(app.tstat_confirm.is_none());
+        assert_eq!(app.tstat_state.as_ref().unwrap().target_mode, 2);
+        assert_eq!(app.tstat_pending_set.as_ref().unwrap().target_mode, Some(2));
     }
 
     #[test]
@@ -27064,16 +27232,12 @@ mod tests {
             }],
         );
         drive_frame(&mut app, &ctx, size, &mut clock, vec![]);
-        assert_eq!(
-            app.tstat_state.as_ref().unwrap().target_mode,
-            2,
-            "tap painted while set busy"
-        );
-        let pending = app
-            .tstat_pending_set
-            .as_ref()
-            .expect("tap queued while set busy");
-        assert_eq!(pending.target_mode, Some(2));
+        // Math gate: tap stages behind the puzzle — nothing
+        // paints or queues until the answer is right.
+        assert_eq!(app.tstat_state.as_ref().unwrap().target_mode, 0);
+        assert!(app.tstat_pending_set.is_none());
+        let staged = app.tstat_confirm.as_ref().expect("puzzle staged");
+        assert_eq!(staged.changes.target_mode, Some(2));
     }
 
     #[test]
@@ -30225,6 +30389,7 @@ mod tests {
             tstat_busy: false,
             tstat_set_busy: false,
             tstat_pending_set: None,
+            tstat_confirm: None,
             tstat_revert_pending: false,
             tstat_fetch_busy: false,
             tstat_state: None,

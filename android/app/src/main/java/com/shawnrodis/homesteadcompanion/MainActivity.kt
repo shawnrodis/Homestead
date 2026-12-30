@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
     private var pendingCommand by mutableStateOf<String?>(null)
     private var pendingTab by mutableStateOf<String?>(null)
     private var pendingPower by mutableStateOf<String?>(null)
+    private var pendingThermo by mutableStateOf<String?>(null)
 
     private val launchStartedMs = System.currentTimeMillis()
     private var firstFrameLogged = false
@@ -127,6 +128,7 @@ class MainActivity : ComponentActivity() {
         pendingCommand = intent?.getStringExtra("car_command")
         pendingTab = intent?.getStringExtra("tab")
         pendingPower = intent?.getStringExtra("power_target")
+        pendingThermo = intent?.getStringExtra("thermo_action")
         val dm = resources.displayMetrics
         DiagLog.log(this,
             "session start: Companion v${Updater.VERSION} " +
@@ -173,7 +175,7 @@ class MainActivity : ComponentActivity() {
                         "${System.currentTimeMillis() - launchStartedMs} ms")
                 }
                 Box(Modifier.fillMaxSize()) {
-                    App(pendingCommand, pendingTab, pendingPower, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null })
+                    App(pendingCommand, pendingTab, pendingPower, pendingThermo, { pendingCommand = null }, { pendingTab = null }, { pendingPower = null }, { pendingThermo = null })
                     RingingOverlay()
                 }
             }
@@ -262,6 +264,7 @@ class MainActivity : ComponentActivity() {
         pendingCommand = intent.getStringExtra("car_command")
         pendingTab = intent.getStringExtra("tab")
         pendingPower = intent.getStringExtra("power_target")
+        pendingThermo = intent.getStringExtra("thermo_action")
         DiagLog.log(this,
             "lifecycle: new intent command=${pendingCommand != null} " +
             "tab=${pendingTab != null} power=${pendingPower != null}")
@@ -395,7 +398,7 @@ fun LogPage(selectedTab: Int, page: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, clearPending: () -> Unit, clearTab: () -> Unit, clearPower: () -> Unit) {
+fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pendingThermo: String?, clearPending: () -> Unit, clearTab: () -> Unit, clearPower: () -> Unit, clearThermo: () -> Unit) {
     val ctx = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
@@ -422,6 +425,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
     var captureHeightPx by remember { mutableIntStateOf(0) }
     var puzzleFor by remember { mutableStateOf<Pair<String, String>?>(null) } // apiName to label
     var powerPuzzleFor by remember { mutableStateOf<Pair<WolTarget, String>?>(null) } // target to action
+    var thermoPuzzleFor by remember { mutableStateOf<String?>(null) } // widget thermostat action
     var update by remember { mutableStateOf<Updater.Update?>(null) }
     // Fingerprint waved off this session. Later hides both the
     // popup and banner until the next app opening, which checks
@@ -809,6 +813,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             clearPending()
         }
     }
+    LaunchedEffect(pendingThermo) {
+        pendingThermo?.let { action ->
+            tab = 0
+            thermoPuzzleFor = action
+            clearThermo()
+        }
+    }
     LaunchedEffect(Unit) {
         // Self-heal duplicate PC records (same machine id /
         // hostname) in the background; redraw if one merged away.
@@ -1060,6 +1071,49 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, cle
             },
         )
     }
+    thermoPuzzleFor?.let { action ->
+        val summary = when {
+            action == "thermo_plus" -> "setpoint +1°F"
+            action == "thermo_minus" -> "setpoint −1°F"
+            action.startsWith("thermo_mode_") ->
+                "mode " + listOf("Off", "Heat", "Cool", "Auto")
+                    .getOrElse(action.removePrefix("thermo_mode_").toIntOrNull() ?: -1) { "?" }
+            else -> "thermostat change"
+        }
+        PuzzleDialog(
+            label = "Apply",
+            vehicle = "thermostat",
+            heading = "Change thermostat settings?",
+            detail = "Widget change: $summary. Solve the puzzle to confirm — " +
+                "deliberate friction against accidental presses. " +
+                "Nothing changes until the answer is right.",
+            onWrong = {
+                DiagLog.log(ctx, "thermostat puzzle: wrong answer, nothing changed")
+            },
+            onCancel = {
+                DiagLog.log(ctx, "thermostat puzzle: cancelled, nothing changed")
+                thermoPuzzleFor = null
+            },
+            onConfirm = {
+                DiagLog.log(ctx, "thermostat puzzle: correct answer")
+                thermoPuzzleFor = null
+                run("Applying thermostat changes…", tabs = setOf(0)) {
+                    when {
+                        action == "thermo_plus" || action == "thermo_minus" -> {
+                            val delta = if (action == "thermo_plus") 1.0 else -1.0
+                            val current = Store(ctx).thermo?.activeSetpoint
+                            if (current != null)
+                                Repo.applyThermo(ctx, setpointF = (current + delta).coerceIn(50.0, 90.0))
+                        }
+                        action.startsWith("thermo_mode_") ->
+                            action.removePrefix("thermo_mode_").toIntOrNull()?.let {
+                                Repo.applyThermo(ctx, mode = it)
+                            }
+                    }
+                }
+            },
+        )
+    }
 }
 
 
@@ -1154,6 +1208,7 @@ fun HomeTab(
     var draftHeat by remember { mutableStateOf<Double?>(null) }
     var draftCool by remember { mutableStateOf<Double?>(null) }
     var draftFanOn by remember { mutableStateOf<Boolean?>(null) }
+    var thermoPuzzle by remember { mutableStateOf(false) }
     var carLocOpen by remember { mutableStateOf(false) }
     var carLocValue by remember { mutableStateOf(CarWeather.override(ctx)) }
 
@@ -1290,21 +1345,53 @@ fun HomeTab(
                         draftHeat = null; draftCool = null; draftFanOn = null
                     }
                     ActionChip("Confirm changes", filled = true) {
-                        val m = draftMode; val sp = draftSetpoint
-                        val h = draftHeat; val c = draftCool; val f = draftFanOn
-                        draftMode = null; draftSetpoint = null
-                        draftHeat = null; draftCool = null; draftFanOn = null
-                        run("Applying thermostat changes…") {
-                            Repo.applyThermo(
-                                ctx, mode = m, fanOn = f,
-                                setpointF = if (effMode != 3) sp else null,
-                                heatF = if (effMode == 3) h else null,
-                                coolF = if (effMode == 3) c else null,
-                            )
-                        }
+                        // Math gate (Shawn 2026-12-30): same puzzle
+                        // as plug power-cycle. Draft stays staged
+                        // until the answer is right; Refresh is exempt.
+                        thermoPuzzle = true
                     }
                 }
             }
+        }
+        if (thermoPuzzle) {
+            val summary = listOfNotNull(
+                draftMode?.let { "mode ${listOf("Off", "Heat", "Cool", "Auto")[it]}" },
+                if (effMode == 3) draftHeat?.let { "heat to %.0f°F".format(it) } else null,
+                if (effMode == 3) draftCool?.let { "cool to %.0f°F".format(it) } else null,
+                if (effMode != 3) draftSetpoint?.let { "setpoint %.0f°F".format(it) } else null,
+                draftFanOn?.let { if (it) "fan on" else "fan auto" },
+            ).joinToString(", ")
+            PuzzleDialog(
+                label = "Apply",
+                vehicle = "thermostat",
+                heading = "Change thermostat settings?",
+                detail = "Change: $summary. Solve the puzzle to confirm — " +
+                    "deliberate friction against accidental presses. " +
+                    "Nothing changes until the answer is right.",
+                onWrong = {
+                    DiagLog.log(ctx, "thermostat puzzle: wrong answer, nothing changed")
+                },
+                onCancel = {
+                    DiagLog.log(ctx, "thermostat puzzle: cancelled, nothing changed")
+                    thermoPuzzle = false
+                },
+                onConfirm = {
+                    DiagLog.log(ctx, "thermostat puzzle: correct answer")
+                    thermoPuzzle = false
+                    val m = draftMode; val sp = draftSetpoint
+                    val h = draftHeat; val c = draftCool; val f = draftFanOn
+                    draftMode = null; draftSetpoint = null
+                    draftHeat = null; draftCool = null; draftFanOn = null
+                    run("Applying thermostat changes…") {
+                        Repo.applyThermo(
+                            ctx, mode = m, fanOn = f,
+                            setpointF = if (effMode != 3) sp else null,
+                            heatF = if (effMode == 3) h else null,
+                            coolF = if (effMode == 3) c else null,
+                        )
+                    }
+                },
+            )
         }
         store.get("thermo_error")?.let { Text(it, color = Danger, fontSize = 12.sp) }
         ActionChip("↻ Refresh") { run("Refreshing thermostat…") { Repo.refreshThermo(ctx, force = true) } }
@@ -2814,6 +2901,7 @@ fun RemovePcPuzzleDialog(pc: PairedPc, onCancel: () -> Unit, onConfirm: () -> Un
 fun PuzzleDialog(
     label: String, vehicle: String, onCancel: () -> Unit, onConfirm: () -> Unit,
     detail: String? = null, altLabel: String? = null, onAlt: (() -> Unit)? = null,
+    heading: String? = null, onWrong: (() -> Unit)? = null,
 ) {
     var puzzle by remember { mutableStateOf(newPuzzle()) }
     var input by remember { mutableStateOf("") }
@@ -2825,7 +2913,7 @@ fun PuzzleDialog(
         title = { Text("Are you sure?", color = Txt) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("$label the $vehicle?", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
+                Text(heading ?: "$label the $vehicle?", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
                 Text(
                     detail ?: ("This sends a cellular command to the car and counts against DroneMobile's " +
                         "monthly command allowance (~500/month). Solve the puzzle to confirm — " +
@@ -2841,6 +2929,7 @@ fun PuzzleDialog(
                 error?.let { Text(it, color = Danger, fontSize = 12.sp) }
                 if (input.isNotEmpty() && !correct) {
                     TextButton(onClick = {
+                        onWrong?.invoke()
                         puzzle = newPuzzle(); input = ""
                         error = "Wrong answer — new puzzle, nothing done."
                     }) { Text("Check answer", color = Accent) }

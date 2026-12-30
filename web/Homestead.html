@@ -2913,11 +2913,45 @@ function tstatPatchState(patch) {
   if (patch.fan !== undefined) st.fan_on = (patch.fan === "on");
 }
 
+function tstatPatchSummary(patch) {
+  var parts = [];
+  if (patch.mode) parts.push("mode " + patch.mode);
+  if (patch.target_f !== undefined) parts.push("setpoint " + patch.target_f + "°F");
+  if (patch.heat_to_f !== undefined) parts.push("heat to " + patch.heat_to_f + "°F");
+  if (patch.cool_to_f !== undefined) parts.push("cool to " + patch.cool_to_f + "°F");
+  if (patch.fan) parts.push(patch.fan === "on" ? "fan on" : "fan auto");
+  return parts.join(", ") || "thermostat change";
+}
+
 function tstatSet(patch) {
-  /* v2.0.2 never-disable rule: every tap paints at once. When an
-     operation is running, the tap merges into the pending patch
-     (last-write-wins per key) and is sent as soon as the running
-     operation clears — never dropped, never greyed out. */
+  /* Math gate (2026-12-30): same puzzle as plug power-cycle.
+     Nothing paints or sends until the answer is right;
+     Refresh is exempt. Log attempt result only. */
+  var a = 3 + Math.floor(Math.random() * 12);
+  var b = 2 + Math.floor(Math.random() * 11);
+  var sub = Math.random() < 0.5;
+  if (sub && b > a) { var t = a; a = b; b = t; }
+  var answer = sub ? a - b : a + b;
+  var given = window.prompt(
+    "Change thermostat settings?\nChange: " + tstatPatchSummary(patch) +
+    "\nSolve the puzzle to confirm — nothing changes until the answer is right.\n\nWhat is " +
+    a + " " + (sub ? "−" : "+") + " " + b + "?");
+  if (given === null) {
+    console.info("thermostat puzzle: cancelled, nothing changed");
+    tstatRender();
+    return;
+  }
+  if (parseInt(given.trim(), 10) !== answer) {
+    console.info("thermostat puzzle: wrong answer, nothing changed");
+    toast("Wrong answer — nothing changed.", true);
+    tstatRender();
+    return;
+  }
+  console.info("thermostat puzzle: correct answer");
+  /* v2.0.2 never-disable rule: every confirmed tap paints at
+     once. When an operation is running, the tap merges into
+     the pending patch (last-write-wins per key) and is sent
+     as soon as the running operation clears. */
   tstatPatchState(patch);
   TSTAT.error = null;
   if (tstatBusy()) {

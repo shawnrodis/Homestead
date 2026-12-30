@@ -360,13 +360,14 @@ object Widgets {
                 buttons.forEachIndexed { mode, id ->
                     v.setInt(id, "setBackgroundResource",
                         if (t?.mode == mode) R.drawable.widget_btn_accent else R.drawable.widget_btn)
-                    v.setOnClickPendingIntent(id, action(ctx, "thermo_mode_$mode"))
+                    // Thermostat changes are puzzle-gated in the app (2026-12-30).
+                    v.setOnClickPendingIntent(id, openApp(ctx, "thermo_action" to "thermo_mode_$mode"))
                 }
             }
         }
         try {
-            v.setOnClickPendingIntent(R.id.btn_minus, action(ctx, "thermo_minus"))
-            v.setOnClickPendingIntent(R.id.btn_plus, action(ctx, "thermo_plus"))
+            v.setOnClickPendingIntent(R.id.btn_minus, openApp(ctx, "thermo_action" to "thermo_minus"))
+            v.setOnClickPendingIntent(R.id.btn_plus, openApp(ctx, "thermo_action" to "thermo_plus"))
         } catch (e: Exception) {}
         return v
     }
@@ -668,15 +669,10 @@ class WidgetActionReceiver : BroadcastReceiver() {
                             Widgets.updateAll(ctx)
                         }
                     }
-                    "thermo_plus", "thermo_minus" -> {
-                        val delta = if (a == "thermo_plus") 1.0 else -1.0
-                        val current = Store(ctx).thermo?.activeSetpoint
-                        if (current != null)
-                            Repo.applyThermo(ctx, setpointF = (current + delta).coerceIn(50.0, 90.0))
-                    }
-                    else -> if (a.startsWith("thermo_mode_")) {
-                        Repo.applyThermo(ctx, mode = a.removePrefix("thermo_mode_").toInt())
-                    }
+                    // Thermostat widget taps open the app for the
+                    // math puzzle; no direct apply path remains.
+                    "thermo_plus", "thermo_minus" -> Unit
+                    else -> if (a.startsWith("thermo_mode_")) Unit
                 }
             } catch (e: Exception) {
                 Widgets.updateAll(ctx)
