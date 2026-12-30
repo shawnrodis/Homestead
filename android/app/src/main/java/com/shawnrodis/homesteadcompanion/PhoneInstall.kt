@@ -1,0 +1,332 @@
+package com.shawnrodis.homesteadcompanion
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import kotlin.concurrent.thread
+
+/** Send to phone: a paired desktop (Launching Reality via
+ *  Homestead's authenticated reverse channel) asks this
+ *  phone to install/update a fleet app. The command is
+ *  allowlisted and re-validated here; it only ever prompts.
+ *  Nothing downloads or installs until the user confirms in
+ *  Companion, the APK is verified (size + SHA-256 + package
+ *  + signer when already installed), and Android's own
+ *  installer confirmation is always required — never silent,
+ *  including for Companion itself on this path. */
+object PhoneInstall {
+    private const val KEY = "phone_install_pending"
+    val packages = mapOf(
+        "Toolbox" to "com.shawnrodis.toolbox",
+        "PhotoCraftExpress" to "com.shawnrodis.photocraftexpress",
+        "Homestead" to "com.shawnrodis.homesteadcompanion",
+    )
+
+    fun valid(cmd: JSONObject): Boolean {
+        val repo = cmd.optString("repo")
+        val kind = cmd.optString("kind")
+        val url = cmd.optString("url")
+        if (cmd.optString("id").isEmpty()) return false
+        return when {
+            kind == "apk" && repo in packages ->
+                url.startsWith("https://github.com/shawnrodis/" +
+                    "$repo/releases/download/") &&
+                url.endsWith(".apk") &&
+                cmd.optLong("size") > 0 &&
+                cmd.optString("digest")
+                    .removePrefix("sha256:").let {
+                        it.length == 64 && it.all { c ->
+                            c.isDigit() || c in 'a'..'f' ||
+                                c in 'A'..'F' } }
+            kind == "web" && repo in setOf("Toolbox", "Lumpiacraft") ->
+                url.startsWith("https://")
+            else -> false
+        }
+    }
+
+    /** Authenticated command in: store + prompt, never act. */
+    fun receive(ctx: Context, cmd: JSONObject): Pair<Int, JSONObject> {
+        if (!valid(cmd)) {
+            DiagLog.log(ctx, "phone-install: REFUSED invalid " +
+                "command repo=${cmd.optString("repo")} " +
+                "kind=${cmd.optString("kind")}")
+            return 400 to JSONObject().put("error",
+                "not an allowlisted verified phone app")
+        }
+        Store(ctx).put(KEY, cmd.toString())
+        DiagLog.log(ctx, "phone-install: prompt stored " +
+            "${cmd.optString("repo")} " +
+            "v${cmd.optString("version")} " +
+            "kind=${cmd.optString("kind")} — waiting for " +
+            "user confirmation on this phone")
+        notifyPrompt(ctx, cmd)
+        return 200 to JSONObject().put("ok", true)
+            .put("prompted", true)
+    }
+
+    fun pending(ctx: Context): JSONObject? =
+        Store(ctx).get(KEY)?.let {
+            try { JSONObject(it) } catch (e: Exception) { null }
+        }?.takeIf { valid(it) }
+
+    fun decline(ctx: Context) {
+        val cmd = pending(ctx) ?: return
+        Store(ctx).put(KEY, null)
+        DiagLog.log(ctx, "phone-install: user declined " +
+            cmd.optString("repo"))
+        report(ctx, cmd, "declined",
+            "declined on the phone")
+    }
+
+    /** User confirmed in Companion. Blocking download/verify
+     *  runs on a thread; Android installer then confirms. */
+    fun confirm(ctx: Context) {
+        val cmd = pending(ctx) ?: return
+        Store(ctx).put(KEY, null)
+        DiagLog.log(ctx, "phone-install: user confirmed " +
+            "${cmd.optString("repo")} " +
+            "v${cmd.optString("version")}")
+        report(ctx, cmd, "confirmed",
+            "confirmed on the phone; downloading")
+        if (cmd.optString("kind") == "web") {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW,
+                Uri.parse(cmd.optString("url")))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            report(ctx, cmd, "installed",
+                "web version opened on the phone")
+            return
+        }
+        thread(name = "phone-install") {
+            try {
+                downloadVerifyInstall(ctx, cmd)
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "phone-install: FAILED " +
+                    "${cmd.optString("repo")}: ${e.message}")
+                report(ctx, cmd, "failed",
+                    e.message ?: "download failed")
+            }
+        }
+    }
+
+    private fun downloadVerifyInstall(ctx: Context,
+                                      cmd: JSONObject) {
+        if (!ctx.packageManager.canRequestPackageInstalls()) {
+            ctx.startActivity(Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                .apply {
+                    data = Uri.parse("package:" + ctx.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            throw ApiException("Allow installing apps from " +
+                "Homestead Companion, then Send to phone again.")
+        }
+        val repo = cmd.optString("repo")
+        val dir = File(ctx.cacheDir, "phone-install")
+            .apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val file = File(dir, "$repo.apk")
+        val started = System.currentTimeMillis()
+        DiagLog.log(ctx, "phone-install: downloading $repo " +
+            "v${cmd.optString("version")} " +
+            "bytes=${cmd.optLong("size")}")
+        Http.download(ctx, cmd.optString("url"), file)
+        val expected = cmd.optString("digest")
+            .removePrefix("sha256:")
+        val digestOk = sha256(file)
+            .equals(expected, ignoreCase = true)
+        if (file.length() != cmd.optLong("size") || !digestOk) {
+            file.delete()
+            throw ApiException("Download failed verification " +
+                "(size/SHA-256) — not installing.")
+        }
+        val pm = ctx.packageManager
+        val archive = pm.getPackageArchiveInfo(
+            file.absolutePath,
+            PackageManager.GET_SIGNING_CERTIFICATES)
+            ?: throw ApiException(
+                "Downloaded file is not a readable APK.")
+        if (archive.packageName != packages[repo]) {
+            throw ApiException("Downloaded APK is a " +
+                "different app — not installing.")
+        }
+        // Signer must match the installed copy when present.
+        try {
+            val installed = pm.getPackageInfo(
+                archive.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES)
+            fun certs(info: android.content.pm.PackageInfo) =
+                (info.signingInfo?.apkContentsSigners
+                    ?: emptyArray()).map {
+                    MessageDigest.getInstance("SHA-256")
+                        .digest(it.toByteArray())
+                        .joinToString("") { b -> "%02x".format(b) }
+                }.toSet()
+            if (certs(archive).intersect(certs(installed))
+                    .isEmpty()) {
+                throw ApiException("Downloaded APK signer " +
+                    "does not match — not installing.")
+            }
+        } catch (e: PackageManager.NameNotFoundException) {
+            DiagLog.log(ctx, "phone-install: $repo not " +
+                "installed yet; signer check skipped")
+        }
+        DiagLog.log(ctx, "phone-install: $repo verified " +
+            "(size + SHA-256 + package) in " +
+            "${System.currentTimeMillis() - started}ms — " +
+            "Android installer confirmation required")
+        Store(ctx).put("phone_install_inflight", cmd.toString())
+        val installer = pm.packageInstaller
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(archive.packageName)
+        if (Build.VERSION.SDK_INT >= 31) {
+            params.setRequireUserAction(
+                PackageInstaller.SessionParams
+                    .USER_ACTION_REQUIRED)
+        }
+        val sessionId = installer.createSession(params)
+        installer.openSession(sessionId).use { session ->
+            file.inputStream().use { input ->
+                session.openWrite("app.apk", 0, file.length())
+                    .use { out ->
+                        input.copyTo(out); session.fsync(out)
+                    }
+            }
+            val intent = Intent(ctx,
+                PhoneInstallReceiver::class.java)
+                .setAction(
+                    "com.shawnrodis.homesteadcompanion.PHONE_INSTALL")
+            val pending = PendingIntent.getBroadcast(
+                ctx, sessionId, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or
+                    PendingIntent.FLAG_MUTABLE)
+            session.commit(pending.intentSender)
+        }
+        DiagLog.log(ctx, "phone-install: install session " +
+            "committed for $repo; waiting for Android " +
+            "confirmation on this phone")
+    }
+
+    fun report(ctx: Context, cmd: JSONObject,
+               state: String, detail: String) {
+        thread(name = "phone-install-report") {
+            for (pc in Pcs.list(ctx)) {
+                try {
+                    Power.call(ctx, "POST",
+                        "/power/phone-app-result",
+                        timeoutMs = 8000, pc = pc,
+                        body = JSONObject()
+                            .put("id", cmd.optString("id"))
+                            .put("repo", cmd.optString("repo"))
+                            .put("state", state)
+                            .put("detail", detail))
+                    DiagLog.log(ctx, "phone-install: outcome " +
+                        "$state reported to ${pc.name}")
+                } catch (e: Exception) {
+                    DiagLog.log(ctx, "phone-install: outcome " +
+                        "$state report to ${pc.name} failed: " +
+                        "${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun notifyPrompt(ctx: Context, cmd: JSONObject) {
+        val nm = ctx.getSystemService(
+            NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(NotificationChannel(
+            "phone_install", "Send to phone",
+            NotificationManager.IMPORTANCE_HIGH))
+        val open = PendingIntent.getActivity(ctx, 18786,
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE)
+        val name = cmd.optString("name")
+            .ifEmpty { cmd.optString("repo") }
+        val notif = NotificationCompat.Builder(
+            ctx, "phone_install")
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Install $name on this phone?")
+            .setContentText("Your paired computer sent " +
+                "v${cmd.optString("version")}. Tap to confirm " +
+                "or decline — nothing installs without you.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        try { nm.notify(18786, notif) }
+        catch (e: Exception) { /* no notif permission */ }
+    }
+
+    private fun sha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest()
+            .joinToString("") { "%02x".format(it) }
+    }
+}
+
+class PhoneInstallReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val status = intent.getIntExtra(
+            PackageInstaller.EXTRA_STATUS, -1)
+        val cmd = Store(context).get("phone_install_inflight")
+            ?.let { try { JSONObject(it) }
+                   catch (e: Exception) { null } }
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                DiagLog.log(context, "phone-install: Android " +
+                    "installer confirmation shown")
+                val confirm = intent.getParcelableExtra<Intent>(
+                    Intent.EXTRA_INTENT)
+                if (confirm != null) {
+                    confirm.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try { context.startActivity(confirm) }
+                    catch (e: Exception) {
+                        DiagLog.log(context, "phone-install: " +
+                            "installer prompt blocked from " +
+                            "background (${e.message})")
+                    }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                DiagLog.log(context, "phone-install: install " +
+                    "succeeded ${cmd?.optString("repo")}")
+                Store(context).put("phone_install_inflight", null)
+                if (cmd != null) PhoneInstall.report(context,
+                    cmd, "installed",
+                    "installed on the phone")
+            }
+            else -> {
+                val msg = intent.getStringExtra(
+                    PackageInstaller.EXTRA_STATUS_MESSAGE)
+                DiagLog.log(context, "phone-install: install " +
+                    "failed status=$status $msg")
+                Store(context).put("phone_install_inflight", null)
+                if (cmd != null) PhoneInstall.report(context,
+                    cmd, "failed",
+                    "Android installer: ${msg ?: status}")
+            }
+        }
+    }
+}

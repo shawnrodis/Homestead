@@ -139,6 +139,37 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             pullRefreshSignal: Int = 0,
             onRefreshingChanged: (Boolean) -> Unit = {}) {
     val ctx = LocalContext.current
+    // Send-to-phone prompt from a paired desktop: confirm
+    // here first, then Android's installer confirms again.
+    var phonePrompt by remember {
+        mutableStateOf(PhoneInstall.pending(ctx)) }
+    phonePrompt?.let { cmd ->
+        val name = cmd.optString("name")
+            .ifEmpty { cmd.optString("repo") }
+        AlertDialog(
+            onDismissRequest = {
+                PhoneInstall.decline(ctx); phonePrompt = null },
+            containerColor = Card,
+            title = { Text("Install $name on this phone?",
+                color = Txt) },
+            text = { Text(
+                "Your paired computer sent $name " +
+                "v${cmd.optString("version")}. Confirming " +
+                "downloads the verified release and Android " +
+                "asks again before installing. Nothing " +
+                "installs silently.",
+                color = Dim, fontSize = 13.sp) },
+            confirmButton = {
+                TextButton(onClick = {
+                    PhoneInstall.confirm(ctx)
+                    phonePrompt = null }) {
+                    Text("Download and install") } },
+            dismissButton = {
+                TextButton(onClick = {
+                    PhoneInstall.decline(ctx)
+                    phonePrompt = null }) {
+                    Text("Decline") } })
+    }
     val pcs = remember { Pcs.list(ctx) }
     var selectedId by remember {
         mutableStateOf(Pcs.active(ctx)?.id ?: pcs.firstOrNull()?.id) }

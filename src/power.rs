@@ -2097,6 +2097,23 @@ fn dispatch_inner(
                 Err(e) => (502, json!({"error": e}), None),
             }
         }
+        ("POST", "/power/phone-app-result") => {
+            // Companion reports the Send-to-phone outcome;
+            // authenticated by the pairing token like every
+            // dispatch route. Written where LR polls it.
+            let id = body["id"].as_str().unwrap_or("");
+            let repo = body["repo"].as_str().unwrap_or("");
+            let state = body["state"].as_str().unwrap_or("");
+            if !crate::fleet::valid_phone_result(id, repo, state) {
+                return (400, json!({"error": "bad phone result"}), None);
+            }
+            crate::hap::tstat_log(&format!(
+                "phone-send: outcome from phone repo={repo} state={state}"));
+            match crate::fleet::write_phone_result(body) {
+                Ok(()) => (200, json!({"ok": true}), None),
+                Err(e) => (500, json!({"error": e}), None),
+            }
+        }
         ("POST", "/power/register-phone") => {
             // Companion tells us where its Find My Phone listener
             // is. Registration also proves a phone is paired,
@@ -3437,6 +3454,13 @@ fn connect_phone(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, 
 
 fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
                  read_timeout: Duration) -> Result<(u16, String), String> {
+    phone_request_body(phone, token, method, path, None, read_timeout)
+}
+
+fn phone_request_body(phone: &PhoneAddr, token: &str, method: &str,
+                      path: &str, body: Option<&Value>,
+                      read_timeout: Duration)
+    -> Result<(u16, String), String> {
     let (host, port, at) = registered(phone)
         .ok_or("No phone registered yet — in Companion, Accounts tab, turn on Find My Phone listening (and pair with this desktop).")?;
     let started = std::time::Instant::now();
@@ -3448,8 +3472,10 @@ fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
     })?;
     let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
     );
     stream.write_all(req.as_bytes()).map_err(|e| {
         crate::hap::tstat_log(&format!("find-phone: send FAILED: {e}"));
@@ -3468,6 +3494,70 @@ fn phone_request(phone: &PhoneAddr, token: &str, method: &str, path: &str,
     }
     let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
     Ok((status, body))
+}
+
+/// Send to phone: forward one validated LR phone command to
+/// the paired Companion over the authenticated reverse
+/// channel (LAN token, else sealed HS1 outside route). The
+/// phone only prompts; nothing installs without the user
+/// confirming there. Err detail is honest (unpaired etc).
+pub fn send_app_to_phone(phone: &PhoneAddr, token: &str,
+                         cmd: &Value) -> Result<String, String> {
+    refresh_phone_registration(phone);
+    let registered = phone.read().ok()
+        .and_then(|s| s.clone()).is_some();
+    if !registered && token.is_empty() {
+        return Err("unpaired: no phone paired with Homestead on this computer".into());
+    }
+    let repo = cmd["repo"].as_str().unwrap_or("?");
+    crate::hap::tstat_log(&format!(
+        "phone-send: forwarding {repo} to paired phone (confirm on phone required)"));
+    if outside_first() {
+        match crate::outside::find_outside_body(
+            "POST", "/find/app-install", cmd) {
+            Ok((200, _)) => return Ok(
+                "phone prompted (outside route); confirm on the phone".into()),
+            Ok((401, _)) => return Err(
+                "unpaired: phone refused the pairing — pair again in Companion".into()),
+            Ok((other, body)) => return Err(body["error"]
+                .as_str().map(|e| e.to_string()).unwrap_or_else(
+                    || format!("phone answered {other}"))),
+            Err(e) => crate::hap::tstat_log(&format!(
+                "phone-send: outside failed ({e}); trying LAN")),
+        }
+    }
+    match phone_request_body(phone, token, "POST",
+        "/find/app-install", Some(cmd),
+        Duration::from_secs(8)) {
+        Ok((200, _)) => { note_phone_route(PhoneRoute::LanFirst);
+            Ok("phone prompted; confirm on the phone".into()) }
+        Ok((401, _)) => Err(
+            "unpaired: phone refused the token — pair again in Companion".into()),
+        Ok((404, _)) => Err(
+            "phone Companion is too old for Send to phone — update Companion on the phone".into()),
+        Ok((other, body)) => Err(serde_json::from_str::<Value>(&body)
+            .ok().and_then(|v| v["error"].as_str()
+                .map(|e| e.to_string()))
+            .unwrap_or_else(|| format!("phone answered HTTP {other}"))),
+        Err(lan_err) => {
+            note_phone_route(PhoneRoute::OutsideFirst);
+            match crate::outside::find_outside_body(
+                "POST", "/find/app-install", cmd) {
+                Ok((200, _)) => Ok(
+                    "phone prompted (outside route); confirm on the phone".into()),
+                Ok((401, _)) => Err(
+                    "unpaired: phone refused the pairing — pair again in Companion".into()),
+                Ok((other, body)) => Err(body["error"]
+                    .as_str().map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("phone answered {other}"))),
+                Err(outside_err) => Err(if !registered {
+                    "unpaired: no phone registered with Homestead on this computer — pair in Companion and turn on Find My Phone listening".into()
+                } else {
+                    format!("{lan_err} Outside route: {outside_err}")
+                }),
+            }
+        }
+    }
 }
 
 /// Send a Find My Phone ring/stop to the registered phone.

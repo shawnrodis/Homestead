@@ -440,9 +440,10 @@ interface Hs1Session {
 /** Incoming desktop requests (Find My Phone) dispatch here;
  *  FindPhone registers the real handler from its service. */
 object OutsideDispatch {
-    @Volatile var handler: ((String, String) -> Pair<Int, JSONObject>)? = null
+    @Volatile var handler: ((String, String, JSONObject) -> Pair<Int, JSONObject>)? = null
 
-    fun dispatch(ctx: Context, method: String, path: String): Pair<Int, JSONObject> {
+    fun dispatch(ctx: Context, method: String, path: String,
+                 reqBody: JSONObject = JSONObject()): Pair<Int, JSONObject> {
         val h = handler
         if (h == null) {
             DiagLog.log(ctx, "outside: desktop request $method $path but Find My Phone listener is off")
@@ -450,7 +451,7 @@ object OutsideDispatch {
                 "Find My Phone listening is off on the phone")
         }
         return try {
-            h(method, path)
+            h(method, path, reqBody)
         } catch (e: Exception) {
             500 to JSONObject().put("error", e.message ?: "phone error")
         }
@@ -487,7 +488,8 @@ private fun handleDataJson(
     val method = v.optString("method")
     val path = v.optString("path")
     thread(name = "hs1-dispatch") {
-        val (status, body) = OutsideDispatch.dispatch(ctx, method, path)
+        val (status, body) = OutsideDispatch.dispatch(ctx, method, path,
+            v.optJSONObject("body") ?: JSONObject())
         respond(JSONObject().put("id", id).put("status", status).put("body", body)
             .toString().toByteArray(Charsets.UTF_8))
     }
@@ -2469,7 +2471,8 @@ object OutsideMailbox {
     private val running = ConcurrentHashMap<String, Boolean>()
     private val seenOffers = ConcurrentHashMap<String, Boolean>()
     private val relayFindPaths = setOf(
-        "/find/ring", "/find/stop", "/find/status", "/find/location")
+        "/find/ring", "/find/stop", "/find/status", "/find/location",
+        "/find/app-install")
     // Guarded by relayLock: id -> (status, sealed relay-resp),
     // access-ordered, capped at 128 so a desktop retry of the
     // same id republishes the cached response instead of
@@ -2684,7 +2687,8 @@ object OutsideMailbox {
         // of this id from dispatching twice meanwhile.
         thread(name = "hs1-relay-find") {
             try {
-                val (status, body) = OutsideDispatch.dispatch(ctx, method, path)
+                val (status, body) = OutsideDispatch.dispatch(ctx, method, path,
+                    frame.optJSONObject("body") ?: JSONObject())
                 var respStatus = status
                 var sealedResp = Hs1.sealRelay(keys, JSONObject()
                     .put("kind", "relay-resp").put("v", 1).put("ts", nowSecs())

@@ -143,6 +143,7 @@
         </service>
         <receiver android:name=".WidgetActionReceiver" android:exported="false" />
         <receiver android:name=".UpdateInstallReceiver" android:exported="false" />
+        <receiver android:name=".PhoneInstallReceiver" android:exported="false" />
         <receiver android:name=".FindPhoneBootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

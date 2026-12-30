@@ -2424,3 +2424,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---- Send to phone (desktop -> paired Companion) ----
+
+/// Phone-command allowlist, re-validated here and again on
+/// the phone: only Shawn's Android/web fleet apps, APK only
+/// from that repo's GitHub release with a SHA-256 digest.
+pub fn valid_phone_command(cmd: &Value) -> bool {
+    let repo = cmd["repo"].as_str().unwrap_or("");
+    let kind = cmd["kind"].as_str().unwrap_or("");
+    let url = cmd["url"].as_str().unwrap_or("");
+    if !valid_command_id(cmd["id"].as_str().unwrap_or("")) {
+        return false;
+    }
+    match (repo, kind) {
+        ("Toolbox" | "PhotoCraftExpress" | "Homestead", "apk") =>
+            url.starts_with(&format!(
+                "https://github.com/shawnrodis/{repo}/releases/download/"))
+            && url.ends_with(".apk")
+            && cmd["size"].as_u64().unwrap_or(0) > 0
+            && cmd["digest"].as_str()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|d| d.len() == 64
+                    && d.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or(false),
+        ("Toolbox" | "Lumpiacraft", "web") =>
+            url.starts_with("https://"),
+        _ => false,
+    }
+}
+
+pub fn valid_phone_result(id: &str, repo: &str, state: &str)
+    -> bool {
+    valid_command_id(id)
+        && matches!(repo, "Toolbox" | "PhotoCraftExpress"
+            | "Homestead" | "Lumpiacraft")
+        && matches!(state, "prompted" | "confirmed"
+            | "declined" | "installed" | "failed" | "unpaired")
+}
+
+fn lr_phone_base() -> Option<PathBuf> {
+    lr_base_dir(&profile_roots(false))
+}
+
+pub fn write_phone_result(body: &Value) -> Result<(), String> {
+    let base = lr_phone_base()
+        .ok_or("Launching Reality not found")?;
+    let dir = base.join("phone-results");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let id = body["id"].as_str().unwrap_or("phone");
+    let clean = json!({
+        "id": id,
+        "repo": body["repo"].as_str().unwrap_or(""),
+        "state": body["state"].as_str().unwrap_or(""),
+        "detail": body["detail"].as_str().unwrap_or("")
+            .chars().filter(|c| !c.is_control())
+            .take(300).collect::<String>(),
+    });
+    std::fs::write(dir.join(format!("{id}.json")),
+        clean.to_string()).map_err(|e| e.to_string())
+}
+
+/// Watch LR phone-commands and forward each once to the
+/// paired phone. Unpaired/unreachable writes an honest
+/// result LR logs; the command is consumed either way so
+/// it never loops. Runs in the GUI process (LR is a GUI
+/// app too); pairing token is read live each pass.
+pub fn spawn_phone_command_watcher(
+    phone: crate::power::PhoneAddr,
+    token: std::sync::Arc<std::sync::RwLock<String>>,
+) {
+    std::thread::spawn(move || {
+        let mut unpaired_logged = false;
+        loop {
+            std::thread::sleep(
+                std::time::Duration::from_secs(3));
+            let Some(base) = lr_phone_base() else { continue };
+            let dir = base.join("phone-commands");
+            let Ok(entries) = std::fs::read_dir(&dir)
+            else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().map(|e| e != "json")
+                    .unwrap_or(true) { continue; }
+                let Ok(text) = std::fs::read_to_string(&path)
+                else { continue };
+                let cmd: Value = serde_json::from_str(&text)
+                    .unwrap_or(Value::Null);
+                let _ = std::fs::remove_file(&path);
+                let id = cmd["id"].as_str()
+                    .unwrap_or("phone").to_string();
+                let repo = cmd["repo"].as_str()
+                    .unwrap_or("?").to_string();
+                if !valid_phone_command(&cmd) {
+                    crate::hap::tstat_log(&format!(
+                        "phone-send: refused invalid command repo={repo} id={id}"));
+                    let _ = write_phone_result(&json!({
+                        "id": id, "repo": repo,
+                        "state": "failed",
+                        "detail": "not an allowlisted verified phone asset"}));
+                    continue;
+                }
+                let tok = token.read()
+                    .map(|t| t.clone()).unwrap_or_default();
+                match crate::power::send_app_to_phone(
+                    &phone, &tok, &cmd) {
+                    Ok(detail) => {
+                        unpaired_logged = false;
+                        crate::hap::tstat_log(&format!(
+                            "phone-send: {repo} {detail}"));
+                        let _ = write_phone_result(&json!({
+                            "id": id, "repo": repo,
+                            "state": "prompted",
+                            "detail": detail}));
+                    }
+                    Err(detail) => {
+                        let unpaired =
+                            detail.starts_with("unpaired");
+                        if unpaired {
+                            if !unpaired_logged {
+                                unpaired_logged = true;
+                                crate::hap::tstat_log(
+                                    "phone-send: no phone paired with Homestead on this computer — Send to phone needs pairing (Companion Accounts tab); commands get an unpaired result until paired");
+                            }
+                        } else {
+                            crate::hap::tstat_log(&format!(
+                                "phone-send: {repo} failed: {detail}"));
+                        }
+                        let _ = write_phone_result(&json!({
+                            "id": id, "repo": repo,
+                            "state": if unpaired {
+                                "unpaired" } else { "failed" },
+                            "detail": detail}));
+                    }
+                }
+            }
+        }
+    });
+}

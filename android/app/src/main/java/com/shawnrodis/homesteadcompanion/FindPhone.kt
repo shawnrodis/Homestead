@@ -670,7 +670,7 @@ class FindPhoneService : Service() {
         // ring/stop/location offer reaches this phone away
         // from home; requests then ride a direct HS1 session
         // and dispatch through the same handlers as LAN.
-        OutsideDispatch.handler = { method, path ->
+        OutsideDispatch.handler = { method, path, reqBody ->
             when {
                 method == "POST" && path == "/find/ring" -> {
                     startRinging()
@@ -691,6 +691,8 @@ class FindPhoneService : Service() {
                         .put("accuracy_m", loc.accuracy.toDouble())
                         .put("time_ms", loc.time).put("provider", loc.provider ?: "")
                 }
+                method == "POST" && path == "/find/app-install" ->
+                    PhoneInstall.receive(this, reqBody)
                 else -> 404 to org.json.JSONObject().put("error", "not found")
             }
         }
@@ -800,12 +802,28 @@ class FindPhoneService : Service() {
             val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
             val first = reader.readLine() ?: return
             var auth = ""
+            var contentLength = 0
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
                 if (line.startsWith("Authorization:", ignoreCase = true))
                     auth = line.substringAfter(':').trim().removePrefix("Bearer ").trim()
+                if (line.startsWith("Content-Length:", ignoreCase = true))
+                    contentLength = line.substringAfter(':').trim()
+                        .toIntOrNull() ?: 0
             }
+            val reqBody = if (contentLength in 1..65536) {
+                val buf = CharArray(contentLength)
+                var read = 0
+                while (read < contentLength) {
+                    val n = reader.read(buf, read,
+                        contentLength - read)
+                    if (n < 0) break
+                    read += n
+                }
+                try { org.json.JSONObject(String(buf, 0, read)) }
+                catch (e: Exception) { org.json.JSONObject() }
+            } else org.json.JSONObject()
             // Any paired computer may ring/stop/locate the phone.
             val ok = auth.isNotEmpty() && Pcs.list(this)
                 .any { Pcs.token(this, it) == auth }
@@ -814,6 +832,10 @@ class FindPhoneService : Service() {
                 !ok -> 401 to """{"error":"unauthorized"}"""
                 first.startsWith("POST /find/ring") -> { startRinging(); 200 to """{"ok":true,"ringing":true}""" }
                 first.startsWith("POST /find/stop") -> { stopRinging("desktop-lan"); 200 to """{"ok":true,"ringing":false}""" }
+                first.startsWith("POST /find/app-install") -> {
+                    val (st, b) = PhoneInstall.receive(this, reqBody)
+                    st to b.toString()
+                }
                 first.startsWith("GET /find/status") -> 200 to """{"ok":true,"ringing":$ringing}"""
                 first.startsWith("GET /find/location") -> {
                     val (loc, locError) = currentLocation()

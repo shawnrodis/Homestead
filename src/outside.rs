@@ -2974,14 +2974,14 @@ fn punch_to(manager: &Arc<Manager>, cand: &Candidates, budget: Duration) {
 
 /// Relay-only find delivery when the offer publish itself was
 /// rate-limited: sealed frame straight to the phone topic.
-fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Duration)
+fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, body: &Value, budget: Duration)
     -> Result<(u16, Value), String> {
     let keys = manager.keys().ok_or("no pairing token")?;
     let id = hex(&random::<8>());
     let frame = json!({
         "kind": "relay-req", "v": 1, "ts": now_secs(),
         "id": id, "machine_id": manager.machine_id,
-        "method": method, "path": path, "body": Value::Null,
+        "method": method, "path": path, "body": body,
     });
     let sealed = seal_relay_z(&keys, &frame,
         phone_supports_z().load(std::sync::atomic::Ordering::Relaxed))
@@ -3008,6 +3008,14 @@ fn find_relay_only(manager: &Arc<Manager>, method: &str, path: &str, budget: Dur
 }
 
 pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
+    find_outside_body(method, path, &Value::Null)
+}
+
+/// Same authenticated reverse channel with a JSON body
+/// (Send to phone app-install). Body rides the sealed HS1
+/// session / relay frame only; never logged.
+pub fn find_outside_body(method: &str, path: &str, body: &Value)
+    -> Result<(u16, Value), String> {
     let manager = manager().ok_or("outside access is not running on this PC")?;
     if !manager.state.effective() {
         return Err("no phone is paired with this PC".into());
@@ -3019,7 +3027,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     // channel is already open.
     if let Some(session) = manager.fresh_session() {
         let id = hex(&random::<8>());
-        match session.request(&id, method, path, &Value::Null,
+        match session.request(&id, method, path, body,
                               Duration::from_secs(15)) {
             Ok(result) => {
                 log(&format!("outside: find {path} answered via {} (existing session, no mailbox publish)", session.describe()));
@@ -3036,6 +3044,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
         "purpose": match path {
             "/find/ring" => "find-ring",
             "/find/stop" => "find-stop",
+            "/find/app-install" => "find-app-install",
             _ => "find-location",
         },
         "machine_id": manager.machine_id,
@@ -3046,7 +3055,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
         // Offer is only a knock; the sealed relay frame below
         // can still deliver. Fall through with a short direct
         // wait instead of dying silently on a mailbox 429.
-        return find_relay_only(&manager, method, path, Duration::from_secs(25));
+        return find_relay_only(&manager, method, path, body, Duration::from_secs(25));
     }
     log(&format!("outside: find offer published for {path}; waiting for phone session"));
     let started = Instant::now();
@@ -3061,7 +3070,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
             let budget = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(15));
-            match session.request(&id, method, path, &Value::Null, budget) {
+            match session.request(&id, method, path, body, budget) {
                 Ok(result) => {
                     log(&format!("outside: find {path} answered via {}", session.describe()));
                     return Ok(result);
@@ -3089,7 +3098,7 @@ pub fn find_outside(method: &str, path: &str) -> Result<(u16, Value), String> {
     let frame = json!({
         "kind": "relay-req", "v": 1, "ts": now_secs(),
         "id": id, "machine_id": manager.machine_id,
-        "method": method, "path": path, "body": Value::Null,
+        "method": method, "path": path, "body": body,
     });
     let sealed = seal_relay_z(&keys, &frame,
         phone_supports_z().load(std::sync::atomic::Ordering::Relaxed))

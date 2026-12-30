@@ -9771,6 +9771,10 @@ impl App {
         if app.phone_addr.read().map(|slot| slot.is_some()).unwrap_or(false) {
             app.outside_state.note_paired();
         }
+        // Send to phone: forward LR phone commands to the
+        // paired Companion; unpaired gets an honest result.
+        crate::fleet::spawn_phone_command_watcher(
+            app.phone_addr.clone(), app.power_token.clone());
         crate::stats::set_low_power(app.cfg.server_mode);
         app.cfg.diag_log_enabled = true;
         app.cfg.auto_backup_enabled = true;

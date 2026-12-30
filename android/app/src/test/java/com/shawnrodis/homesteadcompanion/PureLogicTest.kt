@@ -798,6 +798,28 @@ class SendLogIssueUrlTest {
                 false), "1.2.0"))
     }
 
+    @Test fun phoneInstallCommandAllowlist() {
+        fun cmd(repo: String, kind: String, url: String,
+                digest: String = "sha256:" + "a".repeat(64)) =
+            org.json.JSONObject().put("id", "phone-1")
+                .put("repo", repo).put("kind", kind)
+                .put("url", url).put("size", 10)
+                .put("digest", digest)
+        assertTrue(PhoneInstall.valid(cmd("Toolbox", "apk",
+            "https://github.com/shawnrodis/Toolbox/releases/download/v1/Toolbox.apk")))
+        assertFalse(PhoneInstall.valid(cmd("Toolbox", "apk",
+            "https://example.com/Toolbox.apk")))
+        assertFalse(PhoneInstall.valid(cmd("Other", "apk",
+            "https://github.com/shawnrodis/Other/releases/download/v1/x.apk")))
+        assertFalse(PhoneInstall.valid(cmd("Toolbox", "apk",
+            "https://github.com/shawnrodis/Toolbox/releases/download/v1/Toolbox.apk",
+            "sha256:short")))
+        assertFalse(PhoneInstall.valid(cmd("Lumpiacraft", "apk",
+            "https://github.com/shawnrodis/Lumpiacraft/releases/download/v1/x.apk")))
+        assertTrue(PhoneInstall.valid(cmd("Lumpiacraft", "web",
+            "https://shawnrodis.github.io/Lumpiacraft/")))
+    }
+
     @Test fun fleetGzipRoundtrip() {
         val text = "log line with some detail\n".repeat(200)
         val encoded = Fleet.gzipB64(text)
