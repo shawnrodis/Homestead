@@ -1269,7 +1269,20 @@ fn fleet_dispatch(
     let now = crate::outside::now_secs();
     let roots = profile_roots(ctx.service);
     let base = lr_base_dir(&roots);
-    let lr = read_lr_state_cached(base.as_deref(), now);
+    let exe_installed = lr_exe_installed(&roots);
+    if base.is_none() || !lr_state_present(&base) {
+        // Discovery diagnostics without paths/usernames:
+        // how many profiles/Documents candidates were
+        // searched, and whether the exe exists at all.
+        crate::hap::tstat_log(&format!(
+            "power: lr discovery base_found={} state_present={} exe_installed={exe_installed} profiles={} documents_candidates={} served_by={served_by}",
+            base.is_some(), lr_state_present(&base),
+            roots.len(),
+            roots.iter().map(|r| r.documents.len())
+                .sum::<usize>()));
+    }
+    let lr = read_lr_state_cached_ex(
+        base.as_deref(), now, exe_installed);
     let envelope = |extra: Value| -> Value {
         let mut o = json!({
             "computer": hostname(),
@@ -2399,8 +2412,26 @@ pub fn start_power_server_ctx(
                                         backoff.min(300)));
                                 continue;
                             }
-                            // GUI owns it because service was
-                            // silent/stopped: restart service
+                            // Sensor port healthy = service is
+                            // alive and bind-retrying 18781;
+                            // restarting it only risks wedging
+                            // a working service (and its PawnIO
+                            // readings). Just release.
+                            let tok = rebind_token.read()
+                                .map(|t| t.clone())
+                                .unwrap_or_default();
+                            if matches!(
+                                probe_sensor_port(&tok),
+                                ProbeVerdict::Service) {
+                                crate::hap::tstat_log(
+                                    "power: service sensor port healthy — releasing 18781 without restarting service");
+                                crate::outside::stop_manager();
+                                release.store(true, Ordering::SeqCst);
+                                verify_takeover(&release);
+                                return;
+                            }
+                            // GUI owns it and the sensor port
+                            // is silent too: restart service
                             // so a fresh process bind-retries,
                             // then release (releasing to a
                             // wedged service = nobody serves).
@@ -2419,9 +2450,14 @@ pub fn start_power_server_ctx(
                                 // Releasing to a service that
                                 // did not restart = nobody
                                 // serves and the GUI never
-                                // rebinds. Keep serving.
+                                // rebinds. Keep serving, back
+                                // off (5 min doubling to 1 h)
+                                // instead of hammering sc stop /
+                                // hard-stop every 5 min forever
+                                // while CPU temp stays null.
+                                note_takeover_failure();
                                 std::thread::sleep(
-                                    Duration::from_secs(300));
+                                    Duration::from_secs(30));
                                 continue;
                             }
                             crate::outside::stop_manager();
@@ -2430,6 +2466,14 @@ pub fn start_power_server_ctx(
                             return;
                         }
                         crate::service::ServiceState::Stopped => {
+                            let backoff =
+                                takeover_backoff_remaining_secs();
+                            if backoff > 0 {
+                                std::thread::sleep(
+                                    Duration::from_secs(
+                                        backoff.min(300)));
+                                continue;
+                            }
                             // Nobody else will start it: GUI
                             // serving means no PawnIO CPU
                             // temp/watts. Users hold start
@@ -2439,7 +2483,13 @@ pub fn start_power_server_ctx(
                                 crate::service::try_start_service();
                             crate::hap::tstat_log(&format!(
                                 "power: service installed but stopped — sc start {}",
-                                if ok { "accepted" } else { "FAILED (DACL?) — keeping 18781, retry in 5 min" }));
+                                if ok { "accepted" } else { "FAILED (DACL?) — keeping 18781, backing off" }));
+                            if !ok {
+                                note_takeover_failure();
+                                std::thread::sleep(
+                                    Duration::from_secs(30));
+                                continue;
+                            }
                             if ok {
                                 // Fresh service is bind-retrying;
                                 // release straight to it instead
@@ -2452,13 +2502,18 @@ pub fn start_power_server_ctx(
                                 return;
                             }
                             std::thread::sleep(
-                                Duration::from_secs(300));
+                                Duration::from_secs(30));
                             continue;
                         }
                         crate::service::ServiceState::NotInstalled => {
-                            crate::hap::tstat_log(
-                                "power: no SYSTEM service installed — desktop serves 18781 (CPU temp/watts need PawnIO access)");
-                            return;
+                            // Recheck instead of giving up for
+                            // the process life: installing the
+                            // service later (Settings repair)
+                            // must still take over + serve
+                            // PawnIO temps without a GUI restart.
+                            std::thread::sleep(
+                                Duration::from_secs(300));
+                            continue;
                         }
                         crate::service::ServiceState::Unknown => {}
                     }

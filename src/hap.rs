@@ -121,9 +121,10 @@ fn tstat_log_buf() -> &'static std::sync::Mutex<std::collections::VecDeque<Strin
 /// through untouched, so ordinary lines (counts, statuses,
 /// durations) are byte-identical after sanitizing.
 pub fn sanitize_log_line(line: &str) -> String {
-    const KEYS: [&str; 9] = [
+    const KEYS: [&str; 11] = [
         "refresh_token", "access_token", "token", "password",
         "passwd", "api_key", "apikey", "secret", "authorization",
+        "latitude", "longitude",
     ];
     let lower = line.to_ascii_lowercase();
     let bytes = line.as_bytes();

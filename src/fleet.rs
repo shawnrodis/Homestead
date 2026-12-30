@@ -82,6 +82,7 @@ pub fn lr_action_needs_confirm(action: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct ProfileRoot {
     pub roaming: PathBuf,
+    pub local: PathBuf,
     pub documents: Vec<PathBuf>,
 }
 
@@ -104,11 +105,35 @@ pub fn profile_roots(service: bool) -> Vec<ProfileRoot> {
                     let p = user.path();
                     roots.push(ProfileRoot {
                         roaming: p.join("AppData").join("Roaming"),
+                        local: p.join("AppData").join("Local"),
                         documents: vec![
                             p.join("Documents"),
                             p.join("OneDrive").join("Documents"),
+                            p.join("OneDrive - Personal")
+                                .join("Documents"),
                         ],
                     });
+                }
+            }
+            // Known-folder redirection: LR resolves Documents
+            // via SHGetKnownFolderPath, which can point at
+            // another drive / OneDrive folder that a plain
+            // C:\Users\*\Documents scan never sees — the
+            // SYSTEM service then reported lr_not_found while
+            // LR was installed and publishing state
+            // (2026-12-30). Each loaded user hive's User Shell
+            // Folders values are authoritative; merge them in.
+            for reg_root in registry_profile_roots() {
+                match roots.iter_mut().find(|r|
+                    r.roaming == reg_root.roaming) {
+                    Some(existing) => {
+                        for d in reg_root.documents {
+                            if !existing.documents.contains(&d) {
+                                existing.documents.push(d);
+                            }
+                        }
+                    }
+                    None => roots.push(reg_root),
                 }
             }
             if !roots.is_empty() { return roots; }
@@ -130,8 +155,110 @@ fn own_profile_roots() -> Vec<ProfileRoot> {
         documents.push(home.join("OneDrive").join("Documents"));
     }
     documents.dedup();
-    vec![ProfileRoot { roaming, documents }]
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_default();
+    vec![ProfileRoot { roaming, local, documents }]
 }
+
+/// Expand `%VAR%` segments in a registry shell-folder value.
+/// Only USERPROFILE is substituted (from ProfileList); other
+/// variables are left as-is and simply won't match a folder.
+pub fn expand_profile_vars(value: &str, profile: &Path) -> PathBuf {
+    let replaced = value
+        .replace("%USERPROFILE%", &profile.to_string_lossy())
+        .replace("%userprofile%", &profile.to_string_lossy());
+    PathBuf::from(replaced)
+}
+
+#[cfg(target_os = "windows")]
+fn reg_subkeys(root: windows_sys::Win32::System::Registry::HKEY,
+               subkey: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key)
+    } != 0 { return Vec::new(); }
+    let mut names = Vec::new();
+    for i in 0..512u32 {
+        let mut buf = vec![0u16; 256];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(key, i, buf.as_mut_ptr(), &mut len,
+                std::ptr::null_mut(), std::ptr::null_mut(),
+                std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if rc != 0 { break; }
+        names.push(String::from_utf16_lossy(
+            &buf[..(len as usize).min(buf.len())]));
+    }
+    unsafe { RegCloseKey(key) };
+    names
+}
+
+#[cfg(target_os = "windows")]
+fn reg_string(root: windows_sys::Win32::System::Registry::HKEY,
+              subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::*;
+    let sub: Vec<u16> = subkey.encode_utf16().chain([0]).collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_READ, &mut key)
+    } != 0 { return None; }
+    let wname: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegQueryValueExW(key, wname.as_ptr(), std::ptr::null(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8, &mut len)
+    };
+    unsafe { RegCloseKey(key) };
+    if rc != 0 { return None; }
+    let units = (len as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..units]);
+    let s = s.trim_end_matches('\0').trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Profile roots from the registry (service only): every
+/// loaded user hive's real Documents/AppData locations,
+/// including redirected known folders. Paths are never
+/// logged — only the count, by the caller if needed.
+#[cfg(target_os = "windows")]
+fn registry_profile_roots() -> Vec<ProfileRoot> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, HKEY_USERS};
+    const SHELL: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+    const PROFILE_LIST: &str =
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+    let mut roots = Vec::new();
+    for sid in reg_subkeys(HKEY_USERS, "") {
+        // Real user SIDs only; skip _Classes hives and
+        // well-known service accounts.
+        if !sid.starts_with("S-1-5-21-") { continue; }
+        let profile = reg_string(HKEY_LOCAL_MACHINE,
+            &format!(r"{PROFILE_LIST}\{sid}"), "ProfileImagePath")
+            .map(|p| expand_profile_vars(&p, Path::new(r"C:\")))
+            .unwrap_or_default();
+        let shell = format!(r"{sid}\{SHELL}");
+        let read = |name: &str| reg_string(HKEY_USERS, &shell, name)
+            .map(|v| expand_profile_vars(&v, &profile));
+        let Some(documents) = read("Personal") else { continue };
+        let roaming = read("AppData").unwrap_or_else(||
+            profile.join("AppData").join("Roaming"));
+        let local = read("Local AppData").unwrap_or_else(||
+            profile.join("AppData").join("Local"));
+        roots.push(ProfileRoot {
+            roaming, local, documents: vec![documents] });
+    }
+    roots
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_profile_roots() -> Vec<ProfileRoot> { Vec::new() }
 
 /// Fixed candidate paths for one app under one profile.
 /// Every component is a literal from this table.
@@ -277,29 +404,73 @@ pub fn crash_hint(tail: &str) -> Option<String> {
 /// LR base dir candidates across profiles (Documents\
 /// Launching Reality), newest state.json first.
 fn lr_base_dirs(roots: &[ProfileRoot]) -> Vec<PathBuf> {
-    let mut dirs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    // A dir WITH state.json always outranks a merely
+    // existing (possibly empty/stale) dir from another
+    // profile or an old Documents location: ranking by dir
+    // mtime alone let an empty newer folder shadow the
+    // real, publishing one (2026-12-30 lr_not_found).
+    let mut dirs: Vec<(bool, SystemTime, PathBuf)> = Vec::new();
     for root in roots {
         for d in &root.documents {
             let base = d.join("Launching Reality");
             if base.is_dir() {
-                let t = mtime(&base.join("state.json"))
+                let state_t = mtime(&base.join("state.json"));
+                let t = state_t
                     .or_else(|| std::fs::metadata(&base)
                         .and_then(|m| m.modified()).ok())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                dirs.push((t, base));
+                dirs.push((state_t.is_some(), t, base));
             }
         }
     }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0));
-    dirs.dedup_by(|a, b| a.1 == b.1);
-    dirs.into_iter().map(|(_, p)| p).collect()
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    dirs.dedup_by(|a, b| a.2 == b.2);
+    dirs.into_iter().map(|(_, _, p)| p).collect()
 }
 
-/// The LR base dir to read/write: the one with the newest
-/// state.json, else the newest existing dir, else None
-/// (LR not installed / never run on this computer).
+/// Is the LR exe installed for any profile (per-user
+/// Programs install, or Program Files)? Fixed paths only.
+pub fn lr_exe_installed(roots: &[ProfileRoot]) -> bool {
+    let per_user = roots.iter().any(|r| r.local
+        .join("Programs").join("Launching Reality")
+        .join("Launching Reality.exe").is_file());
+    if per_user { return true; }
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(p) = std::env::var_os(var) {
+                if PathBuf::from(p).join("Launching Reality")
+                    .join("Launching Reality.exe").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The LR base dir to read/write: newest state.json dir,
+/// else newest existing dir, else — when the exe is
+/// installed but no state dir exists yet — the first
+/// profile's Documents base (commands create it; LR reads
+/// commands from exactly there). None only when LR truly
+/// is not installed on this computer.
 pub fn lr_base_dir(roots: &[ProfileRoot]) -> Option<PathBuf> {
-    lr_base_dirs(roots).into_iter().next()
+    if let Some(base) = lr_base_dirs(roots).into_iter().next() {
+        return Some(base);
+    }
+    if lr_exe_installed(roots) {
+        return roots.iter()
+            .find_map(|r| r.documents.first())
+            .map(|d| d.join("Launching Reality"));
+    }
+    None
+}
+
+pub fn lr_state_present(base: &Option<PathBuf>) -> bool {
+    base.as_ref()
+        .map(|b| b.join("state.json").is_file())
+        .unwrap_or(false)
 }
 
 /// Parse an epoch-ish timestamp: seconds, milliseconds, or
@@ -355,19 +526,35 @@ pub fn normalize_lr_app(v: &Value) -> Value {
 /// no readable state (not installed, or never run).
 /// `now` is epoch seconds for age/stale math.
 pub fn read_lr_state(base: Option<&Path>, now: u64) -> Value {
+    read_lr_state_ex(base, now, false)
+}
+
+/// `exe_installed`: the LR exe exists on disk even though
+/// no state.json was found — installed is then true and
+/// only the state is missing, so Companion stops saying
+/// "not installed / never run" about a running launcher.
+pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
+                        exe_installed: bool) -> Value {
     let raw = base.and_then(|b| {
         let text = read_tail(&b.join("state.json"), 1024 * 1024)?;
         serde_json::from_str::<Value>(&text).ok()
     });
     let Some(state) = raw else {
+        let installed = exe_installed
+            || base.map(|b| b.is_dir()).unwrap_or(false);
         return json!({
-            "installed": false,
+            "installed": installed,
             "state_present": false,
             "lr_version": null,
             "generated_at": null,
             "age_secs": null,
             "stale": true,
-            "stale_reason": "no Launching Reality state found on this computer (not installed, or it has never run)",
+            "catalog_stale": true,
+            "stale_reason": if installed {
+                "Launching Reality is installed but no state.json was found yet"
+            } else {
+                "no Launching Reality state found on this computer (not installed, or it has never run)"
+            },
             "catalog": {
                 "last_success_at": null, "last_attempt_at": null,
                 "rate_limit_until": null, "stale_reason": null,
@@ -381,11 +568,16 @@ pub fn read_lr_state(base: Option<&Path>, now: u64) -> Value {
     let catalog = &state["catalog"];
     let last_success = epoch_secs(&catalog["last_success_at"]);
     let catalog_age = last_success.map(|g| now.saturating_sub(g));
-    // Stale: no timestamp proof, or state older than an
-    // hour, or LR itself says the catalog is stale.
+    // Two different stalenesses, kept apart (2026-12-30:
+    // every fleet fetch logged stale=true while LR was
+    // heartbeating every 60 s, because a rate-limited
+    // catalog marked the whole state stale). `stale` =
+    // the state/heartbeat itself is old; `catalog_stale`
+    // = LR's GitHub catalog is old or rate-limited.
     let lr_stale_reason = clean_str(&catalog["stale_reason"]);
-    let stale = age.map(|a| a > 3600).unwrap_or(true)
-        || lr_stale_reason.is_some();
+    let stale = age.map(|a| a > 3600).unwrap_or(true);
+    let catalog_stale = lr_stale_reason.is_some()
+        || catalog_age.map(|a| a > 3600).unwrap_or(true);
     let apps: Vec<Value> = state["apps"].as_array()
         .map(|a| a.iter().map(normalize_lr_app).collect())
         .unwrap_or_default();
@@ -397,9 +589,9 @@ pub fn read_lr_state(base: Option<&Path>, now: u64) -> Value {
         "generated_at": state["generated_at"].clone(),
         "age_secs": age,
         "stale": stale,
-        "stale_reason": lr_stale_reason.clone().or_else(||
-            age.filter(|a| *a > 3600).map(|a| format!(
-                "state is {} old", human_age(a)))),
+        "catalog_stale": catalog_stale,
+        "stale_reason": age.filter(|a| *a > 3600).map(|a|
+            format!("state is {} old", human_age(a))),
         "catalog": {
             "last_success_at": catalog["last_success_at"].clone(),
             "last_attempt_at": catalog["last_attempt_at"].clone(),
@@ -871,15 +1063,20 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 pub fn read_lr_state_cached(base: Option<&Path>, now: u64) -> Value {
+    read_lr_state_cached_ex(base, now, false)
+}
+
+pub fn read_lr_state_cached_ex(base: Option<&Path>, now: u64,
+                               exe_installed: bool) -> Value {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<(PathBuf, SystemTime, u64, Value)>> =
         Mutex::new(None);
     let Some(base) = base else {
-        return read_lr_state(None, now);
+        return read_lr_state_ex(None, now, exe_installed);
     };
     let state_path = base.join("state.json");
     let Some((mtime, size)) = file_stamp(&state_path) else {
-        return read_lr_state(Some(base), now);
+        return read_lr_state_ex(Some(base), now, exe_installed);
     };
     if let Ok(cache) = CACHE.lock() {
         if let Some((p, t, sz, v)) = &*cache {
@@ -890,13 +1087,17 @@ pub fn read_lr_state_cached(base: Option<&Path>, now: u64) -> Value {
                 let generated = epoch_secs(&v["generated_at"]);
                 let age = generated.map(|g| now.saturating_sub(g));
                 v["age_secs"] = json!(age);
-                if age.map(|a| a > 3600).unwrap_or(true) {
-                    v["stale"] = json!(true);
-                }
+                v["stale"] = json!(
+                    age.map(|a| a > 3600).unwrap_or(true));
                 let ls = epoch_secs(
                     &v["catalog"]["last_success_at"]);
-                v["catalog"]["age_secs"] =
-                    json!(ls.map(|g| now.saturating_sub(g)));
+                let catalog_age =
+                    ls.map(|g| now.saturating_sub(g));
+                v["catalog"]["age_secs"] = json!(catalog_age);
+                v["catalog_stale"] = json!(
+                    v["catalog"]["stale_reason"].is_string()
+                    || catalog_age.map(|a| a > 3600)
+                        .unwrap_or(true));
                 return v;
             }
         }
@@ -993,8 +1194,9 @@ mod tests {
         let documents = dir.join("Documents");
         std::fs::create_dir_all(&roaming).unwrap();
         std::fs::create_dir_all(&documents).unwrap();
-        (dir, ProfileRoot {
-            roaming, documents: vec![documents] })
+        (dir.clone(), ProfileRoot {
+            roaming, local: dir.join("Local"),
+            documents: vec![documents] })
     }
 
     #[test]
@@ -1104,6 +1306,7 @@ mod tests {
         assert_eq!(lr["lr_version"], "0.2.0");
         assert_eq!(lr["age_secs"], 100_000);
         assert_eq!(lr["stale"], true);
+        assert_eq!(lr["catalog_stale"], true);
         assert_eq!(lr["catalog"]["age_secs"], 200_000);
         assert_eq!(lr["apps"][0]["rollback_available"], true);
         let (installed, iv, latest) = app_versions("picket", &lr);
@@ -1117,6 +1320,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn lr_fresh_state_catalog_stale_only() {
+        // Heartbeating state + rate-limited catalog:
+        // stale=false, catalog_stale=true (2026-12-30).
+        let (dir, root) = temp_root("lrfresh");
+        let base = root.documents[0].join("Launching Reality");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("state.json"), json!({
+            "schema": 1, "generated_at": 999_940,
+            "lr_version": "0.1.0",
+            "catalog": { "last_success_at": 800_000,
+                "stale_reason": "rate limited" },
+            "apps": [],
+        }).to_string()).unwrap();
+        let lr = read_lr_state(Some(&base), 1_000_000);
+        assert_eq!(lr["installed"], true);
+        assert_eq!(lr["stale"], false);
+        assert_eq!(lr["catalog_stale"], true);
+        assert_eq!(lr["stale_reason"], Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lr_discovery_state_dir_outranks_empty_and_exe_fallback() {
+        let (dir, mut root) = temp_root("lrdisco");
+        // Empty newer dir in first Documents candidate,
+        // real state in second (redirected) candidate.
+        let empty = root.documents[0].join("Launching Reality");
+        std::fs::create_dir_all(&empty).unwrap();
+        let real_docs = dir.join("RedirectedDocs");
+        let real = real_docs.join("Launching Reality");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("state.json"), "{}").unwrap();
+        root.documents.push(real_docs);
+        assert_eq!(lr_base_dir(&[root.clone()]), Some(real));
+        // No state dir anywhere but exe installed: base is
+        // the Documents base, installed=true, state missing.
+        let (dir2, root2) = temp_root("lrexe");
+        let exe_dir = root2.local.join("Programs")
+            .join("Launching Reality");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(
+            exe_dir.join("Launching Reality.exe"), b"MZ").unwrap();
+        assert!(lr_exe_installed(&[root2.clone()]));
+        let base = lr_base_dir(&[root2]).unwrap();
+        let lr = read_lr_state_ex(Some(&base), 1_000_000, true);
+        assert_eq!(lr["installed"], true);
+        assert_eq!(lr["state_present"], false);
+        assert_eq!(
+            expand_profile_vars(
+                r"%USERPROFILE%\Documents",
+                Path::new(r"C:\Users\someone")),
+            PathBuf::from(r"C:\Users\someone\Documents"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 
     #[test]
     fn lr_repo_ids_map_to_slugs() {

@@ -785,6 +785,14 @@ fn log_temp_state(which: &str, present: bool, source: &str) {
 }
 
 fn sample_gpu(stats: &mut PcStats, sampler: &mut GpuSampler) {
+    // macOS has no NVIDIA/NVML/nvidia-smi: GPU comes from
+    // IOReport in the power sampler. Probing/spawning here
+    // only logged failures on every Mac (2026-12-30).
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (stats, sampler);
+        return;
+    }
     // NVML first: a library call instead of a process spawn
     // every second. Probed once; unavailable (no NVIDIA, no
     // driver lib) falls through to nvidia-smi permanently.

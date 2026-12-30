@@ -55,6 +55,11 @@ object Fleet {
         val lrAgeSecs: Long?,
         val lrStale: Boolean,
         val lrStaleReason: String?,
+        // Catalog staleness is separate from state/heartbeat
+        // staleness: a rate-limited catalog must not mark a
+        // live, heartbeating launcher stale.
+        val catalogStale: Boolean = false,
+        val catalogStaleReason: String? = null,
         val catalogAgeSecs: Long?,
         val rateLimitUntil: String?,
         val nextCheckAt: String?,
@@ -200,6 +205,9 @@ object Fleet {
             lrAgeSecs = longOrNull(lr, "age_secs"),
             lrStale = lr?.optBoolean("stale", true) ?: true,
             lrStaleReason = str(lr, "stale_reason"),
+            catalogStale = lr?.optBoolean(
+                "catalog_stale", false) ?: false,
+            catalogStaleReason = str(catalog, "stale_reason"),
             catalogAgeSecs = longOrNull(catalog, "age_secs"),
             rateLimitUntil = if (catalog == null
                 || catalog.isNull("rate_limit_until")) null
@@ -351,9 +359,13 @@ object Fleet {
                 stale += "${pc.pcName}: Launching Reality not " +
                     "installed / never run — versions unknown"
             } else if (c.lrStale) {
-                stale += "${pc.pcName}: catalog stale " +
-                    "(${ageLabel(c.catalogAgeSecs ?: c.lrAgeSecs)})" +
+                stale += "${pc.pcName}: Launching Reality state " +
+                    "stale (${ageLabel(c.lrAgeSecs)})" +
                     (c.lrStaleReason?.let { " — $it" } ?: "")
+            } else if (c.catalogStale) {
+                stale += "${pc.pcName}: catalog stale " +
+                    "(${ageLabel(c.catalogAgeSecs)})" +
+                    (c.catalogStaleReason?.let { " — $it" } ?: "")
             }
             if (c.rateLimitUntil != null) {
                 stale += "${pc.pcName}: catalog rate-limited " +
@@ -484,7 +496,9 @@ object Fleet {
                 "apps=${result.apps.size} " +
                 "lr_installed=${result.lrInstalled} " +
                 "lr_version=${result.lrVersion ?: "unknown"} " +
-                "stale=${result.lrStale}; ${Power.ownLabel()}")
+                "stale=${result.lrStale} " +
+                "catalog_stale=${result.catalogStale}; " +
+                Power.ownLabel())
             return result
         } catch (e: Exception) {
             val msg = logsErrorMessage(
@@ -697,6 +711,7 @@ object Fleet {
                 "version=${catalog.lrVersion ?: "unknown"} " +
                 "state=${ageLabel(catalog.lrAgeSecs)} " +
                 "stale=${catalog.lrStale} " +
+                "catalog_stale=${catalog.catalogStale} " +
                 "catalog=${ageLabel(catalog.catalogAgeSecs)}")
             catalog.lrStaleReason?.let { append(" ($it)") }
             catalog.rateLimitUntil?.let {
@@ -827,7 +842,8 @@ object Fleet {
                 "fleet fetch: ${f.pcName} ok apps=" +
                     "${f.catalog.apps.size} lr=" +
                     "${versionLabel(f.catalog.lrVersion)} " +
-                    "stale=${f.catalog.lrStale}")
+                    "stale=${f.catalog.lrStale} " +
+                    "catalog_stale=${f.catalog.catalogStale}")
             else DiagLog.log(ctx,
                 "fleet fetch: ${f.pcName} FAILED — ${f.error}")
         }

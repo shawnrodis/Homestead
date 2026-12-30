@@ -325,11 +325,16 @@ fn get_json(client: &reqwest::blocking::Client, url: &str) -> Result<Value, Stri
         .get(url)
         .header("User-Agent", "Homestead/2.0.11")
         .send()
-        .map_err(|e| format!("Weather request failed: {e}"))?;
+        // without_url: reqwest errors embed the full URL,
+        // whose query carries latitude/longitude — that
+        // leaked coordinates into the diagnostics log.
+        .map_err(|e| format!(
+            "Weather request failed: {}", e.without_url()))?;
     let status = resp.status();
     let text = resp
         .text()
-        .map_err(|e| format!("Weather request failed: {e}"))?;
+        .map_err(|e| format!(
+            "Weather request failed: {}", e.without_url()))?;
     let json: Value = serde_json::from_str(&text)
         .map_err(|_| format!("Weather service returned an unreadable response (HTTP {status})"))?;
     if !status.is_success() && json.get("error").is_none() {

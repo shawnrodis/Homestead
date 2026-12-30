@@ -9814,9 +9814,16 @@ impl App {
                             if matches!(
                                 crate::service::service_state(),
                                 crate::service::ServiceState::Running)
+                                && !matches!(
+                                    crate::power::probe_sensor_port(
+                                        &probe_token),
+                                    crate::power::ProbeVerdict::Service)
                             {
+                                // Sensor port answering = service
+                                // alive, just bind-retrying; do
+                                // not restart a healthy service.
                                 crate::hap::tstat_log(
-                                    "power: service Running but 18781 silent — restarting wedged service");
+                                    "power: service Running but 18781+sensor silent — restarting wedged service");
                                 let ok = crate::service::
                                     try_restart_service();
                                 crate::hap::tstat_log(&format!(
