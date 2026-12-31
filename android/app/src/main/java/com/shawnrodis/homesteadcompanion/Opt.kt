@@ -905,3 +905,77 @@ fun broadcastTargets(phoneLanHost: String): List<String> {
     return listOf("${o[0]}.${o[1]}.${o[2]}.255",
         "255.255.255.255").distinct()
 }
+
+/** Identity-probe throttle (pure): a computer whose
+ *  machine id is already known and was probed inside
+ *  the window is not re-probed, even on a forced
+ *  reconcile (pull-to-refresh used to identity-probe
+ *  every computer every time). An unknown machine id
+ *  always probes when forced (new pairing), and
+ *  throttles to the same window otherwise so an
+ *  asleep unknown computer is not ladder-climbed on
+ *  every open. */
+const val IDENTITY_PROBE_THROTTLE_MS = 10 * 60_000L
+fun identityProbeDue(lastProbeMs: Long, nowMs: Long,
+                     force: Boolean,
+                     knownMachineId: Boolean): Boolean {
+    if (lastProbeMs <= 0L) return true
+    if (nowMs - lastProbeMs >= IDENTITY_PROBE_THROTTLE_MS)
+        return true
+    return force && !knownMachineId
+}
+
+/** IPv6 candidate failure throttle (pure): polling
+ *  skips a candidate that failed inside the window;
+ *  manual/test work always tries. */
+const val IPV6_CANDIDATE_THROTTLE_MS = 60_000L
+fun ipv6CandidateDue(lastFailMs: Long, nowMs: Long,
+                     manualOrTest: Boolean): Boolean =
+    manualOrTest || lastFailMs <= 0L ||
+        nowMs - lastFailMs >= IPV6_CANDIDATE_THROTTLE_MS
+
+/** Probe/cache counters: identity probes vs cache
+ *  hits/throttled skips, IPv6 rung/candidate attempts,
+ *  presence cache hits vs mailbox polls. Surfaced in
+ *  Copy-all/reconcile log lines so probe load is
+ *  measurable instead of guessed. */
+object ProbeCounters {
+    val identityProbes = AtomicLong(0)
+    val identityCacheHits = AtomicLong(0)
+    val identityThrottled = AtomicLong(0)
+    val identityFailures = AtomicLong(0)
+    val testIdentityProbes = AtomicLong(0)
+    val ipv6RungAttempts = AtomicLong(0)
+    val ipv6CandidateAttempts = AtomicLong(0)
+    val ipv6CandidateThrottled = AtomicLong(0)
+    val ipv6Successes = AtomicLong(0)
+    val ipv6Failures = AtomicLong(0)
+    val presenceCacheHits = AtomicLong(0)
+    val presenceMailboxPolls = AtomicLong(0)
+    val presenceThrottled = AtomicLong(0)
+
+    fun counters(): String =
+        "identity_probes=${identityProbes.get()} " +
+            "identity_cache_hits=" +
+            "${identityCacheHits.get()} " +
+            "identity_throttled=" +
+            "${identityThrottled.get()} " +
+            "identity_failures=" +
+            "${identityFailures.get()} " +
+            "test_identity_probes=" +
+            "${testIdentityProbes.get()} " +
+            "ipv6_rung_attempts=" +
+            "${ipv6RungAttempts.get()} " +
+            "ipv6_candidate_attempts=" +
+            "${ipv6CandidateAttempts.get()} " +
+            "ipv6_candidate_throttled=" +
+            "${ipv6CandidateThrottled.get()} " +
+            "ipv6_successes=${ipv6Successes.get()} " +
+            "ipv6_failures=${ipv6Failures.get()} " +
+            "presence_cache_hits=" +
+            "${presenceCacheHits.get()} " +
+            "presence_mailbox_polls=" +
+            "${presenceMailboxPolls.get()} " +
+            "presence_throttled=" +
+            "${presenceThrottled.get()}"
+}

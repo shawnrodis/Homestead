@@ -2210,3 +2210,219 @@ class CopyAllDeliveryTest {
             "nothing was copied or saved"))
     }
 }
+
+class DiscrepancyNoiseAndProbeTest {
+    private val now = 1_800_000_000L
+    private val own = "a".repeat(64)
+    private val cat = "b".repeat(64)
+
+    private fun catalog(apps: List<Fleet.FleetApp>) =
+        Fleet.Catalog("PC", "2.11.0", "b", "desktop",
+            true, "0.2.0", 10, false, null, 60, null,
+            null, apps)
+
+    @Test fun latestFilledAloneIsNotDiscrepancy() {
+        // Computer side: agreement + latest filled.
+        val app = Fleet.FleetApp(
+            "picket", "Picket", "available", true,
+            "1.4.0", "1.4.0", "100", null, "current",
+            false, installedPatchAt = "100",
+            presence = "installed",
+            presenceSource = "launching_reality",
+            lrInstalled = true,
+            latestFromOtherPc = true)
+        assertEquals(0, Fleet.discrepancyLines(
+            "MAC", catalog(listOf(app))).size)
+        assertTrue(Fleet.discrepancySummary(
+            "MAC", catalog(listOf(app)))
+            .contains("mismatches=0"))
+        // A real mismatch still annotates the fill.
+        val owed = app.copy(updateState = "current",
+            installedPatchAt = "50")
+        val lines = Fleet.discrepancyLines(
+            "MAC", catalog(listOf(owed)))
+        assertEquals(1, lines.size)
+        assertTrue(lines[0].contains(
+            "latest-filled-from-other-pc"))
+    }
+
+    @Test fun variantMatchIsNotPhoneDiscrepancy() {
+        val variants = listOf(
+            "PhotoCraftExpress_v0.2.11.apk|10|" +
+                "${now - 7200}|sha256:$cat",
+            "PhotoCraftExpress_v0.2.11-arm64.apk|9|" +
+                "${now - 7200}|sha256:$own")
+        val app = Fleet.FleetApp(
+            "photocraft", "PhotoCraft", "phone_web_only",
+            false, null, "0.2.11", null, null, null,
+            androidDigest = "sha256:$cat",
+            catalogVerifiedAt = now - 600,
+            androidVariants = variants,
+            latestFromOtherPc = true)
+        val install = Fleet.PhoneInstall(
+            "com.shawnrodis.photocraftexpress", true,
+            "0.2.11", 5, true,
+            lastUpdateTimeMs = (now - 3600) * 1000,
+            apkDigest = own)
+        val verdict = Fleet.OwnVerdict(
+            "Current", "digest-match",
+            "PhotoCraftExpress_v0.2.11-arm64.apk", true)
+        assertEquals(0, Fleet.phoneDiscrepancyLines(
+            "SERVER", catalog(listOf(app)),
+            mapOf("photocraft" to install),
+            mapOf("photocraft" to verdict), now).size)
+        // Not-installed + stale verification + filled
+        // latest: also not a discrepancy.
+        val absent = app.copy(
+            catalogVerifiedAt = now - 86_400)
+        assertEquals(0, Fleet.phoneDiscrepancyLines(
+            "SERVER", catalog(listOf(absent)),
+            mapOf("photocraft" to install.copy(
+                installed = false, versionName = null)),
+            mapOf("photocraft" to Fleet.OwnVerdict(
+                "Not installed", "not-installed")),
+            now).size)
+        // Equal version, no variant match, digest
+        // differs: still named, fill annotated.
+        val noVariant = app.copy(
+            androidVariants = emptyList())
+        val lines = Fleet.phoneDiscrepancyLines(
+            "SERVER", catalog(listOf(noVariant)),
+            mapOf("photocraft" to install),
+            mapOf("photocraft" to Fleet.OwnVerdict(
+                "Unknown",
+                "variant-or-ahead-digest-differs")),
+            now)
+        assertEquals(1, lines.size)
+        assertTrue(lines[0].contains("digest-differs"))
+        assertTrue(lines[0].contains(
+            "latest-filled-from-other-pc"))
+    }
+
+    @Test fun phoneVerdictTransitionKeyIgnoresChurn() {
+        val app = Fleet.FleetApp(
+            "toolbox", "Toolbox", "phone_web_only",
+            false, null, "1.3.22", null, null, null,
+            androidDigest = "sha256:$cat",
+            catalogVerifiedAt = now - 600,
+            androidVariants = listOf("x.apk|1|2|sha256:$cat"))
+        val install = Fleet.PhoneInstall(
+            "com.shawnrodis.toolbox", true, "1.3.22", 5,
+            true, apkDigest = own)
+        val verdict = Fleet.OwnVerdict(
+            "Update owed", "patch-digest-differs")
+        val key = Fleet.phoneVerdictTransitionKey(
+            app, install, verdict)
+        // Verified-at / variant-count / latest churn:
+        // same key, no re-log.
+        assertEquals(key, Fleet
+            .phoneVerdictTransitionKey(
+                app.copy(catalogVerifiedAt = now,
+                    androidVariants = emptyList(),
+                    latestVersion = "1.3.23"),
+                install, verdict))
+        // Verdict or catalog-digest change: new key.
+        assertTrue(key != Fleet
+            .phoneVerdictTransitionKey(app, install,
+                verdict.copy(verdict = "Current",
+                    reason = "digest-match")))
+        assertTrue(key != Fleet
+            .phoneVerdictTransitionKey(
+                app.copy(androidDigest =
+                    "sha256:${"c".repeat(64)}"),
+                install, verdict))
+        // Volatile age fields strip for discrepancy
+        // transition dedupe.
+        assertEquals(
+            Fleet.stripVolatileLogFields(
+                "fleet discrepancy summary MAC " +
+                    "mismatches=1 state_age_s=42 " +
+                    "catalog_age_s=99"),
+            Fleet.stripVolatileLogFields(
+                "fleet discrepancy summary MAC " +
+                    "mismatches=1 state_age_s=4200 " +
+                    "catalog_age_s=9900"))
+    }
+
+    @Test fun probeThrottleDecisions() {
+        // Known identity: no re-probe inside window,
+        // even forced; due after it.
+        assertEquals(false, identityProbeDue(
+            now, now + 60_000, force = true,
+            knownMachineId = true))
+        assertTrue(identityProbeDue(
+            now, now + IDENTITY_PROBE_THROTTLE_MS,
+            force = false, knownMachineId = true))
+        // Unknown identity: forced probes (pairing),
+        // unforced throttles.
+        assertTrue(identityProbeDue(
+            now, now + 60_000, force = true,
+            knownMachineId = false))
+        assertEquals(false, identityProbeDue(
+            now, now + 60_000, force = false,
+            knownMachineId = false))
+        assertTrue(identityProbeDue(
+            0, now, force = false,
+            knownMachineId = false))
+        // IPv6 candidate: polling throttles, manual
+        // always tries.
+        assertEquals(false, ipv6CandidateDue(
+            now, now + 30_000, manualOrTest = false))
+        assertTrue(ipv6CandidateDue(
+            now, now + 30_000, manualOrTest = true))
+        assertTrue(ipv6CandidateDue(
+            now, now + IPV6_CANDIDATE_THROTTLE_MS,
+            manualOrTest = false))
+        assertTrue(ProbeCounters.counters()
+            .contains("identity_probes="))
+        assertTrue(ProbeCounters.counters()
+            .contains("ipv6_candidate_throttled="))
+        assertTrue(ProbeCounters.counters()
+            .contains("presence_cache_hits="))
+    }
+
+    @Test fun parallelReadsAreGentleAndReadOnly() {
+        assertEquals(3, Fleet.COPY_ALL_SECTION_CONCURRENCY)
+        assertEquals(3, Routes.PARALLEL_LOG_READS_PER_PC)
+        assertTrue(Routes.parallelReadOnlyEligible(
+            "GET", "/power/logs?app=picket&lines=120",
+            optedIn = true))
+        // No opt-in, catalog, commands, POST: exclusive.
+        assertEquals(false, Routes
+            .parallelReadOnlyEligible(
+                "GET", "/power/logs?app=picket",
+                optedIn = false))
+        assertEquals(false, Routes
+            .parallelReadOnlyEligible(
+                "GET", "/power/logs?catalog=1",
+                optedIn = true))
+        assertEquals(false, Routes
+            .parallelReadOnlyEligible(
+                "POST", "/power/logs?app=picket",
+                optedIn = true))
+        assertEquals(false, Routes
+            .parallelReadOnlyEligible(
+                "GET", "/power/identity", optedIn = true))
+        assertTrue(Fleet.copyAllManifest(
+            emptyList(), 0, emptyList(), 1000)
+            .contains("section_concurrency_per_pc=3"))
+    }
+
+    @Test fun logProvenanceParsesFromCatalog() {
+        val o = org.json.JSONObject(
+            """{"computer":"BOSS MAC","apps":[
+              {"id":"papertrail","label":"PaperTrail",
+               "log_state":"available",
+               "log_source":"com.example.papertrailFlutter/papertrail_diagnostics.log",
+               "log_mtime":${now - 259200},
+               "log_age_secs":259200,"log_stale":true}]}""")
+        val app = Fleet.parseCatalog(o, "x").apps[0]
+        assertEquals(
+            "com.example.papertrailFlutter/" +
+                "papertrail_diagnostics.log",
+            app.logSource)
+        assertEquals(now - 259200, app.logMtime)
+        assertEquals(259200L, app.logAgeSecs)
+        assertEquals(true, app.logStale)
+    }
+}

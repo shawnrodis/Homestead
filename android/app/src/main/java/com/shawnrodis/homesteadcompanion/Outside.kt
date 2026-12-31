@@ -1363,11 +1363,52 @@ object Routes {
     private val lastRoute = ConcurrentHashMap<String, Rung>()
     private val lastRouteAt = ConcurrentHashMap<String, Long>()
     private val rungFailedAt = ConcurrentHashMap<String, Long>()
+    // Per-candidate IPv6 failure stamps for the
+    // polling throttle (manual/test always try).
+    private val ipv6CandidateFailedAt =
+        ConcurrentHashMap<String, Long>()
+    fun probeCounters(): String = ProbeCounters.counters()
     private val rungCooldownMs = ConcurrentHashMap<String, Long>()
     private val tcpSessions = ConcurrentHashMap<String, TcpHs1Session>()
     private val presenceCache = ConcurrentHashMap<String, Pair<Candidates, Long>>()
     private val presenceFetchedAt = ConcurrentHashMap<String, Long>()
-    private val callLocks = ConcurrentHashMap<String, Any>()
+    // Per-computer route lock: exclusive for commands/
+    // polling/catalog, shared (bounded) only for
+    // read-only fleet-log fetches during Copy all logs,
+    // so sections can fetch in parallel without ever
+    // racing a command or hammering the desktop.
+    private val callLocks = ConcurrentHashMap<String,
+        java.util.concurrent.locks.ReentrantReadWriteLock>()
+    private val parallelReadPermits =
+        ConcurrentHashMap<String,
+            java.util.concurrent.Semaphore>()
+    const val PARALLEL_LOG_READS_PER_PC = 3
+    private val parallelReadsTotal =
+        java.util.concurrent.atomic.AtomicLong(0)
+    private val parallelReadsInFlight =
+        java.util.concurrent.atomic.AtomicInteger(0)
+    private val parallelReadsMax =
+        java.util.concurrent.atomic.AtomicInteger(0)
+    fun parallelReadCounters(): String =
+        "parallel_log_reads_total=" +
+            "${parallelReadsTotal.get()} " +
+            "parallel_log_reads_in_flight=" +
+            "${parallelReadsInFlight.get()} " +
+            "parallel_log_reads_max=" +
+            "${parallelReadsMax.get()} " +
+            "parallel_log_reads_per_pc_cap=" +
+            "$PARALLEL_LOG_READS_PER_PC"
+
+    /** Pure: only fleet app-log GETs may share the
+     *  route lock, and only when the caller opted in
+     *  (Copy all logs, after the catalog proved the
+     *  route). Commands, catalog, stats, identity and
+     *  every POST stay exclusive. */
+    fun parallelReadOnlyEligible(
+        method: String, path: String,
+        optedIn: Boolean): Boolean =
+        optedIn && method == "GET" &&
+            path.startsWith("/power/logs?app=")
     // Last successful relay /power/stats per PC (atMs to body):
     // relay rides ntfy, so 1-second stats polling must not
     // publish a sealed frame every tick. Commands and find
@@ -1573,10 +1614,18 @@ object Routes {
             // that old can point at a previous DHCP lease;
             // the mailbox poll is throttled to 10 min below.
             nowSecs() - cached.second < 3600) {
+            ProbeCounters.presenceCacheHits
+                .incrementAndGet()
             return cached
         }
         if (!force && now - fetched < 10 * 60_000) {
-            if (cached != null) return cached
+            ProbeCounters.presenceThrottled
+                .incrementAndGet()
+            if (cached != null) {
+                ProbeCounters.presenceCacheHits
+                    .incrementAndGet()
+                return cached
+            }
             if (fetched != 0L) return null
         }
         val mailboxWait = MailboxBackoff
@@ -1590,6 +1639,8 @@ object Routes {
             return cached ?: presenceCache[pc.id]
         }
         presenceFetchedAt[pc.id] = now
+        ProbeCounters.presenceMailboxPolls
+            .incrementAndGet()
         val keys = Hs1Keys(token)
         // Desktop presence heartbeat is 6 h (change-driven
         // otherwise); look back 12 h so a heartbeat is never
@@ -1670,6 +1721,7 @@ object Routes {
         ctx: Context, pc: PairedPc, token: String, rung: Rung,
         method: String, path: String, body: JSONObject?,
         requestId: String, timeoutMs: Int, explicitTest: Boolean = false,
+        urgency: RouteUrgency = RouteUrgency.MANUAL,
     ): JSONObject {
         // One deadline for the whole rung: sub-steps
         // (targets, discovery, presence, publish, TCP,
@@ -1823,13 +1875,41 @@ object Routes {
                 return httpResult(pc, r)
             }
             Rung.IPV6 -> {
-                val candidates = (pc.ipv6 +
-                    (presence(ctx, pc)?.first?.ipv6 ?: emptyList())).distinct()
-                if (candidates.isEmpty())
+                ProbeCounters.ipv6RungAttempts
+                    .incrementAndGet()
+                // Known candidates need no mailbox poll:
+                // persisted presence only. Presence is
+                // polled (throttled/cached inside) only
+                // when no IPv6 candidate is known at all.
+                val known = (pc.ipv6 +
+                    (persistedPresence(ctx, pc)
+                        ?.first?.ipv6 ?: emptyList()))
+                    .distinct()
+                val candidates = if (known.isNotEmpty())
+                    known
+                else (presence(ctx, pc)?.first?.ipv6
+                    ?: emptyList()).distinct()
+                if (candidates.isEmpty()) {
+                    ProbeCounters.ipv6Failures
+                        .incrementAndGet()
                     throw RouteFailure(rung, "no IPv6 address known for this computer")
+                }
+                val manualOrTest = explicitTest ||
+                    urgency == RouteUrgency.MANUAL
                 var last: Exception? = null
+                var tried = 0
                 for ((index, host) in
                         candidates.withIndex()) {
+                    if (!ipv6CandidateDue(
+                            ipv6CandidateFailedAt[
+                                "${pc.id}|$host"] ?: 0L,
+                            System.currentTimeMillis(),
+                            manualOrTest)) {
+                        ProbeCounters
+                            .ipv6CandidateThrottled
+                            .incrementAndGet()
+                        continue
+                    }
                     val left = remainingMs()
                     if (left < 400 && index > 0) break
                     // Candidates share the rung budget;
@@ -1838,19 +1918,38 @@ object Routes {
                         (candidates.size - index - 1) *
                             800L, left)
                         .coerceAtLeast(400)
+                    tried++
+                    ProbeCounters.ipv6CandidateAttempts
+                        .incrementAndGet()
                     try {
-                        return hs1Tcp(ctx, pc, token, host, pc.port,
-                            method, path, body, requestId,
-                            share.toInt())
+                        val result = hs1Tcp(ctx, pc, token,
+                            host, pc.port, method, path,
+                            body, requestId, share.toInt())
+                        ipv6CandidateFailedAt.remove(
+                            "${pc.id}|$host")
+                        ProbeCounters.ipv6Successes
+                            .incrementAndGet()
+                        return result
                     } catch (e: ApiException) {
+                        ipv6CandidateFailedAt[
+                            "${pc.id}|$host"] =
+                            System.currentTimeMillis()
                         if (e.message?.contains("refused the") == true) throw e
                         last = e
                     } catch (e: Exception) {
+                        ipv6CandidateFailedAt[
+                            "${pc.id}|$host"] =
+                            System.currentTimeMillis()
                         last = e
                     }
                 }
+                ProbeCounters.ipv6Failures
+                    .incrementAndGet()
                 throw RouteFailure(rung,
-                    "IPv6 did not answer (${last?.let { plainReason(it) } ?: "unreachable"})")
+                    if (tried == 0)
+                        "IPv6 candidates throttled after " +
+                            "recent failures (polling)"
+                    else "IPv6 did not answer (${last?.let { plainReason(it) } ?: "unreachable"})")
             }
             Rung.MAPPED -> {
                 val presence = presence(ctx, pc,
@@ -2218,6 +2317,7 @@ object Routes {
         body: JSONObject? = null, timeoutMs: Int = 4000,
         urgency: RouteUrgency = RouteUrgency.MANUAL,
         ladderCapMs: Long? = null,
+        parallelReadOnly: Boolean = false,
     ): JSONObject {
         val token = Pcs.token(ctx, pc)
             ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
@@ -2235,8 +2335,48 @@ object Routes {
             throw ApiException(backoff.lastMessage
                 ?: "${pc.name} unreachable — asleep, off, or Homestead not running.")
         }
-        val lock = callLocks.getOrPut(pc.id) { Any() }
-        synchronized(lock) {
+        val rw = callLocks.getOrPut(pc.id) {
+            java.util.concurrent.locks
+                .ReentrantReadWriteLock(true) }
+        val parallel = parallelReadOnlyEligible(
+            method, path, parallelReadOnly)
+        if (!parallel) {
+            rw.writeLock().lock()
+            try {
+                return callLocked(ctx, pc, token, method,
+                    path, body, timeoutMs, urgency,
+                    ladderCapMs, backoff)
+            } finally { rw.writeLock().unlock() }
+        }
+        val permits = parallelReadPermits.getOrPut(pc.id) {
+            java.util.concurrent.Semaphore(
+                PARALLEL_LOG_READS_PER_PC, true) }
+        permits.acquire()
+        rw.readLock().lock()
+        val inFlight = parallelReadsInFlight
+            .incrementAndGet()
+        parallelReadsTotal.incrementAndGet()
+        parallelReadsMax.accumulateAndGet(inFlight) {
+            a, b -> maxOf(a, b) }
+        try {
+            return callLocked(ctx, pc, token, method,
+                path, body, timeoutMs, urgency,
+                ladderCapMs, backoff)
+        } finally {
+            parallelReadsInFlight.decrementAndGet()
+            rw.readLock().unlock()
+            permits.release()
+        }
+    }
+
+    private fun callLocked(
+        ctx: Context, pc: PairedPc, token: String,
+        method: String, path: String,
+        body: JSONObject?, timeoutMs: Int,
+        urgency: RouteUrgency, ladderCapMs: Long?,
+        backoff: LadderBackoff,
+    ): JSONObject {
+        run {
             val requestId = UUID.randomUUID().toString()
             clearVpnCooldownsIfTunnelUp(ctx)
             // Outside-network access is always on once paired;
@@ -2443,7 +2583,8 @@ object Routes {
                 val rungStartMs = System.currentTimeMillis()
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
-                        body, requestId, budget)
+                        body, requestId, budget,
+                        urgency = urgency)
                     // Proven contact invalidates every
                     // rung's earlier failure for this PC.
                     rungFailedAt.keys
@@ -2578,8 +2719,12 @@ object Routes {
         val presenceAgeMin = presence?.let {
             (nowSecs() - it.second) / 60
         }
+        DiagLog.log(ctx, "routes: test routes ${pc.name} " +
+            ProbeCounters.counters())
         return Rung.values().map { rung ->
             try {
+                ProbeCounters.testIdentityProbes
+                    .incrementAndGet()
                 val identity = attempt(ctx, pc, token, rung, "GET",
                     "/power/identity", null, UUID.randomUUID().toString(),
                     when (rung) {

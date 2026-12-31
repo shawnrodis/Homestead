@@ -8,7 +8,8 @@
 //! Unknown slug = 400, known slug with no log file =
 //! 404 `app_log_not_found` (distinct from an old desktop,
 //! which has no such endpoint at all). Catalog entries carry
-//! metadata only, never filesystem paths.
+//! metadata only, never absolute/user filesystem paths; a
+//! log's source is the candidate-relative label below.
 //!
 //! Launching Reality (LR) contract, shared with the LR app:
 //! state at `Launching Reality/state.json` (schema 1) —
@@ -398,9 +399,30 @@ fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
         }
         "masteringreality" => docs(&["Mastering Reality",
             "mastering-reality.log"]),
+        // Flutter on macOS writes under Application
+        // Support/<bundle-id>Flutter (com.example.
+        // papertrailFlutter), NOT the Windows Roaming
+        // com.example/papertrail_flutter layout. The
+        // Windows shape stays as the legacy second
+        // candidate on Mac so an old copy still shows
+        // (named stale by its header) instead of
+        // vanishing — but it never outranks the real
+        // Mac location (see find_app_log priority).
+        "papertrail" if is_macos => vec![
+            root.roaming.join("com.example.papertrailFlutter")
+                .join("papertrail_diagnostics.log"),
+            root.roaming.join("com.example")
+                .join("papertrail_flutter")
+                .join("papertrail_diagnostics.log")],
         "papertrail" => vec![root.roaming.join("com.example")
             .join("papertrail_flutter")
             .join("papertrail_diagnostics.log")],
+        "filenamerai" if is_macos => vec![
+            root.roaming.join("com.example.filenamerFlutter")
+                .join("filenamer_diagnostics.log"),
+            root.roaming.join("com.example")
+                .join("filenamer_flutter")
+                .join("filenamer_diagnostics.log")],
         "filenamerai" => vec![root.roaming.join("com.example")
             .join("filenamer_flutter")
             .join("filenamer_diagnostics.log")],
@@ -438,10 +460,64 @@ fn mtime(path: &Path) -> Option<SystemTime> {
         .and_then(|m| m.modified().ok())
 }
 
+/// Candidate-relative source label for a found log
+/// (pure): components after "Application Support" on
+/// Mac, else the last two components. Never carries
+/// a username or an absolute path, so it is safe in
+/// catalog metadata, log headers, and diagnostics.
+pub fn log_source_label(path: &Path) -> String {
+    let parts: Vec<String> = path.components()
+        .map(|c| c.as_os_str().to_string_lossy()
+            .into_owned())
+        .filter(|c| !c.is_empty() && c != "/")
+        .collect();
+    if let Some(i) = parts.iter()
+        .rposition(|c| c == "Application Support") {
+        if i + 1 < parts.len() {
+            return parts[i + 1..].join("/");
+        }
+    }
+    let start = parts.len().saturating_sub(2);
+    parts[start..].join("/")
+}
+
+/// Log age in seconds from its mtime epoch (pure).
+pub fn log_age_secs(mtime_epoch: Option<u64>,
+                    now: u64) -> Option<u64> {
+    mtime_epoch.map(|mt| now.saturating_sub(mt))
+}
+
+/// A log not written in 24 h is stale for header/
+/// catalog purposes: the app may simply not have
+/// run, or the file may be a legacy copy — either
+/// way the reader is warned instead of trusting it
+/// as current. Pure.
+pub const LOG_STALE_SECS: u64 = 24 * 3600;
+pub fn log_is_stale(mtime_epoch: Option<u64>,
+                    now: u64) -> bool {
+    log_age_secs(mtime_epoch, now)
+        .map(|age| age > LOG_STALE_SECS)
+        .unwrap_or(false)
+}
+
+fn epoch_of(t: SystemTime) -> Option<u64> {
+    t.duration_since(SystemTime::UNIX_EPOCH).ok()
+        .map(|d| d.as_secs())
+}
+
+fn now_epoch() -> u64 {
+    epoch_of(SystemTime::now()).unwrap_or(0)
+}
+
 /// Newest existing file among fixed candidates across all
 /// profiles (service: newest mtime wins across users).
 pub fn find_app_log(app: &FleetApp, roots: &[ProfileRoot])
     -> Option<PathBuf> {
+    find_app_log_for(app, roots, cfg!(target_os = "macos"))
+}
+
+fn find_app_log_for(app: &FleetApp, roots: &[ProfileRoot],
+                    is_macos: bool) -> Option<PathBuf> {
     let mut best: Option<(SystemTime, PathBuf)> = None;
     let mut consider = |path: PathBuf| {
         if let Some(t) = mtime(&path) {
@@ -451,10 +527,46 @@ pub fn find_app_log(app: &FleetApp, roots: &[ProfileRoot])
             }
         }
     };
-    for root in roots {
-        for path in candidate_paths(app, root) {
-            consider(path);
+    // PaperTrail/File Namer AI: candidate order is
+    // priority, not a newest-mtime contest. A legacy
+    // copy touched after the real Mac log (or a scan
+    // hit in a stale vendor folder) must not shadow
+    // the primary location; legacy/scan are fallback
+    // only when the primary does not exist.
+    if matches!(app.slug, "papertrail" | "filenamerai") {
+        let tiers = roots.iter()
+            .map(|r| candidate_paths_for(app, r, is_macos).len())
+            .max().unwrap_or(0);
+        for tier in 0..tiers {
+            let mut tier_best: Option<(SystemTime, PathBuf)> =
+                None;
+            for root in roots {
+                if let Some(path) =
+                    candidate_paths_for(app, root, is_macos)
+                        .into_iter().nth(tier) {
+                    if let Some(t) = mtime(&path) {
+                        if tier_best.as_ref()
+                            .map(|(bt, _)| t > *bt)
+                            .unwrap_or(true) {
+                            tier_best = Some((t, path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, path)) = tier_best {
+                return Some(path);
+            }
         }
+        // No fixed candidate: fall through to the scan.
+    } else {
+        for root in roots {
+            for path in candidate_paths_for(
+                app, root, is_macos) {
+                consider(path);
+            }
+        }
+    }
+    for root in roots {
         if let Some(name) = scan_filename(app.slug) {
             // Roaming\*\name and Roaming\*\*\name. Directory
             // names come from the filesystem, never from the
@@ -1229,7 +1341,8 @@ pub fn lr_catalog_authority(lr: &Value, now: u64)
     }
 }
 
-/// Catalog metadata for every registry app. No paths.
+/// Catalog metadata for every registry app. No absolute
+/// paths (log_source is candidate-relative only).
 pub fn catalog_json(roots: &[ProfileRoot], lr: &Value) -> Vec<Value> {
     catalog_json_with_base(roots, lr, None)
 }
@@ -1244,33 +1357,35 @@ pub fn catalog_json_with_base(
         let (lr_installed, installed_version, latest) =
             app_versions(app.slug, lr);
         let entry = lr_entry(app, lr);
-        let (log_state, log_mtime, log_size, crash) =
+        let (log_state, log_mtime, log_size, crash,
+             log_source) =
             if app.kind == "phone_web_only" {
-                ("phone_web_only", None, None, None)
+                ("phone_web_only", None, None, None, None)
             } else if app.slug == "homestead" {
-                ("available", None, None, None)
+                ("available", None, None, None, None)
             } else {
                 match find_app_log(app, roots) {
                     Some(path) => {
                         let meta = std::fs::metadata(&path).ok();
                         let mt = meta.as_ref()
                             .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.duration_since(
-                                SystemTime::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs());
+                            .and_then(epoch_of);
                         let size = meta.map(|m| m.len());
-                        let now = SystemTime::now()
-                            .duration_since(
-                                SystemTime::UNIX_EPOCH)
-                            .map(|d| d.as_secs()).unwrap_or(0);
                         let crash = read_tail_cached(&path, CRASH_SCAN_BYTES)
                             .and_then(|t|
-                                crash_hint_fresh(&t, mt, now));
-                        ("available", mt, size, crash)
+                                crash_hint_fresh(&t, mt,
+                                    now_epoch()));
+                        ("available", mt, size, crash,
+                         Some(log_source_label(&path)))
                     }
-                    None => ("not_found", None, None, None),
+                    None => ("not_found", None, None, None,
+                             None),
                 }
             };
+        let log_now = now_epoch();
+        let log_age = log_age_secs(log_mtime, log_now);
+        let log_stale = log_mtime
+            .map(|_| log_is_stale(log_mtime, log_now));
         let evidence = if app.kind == "phone_web_only" {
             None
         } else {
@@ -1280,7 +1395,9 @@ pub fn catalog_json_with_base(
             presence_verdict(lr_installed, evidence,
                 log_state == "available",
                 app.slug == "homestead");
-        json!({
+        // Log provenance rides as map inserts: the
+        // json! literal is at the macro recursion limit.
+        let mut out = json!({
             "id": app.slug,
             "label": app.label,
             "log_state": log_state,
@@ -1361,7 +1478,13 @@ pub fn catalog_json_with_base(
                     .as_bool()),
             "platform_reason": entry.and_then(|e|
                 clean_str_n(&e["platform_reason"], 120)),
-        })
+        });
+        if let Some(o) = out.as_object_mut() {
+            o.insert("log_source".into(), json!(log_source));
+            o.insert("log_age_secs".into(), json!(log_age));
+            o.insert("log_stale".into(), json!(log_stale));
+        }
+        out
     }).collect()
 }
 
@@ -1596,6 +1719,23 @@ pub fn app_log_text(
     installed_version: Option<&str>, latest: Option<&str>,
     raw_tail: &str, lines: usize,
 ) -> (String, usize, usize) {
+    app_log_text_with_source(app, computer, timestamp,
+        installed_version, latest, raw_tail, lines,
+        None, None, now_epoch())
+}
+
+/// app_log_text plus the log's provenance header:
+/// log_source (candidate-relative), mtime epoch, age,
+/// and a stale warning past 24 h — so a legacy/wrong
+/// copy is named in the bundle instead of reading as
+/// the app's current log. Pure given [now].
+pub fn app_log_text_with_source(
+    app: &FleetApp, computer: &str, timestamp: &str,
+    installed_version: Option<&str>, latest: Option<&str>,
+    raw_tail: &str, lines: usize,
+    log_source: Option<&str>, log_mtime: Option<u64>,
+    now: u64,
+) -> (String, usize, usize) {
     let clean: Vec<String> = raw_tail.lines()
         .map(crate::hap::sanitize_log_line).collect();
     let total = clean.len();
@@ -1618,11 +1758,27 @@ pub fn app_log_text(
             }, errors,
             "cpu_temp_c=unknown throttling=unknown fallback=unknown")
     };
-    let header = format!(
-        "{health}\n{} logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\napp={} installed_version={} latest_version={}",
+    let age = log_age_secs(log_mtime, now);
+    let stale = log_is_stale(log_mtime, now);
+    let mut header = format!(
+        "{health}\n{} logs — {computer} (fetched {timestamp}, newest {kept} of {total} lines)\napp={} installed_version={} latest_version={} log_source={} log_mtime_epoch={} log_age_s={} log_stale={}",
         app.label, app.slug,
         installed_version.unwrap_or("unknown"),
-        latest.unwrap_or("unknown"));
+        latest.unwrap_or("unknown"),
+        log_source.unwrap_or("unknown"),
+        log_mtime.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        age.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        if log_mtime.is_some() {
+            stale.to_string()
+        } else { "unknown".into() });
+    if stale {
+        header += &format!(
+            "\nWARNING: log is stale (age {}s, source {}) — the app may not have run recently, or this is a legacy copy; do not read it as current",
+            age.unwrap_or(0),
+            log_source.unwrap_or("unknown"));
+    }
     let mut start = total - kept;
     loop {
         let body = clean[start..].join("\n");
@@ -1636,11 +1792,30 @@ pub fn app_log_text(
     }
 }
 
+/// One fetched app log plus its provenance.
+pub struct AppLogFetch {
+    pub raw: String,
+    pub source: String,
+    pub mtime_epoch: Option<u64>,
+    pub size: Option<u64>,
+}
+
 /// Fetch one app's log sections text (main + LR crash log
 /// when present). None = no log file found.
 pub fn fetch_app_log_raw(app: &FleetApp, roots: &[ProfileRoot],
                          lines: usize) -> Option<String> {
+    fetch_app_log(app, roots, lines).map(|f| f.raw)
+}
+
+pub fn fetch_app_log(app: &FleetApp, roots: &[ProfileRoot],
+                     lines: usize) -> Option<AppLogFetch> {
     let path = find_app_log(app, roots)?;
+    let source = log_source_label(&path);
+    let meta = std::fs::metadata(&path).ok();
+    let mtime_epoch = meta.as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(epoch_of);
+    let size = meta.map(|m| m.len());
     let mut tail = read_tail_cached(&path, TAIL_BYTES)?;
     let _ = lines;
     if app.slug == "launching-reality" {
@@ -1675,7 +1850,8 @@ pub fn fetch_app_log_raw(app: &FleetApp, roots: &[ProfileRoot],
             }
         }
     }
-    Some(tail)
+    Some(AppLogFetch { raw: tail, source,
+                       mtime_epoch, size })
 }
 
 
@@ -2158,6 +2334,77 @@ mod tests {
         // Application Support, not a Documents parent.
         assert_eq!(app_presence_evidence_for(
             mastering, &[root], true), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mac_flutter_log_candidates_primary_then_legacy() {
+        let (dir, mut root) = temp_root("macflutter");
+        root.roaming = dir.join("Library")
+            .join("Application Support");
+        std::fs::create_dir_all(&root.roaming).unwrap();
+        for (slug, primary, legacy, file) in [
+            ("papertrail", "com.example.papertrailFlutter",
+             "papertrail_flutter",
+             "papertrail_diagnostics.log"),
+            ("filenamerai", "com.example.filenamerFlutter",
+             "filenamer_flutter",
+             "filenamer_diagnostics.log"),
+        ] {
+            let app = fleet_app(slug).unwrap();
+            let cands = candidate_paths_for(app, &root, true);
+            assert_eq!(cands, vec![
+                root.roaming.join(primary).join(file),
+                root.roaming.join("com.example")
+                    .join(legacy).join(file)], "{slug}");
+            // Windows keeps the Roaming shape only.
+            assert_eq!(candidate_paths_for(app, &root, false),
+                vec![cands[1].clone()], "{slug}");
+            // Legacy alone is found (fallback); once the
+            // primary exists it wins even if legacy was
+            // written later — priority, not mtime.
+            std::fs::create_dir_all(
+                cands[1].parent().unwrap()).unwrap();
+            std::fs::write(&cands[1], "legacy\n").unwrap();
+            assert_eq!(find_app_log_for(
+                app, &[root.clone()], true),
+                Some(cands[1].clone()), "{slug}");
+            std::fs::create_dir_all(
+                cands[0].parent().unwrap()).unwrap();
+            std::fs::write(&cands[0], "primary\n")
+                .unwrap();
+            std::fs::write(&cands[1], "legacy newer\n")
+                .unwrap();
+            assert_eq!(find_app_log_for(
+                app, &[root.clone()], true),
+                Some(cands[0].clone()), "{slug}");
+            assert_eq!(log_source_label(&cands[0]),
+                format!("{primary}/{file}"));
+        }
+        // Header provenance + stale warning (pure).
+        let app = fleet_app("papertrail").unwrap();
+        let now = 2_000_000_000u64;
+        let (text, _, _) = app_log_text_with_source(
+            app, "BOSS MAC", "2026-12-30 22:00:00",
+            Some("0.3.0"), Some("0.3.0"), "ran\n", 120,
+            Some("com.example.papertrailFlutter/papertrail_diagnostics.log"),
+            Some(now - 3 * 24 * 3600), now);
+        assert!(text.contains(
+            "log_source=com.example.papertrailFlutter/papertrail_diagnostics.log"), "{text}");
+        assert!(text.contains(&format!(
+            "log_mtime_epoch={}", now - 3 * 24 * 3600)));
+        assert!(text.contains("log_age_s=259200"));
+        assert!(text.contains("log_stale=true"));
+        assert!(text.contains("WARNING: log is stale"));
+        let (fresh, _, _) = app_log_text_with_source(
+            app, "BOSS MAC", "2026-12-30 22:00:00",
+            None, None, "ran\n", 120, Some("x/y.log"),
+            Some(now - 60), now);
+        assert!(fresh.contains("log_stale=false"));
+        assert!(!fresh.contains("WARNING: log is stale"));
+        assert!(log_is_stale(Some(now - LOG_STALE_SECS - 1),
+            now));
+        assert!(!log_is_stale(None, now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -589,11 +589,14 @@ object Power {
              pc: PairedPc? = Pcs.selected(ctx),
              body: org.json.JSONObject? = null,
              urgency: RouteUrgency = RouteUrgency.MANUAL,
-             ladderCapMs: Long? = null): org.json.JSONObject {
+             ladderCapMs: Long? = null,
+             parallelReadOnly: Boolean = false)
+        : org.json.JSONObject {
         val target = pc ?: throw ApiException(
             "No paired desktop power endpoint — pair with desktop in Accounts.")
         return Routes.call(ctx, target, method, path, body,
-            timeoutMs, urgency, ladderCapMs)
+            timeoutMs, urgency, ladderCapMs,
+            parallelReadOnly)
     }
 
     /** Seconds since this computer last proved reachable
@@ -670,9 +673,25 @@ object Power {
             cleanStr(o, "os"), cleanStr(o, "version"), host, port)
     }
 
+    // Last identity probe per computer (success or
+    // failure), for the reconcile throttle/cache.
+    private val lastIdentityProbeMs =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    fun probeCounters(): String = ProbeCounters.counters()
+
     /** Identity via whichever ladder rung answers. Blocking. */
     fun identity(ctx: Context, pc: PairedPc, timeoutMs: Int = 3000): Identity {
-        val o = call(ctx, "GET", "/power/identity", timeoutMs = timeoutMs, pc = pc)
+        ProbeCounters.identityProbes.incrementAndGet()
+        lastIdentityProbeMs[pc.id] =
+            System.currentTimeMillis()
+        val o = try {
+            call(ctx, "GET", "/power/identity",
+                timeoutMs = timeoutMs, pc = pc)
+        } catch (e: Exception) {
+            ProbeCounters.identityFailures
+                .incrementAndGet()
+            throw e
+        }
         val id = cleanStr(o, "machine_id")
             ?: throw ApiException("answered without a machine id — update desktop Homestead")
         return Identity(id, cleanStr(o, "hostname") ?: pc.name,
@@ -696,10 +715,30 @@ object Power {
             lastReconcileMs = now
             val before = Pcs.list(ctx)
             if (before.isEmpty()) return false
+            var probed = 0
+            var cached = 0
             for (pc in before) {
                 // A merge earlier in this sweep may have absorbed it.
                 val current = Pcs.list(ctx).firstOrNull { it.id == pc.id }
                     ?: continue
+                // Known identity + recent probe = cache
+                // hit, even when forced: pull-to-refresh
+                // must not identity-probe every computer
+                // (each probe can climb the ladder).
+                val known = current.machineId.isNotEmpty()
+                if (!identityProbeDue(
+                        lastIdentityProbeMs[current.id]
+                            ?: 0L,
+                        System.currentTimeMillis(), force,
+                        known)) {
+                    cached++
+                    if (known) ProbeCounters
+                        .identityCacheHits.incrementAndGet()
+                    else ProbeCounters.identityThrottled
+                        .incrementAndGet()
+                    continue
+                }
+                probed++
                 try {
                     val id = identity(ctx, current, timeoutMs = 2500)
                     // A Mac's desktop may still report the generic
@@ -718,6 +757,11 @@ object Power {
             Pcs.mergeDuplicates(ctx)
             val after = Pcs.list(ctx)
             val changed = after != before
+            DiagLog.log(ctx, "pcs: reconcile " +
+                "force=$force probed=$probed " +
+                "cached_or_throttled=$cached " +
+                "changed=$changed " +
+                ProbeCounters.counters())
             if (changed) DiagLog.log(ctx,
                 "pcs: reconcile healed list ${before.size} -> ${after.size} PC(s)")
             return changed

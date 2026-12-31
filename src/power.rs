@@ -1711,10 +1711,22 @@ fn fleet_dispatch(
                 crate::hap::tstat_log(&format!(
                     "power: fleet logs delta app={slug} offset={offset} next_offset={next} rotated={rotated} gzip={} peer={}",
                     gz.is_some(), peer_identity_label(body)));
+                let dmeta = std::fs::metadata(&path).ok();
+                let dmtime = dmeta.as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(
+                        std::time::SystemTime::UNIX_EPOCH)
+                        .ok()).map(|d| d.as_secs());
                 return (200, envelope(json!({
                     "app": slug, "label": app.label,
                     "installed_version": installed_version,
                     "latest_version": latest,
+                    "log_source": log_source_label(&path),
+                    "log_mtime": dmtime,
+                    "log_age_secs":
+                        log_age_secs(dmtime, now),
+                    "log_stale": dmtime.map(|_|
+                        log_is_stale(dmtime, now)),
                     "offset": offset, "next_offset": next,
                     "rotated": rotated,
                     "lines_returned": clean.len(),
@@ -1730,7 +1742,7 @@ fn fleet_dispatch(
             "detail": "no log file to pull a delta from",
         }), None);
     }
-    let Some(raw) = fetch_app_log_raw(app, &roots, lines) else {
+    let Some(fetched) = fetch_app_log(app, &roots, lines) else {
         crate::hap::tstat_log(&format!(
             "power: fleet logs app={slug} not found served_by={served_by} peer={}",
             peer_identity_label(body)));
@@ -1742,15 +1754,27 @@ fn fleet_dispatch(
                 app.label, hostname()),
         }), None);
     };
-    let (text, kept, total) = app_log_text(
+    let raw = &fetched.raw;
+    let (text, kept, total) = app_log_text_with_source(
         app, &hostname(), &stamp,
         installed_version.as_deref(), latest.as_deref(),
-        &raw, lines);
-    let crash = crash_hint(&raw);
+        raw, lines, Some(&fetched.source),
+        fetched.mtime_epoch, now);
+    let crash = crash_hint(raw);
+    let log_age = log_age_secs(fetched.mtime_epoch, now);
+    let log_stale = fetched.mtime_epoch
+        .map(|_| log_is_stale(fetched.mtime_epoch, now));
     crate::hap::tstat_log(&format!(
-        "power: fleet logs fetched app={slug} lines={kept}/{total} installed_version={} latest_version={} crash_suspected={} served_by={served_by} peer={}",
+        "power: fleet logs fetched app={slug} lines={kept}/{total} installed_version={} latest_version={} log_source={} log_mtime_epoch={} log_age_s={} log_stale={} crash_suspected={} served_by={served_by} peer={}",
         installed_version.as_deref().unwrap_or("unknown"),
         latest.as_deref().unwrap_or("unknown"),
+        fetched.source,
+        fetched.mtime_epoch.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        log_age.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        log_stale.map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into()),
         crash.is_some(), peer_identity_label(body)));
     let gz = if want_gzip {
         gzip_b64(&text).filter(|g| g.len() < text.len())
@@ -1769,6 +1793,11 @@ fn fleet_dispatch(
         "latest_version": latest,
         "catalog_age_secs": lr["catalog"]["age_secs"],
         "catalog_stale": lr["stale"],
+        "log_source": fetched.source,
+        "log_mtime": fetched.mtime_epoch,
+        "log_age_secs": log_age,
+        "log_stale": log_stale,
+        "log_size": fetched.size,
         "crash_suspected": crash.is_some(),
         "crash_hint": crash,
         "lines_requested": lines,
