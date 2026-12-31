@@ -1250,3 +1250,18 @@ class FleetRefreshSpeedTest {
             .contains("age unknown"))
     }
 }
+
+class ExpandedRowTest {
+    // Options expand under the tapped tile's row only —
+    // never as a panel at the bottom of the whole list.
+    @Test fun panelBelongsToTappedRowOnly() {
+        val rows = listOf(listOf("a", "b"), listOf("c", "d"),
+            listOf("e"))
+        assertEquals("b", expandedInRow(rows[0], "b") { it })
+        assertNull(expandedInRow(rows[1], "b") { it })
+        assertNull(expandedInRow(rows[2], "b") { it })
+        assertEquals("e", expandedInRow(rows[2], "e") { it })
+        assertNull(expandedInRow(rows[0], null) { it })
+        assertNull(expandedInRow(rows[0], "gone") { it })
+    }
+}

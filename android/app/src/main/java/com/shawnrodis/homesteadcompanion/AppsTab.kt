@@ -1,6 +1,7 @@
 package com.shawnrodis.homesteadcompanion
 
 import android.graphics.Bitmap
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -522,6 +523,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         pcs.forEach { pc ->
             ActionChip(pc.name, filled = pc.id == selected?.id) {
                 selectedId = pc.id
+                expandedId = null
                 DiagLog.log(ctx, "fleet fetch: computer " +
                     "chooser -> ${pc.name}")
             }
@@ -692,7 +694,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // Tile grid, Launching Reality style: icon, name,
     // status, versions, patch/updated. Two columns on a
     // phone in portrait, more when wider. Tap a tile to
-    // expand its actions below the grid.
+    // expand its options inline under that tile's row.
     // Separate sections per device: the selected
     // computer's apps, this phone's mobile apps, and
     // web/HTML apps. Platform gating applies inside
@@ -708,108 +710,45 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             it.logState == "phone_web_only" &&
                 Fleet.phoneWeb(it)?.androidPackage == null },
     ).filter { it.second.isNotEmpty() }
-    sections.forEach { (title, sectionApps) ->
-        Text(title, color = Dim, fontSize = 12.sp,
-            fontWeight = FontWeight.Bold)
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val columns = (maxWidth / 170.dp).toInt()
-                .coerceIn(2, 4)
-            Column(verticalArrangement =
-                Arrangement.spacedBy(10.dp)) {
-                sectionApps.chunked(columns)
-                    .forEach { rowApps ->
-                    Row(horizontalArrangement =
-                        Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()) {
-                        rowApps.forEach { app ->
-                        key(app.id) {
-                            AppTile(selected, app,
-                                expanded = expandedId == app.id,
-                                busy = busyApps[selected.id + "|" + app.id] == true,
-                                progress = progress[selected.id + "|" + app.id],
-                                modifier = Modifier.weight(1f),
-                                onPrimary = { action ->
-                                    queueAction(selected, action,
-                                        app) { refresh("app-action") }
-                                },
-                                phoneInstall = remember(
-                                    app.id, app.latestVersion) {
-                                    if (app.logState ==
-                                        "phone_web_only")
-                                        Fleet.detectPhoneApp(ctx, app)
-                                    else null
-                                },
-                                onPhonePrimary = {
-                                    val pw = Fleet.phoneWeb(app)
-                                    val install =
-                                        Fleet.detectPhoneApp(ctx, app)
-                                    val verdict = Fleet.phoneVerdict(
-                                        install, app.latestVersion)
-                                    DiagLog.log(ctx,
-                                        "fleet tile ${app.id}: " +
-                                            "phone primary " +
-                                            "verdict=$verdict " +
-                                            "installed=" +
-                                            "${install?.installed} " +
-                                            "version=" +
-                                            "${install?.versionName}")
-                                    when {
-                                        verdict == "Update owed" ||
-                                            verdict ==
-                                                "Not installed" ->
-                                            confirmPhoneInstall = app
-                                        install?.launchable == true &&
-                                            app.id != "companion" ->
-                                            pw?.androidPackage?.let {
-                                                ctx.packageManager
-                                                    .getLaunchIntentForPackage(it)
-                                                    ?.let { i ->
-                                                        ctx.startActivity(i)
-                                                    }
-                                            }
-                                        pw?.webUrl != null ->
-                                            openUrl(ctx, pw.webUrl)
-                                        else -> expandedId = app.id
-                                    }
-                                }) {
-                                expandedId =
-                                    if (expandedId == app.id) null
-                                    else app.id
-                                DiagLog.log(ctx, "fleet tile " +
-                                    "${app.id} on ${selected.name}: " +
-                                    if (expandedId == app.id)
-                                        "expanded (actions shown)"
-                                    else "collapsed")
-                            }
-                        }
-                        }
-                        repeat(columns - rowApps.size) {
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    tileApps(catalog.apps)
-        .firstOrNull { it.id == expandedId }?.let { app ->
+    // Per-app options expand inline, directly under the
+    // tapped tile's row in its own section — no bottom
+    // sheet and no panel stranded at the end of the list.
+    // Same actions/gating as before, compact chrome: the
+    // tile above already carries icon/name/versions.
+    val expandedPanel: @Composable (Fleet.FleetApp) -> Unit =
+        { app ->
         val verdict = Fleet.updateVerdict(app)
         val appBusy = busyApps[selected.id + "|" + app.id] == true
         val phoneOnly = app.logState == "phone_web_only"
-        CardBox(borderColor = Accent) {
+        Column(Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Card)
+            .border(1.5.dp, Accent, RoundedCornerShape(12.dp))
+            .animateContentSize()
+            .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AppIcon(selected, app, 40.dp)
-                Spacer(Modifier.width(10.dp))
+                AppIcon(selected, app, 28.dp)
+                Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(app.label, fontWeight = FontWeight.Bold,
-                        color = Txt, fontSize = 15.sp)
+                        color = Txt, fontSize = 13.sp)
                     Text(installedLine(app), color = Dim,
                         fontSize = 11.sp)
                 }
-                Text(verdict, fontSize = 12.sp,
+                Text(verdict, fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = verdictColor(verdict))
+                Text("✕", color = Dim, fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable {
+                            expandedId = null
+                            DiagLog.log(ctx, "fleet tile " +
+                                "${app.id} on ${selected.name}: " +
+                                "collapsed (inline panel ✕)")
+                        }
+                        .padding(start = 10.dp, end = 2.dp))
             }
             Text("Patch: " +
                 Fleet.timeLabel(app.installedPatchAt
@@ -989,6 +928,93 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         ActionChip("Logs", enabled = !appBusy) {
                             logsFor = app }
                     }
+                }
+            }
+        }
+    }
+
+    sections.forEach { (title, sectionApps) ->
+        Text(title, color = Dim, fontSize = 12.sp,
+            fontWeight = FontWeight.Bold)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val columns = (maxWidth / 170.dp).toInt()
+                .coerceIn(2, 4)
+            Column(Modifier.animateContentSize(),
+                verticalArrangement =
+                    Arrangement.spacedBy(10.dp)) {
+                sectionApps.chunked(columns)
+                    .forEach { rowApps ->
+                    Row(horizontalArrangement =
+                        Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()) {
+                        rowApps.forEach { app ->
+                        key(app.id) {
+                            AppTile(selected, app,
+                                expanded = expandedId == app.id,
+                                busy = busyApps[selected.id + "|" + app.id] == true,
+                                progress = progress[selected.id + "|" + app.id],
+                                modifier = Modifier.weight(1f),
+                                onPrimary = { action ->
+                                    queueAction(selected, action,
+                                        app) { refresh("app-action") }
+                                },
+                                phoneInstall = remember(
+                                    app.id, app.latestVersion) {
+                                    if (app.logState ==
+                                        "phone_web_only")
+                                        Fleet.detectPhoneApp(ctx, app)
+                                    else null
+                                },
+                                onPhonePrimary = {
+                                    val pw = Fleet.phoneWeb(app)
+                                    val install =
+                                        Fleet.detectPhoneApp(ctx, app)
+                                    val verdict = Fleet.phoneVerdict(
+                                        install, app.latestVersion)
+                                    DiagLog.log(ctx,
+                                        "fleet tile ${app.id}: " +
+                                            "phone primary " +
+                                            "verdict=$verdict " +
+                                            "installed=" +
+                                            "${install?.installed} " +
+                                            "version=" +
+                                            "${install?.versionName}")
+                                    when {
+                                        verdict == "Update owed" ||
+                                            verdict ==
+                                                "Not installed" ->
+                                            confirmPhoneInstall = app
+                                        install?.launchable == true &&
+                                            app.id != "companion" ->
+                                            pw?.androidPackage?.let {
+                                                ctx.packageManager
+                                                    .getLaunchIntentForPackage(it)
+                                                    ?.let { i ->
+                                                        ctx.startActivity(i)
+                                                    }
+                                            }
+                                        pw?.webUrl != null ->
+                                            openUrl(ctx, pw.webUrl)
+                                        else -> expandedId = app.id
+                                    }
+                                }) {
+                                expandedId =
+                                    if (expandedId == app.id) null
+                                    else app.id
+                                DiagLog.log(ctx, "fleet tile " +
+                                    "${app.id} on ${selected.name}: " +
+                                    if (expandedId == app.id)
+                                        "expanded inline under its row"
+                                    else "collapsed")
+                            }
+                        }
+                        }
+                        repeat(columns - rowApps.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                    expandedInRow(rowApps, expandedId) { it.id }
+                        ?.let { expandedPanel(it) }
                 }
             }
         }
@@ -1279,7 +1305,7 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             softWrap = false, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.weight(1f))
         // One primary action on the tile; everything else
-        // is in the overflow panel (tap tile / ···).
+        // expands inline under the row (tap tile / ···).
         // Progress and crash detail live there too, so
         // tiles stay even.
         Row(verticalAlignment = Alignment.CenterVertically,
@@ -1308,11 +1334,21 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
                 ActionChip("Details", enabled = !busy) { onTap() }
             }
             Spacer(Modifier.weight(1f))
-            Text("···", color = Dim, fontSize = 14.sp,
+            Text(if (expanded) "▴" else "···",
+                color = if (expanded) Accent else Dim,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.Bold)
         }
     }
 }
+
+/** The expanded app when it sits in this row, else null:
+ *  the options panel renders directly under that row and
+ *  nowhere else (never at the bottom of the list). */
+fun <T> expandedInRow(row: List<T>, expandedId: String?,
+                      id: (T) -> String): T? =
+    if (expandedId == null) null
+    else row.firstOrNull { id(it) == expandedId }
 
 /** Companion itself as a phone tile in the grid. */
 /** Catalog apps with the Companion tile merged in: the
