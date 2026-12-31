@@ -533,7 +533,14 @@ object Fleet {
         val gz = str(o, "log_gzip_b64")
         if (gz != null) {
             try { return gunzipB64(gz) } catch (e: Exception) {
-                // Fall through to plain if present.
+                // Plain fallback only when actually present;
+                // a corrupt gzip body must read as a named
+                // failure, never as an empty log.
+                val plain = o.optString("log")
+                if (plain.isNotEmpty()) return plain
+                throw ApiException("log gzip decode failed " +
+                    "(${e.javaClass.simpleName}) and no plain " +
+                    "log body was sent")
             }
         }
         return o.optString("log")
@@ -548,7 +555,113 @@ object Fleet {
         // gets a bigger newest tail than fleet sections).
         val maxLines: Int? = null,
         val maxChars: Int? = null,
+        // Manifest accounting: every expected section is
+        // exactly one of included / missing / failed, so
+        // expected = included + missing + failed always
+        // reconciles. Missing = explicit placeholder
+        // (not installed, no log, phone/web only,
+        // unreachable, empty log), never a silent omission.
+        val status: String = "included",
+        val reason: String? = null,
+        // Computer name, or "this phone", for per-group
+        // manifest counts.
+        val group: String? = null,
+        // Total lines at the source when the fetch itself
+        // returned a newest tail (server-side truncation
+        // counts in the manifest too).
+        val sourceLines: Int? = null,
     )
+
+    /** The 12 catalog apps (mirrors the desktop registry):
+     *  the expected app sections per computer, so an
+     *  unreachable computer or a short catalog still
+     *  accounts for every app explicitly. */
+    val EXPECTED_FLEET_APPS = listOf(
+        "homestead" to "Homestead",
+        "picket" to "Picket",
+        "launching-reality" to "Launching Reality",
+        "utilitycloset" to "Utility Closet",
+        "masteringreality" to "Mastering Reality",
+        "papertrail" to "PaperTrail",
+        "filenamerai" to "File Namer AI",
+        "levelingreality" to "Leveling Reality",
+        "photocraft" to "PhotoCraft",
+        "toolbox" to "Toolbox",
+        "lumpiacraft" to "Lumpiacraft",
+        "companion" to "Homestead Companion")
+
+    /** True when a section body loses lines/chars to its
+     *  bound, or the fetch already returned a tail of a
+     *  longer source log. Pure. */
+    fun sectionTruncated(section: BundleSection,
+                         maxLines: Int = 120,
+                         maxChars: Int = 6000): Boolean {
+        val body = section.body ?: return false
+        if (body.isBlank()) return false
+        val lines = body.lines()
+        if (section.sourceLines != null &&
+            section.sourceLines > lines.size) return true
+        if (lines.size > (section.maxLines ?: maxLines))
+            return true
+        val kept = lines.takeLast(
+            section.maxLines ?: maxLines)
+            .joinToString("\n")
+        return kept.length > (section.maxChars ?: maxChars)
+    }
+
+    /** Manifest block for the bundle header (pure):
+     *  expected/included/missing/failed/truncated counts,
+     *  per-group app counts, and every missing/failed
+     *  section named with its reason. Counts reconcile
+     *  by construction; a mismatch is stated, not hidden. */
+    fun bundleManifest(sections: List<BundleSection>,
+                       expected: Int): String {
+        fun n(status: String) =
+            sections.count { it.status == status }
+        val included = n("included")
+        val missing = n("missing")
+        val failed = n("failed")
+        val truncated = sections.count {
+            sectionTruncated(it) }
+        val accounted = included + missing + failed
+        val reconcile = if (expected == sections.size &&
+            accounted == sections.size) "ok"
+            else "MISMATCH expected=$expected " +
+                "sections=${sections.size} " +
+                "accounted=$accounted"
+        val groups = sections.groupBy {
+            it.group ?: "ungrouped" }
+        val perGroup = groups.entries.joinToString("; ") {
+            (group, gs) ->
+            "$group sections=${gs.size} " +
+                "included=${gs.count {
+                    it.status == "included" }} " +
+                "missing=${gs.count {
+                    it.status == "missing" }} " +
+                "failed=${gs.count {
+                    it.status == "failed" }} " +
+                "truncated=${gs.count {
+                    sectionTruncated(it) }}"
+        }
+        val absent = sections.filter {
+            it.status != "included" }
+        return buildString {
+            append("manifest: expected=$expected " +
+                "included=$included missing=$missing " +
+                "failed=$failed truncated=$truncated " +
+                "sections=${sections.size} " +
+                "reconcile=$reconcile\n")
+            append("manifest per-group: $perGroup\n")
+            if (absent.isEmpty())
+                append("manifest missing: none")
+            else append("manifest missing/failed: " +
+                absent.joinToString("; ") {
+                    "${it.title} [${it.status}: " +
+                        "${it.reason ?: it.error
+                            ?: "no reason recorded"}]"
+                })
+        }
+    }
 
     /** One clipboard text from many sections, each bounded
      *  to the newest [maxLines] lines / [maxChars] chars
@@ -569,7 +682,10 @@ object Fleet {
             }
             val body = section.body ?: ""
             if (body.isBlank()) {
-                sb.append("(empty)")
+                sb.append("(empty — no lines returned; " +
+                    "status=${section.status}" +
+                    (section.reason?.let { ", $it" } ?: "") +
+                    ")")
                 continue
             }
             val lines = body.lines()
@@ -586,9 +702,12 @@ object Fleet {
                 kept = text.lines()
                 charTruncated = true
             }
-            if (kept.size < lines.size || charTruncated) {
+            val sourceTotal = section.sourceLines
+            if (kept.size < lines.size || charTruncated ||
+                (sourceTotal != null &&
+                    sourceTotal > lines.size)) {
                 sb.append("[truncated: newest ${kept.size} of " +
-                    "${lines.size} lines" +
+                    "${sourceTotal ?: lines.size} lines" +
                     (if (charTruncated)
                         ", ${text.length} of ${body.length} chars"
                     else "") + "]\n")
@@ -784,6 +903,43 @@ object Fleet {
         return "Current"
     }
 
+    /** Tile version line (pure). Phone/web tiles judge
+     *  the phone copy: the catalog entry's installed
+     *  fields describe the computer (phone_web entries
+     *  carry installed=false / no version), so reading
+     *  them showed "Not installed · —" on tiles whose
+     *  phone copy was installed and current (field
+     *  2026-12-30). Web-only stays Web only. Computer
+     *  tiles keep the presence line. */
+    fun tileInstalledLine(app: FleetApp,
+                          phoneInstall: PhoneInstall?)
+        : String {
+        val latest = "latest " +
+            versionLabel(app.latestVersion)
+        if (app.logState == "phone_web_only") {
+            if (phoneWeb(app)?.androidPackage == null)
+                return "Web only · $latest"
+            val install = phoneInstall ?: return when {
+                app.installed == true ->
+                    "Installed · " +
+                        versionLabel(app.installedVersion) +
+                        " · $latest"
+                else -> "Not installed · — · $latest"
+            }
+            return if (install.installed)
+                "Installed · " +
+                    versionLabel(install.versionName) +
+                    " · $latest"
+            else "Not installed · — · $latest"
+        }
+        return (when (presenceVerdict(app)) {
+            true -> "Installed"
+            false -> "Not installed"
+            null -> "Installed: —"
+        }) + " · ${versionLabel(app.installedVersion)}" +
+            " · $latest"
+    }
+
     // ---- Companion's own tile verdict ----
 
     /** Asset upload lag allowance: an APK is compiled
@@ -855,8 +1011,18 @@ object Fleet {
      *  Version alone cannot tell same-version patches
      *  apart, so at equal version the catalog asset
      *  identity decides: digest match = this exact
-     *  build is the catalog build (Current), digest
-     *  differs = a patch is owed. The recorded
+     *  build is the catalog build (Current). A differing
+     *  digest is only owed when the catalog side is
+     *  provably newer — its asset uploaded after the
+     *  recorded installed asset, or a fresh catalog that
+     *  checked well after this build/asset existed and
+     *  still knows a different digest. A stale catalog,
+     *  or one whose knowledge predates this build, can
+     *  lag a phone that already took the patch (field
+     *  2026-12-30: catalog digest from a computer that
+     *  had not refreshed false-owed the newest build):
+     *  that reads Current/Unknown with a catalog
+     *  re-check queued, never Update owed. The recorded
      *  installed fingerprint is cross-checked against
      *  the running build stamp: a baseline-recorded
      *  fingerprint (assumed, not install-confirmed)
@@ -878,6 +1044,9 @@ object Fleet {
         catalogFingerprint: String?,
         catalogDigest: String?,
         buildStamp: String?,
+        catalogAgeSecs: Long? = null,
+        catalogStale: Boolean = false,
+        nowEpochSecs: Long? = null,
     ): OwnVerdict {
         fun v(verdict: String, reason: String) =
             OwnVerdict(verdict, reason)
@@ -926,17 +1095,69 @@ object Fleet {
                             "newer-than-build")
                 else v("Current", "digest-match")
             }
-            // Digests differ. A stale catalog can lag a
-            // phone that already took the patch: only
-            // call it ahead when the recorded asset is
-            // provably the newer upload.
-            if (ownUpdated != null && catUpdated != null &&
-                ownUpdated > catUpdated +
-                    PATCH_UPLOAD_MARGIN_SECS)
-                return v("Current",
-                    "ahead-of-catalog-digest")
-            return v("Update owed",
-                "patch-digest-differs")
+            // Digests differ. An assumed (baseline)
+            // record naming an asset far newer than this
+            // build describes a patch this build is not.
+            if (fingerprintSource != "confirmed" &&
+                assetNewerThanBuild(ownFp, buildStamp))
+                return v("Update owed",
+                    "recorded-fingerprint-" +
+                        "newer-than-build")
+            // Asset upload order decides when both are
+            // known: uploads are sequential, so a
+            // recorded asset uploaded at/after the
+            // catalog asset means the catalog lags this
+            // phone, however close the uploads were.
+            if (ownUpdated != null && catUpdated != null)
+                return if (ownUpdated >= catUpdated)
+                    v("Current", "ahead-of-catalog-digest")
+                else v("Update owed",
+                    "patch-digest-differs")
+            if (catUpdated != null && built != null)
+                return when {
+                    catUpdated <= built -> v("Current",
+                        "build-newer-than-catalog-asset")
+                    catUpdated > built +
+                        PATCH_UPLOAD_MARGIN_SECS ->
+                        v("Update owed",
+                            "asset-newer-than-build")
+                    else -> v("Unknown",
+                        "asset-in-upload-window")
+                }
+            // No asset-time ordering (digest only): the
+            // catalog's knowledge time (now - age) vs
+            // this build/asset decides. Knowledge from
+            // before this build existed cannot owe it.
+            val knowledge = if (nowEpochSecs != null &&
+                catalogAgeSecs != null)
+                nowEpochSecs - catalogAgeSecs else null
+            val ownEpoch = ownUpdated ?: built
+            if (knowledge != null && ownEpoch != null) {
+                return when {
+                    built != null && knowledge <= built ->
+                        v("Current",
+                            "catalog-predates-build")
+                    knowledge <= ownEpoch +
+                        PATCH_UPLOAD_MARGIN_SECS ->
+                        v("Unknown",
+                            "catalog-knowledge-" +
+                                "in-upload-window")
+                    catalogStale ||
+                        (catalogAgeSecs ?: 0) >
+                            CATALOG_RECHECK_AGE_SECS ->
+                        v("Unknown",
+                            "catalog-stale-digest-differs")
+                    // Fresh catalog, checked well after
+                    // this build/asset existed, knows a
+                    // different digest: a patch is owed.
+                    else -> v("Update owed",
+                        "patch-digest-differs")
+                }
+            }
+            return v("Unknown",
+                if (catalogStale)
+                    "catalog-stale-digest-differs"
+                else "digest-differs-unproven")
         }
         if (catUpdated != null && built != null) {
             return when {
@@ -963,6 +1184,51 @@ object Fleet {
         return v("Unknown", "same-version-unproven")
     }
 
+    /** Verdict reasons that mean the catalog side may
+     *  be behind this phone: queue a catalog re-check
+     *  (rate-limit aware) instead of owing on stale
+     *  knowledge. */
+    val COMPANION_REFRESH_REASONS = setOf(
+        "ahead-of-catalog-digest",
+        "build-newer-than-catalog-asset",
+        "catalog-predates-build",
+        "catalog-knowledge-in-upload-window",
+        "catalog-stale-digest-differs",
+        "digest-differs-unproven",
+        "asset-in-upload-window",
+        "same-version-unproven",
+        "no-catalog-latest")
+
+    /** True once per catalog-digest/build pair per
+     *  30 min: the re-check ask for a lagging catalog
+     *  must not re-queue on every tab open while LR is
+     *  rate-limited or still catching up. Records the
+     *  ask when it returns true. */
+    fun companionRefreshDue(ctx: Context,
+                            app: FleetApp): Boolean {
+        val store = Store(ctx)
+        val key = (digestHex(app.androidDigest)
+            ?.take(12) ?: "none") + "|" +
+            BuildConfig.BUILD_STAMP
+        val now = System.currentTimeMillis()
+        val last = store.get(
+            "companion_catalog_refresh_ask")
+            ?.split("|")?.let {
+                if (it.size == 3 &&
+                    it[0] + "|" + it[1] == key)
+                    it[2].toLongOrNull() else null }
+        if (last != null && now - last < 30 * 60_000L)
+            return false
+        store.put("companion_catalog_refresh_ask",
+            "$key|$now")
+        DiagLog.log(ctx, "fleet companion tile: catalog " +
+            "re-check queued reason=digest-differs " +
+            "catalog_digest=${key.substringBefore('|')} " +
+            "build=${BuildConfig.BUILD_STAMP} " +
+            "throttle=30m-per-digest-pair")
+        return true
+    }
+
     // Last companion-tile verdict logged, so tile
     // recompositions do not spam the log; a changed
     // verdict/reason/identity logs once.
@@ -971,9 +1237,14 @@ object Fleet {
     /** Companion verdict for a catalog entry, with the
      *  reason logged once per change. Installed
      *  identity is this phone's: version, build stamp,
-     *  and the fingerprint Updater recorded. */
+     *  and the fingerprint Updater recorded. The
+     *  catalog (when the caller has it) supplies the
+     *  age/staleness that keeps a lagging catalog from
+     *  false-owing this build. */
     fun companionVerdictFor(ctx: Context,
-                            app: FleetApp): OwnVerdict {
+                            app: FleetApp,
+                            catalog: Catalog? = null)
+        : OwnVerdict {
         val store = Store(ctx)
         val ownFp = store.get("update_installed_fingerprint")
         val source =
@@ -981,17 +1252,35 @@ object Fleet {
         val result = companionVerdict(
             Updater.VERSION, app.latestVersion, ownFp,
             source, app.latestFingerprint,
-            app.androidDigest, BuildConfig.BUILD_STAMP)
+            app.androidDigest, BuildConfig.BUILD_STAMP,
+            catalogAgeSecs = catalog?.catalogAgeSecs,
+            catalogStale = catalog?.catalogStale == true,
+            nowEpochSecs =
+                System.currentTimeMillis() / 1000)
         val line = "fleet companion tile: " +
             "verdict=${result.verdict} " +
             "reason=${result.reason} " +
             "installed=v${Updater.VERSION} " +
             "build=${BuildConfig.BUILD_STAMP} " +
+            "own_build_epoch=" +
+            "${buildStampEpoch(BuildConfig.BUILD_STAMP)
+                ?: "unknown"} " +
             "latest=${app.latestVersion ?: "unknown"} " +
             "catalog_digest=" +
             "${digestHex(app.androidDigest)
                 ?.take(12) ?: "none"} " +
-            "catalog_fingerprint=" +
+            "catalog_asset_epoch=" +
+            "${fingerprintUpdatedEpoch(
+                app.latestFingerprint) ?: "unknown"} " +
+            "catalog_age_s=" +
+            "${catalog?.catalogAgeSecs ?: "unknown"} " +
+            "catalog_stale=" +
+            "${catalog?.catalogStale ?: "unknown"} " +
+            "decision=${result.verdict}/${result.reason} " +
+            "refresh=" +
+            (if (result.reason in COMPANION_REFRESH_REASONS)
+                "catalog-recheck-queued" else "none") +
+            " catalog_fingerprint=" +
             "${Updater.fingerprintShort(
                 app.latestFingerprint)} " +
             "installed_fingerprint=" +
@@ -1037,9 +1326,10 @@ object Fleet {
                      catalogs: List<Catalog>): String {
         // Best catalog entry per phone app (asset
         // identity included), not just its version.
-        val entries = mutableMapOf<String, FleetApp>()
+        val entries = mutableMapOf<String,
+            Pair<FleetApp, Catalog>>()
         for (c in catalogs) for (a in c.apps) {
-            val cur = entries[a.id]
+            val cur = entries[a.id]?.first
             if (cur == null ||
                 (cur.latestVersion == null &&
                     a.latestVersion != null) ||
@@ -1047,7 +1337,7 @@ object Fleet {
                     a.androidDigest != null &&
                     a.latestVersion ==
                         cur.latestVersion))
-                entries[a.id] = a
+                entries[a.id] = a to c
         }
         val rows = listOf(
             "companion" to "Homestead Companion",
@@ -1058,7 +1348,8 @@ object Fleet {
             append("phone fleet apps (this phone; " +
                 "<queries> packages only)")
             for ((id, label) in rows) {
-                val entry = entries[id]
+                val entry = entries[id]?.first
+                val entryCatalog = entries[id]?.second
                 val probe = entry ?: FleetApp(
                     id = id, label = label,
                     logState = "phone_web_only",
@@ -1070,7 +1361,8 @@ object Fleet {
                 // Companion judges itself by patch
                 // identity, not version alone.
                 val own = if (id == "companion")
-                    companionVerdictFor(ctx, probe)
+                    companionVerdictFor(ctx, probe,
+                        entryCatalog)
                     else null
                 val verdict = own?.verdict ?: phoneVerdict(
                     install, entry?.latestVersion)
@@ -1086,9 +1378,23 @@ object Fleet {
                 if (own != null) append(
                     " reason=${own.reason} " +
                     "build_stamp=${BuildConfig.BUILD_STAMP} " +
+                    "own_build_epoch=" +
+                    "${buildStampEpoch(
+                        BuildConfig.BUILD_STAMP)
+                        ?: "unknown"} " +
                     "catalog_digest=" +
                     "${digestHex(entry?.androidDigest)
-                        ?.take(12) ?: "none"}")
+                        ?.take(12) ?: "none"} " +
+                    "catalog_asset_epoch=" +
+                    "${fingerprintUpdatedEpoch(
+                        entry?.latestFingerprint)
+                        ?: "unknown"} " +
+                    "catalog_age_s=" +
+                    "${entryCatalog?.catalogAgeSecs
+                        ?: "unknown"} " +
+                    "catalog_stale=" +
+                    "${entryCatalog?.catalogStale
+                        ?: "unknown"}")
                 if (id == "lumpiacraft") append(
                     " note=web shortcut not detectable " +
                         "without broad launcher access")
@@ -1243,7 +1549,9 @@ object Fleet {
                               val reason: String)
 
     fun catalogRecheck(c: Catalog?,
-                       nowMs: Long): CatalogRecheck {
+                       nowMs: Long,
+                       companionRefresh: Boolean = false)
+        : CatalogRecheck {
         if (c == null)
             return CatalogRecheck(false, "unreachable")
         if (!c.lrInstalled)
@@ -1253,6 +1561,15 @@ object Fleet {
                     else it * 1000 }
         if (rateUntilMs != null && rateUntilMs > nowMs)
             return CatalogRecheck(false, "rate-limited")
+        // Companion's own digest differs from a catalog
+        // that may lag this phone: re-check even when
+        // the catalog is otherwise fresh, so the tile
+        // heals to digest-match instead of owing (or
+        // sitting Unknown) on stale knowledge. The
+        // caller throttles asks per digest pair.
+        if (companionRefresh)
+            return CatalogRecheck(true,
+                "companion-digest-differs")
         val age = c.catalogAgeSecs
         return when {
             age == null -> CatalogRecheck(true,
@@ -1588,31 +1905,82 @@ object Fleet {
 
     // ---- Copy all logs (one press) ----
 
-    /** Sections for one computer: inventory + every fleet
-     *  app log the catalog says exists; missing/phone-only
-     *  apps named, failures named per section. */
-    private fun pcSections(ctx: Context, pc: PairedPc)
+    private data class PcSections(
+        val sections: List<BundleSection>,
+        val catalog: Catalog?)
+
+    /** Explicit placeholder sections for a computer that
+     *  could not be cataloged: inventory failed + every
+     *  expected app missing with the reason. Nothing is
+     *  silently omitted. [homestead] optionally carries
+     *  the old-desktop Homestead-log fallback result. */
+    private fun unreachableSections(pc: PairedPc,
+                                    reason: String,
+                                    homestead: BundleSection?
+                                        = null)
         : List<BundleSection> {
         val sections = mutableListOf<BundleSection>()
+        sections += BundleSection(
+            "${pc.name} — version inventory", null,
+            reason, status = "failed", reason = reason,
+            group = pc.name)
+        for ((id, label) in EXPECTED_FLEET_APPS) {
+            if (id == "homestead" && homestead != null) {
+                sections += homestead
+                continue
+            }
+            sections += BundleSection(
+                "$label logs — ${pc.name}",
+                "(not fetched — $reason)",
+                status = "missing",
+                reason = "computer unreachable: $reason",
+                group = pc.name)
+        }
+        return sections
+    }
+
+    /** Sections for one computer: inventory + one section
+     *  per expected app (catalog apps union the canonical
+     *  12); missing/phone-only/not-installed apps are
+     *  explicit placeholders, failures named per section. */
+    private fun pcSections(ctx: Context, pc: PairedPc)
+        : PcSections {
         val catalog = try {
             catalog(ctx, pc)
         } catch (e: Exception) {
-            sections += BundleSection(
-                "${pc.name} — fleet catalog", null,
-                e.message ?: "unreachable")
-            // Old desktop fallback: Homestead logs may still
-            // answer even when the catalog endpoint does not.
-            try {
-                val logs = Power.desktopLogs(ctx, pc, lines = 120)
-                sections += BundleSection(
-                    "Homestead logs — ${pc.name}", logs.text)
+            val reason = e.message ?: "unreachable"
+            // Old desktop fallback: Homestead logs may
+            // still answer even when the catalog endpoint
+            // does not. It fills the Homestead section;
+            // every other app stays explicitly missing.
+            val homestead = try {
+                val logs = Power.desktopLogs(ctx, pc,
+                    lines = 120)
+                if (logs.text.isBlank()) BundleSection(
+                    "Homestead logs — ${pc.name}",
+                    "(log empty — 0 lines returned)",
+                    status = "missing",
+                    reason = "empty log",
+                    group = pc.name,
+                    sourceLines = logs.totalLines)
+                else BundleSection(
+                    "Homestead logs — ${pc.name}", logs.text,
+                    group = pc.name,
+                    sourceLines = logs.totalLines)
             } catch (e2: Exception) {
-                sections += BundleSection(
+                BundleSection(
                     "Homestead logs — ${pc.name}", null,
-                    e2.message ?: "unreachable")
+                    e2.message ?: "unreachable",
+                    status = "failed",
+                    reason = e2.message ?: "unreachable",
+                    group = pc.name)
             }
-            return sections
+            val sections = unreachableSections(pc,
+                "fleet catalog failed: $reason", homestead)
+            logSectionCounts(ctx, pc.name, sections)
+            return PcSections(sections, null)
         }
+        val sections = mutableListOf<BundleSection>()
         val inventory = buildString {
             append("computer=${catalog.computer} " +
                 "homestead=${catalog.homesteadVersion ?: "unknown"} " +
@@ -1646,95 +2014,234 @@ object Fleet {
             discrepancyLines(pc.name, catalog)
                 .joinToString("") { "\n$it" }
         sections += BundleSection(
-            "${pc.name} — version inventory", inventoryFull)
-        for (app in catalog.apps) {
+            "${pc.name} — version inventory", inventoryFull,
+            group = pc.name)
+        val byId = catalog.apps.associateBy { it.id }
+        // Canonical order first, then any catalog extras.
+        val ordered = EXPECTED_FLEET_APPS.map { (id, label) ->
+            byId[id] ?: FleetApp(
+                id = id, label = label,
+                logState = "not_in_catalog",
+                installed = null, installedVersion = null,
+                latestVersion = null, patchAt = null,
+                lastUpdatedAt = null, updateState = null)
+        } + catalog.apps.filter {
+            it.id !in EXPECTED_FLEET_APPS.map { e -> e.first } }
+        for (app in ordered) {
             when (app.logState) {
                 "available" -> {
                     try {
-                        val logs = appLogs(ctx, pc, app, lines = 120)
-                        sections += BundleSection(
+                        val logs = appLogs(ctx, pc, app,
+                            lines = 120)
+                        if (logs.text.isBlank())
+                            sections += BundleSection(
+                                "${app.label} logs — " +
+                                    pc.name,
+                                "(log empty — 0 lines " +
+                                    "returned of " +
+                                    "${logs.totalLines} " +
+                                    "total)",
+                                status = "missing",
+                                reason = "empty log",
+                                group = pc.name,
+                                sourceLines =
+                                    logs.totalLines)
+                        else sections += BundleSection(
                             "${app.label} logs — ${pc.name}",
-                            logs.text)
+                            logs.text, group = pc.name,
+                            sourceLines = logs.totalLines)
                     } catch (e: Exception) {
                         sections += BundleSection(
-                            "${app.label} logs — ${pc.name}", null,
-                            e.message ?: "fetch failed")
+                            "${app.label} logs — ${pc.name}",
+                            null,
+                            e.message ?: "fetch failed",
+                            status = "failed",
+                            reason = e.message
+                                ?: "fetch failed",
+                            group = pc.name)
                     }
                 }
                 "phone_web_only" -> sections += BundleSection(
                     "${app.label} logs — ${pc.name}",
                     "(${app.label} is phone/web only — no " +
-                        "desktop log exists)")
-                else -> sections += BundleSection(
+                        "desktop log exists)",
+                    status = "missing",
+                    reason = "phone/web only",
+                    group = pc.name)
+                "not_in_catalog" -> sections += BundleSection(
                     "${app.label} logs — ${pc.name}",
-                    "(no ${app.label} log found on ${pc.name})")
+                    "(${app.label} was not in ${pc.name}'s " +
+                        "catalog — older desktop build?)",
+                    status = "missing",
+                    reason = "not in catalog",
+                    group = pc.name)
+                else -> {
+                    val notInstalled =
+                        presenceVerdict(app) == false
+                    sections += BundleSection(
+                        "${app.label} logs — ${pc.name}",
+                        if (notInstalled)
+                            "(${app.label} is not installed " +
+                                "on ${pc.name})"
+                        else "(no ${app.label} log found " +
+                            "on ${pc.name}; " +
+                            "log_state=${app.logState})",
+                        status = "missing",
+                        reason = if (notInstalled)
+                            "not installed"
+                        else "log not found " +
+                            "(log_state=${app.logState})",
+                        group = pc.name)
+                }
             }
         }
-        return sections
+        logSectionCounts(ctx, pc.name, sections)
+        return PcSections(sections, catalog)
     }
 
-    /** ONE-PRESS Copy all logs: Companion diagnostics +
+    /** One summary line per computer per copy-all-logs
+     *  run: fetch outcome counts, no per-section spam. */
+    private fun logSectionCounts(ctx: Context,
+                                 pcName: String,
+                                 sections: List<BundleSection>) {
+        DiagLog.log(ctx, "copy-all-logs: $pcName sections=" +
+            "${sections.size} included=" +
+            "${sections.count { it.status == "included" }} " +
+            "missing=" +
+            "${sections.count { it.status == "missing" }} " +
+            "failed=" +
+            "${sections.count { it.status == "failed" }} " +
+            "truncated=" +
+            "${sections.count { sectionTruncated(it) }}")
+    }
+
+    /** ONE-PRESS Copy all logs: health line + manifest,
+     *  Companion diagnostics + phone fleet section +
      *  every paired computer (parallel, per-computer
-     *  timeout) + every fleet app section + inventory.
-     *  Readback-verified clipboard copy. Blocking. */
+     *  timeout) with inventory + every expected app
+     *  section. Expected = 2 phone sections + per
+     *  computer (1 inventory + 12 apps, plus catalog
+     *  extras); every expected section is included,
+     *  explicitly missing, or failed — the manifest
+     *  reconciles the counts. Readback-verified
+     *  clipboard copy. Blocking. */
     fun copyAllLogs(ctx: Context, pcs: List<PairedPc>): String {
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
             Locale.US).format(Date())
+        val expectedPerPc = 1 + EXPECTED_FLEET_APPS.size
         DiagLog.log(ctx, "copy-all-logs: start computers=" +
-            "${pcs.size}; ${Power.ownLabel()}")
-        val perPc = ConcurrentLinkedQueue<Pair<Int, List<BundleSection>>>()
+            "${pcs.size} expected_sections=" +
+            "${2 + pcs.size * expectedPerPc} " +
+            "(+ catalog extras); ${Power.ownLabel()}")
+        val perPc = ConcurrentLinkedQueue<
+            Pair<Int, PcSections>>()
         val threads = pcs.mapIndexed { i, pc ->
             Thread {
-                val sections = try {
+                val result = try {
                     pcSections(ctx, pc)
                 } catch (e: Exception) {
-                    listOf(BundleSection(pc.name, null,
-                        e.message ?: "unreachable"))
+                    val reason = e.message ?: "unreachable"
+                    val sections = unreachableSections(pc,
+                        reason)
+                    logSectionCounts(ctx, pc.name, sections)
+                    PcSections(sections, null)
                 }
-                perPc += i to sections
+                perPc += i to result
             }.apply { isDaemon = true; start() }
         }
         // Bounded wait: a dead computer must not hang the
-        // bundle; its section is named as timed out.
+        // bundle; its sections are named as timed out.
         val deadline = System.currentTimeMillis() + 90_000
         for (t in threads) {
             val wait = deadline - System.currentTimeMillis()
             if (wait > 0) t.join(wait)
         }
+        val byIndex = perPc.toMap()
+        // Fresh catalogs from this run judge the phone
+        // section; cache only fills computers that did
+        // not answer.
+        val catalogs = pcs.mapIndexedNotNull { i, pc ->
+            byIndex[i]?.catalog
+                ?: cachedFleet(ctx, pc)?.catalog }
         val sections = mutableListOf<BundleSection>()
         // Companion's own log FIRST, with the same newest
         // tail Copy diagnostics uses (400 lines / 24k chars):
         // at the fleet 120/6000 bound only ~40 of its long
         // lines survived, hiding the newest evidence.
-        sections += BundleSection(
-            "Homestead Companion diagnostics — this phone " +
-                "(newest lines)",
-            DiagLog.text(ctx),
-            maxLines = 400, maxChars = 24_000)
-        sections += BundleSection(
-            "Phone fleet apps — this phone",
-            phoneSection(ctx, pcs.mapNotNull {
-                cachedFleet(ctx, it)?.catalog }))
-        val byIndex = perPc.toMap()
+        sections += try {
+            val text = DiagLog.text(ctx)
+            if (text.isBlank()) BundleSection(
+                "Homestead Companion diagnostics — this " +
+                    "phone (newest lines)",
+                "(diagnostics log empty)",
+                maxLines = 400, maxChars = 24_000,
+                status = "missing", reason = "empty log",
+                group = "this phone")
+            else BundleSection(
+                "Homestead Companion diagnostics — this " +
+                    "phone (newest lines)",
+                text, maxLines = 400, maxChars = 24_000,
+                group = "this phone")
+        } catch (e: Exception) {
+            BundleSection(
+                "Homestead Companion diagnostics — this " +
+                    "phone (newest lines)",
+                null, e.message ?: "diagnostics failed",
+                status = "failed",
+                reason = e.message ?: "diagnostics failed",
+                group = "this phone")
+        }
+        sections += try {
+            BundleSection(
+                "Phone fleet apps — this phone",
+                phoneSection(ctx, catalogs) +
+                    if (catalogs.isEmpty())
+                        "\ncatalog latest unknown: no " +
+                            "computer catalog answered or " +
+                            "was cached"
+                    else "",
+                group = "this phone")
+        } catch (e: Exception) {
+            BundleSection(
+                "Phone fleet apps — this phone", null,
+                e.message ?: "phone section failed",
+                status = "failed",
+                reason = e.message
+                    ?: "phone section failed",
+                group = "this phone")
+        }
+        var expected = 2
         pcs.forEachIndexed { i, pc ->
             val found = byIndex[i]
-            if (found != null) sections += found
-            else sections += BundleSection(pc.name, null,
-                "timed out after 90s (asleep, off, or no " +
-                    "direct route — relay is not used for logs)")
+            if (found != null) {
+                sections += found.sections
+                expected += found.sections.size
+            } else {
+                val reason = "timed out after 90s " +
+                    "(asleep, off, or no direct route — " +
+                    "relay is not used for logs)"
+                val timedOut =
+                    unreachableSections(pc, reason)
+                logSectionCounts(ctx, pc.name, timedOut)
+                sections += timedOut
+                expected += timedOut.size
+            }
         }
+        val manifest = bundleManifest(sections, expected)
         val header = DiagLog.healthLine(ctx) + "\n" +
             "Homestead fleet logs (copied $stamp)\n" +
             "${Power.ownLabel()}\n" +
             "computers=${pcs.joinToString(", ") { it.name }}" +
-            "\nCompanion section first: newest 400 lines / " +
-            "24000 chars; other sections: newest 120 lines / " +
-            "6000 chars"
+            "\nCompanion section: newest 400 lines / " +
+            "24000 chars; other sections: newest 120 " +
+            "lines / 6000 chars (newest kept, truncation " +
+            "noted with total counts)\n" + manifest
         val bundle = assembleBundle(header, sections)
         val result = DiagLog.copyTextToClipboard(ctx,
             "Homestead fleet logs", bundle)
-        DiagLog.log(ctx, "copy-all-logs: done sections=" +
-            "${sections.size} chars=${bundle.length} — $result")
+        DiagLog.log(ctx, "copy-all-logs: done " +
+            manifest.substringBefore("\n") +
+            " chars=${bundle.length} — $result")
         return result
     }
 

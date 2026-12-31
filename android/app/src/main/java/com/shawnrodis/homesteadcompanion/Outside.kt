@@ -1383,6 +1383,7 @@ object Routes {
     // the same rung answers again.
     private val routeOutage = ConcurrentHashMap<String, Pair<Long, Int>>()
     @Volatile private var lastLanSuccessMs = 0L
+    @Volatile private var lastLanPcName: String? = null
     @Volatile private var lastMappedSuccessMs = 0L
     // Change-only route/reverse logging + 5-minute summaries.
     val logThrottle = LogThrottle()
@@ -1472,6 +1473,7 @@ object Routes {
                 "${rung.label}|${System.currentTimeMillis()}")
         if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
+            lastLanPcName = pc.name
             OpenVpn.homeProofSucceeded(ctx, pc.name, "lan")
         }
         if (rung == Rung.MAPPED) {
@@ -2217,7 +2219,19 @@ object Routes {
                     System.currentTimeMillis() - (lastRouteAt[pc.id] ?: 0) < maxAgeMs &&
                     (rung != Rung.VPN || OpenVpn.snapshot(ctx).connected)
             }
-            val rungs = if (preferred != null && preferred != Rung.LAN)
+            // Home proof outranks a proven outside route:
+            // fresh LAN success from any paired computer
+            // while on Wi-Fi means LAN leads for this
+            // computer too, Mapped/Punch as fallback.
+            // LAN cooldown still applies after a failure,
+            // so a genuinely dead LAN address is retried
+            // at cooldown cadence, not every poll.
+            val homeLanLead = HomeProof.lanLeadsAtHome(
+                preferred?.label, lastLanSuccessMs,
+                System.currentTimeMillis(),
+                OpenVpn.onWifi(ctx))
+            val rungs = if (!homeLanLead &&
+                preferred != null && preferred != Rung.LAN)
                 listOf(preferred) +
                     effectiveLadder.filter { it != preferred }
             else effectiveLadder
@@ -2228,6 +2242,7 @@ object Routes {
             val proofAgeS = lastRouteAt[pc.id]?.let {
                 (System.currentTimeMillis() - it) / 1000 }
             val decisionReason = when {
+                homeLanLead -> "home-lan-proof-lan-leads"
                 preferred != null ->
                     "proven-${preferred.label}-fresh"
                 lastRoute[pc.id] == null -> "no-proven-route"
@@ -2244,6 +2259,15 @@ object Routes {
                     " urgency=" + urgency.name.lowercase() +
                     " budget=" +
                     "${ladderBudgetMs(timeoutMs, urgency) / 1000}s" +
+                    (if (homeLanLead)
+                        " lan_proof_age_s=" +
+                            "${HomeProof.ageSecs(
+                                lastLanSuccessMs,
+                                System.currentTimeMillis())}" +
+                            " lan_proof_pc=" +
+                            "${lastLanPcName ?: "unknown"}" +
+                            " demoted=${preferred?.label}"
+                    else "") +
                     if (relayExcluded(path))
                         " relay=excluded-logs" else "")
             val now = System.currentTimeMillis()

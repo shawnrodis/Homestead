@@ -213,6 +213,31 @@ class HomeProofTest {
             now - HomeProof.WINDOW_MS - 1, now - 1_000, now))
     }
 
+    @Test fun lanLeadsAtHomeOverMapped() {
+        // Fresh LAN proof on Wi-Fi: LAN leads, Mapped is
+        // fallback (BOSS MAC field 2026-12-30).
+        assertTrue(HomeProof.lanLeadsAtHome(
+            "Mapped", now - 60_000, now, onWifi = true))
+        assertTrue(HomeProof.lanLeadsAtHome(
+            "Punch", now - 60_000, now, onWifi = true))
+        // Away: stale LAN proof or off Wi-Fi keeps the
+        // proven outside route leading.
+        assertFalse(HomeProof.lanLeadsAtHome(
+            "Mapped", now - HomeProof.WINDOW_MS, now,
+            onWifi = true))
+        assertFalse(HomeProof.lanLeadsAtHome(
+            "Mapped", now - 60_000, now, onWifi = false))
+        assertFalse(HomeProof.lanLeadsAtHome(
+            "Mapped", 0, now, onWifi = true))
+        // VPN/IPv6/LAN preferences untouched.
+        assertFalse(HomeProof.lanLeadsAtHome(
+            "VPN", now - 60_000, now, onWifi = true))
+        assertFalse(HomeProof.lanLeadsAtHome(
+            "LAN", now - 60_000, now, onWifi = true))
+        assertFalse(HomeProof.lanLeadsAtHome(
+            null, now - 60_000, now, onWifi = true))
+    }
+
     @Test fun ageSecsForLogs() {
         assertEquals(-1L, HomeProof.ageSecs(0, now))
         assertEquals(90L, HomeProof.ageSecs(now - 90_500, now))

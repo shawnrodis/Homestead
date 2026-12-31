@@ -364,8 +364,25 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     if (source == "tab-open" ||
                         source == "pull-down") {
                         val c = incoming.catalog
+                        // Companion digest differs from a
+                        // possibly lagging catalog: ask
+                        // for a re-check (throttled per
+                        // digest pair, rate-limit aware
+                        // in catalogRecheck) so the tile
+                        // never owes on stale knowledge.
+                        val companionEntry = c?.apps
+                            ?.firstOrNull {
+                                it.id == "companion" }
+                        val companionRefresh =
+                            companionEntry != null &&
+                            Fleet.companionVerdictFor(ctx,
+                                companionEntry, c).reason in
+                                Fleet.COMPANION_REFRESH_REASONS &&
+                            Fleet.companionRefreshDue(ctx,
+                                companionEntry)
                         val verdict = Fleet.catalogRecheck(
-                            c, System.currentTimeMillis())
+                            c, System.currentTimeMillis(),
+                            companionRefresh)
                         DiagLog.log(ctx,
                             "fleet catalog-auto ${pcs[i].name}: " +
                             "trigger=$source " +
@@ -380,7 +397,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             "stale_reason=" +
                             "${c?.catalogStaleReason ?: "none"} " +
                             "rate_limit_until=" +
-                            "${c?.rateLimitUntil ?: "none"}")
+                            "${c?.rateLimitUntil ?: "none"} " +
+                            "companion_refresh=" +
+                            "$companionRefresh")
                         if (verdict.ask) {
                             val queued = queueAction(
                                 pcs[i], "refresh", null) {
@@ -722,13 +741,14 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         // patch identity), not the desktop verdict.
         val ownVerdict = remember(app.id,
             app.latestVersion, app.androidDigest,
-            app.latestFingerprint) {
+            app.latestFingerprint, catalog?.catalogAgeSecs,
+            catalog?.catalogStale) {
             if (app.id == "companion")
-                Fleet.companionVerdictFor(ctx, app)
+                Fleet.companionVerdictFor(ctx, app, catalog)
             else null }
         val phoneInstall = remember(app.id,
             app.latestVersion) {
-            if (phoneOnly && app.id != "companion")
+            if (phoneOnly)
                 Fleet.detectPhoneApp(ctx, app) else null }
         val verdict = ownVerdict?.verdict
             ?: if (phoneOnly) Fleet.phoneVerdict(
@@ -748,7 +768,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Column(Modifier.weight(1f)) {
                     Text(app.label, fontWeight = FontWeight.Bold,
                         color = Txt, fontSize = 13.sp)
-                    Text(installedLine(app), color = Dim,
+                    Text(Fleet.tileInstalledLine(app,
+                        phoneInstall), color = Dim,
                         fontSize = 11.sp)
                 }
                 Text(verdict, fontSize = 11.sp,
@@ -974,6 +995,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         rowApps.forEach { app ->
                         key(app.id) {
                             AppTile(selected, app,
+                                catalog = catalog,
                                 expanded = expandedId == app.id,
                                 busy = busyApps[selected.id + "|" + app.id] == true,
                                 progress = progress[selected.id + "|" + app.id],
@@ -996,7 +1018,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                     val own = if (
                                         app.id == "companion")
                                         Fleet.companionVerdictFor(
-                                            ctx, app)
+                                            ctx, app, catalog)
                                         else null
                                     val verdict = own?.verdict
                                         ?: Fleet.phoneVerdict(
@@ -1207,14 +1229,6 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     }
 }
 
-private fun installedLine(app: Fleet.FleetApp): String =
-    (when (Fleet.presenceVerdict(app)) {
-        true -> "Installed"
-        false -> "Not installed"
-        null -> "Installed: —"
-    }) + " · ${Fleet.versionLabel(app.installedVersion)}" +
-        " · latest ${Fleet.versionLabel(app.latestVersion)}"
-
 private fun logLabel(app: Fleet.FleetApp): String =
     when (app.logState) {
         "available" -> "available"
@@ -1300,6 +1314,7 @@ fun AppIcon(pc: PairedPc, app: Fleet.FleetApp,
 fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             expanded: Boolean, busy: Boolean,
             progress: String?, modifier: Modifier = Modifier,
+            catalog: Fleet.Catalog? = null,
             onPrimary: (String) -> Unit = {},
             phoneInstall: Fleet.PhoneInstall? = null,
             onPhonePrimary: () -> Unit = {},
@@ -1311,9 +1326,11 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
     // same version with a newer patch is owed, and
     // same version with no identity proof is Unknown.
     val ownVerdict = remember(app.id, app.latestVersion,
-        app.androidDigest, app.latestFingerprint) {
+        app.androidDigest, app.latestFingerprint,
+        catalog?.catalogAgeSecs, catalog?.catalogStale) {
         if (app.id == "companion")
-            Fleet.companionVerdictFor(ctx, app) else null }
+            Fleet.companionVerdictFor(ctx, app, catalog)
+        else null }
     val verdict = ownVerdict?.verdict
         ?: if (phoneOnly)
             Fleet.phoneVerdict(phoneInstall,
@@ -1346,7 +1363,8 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         Text(app.label, fontWeight = FontWeight.Bold,
             color = Txt, fontSize = 13.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
-        Text(installedLine(app), color = Dim, fontSize = 10.sp,
+        Text(Fleet.tileInstalledLine(app, phoneInstall),
+            color = Dim, fontSize = 10.sp,
             minLines = 2, maxLines = 2,
             overflow = TextOverflow.Ellipsis)
         Text("Patch ${Fleet.timeLabel(app.installedPatchAt ?: app.patchAt)}",

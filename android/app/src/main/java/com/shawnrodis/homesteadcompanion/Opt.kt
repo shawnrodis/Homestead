@@ -382,6 +382,23 @@ object HomeProof {
     /** Age in whole seconds for decision logs, -1 = never. */
     fun ageSecs(atMs: Long, nowMs: Long): Long =
         if (atMs > 0) (nowMs - atMs) / 1000 else -1
+
+    /** At home (fresh LAN proof from any paired computer
+     *  while on Wi-Fi), LAN leads even for a computer
+     *  whose last proven route was Mapped/Punch: mapped
+     *  hairpin timing out at home burned ~12 s of a
+     *  fleet fetch before the reverse channel connected
+     *  via LAN (field 2026-12-30, BOSS MAC). Mapped stays
+     *  in the ladder as fallback; away from home (stale
+     *  LAN proof or off Wi-Fi) the proven outside route
+     *  still leads. VPN/IPv6 preferences are untouched. */
+    fun lanLeadsAtHome(preferredLabel: String?,
+                       lastLanSuccessMs: Long,
+                       nowMs: Long,
+                       onWifi: Boolean): Boolean =
+        onWifi && fresh(lastLanSuccessMs, nowMs) &&
+            (preferredLabel == "Mapped" ||
+                preferredLabel == "Punch")
 }
 
 /** Align periodic background work to a shared epoch grid so

@@ -249,7 +249,7 @@ object OpenVpn {
     @Volatile private var lastDeferBlockLogMs = 0L
     @Volatile private var lastProofSuppressLogMs = 0L
 
-    private fun onWifi(ctx: Context): Boolean = try {
+    fun onWifi(ctx: Context): Boolean = try {
         val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
             as ConnectivityManager
         cm.allNetworks.any { net ->

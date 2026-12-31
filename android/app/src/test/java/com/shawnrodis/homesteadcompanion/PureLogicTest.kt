@@ -1065,9 +1065,15 @@ class FleetTileTest {
                     source: String? = "confirmed",
                     catFp: String? = null,
                     catDigest: String? = null,
-                    stamp: String? = build) =
+                    stamp: String? = build,
+                    age: Long? = null,
+                    stale: Boolean = false,
+                    now: Long? = null) =
             Fleet.companionVerdict(iv, lv, ownFp, source,
-                catFp, catDigest, stamp)
+                catFp, catDigest, stamp,
+                catalogAgeSecs = age,
+                catalogStale = stale,
+                nowEpochSecs = now)
         // Version ordering still wins first.
         assertEquals("Update owed",
             verdict(lv = "0.15.0").verdict)
@@ -1079,11 +1085,38 @@ class FleetTileTest {
         assertEquals(Fleet.OwnVerdict("Current",
             "digest-match"),
             verdict(catDigest = "sha256:" + "a".repeat(64)))
-        // Same version, catalog digest is the patch:
-        // owed even though versions match.
+        // Same version, catalog digest is the patch and
+        // a fresh catalog checked well after this build
+        // existed: owed even though versions match.
         assertEquals(Fleet.OwnVerdict("Update owed",
             "patch-digest-differs"),
+            verdict(catDigest = "b".repeat(64),
+                age = 60, now = 1798673400 + 7200))
+        // Same differing digest, but the catalog is
+        // stale / its knowledge predates this build /
+        // its age is unknown: never false-owe the newest
+        // build (field 2026-12-30) — Unknown or Current
+        // with a re-check queued.
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "catalog-stale-digest-differs"),
+            verdict(catDigest = "b".repeat(64),
+                age = 7200, stale = true,
+                now = 1798673400 + 7200 + 7200))
+        assertEquals(Fleet.OwnVerdict("Current",
+            "catalog-predates-build"),
+            verdict(catDigest = "b".repeat(64),
+                age = 7200, now = 1798673400 + 3600))
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "digest-differs-unproven"),
             verdict(catDigest = "b".repeat(64)))
+        // Recorded asset uploaded after the catalog
+        // asset (uploads minutes apart, inside the old
+        // margin): catalog lags this phone — Current.
+        val olderCat = fp("2026-12-30T23:20:00Z",
+            "b".repeat(64))
+        assertEquals(Fleet.OwnVerdict("Current",
+            "ahead-of-catalog-digest"),
+            verdict(catFp = olderCat))
         assertEquals("Update owed",
             verdict(catFp = patch).verdict)
         // Baseline record naming an asset uploaded long
@@ -1338,12 +1371,101 @@ class FleetRefreshSpeedTest {
             Fleet.catalogRecheck(limited, now).ask)
         assertTrue(Fleet.catalogRecheck(
             limited, now + 601_000).ask)
+        // Companion digest differs from a lagging
+        // catalog: ask even when fresh, but never
+        // inside a rate-limit window.
+        assertEquals("companion-digest-differs",
+            Fleet.catalogRecheck(catalog(), now,
+                companionRefresh = true).reason)
+        assertEquals(false, Fleet.catalogRecheck(
+            limited, now, companionRefresh = true).ask)
         // Nothing to ask: unreachable or no LR there.
         assertEquals("unreachable",
             Fleet.catalogRecheck(null, now).reason)
         assertEquals("lr-not-installed",
             Fleet.catalogRecheck(
                 old.copy(lrInstalled = false), now).reason)
+    }
+
+    @Test fun phoneTileLineUsesPhoneInstall() {
+        fun phoneApp(id: String, lv: String) =
+            Fleet.FleetApp(id, id, "phone_web_only",
+                false, null, lv, null, null, null)
+            .copy(presence = "not_installed")
+        // Installed phone copy shows its version, not
+        // the catalog entry's not-installed placeholder
+        // (field 2026-12-30).
+        assertEquals(
+            "Installed \u00b7 v0.14.0 \u00b7 latest v0.14.0",
+            Fleet.tileInstalledLine(
+                phoneApp("companion", "0.14.0"),
+                Fleet.PhoneInstall(
+                    "com.shawnrodis.homesteadcompanion",
+                    true, "0.14.0", 22, true)))
+        assertEquals(
+            "Installed \u00b7 v1.3.22 \u00b7 latest v1.3.22",
+            Fleet.tileInstalledLine(
+                phoneApp("toolbox", "1.3.22"),
+                Fleet.PhoneInstall(
+                    "com.shawnrodis.toolbox",
+                    true, "1.3.22", 5, true)))
+        assertEquals(
+            "Not installed \u00b7 \u2014 \u00b7 latest v0.2.11",
+            Fleet.tileInstalledLine(
+                phoneApp("photocraft", "0.2.11"),
+                Fleet.PhoneInstall(
+                    "com.shawnrodis.photocraftexpress",
+                    false, null, null, false)))
+        // Web-only stays Web only.
+        assertEquals("Web only \u00b7 latest v1.2.0",
+            Fleet.tileInstalledLine(
+                phoneApp("lumpiacraft", "1.2.0"), null))
+        // Computer tiles keep the presence line.
+        val desktop = Fleet.FleetApp("picket", "Picket",
+            "available", true, "1.3.0", "1.3.0",
+            null, null, null)
+        assertEquals(
+            "Installed \u00b7 v1.3.0 \u00b7 latest v1.3.0",
+            Fleet.tileInstalledLine(desktop, null))
+    }
+
+    @Test fun bundleManifestReconciles() {
+        val big = (0 until 200).joinToString("\n") {
+            "line $it" }
+        val sections = listOf(
+            Fleet.BundleSection("Companion — this phone",
+                "ok", group = "this phone"),
+            Fleet.BundleSection("Picket logs — MAC", big,
+                group = "MAC", sourceLines = 900),
+            Fleet.BundleSection("Toolbox logs — MAC",
+                "(phone/web only)", status = "missing",
+                reason = "phone/web only", group = "MAC"),
+            Fleet.BundleSection("PaperTrail logs — MAC",
+                null, "timed out", status = "failed",
+                reason = "timed out", group = "MAC"))
+        val manifest = Fleet.bundleManifest(sections, 4)
+        assertTrue(manifest, manifest.contains(
+            "expected=4 included=2 missing=1 failed=1 " +
+                "truncated=1 sections=4 reconcile=ok"))
+        assertTrue(manifest, manifest.contains(
+            "MAC sections=3 included=1 missing=1 " +
+                "failed=1 truncated=1"))
+        assertTrue(manifest, manifest.contains(
+            "Toolbox logs — MAC [missing: " +
+                "phone/web only]"))
+        assertTrue(manifest, manifest.contains(
+            "PaperTrail logs — MAC [failed: timed out]"))
+        // A short bundle states the mismatch.
+        assertTrue(Fleet.bundleManifest(sections, 15)
+            .contains("reconcile=MISMATCH"))
+        // Server-side tail truncation is noted with the
+        // source total, newest lines kept.
+        val bundle = Fleet.assembleBundle("header",
+            sections)
+        assertTrue(bundle, bundle.contains(
+            "[truncated: newest 120 of 900 lines]"))
+        assertTrue(bundle.contains("line 199"))
+        assertEquals(12, Fleet.EXPECTED_FLEET_APPS.size)
     }
 
     @Test fun cachedLabelAlwaysNamesAge() {
