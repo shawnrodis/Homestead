@@ -19,6 +19,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.security.MessageDigest
 
 /** Diagnostics log: always on, copy, share. No secrets, no IP
  *  addresses, no location coordinates, no mailbox topics. */
@@ -243,47 +244,291 @@ object DiagLog {
             if (kept.isEmpty()) "(log is empty)" else kept.joinToString("\n")
     }
 
-    /** Copies the newest log tail; returns a status line with
-     *  time/size, verified by reading the clip back. */
-    fun copy(ctx: Context): String {
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            .format(Date())
-        val body = try {
-            if (file(ctx).exists()) file(ctx).readText() else ""
-        } catch (_: Exception) { "" }
-        val clip = copyText(body, stamp,
-            update = updateStatus(ctx), uptimeS = uptimeS())
-        return try {
-            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+    // --- Verified clipboard / file delivery ---
+    // Field 2026-12-30: Copy all logs readback was
+    // -1 of 98265 chars. setPrimaryClip did not throw
+    // (that path returns "Copy failed"), but the clip
+    // read back null: a ~98k-char clip is ~200 KB
+    // parcelled UTF-16 plus overhead against the
+    // shared ~1 MB Binder buffer, and OEM clipboard
+    // services also cap/reject large plain-text clips
+    // silently; background-thread clipboard access can
+    // likewise read back null when the window is not
+    // the focused one. Either way an unverified clip
+    // must never be claimed as copied: delivery tries
+    // the clipboard on the main thread, verifies
+    // length + SHA-256 of the readback, and on any
+    // mismatch saves the full text to Downloads
+    // (byte-verified) and opens the share sheet for
+    // that file, naming the path that succeeded.
+
+    data class BundleDelivery(
+        val message: String,
+        // clipboard | downloads-share | downloads |
+        // failed
+        val path: String,
+        val chars: Int, val bytes: Int,
+        val readbackChars: Int,
+        val fileName: String? = null,
+        val verified: Boolean = false,
+    )
+
+    /** Pure: a clipboard copy counts only when the
+     *  readback has the exact length and hash. A -1
+     *  (null clip) or truncated readback never does. */
+    fun clipboardVerified(chars: Int,
+                          readbackChars: Int,
+                          hashMatch: Boolean): Boolean =
+        chars > 0 && readbackChars == chars && hashMatch
+
+    /** Pure delivery wording: names the path that
+     *  actually succeeded; "copied" only when the
+     *  clipboard readback verified. */
+    fun bundleDeliveryMessage(label: String,
+                              chars: Int, bytes: Int,
+                              readbackChars: Int,
+                              fileName: String?,
+                              shareOpened: Boolean,
+                              fileVerified: Boolean = true)
+        : String = when {
+        fileName != null && shareOpened ->
+            "$label: clipboard could not be verified " +
+                "(readback $readbackChars of $chars " +
+                "chars) — saved to Downloads/$fileName " +
+                "($bytes bytes" +
+                (if (fileVerified) ", verified" else
+                    ", readback unverified") +
+                ") and opened " +
+                "the share sheet for that file. " +
+                "Nothing was claimed copied."
+        fileName != null ->
+            "$label: clipboard could not be verified " +
+                "(readback $readbackChars of $chars " +
+                "chars) — saved to Downloads/$fileName " +
+                "($bytes bytes" +
+                (if (fileVerified) ", verified" else
+                    ", readback unverified") +
+                "). Open it " +
+                "from Downloads to share. Nothing was " +
+                "claimed copied."
+        else ->
+            "$label failed: clipboard readback " +
+                "$readbackChars of $chars chars and " +
+                "saving to Downloads also failed — " +
+                "nothing was copied or saved."
+    }
+
+    fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    /** Clipboard set + readback on the main thread
+     *  (focused-window access), bounded wait when
+     *  called from a worker. Returns readback text
+     *  or null; the exception, if any, is logged by
+     *  the caller via [lastClipboardError]. */
+    @Volatile private var lastClipboardError: String? =
+        null
+
+    private fun clipboardSetAndRead(ctx: Context,
+                                    label: String,
+                                    text: String)
+        : String? {
+        lastClipboardError = null
+        fun attempt(): String? = try {
+            val cm = ctx.getSystemService(
+                Context.CLIPBOARD_SERVICE)
                 as ClipboardManager
             cm.setPrimaryClip(
-                ClipData.newPlainText("Homestead diagnostics", clip))
-            val back = cm.primaryClip?.getItemAt(0)?.text?.length ?: -1
-            val ok = back == clip.length
-            log(ctx, "diagnostics copy: chars=${clip.length} " +
-                "readback=$back ok=$ok")
-            if (ok) "Diagnostics copied $stamp (${clip.length} chars, newest lines)."
-            else "Copy may have failed (clipboard readback $back of ${clip.length} chars)."
+                ClipData.newPlainText(label, text))
+            cm.primaryClip?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.text?.toString()
         } catch (e: Exception) {
-            log(ctx, "diagnostics copy failed: ${e.javaClass.simpleName}: ${e.message}")
-            "Copy failed: ${e.message}"
+            lastClipboardError =
+                "${e.javaClass.simpleName}: ${e.message}"
+            null
+        }
+        if (android.os.Looper.myLooper() ==
+                android.os.Looper.getMainLooper())
+            return attempt()
+        var result: String? = null
+        val latch = java.util.concurrent
+            .CountDownLatch(1)
+        android.os.Handler(
+            android.os.Looper.getMainLooper()).post {
+            result = attempt(); latch.countDown() }
+        val done = try {
+            latch.await(5,
+                java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            lastClipboardError =
+                "clipboard wait interrupted"
+            false
+        }
+        if (!done) lastClipboardError =
+            "main-thread clipboard timed out after 5s"
+        return if (done) result else null
+    }
+
+    /** Deliver [text] reliably at any size: verified
+     *  clipboard first; on unverified readback, a
+     *  byte-verified Downloads file plus share-sheet
+     *  (ACTION_SEND stream) / open fallback. Every
+     *  step is instrumented with chars/bytes,
+     *  set/readback lengths, and the fallback result. */
+    fun deliverText(ctx: Context, label: String,
+                    text: String,
+                    fileBase: String): BundleDelivery {
+        val chars = text.length
+        val bytes = text.toByteArray(
+            Charsets.UTF_8).size
+        val hash = sha256Hex(text)
+        val started = System.currentTimeMillis()
+        val back = clipboardSetAndRead(ctx, label, text)
+        val readbackChars = back?.length ?: -1
+        val hashMatch = back != null &&
+            sha256Hex(back) == hash
+        val verified = clipboardVerified(chars,
+            readbackChars, hashMatch)
+        log(ctx, "delivery '$label': chars=$chars " +
+            "bytes=$bytes sha256=${hash.take(12)} " +
+            "clipboard_set_chars=$chars " +
+            "clipboard_readback_chars=$readbackChars " +
+            "readback_hash_match=$hashMatch " +
+            "verified=$verified " +
+            "clipboard_error=" +
+            "${lastClipboardError ?: "none"} " +
+            "elapsed_ms=" +
+            "${System.currentTimeMillis() - started}")
+        if (verified) return BundleDelivery(
+            "$label copied ($chars chars, verified " +
+                "by clipboard readback).",
+            "clipboard", chars, bytes, readbackChars,
+            verified = true)
+        // Fallback: full text to Downloads, verified
+        // by reading the saved bytes back.
+        val stamp = SimpleDateFormat(
+            "yyyyMMdd-HHmmss-SSS", Locale.US)
+            .format(Date())
+        val saved = try {
+            writeToDownloadsDetailed(ctx,
+                "$fileBase-$stamp", text)
+        } catch (e: Exception) {
+            log(ctx, "delivery '$label': downloads " +
+                "fallback FAILED " +
+                "(${e.javaClass.simpleName}: " +
+                "${e.message})")
+            null
+        }
+        if (saved == null) {
+            log(ctx, "delivery '$label': path=failed " +
+                "chars=$chars bytes=$bytes " +
+                "readback=$readbackChars")
+            return BundleDelivery(
+                bundleDeliveryMessage(label, chars,
+                    bytes, readbackChars, null, false),
+                "failed", chars, bytes, readbackChars)
+        }
+        log(ctx, "delivery '$label': fallback " +
+            "path=downloads file=${saved.name} " +
+            "bytes_written=${saved.bytes} " +
+            "bytes_verified=${saved.verifiedBytes} " +
+            "hash_match=${saved.hashMatch}")
+        val shareOpened = shareSavedFile(ctx, label,
+            saved)
+        log(ctx, "delivery '$label': fallback " +
+            "share_opened=$shareOpened " +
+            "file=${saved.name} total_elapsed_ms=" +
+            "${System.currentTimeMillis() - started}")
+        return BundleDelivery(
+            bundleDeliveryMessage(label, chars, bytes,
+                readbackChars, saved.name, shareOpened,
+                saved.hashMatch),
+            if (shareOpened) "downloads-share"
+            else "downloads",
+            chars, bytes, readbackChars,
+            fileName = saved.name,
+            verified = saved.hashMatch)
+    }
+
+    /** Share/open a saved Downloads file. ACTION_SEND
+     *  with the stream URI first; ACTION_VIEW as the
+     *  fallback. NEW_TASK: delivery often runs on a
+     *  worker thread. */
+    private fun shareSavedFile(ctx: Context,
+                               label: String,
+                               saved: SavedDownload)
+        : Boolean {
+        val uri = saved.uri ?: return false
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, label)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            ctx.startActivity(Intent.createChooser(
+                send, label).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+            return true
+        } catch (e: Exception) {
+            log(ctx, "delivery '$label': share sheet " +
+                "failed (${e.javaClass.simpleName}: " +
+                "${e.message}) — trying open")
+        }
+        return try {
+            ctx.startActivity(Intent(
+                Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "text/plain")
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            true
+        } catch (e: Exception) {
+            log(ctx, "delivery '$label': open fallback " +
+                "failed (${e.javaClass.simpleName}: " +
+                "${e.message})")
+            false
         }
     }
 
-    /** Copy arbitrary log text (desktop logs viewer),
-     *  verified by clipboard readback like [copy]. */
-    fun copyTextToClipboard(ctx: Context, label: String,
-                            text: String): String = try {
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
-            as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        val back = cm.primaryClip?.getItemAt(0)?.text?.length ?: -1
-        log(ctx, "copy '$label': chars=${text.length} readback=$back")
-        if (back == text.length) "$label copied (${text.length} chars)."
-        else "Copy may have failed (readback $back of ${text.length})."
-    } catch (e: Exception) {
-        "Copy failed: ${e.message}"
+    /** Copies the newest log tail; returns a status
+     *  line naming the verified delivery path. */
+    fun copy(ctx: Context): String {
+        val stamp = SimpleDateFormat(
+            "yyyy-MM-dd HH:mm:ss", Locale.US)
+            .format(Date())
+        val body = try {
+            if (file(ctx).exists()) file(ctx).readText()
+            else ""
+        } catch (_: Exception) { "" }
+        val clip = copyText(body, stamp,
+            update = updateStatus(ctx),
+            uptimeS = uptimeS())
+        val delivery = deliverText(ctx,
+            "Homestead diagnostics", clip,
+            "Homestead-Companion-diagnostics")
+        return if (delivery.path == "clipboard")
+            "Diagnostics copied $stamp " +
+                "(${clip.length} chars, newest lines, " +
+                "verified)."
+        else delivery.message
     }
+
+    /** Copy arbitrary log text (desktop logs viewer /
+     *  Copy all logs), verified by clipboard readback
+     *  with a Downloads + share fallback at any size.
+     *  Never claims copied unverified. */
+    fun copyTextToClipboard(ctx: Context, label: String,
+                            text: String): String =
+        deliverText(ctx, label, text,
+            "Homestead-Companion-logs").message
 
     fun shareText(ctx: Context, subject: String, text: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -500,50 +745,145 @@ object DiagLog {
         else "Could not save diagnostics to Downloads."
     }
 
+    data class SavedDownload(
+        val name: String, val uri: Uri?,
+        val bytes: Int, val verifiedBytes: Int,
+        val hashMatch: Boolean)
+
     private fun writeToDownloads(ctx: Context, base: String,
-                                 body: String): String? {
+                                 body: String): String? =
+        writeToDownloadsDetailed(ctx, base, body)?.name
+
+    /** Save to Downloads (MediaStore on Android 10+,
+     *  app Downloads folder before that / on failure),
+     *  never overwriting, then read the saved bytes
+     *  back and hash-verify them. Null only when no
+     *  path could write at all. */
+    fun writeToDownloadsDetailed(ctx: Context,
+                                 base: String,
+                                 body: String)
+        : SavedDownload? {
         if (Build.VERSION.SDK_INT >= 29) {
-            writeViaMediaStore(ctx, base, body)?.let { return it }
+            writeViaMediaStore(ctx, base, body)
+                ?.let { return it }
         }
         return writeToAppDownloads(ctx, base, body)
     }
 
-    private fun writeViaMediaStore(ctx: Context, base: String, body: String): String? {
+    private fun verifySaved(ctx: Context, uri: Uri?,
+                            file: File?,
+                            body: String)
+        : Pair<Int, Boolean> {
+        val expectedHash = sha256Hex(body)
+        return try {
+            val bytes = when {
+                file != null -> file.readBytes()
+                uri != null -> ctx.contentResolver
+                    .openInputStream(uri)?.use {
+                        it.readBytes() }
+                else -> null
+            } ?: return -1 to false
+            bytes.size to (MessageDigest
+                .getInstance("SHA-256").digest(bytes)
+                .joinToString("") {
+                    "%02x".format(it) } == expectedHash)
+        } catch (e: Exception) { -1 to false }
+    }
+
+    private fun writeViaMediaStore(ctx: Context,
+                                   base: String,
+                                   body: String)
+        : SavedDownload? {
         val resolver = ctx.contentResolver
+        val byteCount = body.toByteArray(
+            Charsets.UTF_8).size
         for (n in 0 until 100) {
-            val name = if (n == 0) "$base.log" else "$base-$n.log"
-            // Never overwrite: skip names already in Downloads.
-            val exists = resolver.query(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                arrayOf(MediaStore.Downloads._ID),
-                MediaStore.Downloads.DISPLAY_NAME + "=?",
-                arrayOf(name), null)?.use { it.moveToFirst() } ?: false
+            val name = if (n == 0) "$base.log"
+                else "$base-$n.log"
+            // Never overwrite: skip names already in
+            // Downloads.
+            val exists = try {
+                resolver.query(
+                    MediaStore.Downloads
+                        .EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Downloads._ID),
+                    MediaStore.Downloads.DISPLAY_NAME +
+                        "=?",
+                    arrayOf(name), null)?.use {
+                        it.moveToFirst() } ?: false
+            } catch (e: Exception) { false }
             if (exists) continue
             val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.DISPLAY_NAME,
+                    name)
+                put(MediaStore.Downloads.MIME_TYPE,
+                    "text/plain")
                 put(MediaStore.Downloads.RELATIVE_PATH,
                     Environment.DIRECTORY_DOWNLOADS)
             }
-            val uri = resolver.insert(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { it.write(body.toByteArray()) }
+            val uri = try {
+                resolver.insert(
+                    MediaStore.Downloads
+                        .EXTERNAL_CONTENT_URI, values)
+            } catch (e: Exception) { null }
                 ?: return null
-            return name
+            try {
+                val out = resolver.openOutputStream(uri)
+                    ?: throw IllegalStateException(
+                        "no output stream")
+                out.use {
+                    it.write(body.toByteArray(
+                        Charsets.UTF_8)) }
+            } catch (e: Exception) {
+                // No orphan empty Downloads entry.
+                try { resolver.delete(uri, null, null) }
+                catch (_: Exception) {}
+                log(ctx, "downloads save $name FAILED " +
+                    "(${e.javaClass.simpleName}: " +
+                    "${e.message})")
+                return null
+            }
+            val (verifiedBytes, hashMatch) =
+                verifySaved(ctx, uri, null, body)
+            return SavedDownload(name, uri, byteCount,
+                verifiedBytes, hashMatch)
         }
         return null
     }
 
-    private fun writeToAppDownloads(ctx: Context, base: String, body: String): String? {
-        val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+    private fun writeToAppDownloads(ctx: Context,
+                                    base: String,
+                                    body: String)
+        : SavedDownload? {
+        val dir = ctx.getExternalFilesDir(
+            Environment.DIRECTORY_DOWNLOADS)
             ?: File(ctx.filesDir, "Downloads")
         dir.mkdirs()
+        val byteCount = body.toByteArray(
+            Charsets.UTF_8).size
         for (n in 0 until 100) {
-            val name = if (n == 0) "$base.log" else "$base-$n.log"
+            val name = if (n == 0) "$base.log"
+                else "$base-$n.log"
             val f = File(dir, name)
             if (f.exists()) continue
-            f.writeText(body)
-            return name
+            try {
+                f.writeText(body, Charsets.UTF_8)
+            } catch (e: Exception) {
+                log(ctx, "downloads save $name FAILED " +
+                    "(${e.javaClass.simpleName}: " +
+                    "${e.message})")
+                return null
+            }
+            val uri = try {
+                androidx.core.content.FileProvider
+                    .getUriForFile(ctx,
+                        "com.shawnrodis." +
+                            "homesteadcompanion.files", f)
+            } catch (e: Exception) { null }
+            val (verifiedBytes, hashMatch) =
+                verifySaved(ctx, null, f, body)
+            return SavedDownload(name, uri, byteCount,
+                verifiedBytes, hashMatch)
         }
         return null
     }

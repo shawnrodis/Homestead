@@ -338,7 +338,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 app.catalogVerifiedAt,
                 app.catalogFeedAt ?: c.catalogFeedAt,
                 nowSecs)
-            if (Fleet.phoneRefreshNeeded(verdict, fresh))
+            if (Fleet.phoneRefreshNeeded(verdict, fresh,
+                    app.androidVariants.isNotEmpty()))
                 needs += app to verdict
         }
         if (needs.isEmpty()) return false
@@ -357,7 +358,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         for ((app, verdict) in needs) {
             val install = phoneInstalls[app.id]
             if (!Fleet.phoneRefreshDue(ctx, app,
-                    install?.apkDigest, verdict.reason)) {
+                    install?.apkDigest, verdict.reason,
+                    computer = pc.name)) {
                 DiagLog.log(ctx, "fleet phone refresh: " +
                     "${pc.name} app=${app.id} skipped " +
                     "reason=throttled-30m " +
@@ -558,6 +560,34 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         displayFleets.getOrNull(
             pcs.indexOfFirst { it.id == sel.id }) }
     val catalog = selectedFleet?.catalog
+    // Device-global phone merge: phone tiles/panel
+    // judge the freshest verified catalog entry
+    // across ALL computers, never just the selected
+    // one — a stale selected catalog's Unknown must
+    // not overwrite a proven verdict from another
+    // computer (field 2026-12-30 21:59). The selected
+    // computer still governs the computer section.
+    val phoneMerges = remember(
+        fleets.map { Triple(it.fetchedAtMs, it.error,
+            it.fromCache) },
+        phoneInstalls.mapValues {
+            Triple(it.value?.apkDigest,
+                it.value?.versionName,
+                it.value?.digestPending) }) {
+        listOf("companion", "toolbox", "photocraft",
+            "lumpiacraft").associateWith { id ->
+            val fallback = catalog?.apps
+                ?.firstOrNull { it.id == id }
+                ?: if (id == "companion")
+                    companionTile() else null
+            Fleet.phoneVerdictMerged(ctx, id, fleets,
+                phoneInstalls[id]
+                    ?: fallback?.let {
+                        Fleet.detectPhoneApp(ctx, it) },
+                fallbackApp = fallback,
+                refresh = "tile-merge")
+        }
+    }
 
     // No Refresh / Refresh catalog buttons: opening the
     // tab and pulling down both refresh, and a stale
@@ -687,13 +717,15 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             Fleet.FleetApp("homestead", "Homestead",
                 "available", null, null, null, null, null, null)
         ) { fallbackLogs = false }
-        CopyAllLogsButton()
-        return
+        // No early return: the phone section is
+        // device-global and still renders from other
+        // computers' catalogs below.
     }
 
     // Freshness banner: cached copies say so, with age;
     // a failed refresh over a cache names the failure.
-    if (selectedFleet?.fromCache == true) {
+    if (catalog != null &&
+            selectedFleet?.fromCache == true) {
         Text("Showing " + Fleet.cachedLabel(
                 selectedFleet.fetchedAtMs,
                 System.currentTimeMillis()) +
@@ -704,14 +736,15 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 else -> ""
             },
             color = Orange, fontSize = 11.sp)
-    } else if (selectedFleet?.fetchedAtMs != null) {
+    } else if (catalog != null &&
+            selectedFleet?.fetchedAtMs != null) {
         Text(Fleet.updatedLabel(
             (System.currentTimeMillis() -
                 selectedFleet.fetchedAtMs!!) / 1000),
             color = Dim, fontSize = 11.sp)
     }
 
-    CardBox {
+    if (catalog != null) CardBox {
         Text("Launching Reality — ${selected.name}",
             fontWeight = FontWeight.Bold, color = Txt,
             fontSize = 14.sp)
@@ -831,16 +864,31 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // computer's apps, this phone's mobile apps, and
     // web/HTML apps. Platform gating applies inside
     // each (Windows-only shows its reason, no Install).
-    val allApps = tileApps(catalog.apps)
+    // Computer section: selected computer only.
+    // Phone/Web sections: merged entries across all
+    // computers (freshest verified wins), so they
+    // render even when the selected computer is
+    // asleep and never inherit its stale verdicts.
+    val computerApps = catalog?.apps
+        ?.filter { it.logState != "phone_web_only" }
+        ?: emptyList()
+    fun mergedApp(id: String): Fleet.FleetApp? =
+        phoneMerges[id]?.app?.copy(
+            logState = "phone_web_only",
+            installed = if (id == "companion") true
+                else phoneMerges[id]?.app?.installed,
+            installedVersion =
+                if (id == "companion")
+                    Updater.VERSION
+                else phoneMerges[id]?.app
+                    ?.installedVersion)
+    val phoneApps = listOf("toolbox", "photocraft",
+        "companion").mapNotNull { mergedApp(it) }
+    val webApps = listOfNotNull(mergedApp("lumpiacraft"))
     val sections = listOf(
-        "On ${selected.name}" to allApps.filter {
-            it.logState != "phone_web_only" },
-        "This phone" to allApps.filter {
-            it.logState == "phone_web_only" &&
-                Fleet.phoneWeb(it)?.androidPackage != null },
-        "Web" to allApps.filter {
-            it.logState == "phone_web_only" &&
-                Fleet.phoneWeb(it)?.androidPackage == null },
+        "On ${selected.name}" to computerApps,
+        "This phone" to phoneApps,
+        "Web" to webApps,
     ).filter { it.second.isNotEmpty() }
     // Per-app options expand inline, directly under the
     // tapped tile's row in its own section — no bottom
@@ -857,19 +905,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             phoneInstalls[app.id]
                 ?: Fleet.detectPhoneApp(ctx, app)
             else null
-        val phoneVerdict = remember(app.id,
-            app.latestVersion, app.androidDigest,
-            app.androidFingerprint,
-            app.catalogVerifiedAt, app.catalogFeedAt,
-            app.latestFingerprint, catalog?.catalogAgeSecs,
-            catalog?.catalogStale,
-            phoneInstall?.apkDigest,
-            phoneInstall?.versionName,
-            phoneInstall?.digestPending) {
-            if (phoneOnly) Fleet.phoneVerdictFor(ctx, app,
-                catalog, phoneInstall,
-                computer = selected.name)
-            else null }
+        val merge = if (phoneOnly)
+            phoneMerges[app.id] else null
+        val phoneVerdict = merge?.verdict
         val verdict = phoneVerdict?.verdict
             ?: Fleet.updateVerdict(app)
         val appBusy = busyApps[selected.id + "|" + app.id] == true
@@ -906,7 +944,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             }
             Text("Patch: " + Fleet.timeLabel(
                 if (phoneOnly)
-                    Fleet.phonePatchEpoch(app)?.toString()
+                    (merge?.patchEpoch
+                        ?: Fleet.phonePatchEpoch(app))
+                        ?.toString()
                 else app.installedPatchAt ?: app.patchAt) +
                 " · Last updated: " + Fleet.timeLabel(
                     if (phoneOnly)
@@ -1122,6 +1162,11 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         key(app.id) {
                             AppTile(selected, app,
                                 catalog = catalog,
+                                phoneMerge =
+                                    if (app.logState ==
+                                            "phone_web_only")
+                                        phoneMerges[app.id]
+                                    else null,
                                 expanded = expandedId == app.id,
                                 busy = busyApps[selected.id + "|" + app.id] == true,
                                 progress = progress[selected.id + "|" + app.id],
@@ -1142,17 +1187,26 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                             ?: Fleet.detectPhoneApp(
                                                 ctx, app)
                                     val own =
-                                        Fleet.phoneVerdictFor(
-                                            ctx, app, catalog,
-                                            install,
-                                            computer =
-                                                selected.name)
+                                        phoneMerges[app.id]
+                                            ?.verdict
+                                            ?: Fleet
+                                                .phoneVerdictFor(
+                                                    ctx, app,
+                                                    catalog,
+                                                    install,
+                                                    computer =
+                                                        selected
+                                                            .name)
                                     val verdict = own.verdict
                                     DiagLog.log(ctx,
                                         "fleet tile ${app.id}: " +
                                             "phone primary " +
                                             "verdict=$verdict " +
                                             "reason=${own.reason} " +
+                                            "chosen_pc=" +
+                                            "${phoneMerges[app.id]?.chosenPc} " +
+                                            "variant_matched=" +
+                                            "${own.variantName} " +
                                             "installed=" +
                                             "${install?.installed} " +
                                             "version=" +
@@ -1436,6 +1490,7 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             expanded: Boolean, busy: Boolean,
             progress: String?, modifier: Modifier = Modifier,
             catalog: Fleet.Catalog? = null,
+            phoneMerge: Fleet.PhoneMergeResult? = null,
             onPrimary: (String) -> Unit = {},
             phoneInstall: Fleet.PhoneInstall? = null,
             onPhonePrimary: () -> Unit = {},
@@ -1449,15 +1504,23 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
     val install = phoneInstall
         ?: if (phoneOnly) Fleet.detectPhoneApp(ctx, app)
             else null
-    val ownVerdict = remember(app.id, app.latestVersion,
+    // Phone verdict is the device-global merge when
+    // supplied (freshest verified across computers);
+    // the per-computer path is only a fallback.
+    val fallbackVerdict = remember(
+        app.id, app.latestVersion,
         app.androidDigest, app.androidFingerprint,
         app.catalogVerifiedAt, app.catalogFeedAt,
         app.latestFingerprint, catalog?.catalogAgeSecs,
         catalog?.catalogStale, install?.apkDigest,
-        install?.versionName, install?.digestPending) {
-        if (phoneOnly) Fleet.phoneVerdictFor(ctx, app,
-            catalog, install, computer = pc.name)
+        install?.versionName, install?.digestPending,
+        phoneMerge?.chosenPc) {
+        if (phoneOnly && phoneMerge == null)
+            Fleet.phoneVerdictFor(ctx, app,
+                catalog, install, computer = pc.name)
         else null }
+    val ownVerdict = phoneMerge?.verdict
+        ?: fallbackVerdict
     val verdict = ownVerdict?.verdict
         ?: Fleet.updateVerdict(app)
     // Fixed height in every section: text slots are
@@ -1493,7 +1556,9 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             overflow = TextOverflow.Ellipsis)
         Text("Patch " + Fleet.timeLabel(
             if (phoneOnly)
-                Fleet.phonePatchEpoch(app)?.toString()
+                (phoneMerge?.patchEpoch
+                    ?: Fleet.phonePatchEpoch(app))
+                    ?.toString()
             else app.installedPatchAt ?: app.patchAt),
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)

@@ -87,6 +87,12 @@ object Fleet {
         // desktops). Install actions hide, reason shows.
         val platformSupported: Boolean? = null,
         val platformReason: String? = null,
+        // Every Android APK variant in the release, each
+        // "name|size|updated_at|digest" (android_variants;
+        // empty on old LR/broker). PhotoCraft ships more
+        // than one APK, so the single android_digest can
+        // differ from a perfectly current install.
+        val androidVariants: List<String> = emptyList(),
     )
 
     data class Catalog(
@@ -435,6 +441,9 @@ object Fleet {
                     boolOrNull(a, "platform_supported"),
                 platformReason =
                     str(a, "platform_reason"),
+                androidVariants =
+                    parseAndroidVariants(
+                        a.opt("android_variants")),
             )
         }
         return Catalog(
@@ -493,8 +502,14 @@ object Fleet {
             }
             return 0
         }
-        // Best entry per app: highest latest, then the
-        // one carrying asset identity, then latest patch.
+        fun verifiedOf(a: FleetApp): Long =
+            listOfNotNull(a.catalogVerifiedAt,
+                a.catalogFeedAt).maxOrNull()
+                ?: Long.MIN_VALUE / 4
+        // Best entry per app: highest latest, then
+        // freshest verified knowledge, then asset
+        // identity (digest / fingerprint / variants),
+        // then newest Android asset epoch.
         val known = mutableMapOf<String, FleetApp>()
         for (f in fleets) {
             for (app in f.catalog?.apps ?: emptyList()) {
@@ -505,17 +520,25 @@ object Fleet {
                     fun ident(a: FleetApp) =
                         if (a.androidDigest != null ||
                             a.androidFingerprint != null ||
-                            a.catalogVerifiedAt != null ||
+                            a.androidVariants
+                                .isNotEmpty() ||
                             a.latestFingerprint != null) 1
                         else 0
                     c > 0 || (c == 0 &&
-                        (ident(app) > ident(cur) ||
-                            (ident(app) == ident(cur) &&
-                                (app.patchAt?.toLongOrNull()
-                                    ?: 0L) >
-                                    (cur.patchAt
-                                        ?.toLongOrNull()
-                                        ?: 0L))))
+                        (verifiedOf(app) >
+                                verifiedOf(cur) ||
+                            (verifiedOf(app) ==
+                                    verifiedOf(cur) &&
+                                (ident(app) >
+                                        ident(cur) ||
+                                    (ident(app) ==
+                                            ident(cur) &&
+                                        (androidAssetEpoch(
+                                                app)
+                                            ?: 0L) >
+                                            (androidAssetEpoch(
+                                                    cur)
+                                                ?: 0L))))))
                 }
                 if (better) known[app.id] = app
             }
@@ -527,44 +550,60 @@ object Fleet {
                 val k = known[app.id]
                 if (k == null || k === app) app
                 else if (app.latestVersion == null ||
-                    (cmpVer(app.latestVersion,
-                        k.latestVersion!!) == 0 &&
-                        ((app.androidDigest == null &&
-                            k.androidDigest != null) ||
-                            (app.androidFingerprint == null &&
-                                k.androidFingerprint !=
-                                    null) ||
-                            (app.catalogVerifiedAt == null &&
-                                k.catalogVerifiedAt !=
-                                    null) ||
-                            (app.latestFingerprint == null &&
-                                k.latestFingerprint !=
-                                    null)))) {
-                    app.copy(
+                    cmpVer(app.latestVersion,
+                        k.latestVersion!!) == 0) {
+                    // Fresher verified identity replaces
+                    // a stale entry's identity wholesale
+                    // (digest + verified stamp together —
+                    // never a fresh digest judged by a
+                    // stale verified stamp, or the
+                    // reverse); missing fields fill from
+                    // the known entry either way.
+                    val fresher = verifiedOf(k) >
+                        verifiedOf(app)
+                    fun <T> pick(mine: T?, theirs: T?): T? =
+                        if (fresher) theirs ?: mine
+                        else mine ?: theirs
+                    val filled = app.copy(
                         latestVersion =
                             app.latestVersion
                                 ?: k.latestVersion,
-                        latestFingerprint =
-                            app.latestFingerprint
-                                ?: k.latestFingerprint,
+                        latestFingerprint = pick(
+                            app.latestFingerprint,
+                            k.latestFingerprint),
                         patchAt = app.patchAt ?: k.patchAt,
-                        androidUrl = app.androidUrl
-                            ?: k.androidUrl,
-                        androidSize = app.androidSize
-                            ?: k.androidSize,
-                        androidDigest = app.androidDigest
-                            ?: k.androidDigest,
-                        androidFingerprint =
-                            app.androidFingerprint
-                                ?: k.androidFingerprint,
-                        androidPatchAt = app.androidPatchAt
-                            ?: k.androidPatchAt,
-                        catalogVerifiedAt =
-                            app.catalogVerifiedAt
-                                ?: k.catalogVerifiedAt,
-                        catalogFeedAt = app.catalogFeedAt
-                            ?: k.catalogFeedAt,
+                        androidUrl = pick(app.androidUrl,
+                            k.androidUrl),
+                        androidSize = pick(
+                            app.androidSize,
+                            k.androidSize),
+                        androidDigest = pick(
+                            app.androidDigest,
+                            k.androidDigest),
+                        androidFingerprint = pick(
+                            app.androidFingerprint,
+                            k.androidFingerprint),
+                        androidPatchAt = pick(
+                            app.androidPatchAt,
+                            k.androidPatchAt),
+                        androidVariants =
+                            if (fresher &&
+                                k.androidVariants
+                                    .isNotEmpty())
+                                k.androidVariants
+                            else app.androidVariants
+                                .ifEmpty {
+                                    k.androidVariants },
+                        catalogVerifiedAt = pick(
+                            app.catalogVerifiedAt,
+                            k.catalogVerifiedAt),
+                        catalogFeedAt = pick(
+                            app.catalogFeedAt,
+                            k.catalogFeedAt),
                         latestFromOtherPc = true)
+                    if (filled == app.copy(
+                            latestFromOtherPc = true))
+                        app else filled
                 } else app
             }))
         }
@@ -1036,6 +1075,96 @@ object Fleet {
         listOfNotNull(verifiedAt, feedAt).maxOrNull()
             ?.let { nowEpochSecs - it }
 
+    /** One Android APK variant from android_variants:
+     *  name|size|updated_at|digest, the fingerprint
+     *  shape. updated_at may be ISO or epoch. */
+    data class AndroidVariant(
+        val name: String, val size: Long?,
+        val updatedEpochSecs: Long?,
+        val digest: String?, val raw: String)
+
+    fun androidVariantOf(raw: String): AndroidVariant? {
+        val parts = fingerprintParts(raw.trim())
+            ?: return null
+        return AndroidVariant(
+            name = parts[0],
+            size = parts[1].toLongOrNull(),
+            updatedEpochSecs =
+                fingerprintUpdatedEpoch(raw.trim()),
+            digest = digestHex(parts[3]),
+            raw = raw.trim())
+    }
+
+    fun androidVariantsOf(app: FleetApp):
+        List<AndroidVariant> =
+        app.androidVariants.mapNotNull {
+            androidVariantOf(it) }
+
+    fun androidVariantsOf(raw: List<String>):
+        List<AndroidVariant> =
+        raw.mapNotNull { androidVariantOf(it) }
+
+    /** Variant whose digest equals the installed APK
+     *  digest, else null. Pure. */
+    fun matchedVariant(raw: List<String>,
+                       installedDigest: String?)
+        : AndroidVariant? {
+        val own = digestHex(installedDigest)
+            ?: return null
+        return androidVariantsOf(raw)
+            .firstOrNull { it.digest == own }
+    }
+
+    fun newestVariantEpoch(raw: List<String>): Long? =
+        androidVariantsOf(raw)
+            .mapNotNull { it.updatedEpochSecs }
+            .maxOrNull()
+
+    /** Parse android_variants however LR/broker sends
+     *  it: a JSON list of fingerprint strings, a list
+     *  of {name,size,updated_at,digest} objects, or
+     *  (degraded) one string with one variant per
+     *  line. Absent/unparseable entries are dropped,
+     *  never invented; empty = old LR. Pure. */
+    fun parseAndroidVariants(raw: Any?): List<String> {
+        fun fromObject(o: JSONObject): String? {
+            val name = str(o, "name") ?: return null
+            val size = o.opt("size")?.toString() ?: ""
+            val updated = o.opt("updated_at")
+                ?.toString() ?: ""
+            val digest = str(o, "digest") ?: ""
+            if (digest.isEmpty() && updated.isEmpty())
+                return null
+            return "$name|$size|$updated|$digest"
+        }
+        val out = mutableListOf<String>()
+        when (raw) {
+            is org.json.JSONArray -> {
+                for (i in 0 until raw.length()) {
+                    when (val item = raw.opt(i)) {
+                        is String ->
+                            if (androidVariantOf(item)
+                                    != null)
+                                out += item.trim()
+                        is JSONObject ->
+                            fromObject(item)?.let {
+                                out += it }
+                    }
+                }
+            }
+            is JSONObject -> fromObject(raw)?.let {
+                out += it }
+            is String -> raw.lines().map { it.trim() }
+                .filter { androidVariantOf(it) != null }
+                .forEach { out += it }
+            is List<*> -> raw.forEach { item ->
+                if (item is String &&
+                    androidVariantOf(item) != null)
+                    out += item.trim() }
+        }
+        return out.distinct()
+    }
+
     /** Generic This-phone verdict for every Android
      *  fleet app (pure). Version orders first; at equal
      *  version only asset identity decides — installed
@@ -1069,6 +1198,10 @@ object Fleet {
         companionFingerprintSource: String? = null,
         companionCatalogFingerprint: String? = null,
         companionBuildStamp: String? = null,
+        // android_variants fingerprint strings; empty
+        // on old LR (variant-or-ahead then stays
+        // Unknown and queues a targeted re-check).
+        androidVariants: List<String> = emptyList(),
     ): OwnVerdict {
         fun v(verdict: String, reason: String) =
             OwnVerdict(verdict, reason)
@@ -1131,8 +1264,11 @@ object Fleet {
                         installedLastUpdateEpochSecs,
                         catalogVerifiedAt, catalogFeedAt,
                         catalogAgeSecs, fresh,
-                        nowEpochSecs, digestPending)
-                    return generic ?: own
+                        nowEpochSecs, digestPending,
+                        androidVariants)
+                    return generic ?: own.copy(
+                        variantsPresent =
+                            androidVariants.isNotEmpty())
                 }
             }
         }
@@ -1141,8 +1277,11 @@ object Fleet {
             installedLastUpdateEpochSecs,
             catalogVerifiedAt, catalogFeedAt,
             catalogAgeSecs, fresh, nowEpochSecs,
-            digestPending)
-            ?: v("Unknown", "same-version-unproven")
+            digestPending, androidVariants)
+            ?: OwnVerdict("Unknown",
+                "same-version-unproven",
+                variantsPresent =
+                    androidVariants.isNotEmpty())
     }
 
     /** Equal-version digest decision, or null when it
@@ -1155,11 +1294,59 @@ object Fleet {
         catalogVerifiedAt: Long?, catalogFeedAt: Long?,
         catalogAgeSecs: Long?, fresh: Boolean,
         nowEpochSecs: Long, digestPending: Boolean,
+        androidVariants: List<String> = emptyList(),
     ): OwnVerdict? {
-        fun v(verdict: String, reason: String) =
-            OwnVerdict(verdict, reason)
+        val variantsPresent =
+            androidVariants.isNotEmpty()
+        fun v(verdict: String, reason: String,
+              variantName: String? = null) =
+            OwnVerdict(verdict, reason, variantName,
+                variantsPresent)
         if (digestPending && ownDigest == null)
             return v("Unknown", "installed-digest-pending")
+        // Variant match first: PhotoCraft ships several
+        // APKs per release, so matching ANY published
+        // variant digest is a digest-match (subject to
+        // the same verified-freshness line), even when
+        // the single catalog digest names another
+        // variant. The matched variant name rides the
+        // verdict into every log line.
+        val matched = matchedVariant(androidVariants,
+            ownDigest)
+        if (matched != null)
+            return if (fresh) v("Current",
+                    "digest-match", matched.name)
+                else v("Unknown",
+                    "stale-catalog-digest-match",
+                    matched.name)
+        if (variantsPresent && ownDigest != null &&
+            ownDigest != catDigest) {
+            // No variant matches. Only variant asset
+            // epoch ordering may owe: the newest
+            // variant uploaded after this install
+            // cannot be what is installed. Variants
+            // all predating the install read
+            // variant-or-ahead (phone ahead of the
+            // catalog, or an unlisted build) — never
+            // owed on knowledge time alone, because
+            // the variant list is the identity proof
+            // and it does not order this install.
+            val newest = newestVariantEpoch(
+                androidVariants)
+            if (newest != null &&
+                installedLastUpdateEpochSecs != null)
+                return if (newest >
+                        installedLastUpdateEpochSecs +
+                            PHONE_ASSET_MARGIN_SECS)
+                    v("Update owed",
+                        "patch-digest-differs")
+                    else v("Unknown",
+                        "variant-or-ahead-digest-differs")
+            if (catDigest == null ||
+                ownDigest != catDigest)
+                return v("Unknown",
+                    "variant-or-ahead-digest-differs")
+        }
         if (ownDigest != null && catDigest != null) {
             if (ownDigest == catDigest)
                 return if (fresh) v("Current",
@@ -1230,7 +1417,9 @@ object Fleet {
      *  variant (arm64 vs universal), and re-checking
      *  cannot change it. Pure. */
     fun phoneRefreshNeeded(verdict: OwnVerdict,
-                           verifiedFresh: Boolean)
+                           verifiedFresh: Boolean,
+                           variantsPresent: Boolean =
+                               verdict.variantsPresent)
         : Boolean = when (verdict.reason) {
         "stale-catalog-digest-match",
         "digest-differs-unproven",
@@ -1243,8 +1432,13 @@ object Fleet {
         "build-newer-than-catalog-asset",
         "catalog-predates-build",
         "version-ahead-of-catalog" -> true
+        // Fresh + variants published: a true variant,
+        // re-checking cannot change it. Fresh but no
+        // variants (old LR): queue the targeted
+        // re-check so LR publishes android_variants
+        // and the tile can prove Current.
         "variant-or-ahead-digest-differs" ->
-            !verifiedFresh
+            !verifiedFresh || !variantsPresent
         else -> false
     }
 
@@ -1314,7 +1508,13 @@ object Fleet {
     const val PATCH_UPLOAD_MARGIN_SECS = 3600L
 
     data class OwnVerdict(val verdict: String,
-                          val reason: String)
+                          val reason: String,
+                          // Android variant whose digest the
+                          // installed APK matched, when the
+                          // catalog published variants.
+                          val variantName: String? = null,
+                          val variantsPresent: Boolean =
+                              false)
 
     /** Normalized SHA-256 hex from a catalog digest or
      *  fingerprint part ("sha256:…" or bare), else null. */
@@ -1572,9 +1772,13 @@ object Fleet {
      *  its reason. */
     fun phoneRefreshDue(ctx: Context, app: FleetApp,
                         installedDigest: String?,
-                        reason: String): Boolean {
+                        reason: String,
+                        computer: String = ""): Boolean {
         val store = Store(ctx)
-        val key = app.id + "|" +
+        // Per computer: a stale computer queueing its
+        // re-check must not throttle the freshest
+        // computer's variant-publishing re-check.
+        val key = computer + "|" + app.id + "|" +
             (digestHex(installedDigest)?.take(12)
                 ?: "none") + "|" +
             (digestHex(app.androidDigest)?.take(12)
@@ -1585,18 +1789,19 @@ object Fleet {
         val last = store.get(
             "phone_catalog_refresh_ask_${app.id}")
             ?.split("|")?.let {
-                if (it.size == 4 &&
-                    it.take(3).joinToString("|") == key)
-                    it[3].toLongOrNull() else null }
+                if (it.size == 5 &&
+                    it.take(4).joinToString("|") == key)
+                    it[4].toLongOrNull() else null }
         if (last != null && now - last < 30 * 60_000L)
             return false
         store.put("phone_catalog_refresh_ask_${app.id}",
             "$key|$now")
         DiagLog.log(ctx, "fleet phone refresh: queued " +
-            "app=${app.id} reason=$reason " +
+            "app=${app.id} computer=$computer " +
+            "reason=$reason " +
             "installed_digest=" +
-            "${key.split("|")[1]} catalog_digest=" +
-            "${key.split("|")[2]} " +
+            "${key.split("|")[2]} catalog_digest=" +
+            "${key.split("|")[3]} " +
             "throttle=30m-per-app-digest-pair")
         return true
     }
@@ -1621,6 +1826,7 @@ object Fleet {
     fun androidAssetEpoch(app: FleetApp): Long? =
         fingerprintUpdatedEpoch(app.androidFingerprint)
             ?: app.androidPatchAt
+            ?: newestVariantEpoch(app.androidVariants)
             ?: if (app.id == "companion")
                 fingerprintUpdatedEpoch(
                     app.latestFingerprint)
@@ -1639,13 +1845,41 @@ object Fleet {
      *  — Toolbox 2026-12-30). Null = unknown, shown
      *  as an em dash. Pure. */
     fun phonePatchEpoch(app: FleetApp): Long? =
-        app.androidPatchAt
-            ?: fingerprintUpdatedEpoch(
-                app.androidFingerprint)
-            ?: if (app.id == "companion")
-                fingerprintUpdatedEpoch(
-                    app.latestFingerprint)
-            else null
+        phonePatch(app).first
+
+    /** Phone patch epoch + which field supplied it
+     *  (pure): android_patch_at, else the Android
+     *  fingerprint's updated_at, else the newest
+     *  android_variants epoch, else (Companion only)
+     *  the latest fingerprint. Never blank when any
+     *  of those fields is present; the source name
+     *  rides the verdict/merge log lines so a blank
+     *  tile can be told from missing catalog data. */
+    fun phonePatch(app: FleetApp): Pair<Long?, String> {
+        app.androidPatchAt?.let {
+            return it to "android_patch_at" }
+        fingerprintUpdatedEpoch(app.androidFingerprint)
+            ?.let { return it to
+                "android_fingerprint" }
+        newestVariantEpoch(app.androidVariants)
+            ?.let { return it to "android_variant" }
+        if (app.id == "companion")
+            fingerprintUpdatedEpoch(
+                app.latestFingerprint)
+                ?.let { return it to
+                    "latest_fingerprint" }
+        return null to "none"
+    }
+
+    /** True when a phone entry carries any patch-date
+     *  field at all (even unparseable), for the
+     *  blank-despite-fields log. Pure. */
+    fun phonePatchFieldsPresent(app: FleetApp): Boolean =
+        app.androidPatchAt != null ||
+            !app.androidFingerprint.isNullOrEmpty() ||
+            app.androidVariants.isNotEmpty() ||
+            (app.id == "companion" &&
+                !app.latestFingerprint.isNullOrEmpty())
 
     /** One phone verdict line with every identity the
      *  decision used (pure). */
@@ -1704,6 +1938,13 @@ object Fleet {
             "${catalog?.catalogStale ?: "unknown"} " +
             "latest_from_other_pc=" +
             "${app.latestFromOtherPc} " +
+            "variants=" +
+            "${app.androidVariants.size} " +
+            "variant_matched=" +
+            "${verdict.variantName ?: "none"} " +
+            "patch_epoch=" +
+            "${phonePatch(app).first ?: "unknown"} " +
+            "patch_source=${phonePatch(app).second} " +
             "refresh=$refresh"
     }
 
@@ -1752,7 +1993,8 @@ object Fleet {
             companionCatalogFingerprint =
                 app.latestFingerprint,
             companionBuildStamp =
-                BuildConfig.BUILD_STAMP)
+                BuildConfig.BUILD_STAMP,
+            androidVariants = app.androidVariants)
         val line = phoneVerdictLine(app, catalog,
             install, result, computer, now, refresh)
         // Dedupe on identity, not on ages/refresh text.
@@ -1763,13 +2005,435 @@ object Fleet {
             "${androidCatalogDigest(app)?.take(12)}|" +
             "${androidAssetEpoch(app)}|" +
             "${app.catalogVerifiedAt}|" +
-            "${app.latestVersion}"
+            "${app.latestVersion}|" +
+            "${result.variantName}|" +
+            "${app.androidVariants.size}"
         synchronized(phoneVerdictLogged) {
             if (phoneVerdictLogged["${app.id}|$computer"]
                     != key) {
                 phoneVerdictLogged["${app.id}|$computer"] =
                     key
                 DiagLog.log(ctx, line)
+            }
+        }
+        return result
+    }
+
+
+    // ---- device-global phone merge across computers ----
+
+    /** One computer's catalog entry for a phone app.
+     *  [reachable] false = cached copy / failed refresh:
+     *  its entry may still be shown, but it can never
+     *  downgrade a proven verdict from a computer that
+     *  answered. */
+    data class PhoneEntry(
+        val pcName: String, val app: FleetApp,
+        val catalog: Catalog?,
+        val fetchedAtMs: Long? = null,
+        val fromCache: Boolean = false,
+        val reachable: Boolean = true,
+    )
+
+    data class PhoneCandidate(
+        val entry: PhoneEntry,
+        val verdict: OwnVerdict,
+        val verifiedAt: Long?,
+        val verifiedAgeSecs: Long?,
+        val verifiedFresh: Boolean,
+        val discardReason: String? = null,
+    )
+
+    /** Merged device-global phone verdict: the chosen
+     *  computer's entry (missing patch/variant/digest
+     *  fields filled from other computers so Patch is
+     *  never blank when any catalog knows it), the
+     *  final verdict, and every candidate for logging. */
+    data class PhoneMergeResult(
+        val appId: String,
+        val chosenPc: String?,
+        val app: FleetApp?,
+        val catalog: Catalog?,
+        val verdict: OwnVerdict,
+        val candidates: List<PhoneCandidate>,
+        val disagreement: Boolean,
+        val verifiedAgeSecs: Long?,
+        val patchEpoch: Long?,
+        val patchSource: String,
+    )
+
+    /** Verified-knowledge epoch for an entry: per-app
+     *  catalog_verified_at / catalog_feed_at, else the
+     *  catalog-level feed stamp. Pure. */
+    fun phoneVerifiedAt(entry: PhoneEntry): Long? =
+        listOfNotNull(entry.app.catalogVerifiedAt,
+            entry.app.catalogFeedAt,
+            entry.catalog?.catalogFeedAt).maxOrNull()
+
+    /** Merge ranking (pure): freshest verified
+     *  knowledge first, then reachable over cached,
+     *  then catalog age (younger first) / not stale,
+     *  then newest Android asset epoch, then fetch
+     *  recency. Higher list = better; compare
+     *  lexicographically. */
+    fun phoneEntryRank(entry: PhoneEntry,
+                       nowEpochSecs: Long): List<Long> {
+        val verified = phoneVerifiedAt(entry)
+        val catalogAge = entry.catalog?.catalogAgeSecs
+        return listOf(
+            verified ?: Long.MIN_VALUE / 4,
+            if (entry.reachable) 1L else 0L,
+            if (entry.catalog?.catalogStale == true)
+                0L else 1L,
+            -(catalogAge ?: Long.MAX_VALUE / 4),
+            androidAssetEpoch(entry.app)
+                ?: Long.MIN_VALUE / 4,
+            entry.fetchedAtMs ?: 0L,
+        )
+    }
+
+    private fun rankCmp(a: List<Long>,
+                        b: List<Long>): Int {
+        for (i in a.indices) {
+            if (a[i] != b[i])
+                return if (a[i] > b[i]) 1 else -1
+        }
+        return 0
+    }
+
+    /** Device-global phone verdict merge (pure).
+     *  The phone section is not the selected
+     *  computer's section: every paired computer's
+     *  catalog entry for the app is judged, and the
+     *  freshest verified entry wins — a stale or
+     *  unreachable computer's Unknown never downgrades
+     *  a proven Update owed / Current from a fresh
+     *  verified catalog (field 2026-12-30 21:59:
+     *  SERVER proved Toolbox owed + Companion current
+     *  while the selected stale BOSS MAC catalog read
+     *  Unknown on every phone tile). Selection pools,
+     *  best-ranked inside each: (1) proven verdict
+     *  (owed/current) from fresh verified knowledge,
+     *  (2) any proven verdict (version/asset ordering
+     *  proves owed even from a stale catalog),
+     *  (3) best-ranked entry overall. */
+    fun mergePhoneVerdictPure(
+        appId: String,
+        entries: List<PhoneEntry>,
+        install: PhoneInstall?,
+        nowEpochSecs: Long,
+        companionFingerprint: String? = null,
+        companionFingerprintSource: String? = null,
+        companionBuildStamp: String? = null,
+        installedVersionOverride: String? = null,
+    ): PhoneMergeResult {
+        val judged = entries.map { entry ->
+            val app = entry.app
+            val verifiedAt = phoneVerifiedAt(entry)
+            val verdict = phoneVerdictPure(
+                appId = appId,
+                packageName = install?.packageName
+                    ?: phoneWeb(app)?.androidPackage,
+                installed = install?.installed == true,
+                installedVersion =
+                    installedVersionOverride
+                        ?: install?.versionName,
+                latestVersion = app.latestVersion,
+                installedDigest = install?.apkDigest,
+                catalogDigest =
+                    androidCatalogDigest(app),
+                assetEpochSecs =
+                    androidAssetEpoch(app),
+                installedLastUpdateEpochSecs =
+                    install?.lastUpdateTimeMs?.div(1000),
+                catalogVerifiedAt =
+                    app.catalogVerifiedAt,
+                catalogFeedAt = app.catalogFeedAt
+                    ?: entry.catalog?.catalogFeedAt,
+                catalogAgeSecs =
+                    entry.catalog?.catalogAgeSecs,
+                catalogStale =
+                    entry.catalog?.catalogStale == true,
+                nowEpochSecs = nowEpochSecs,
+                digestPending =
+                    install?.digestPending == true,
+                companionFingerprint =
+                    companionFingerprint,
+                companionFingerprintSource =
+                    companionFingerprintSource,
+                companionCatalogFingerprint =
+                    app.latestFingerprint,
+                companionBuildStamp =
+                    companionBuildStamp,
+                androidVariants = app.androidVariants)
+            PhoneCandidate(
+                entry, verdict, verifiedAt,
+                verifiedAt?.let { nowEpochSecs - it },
+                catalogVerifiedFresh(
+                    app.catalogVerifiedAt,
+                    app.catalogFeedAt
+                        ?: entry.catalog?.catalogFeedAt,
+                    nowEpochSecs))
+        }
+        fun proven(c: PhoneCandidate) =
+            c.verdict.verdict == "Update owed" ||
+                c.verdict.verdict == "Current"
+        fun best(pool: List<PhoneCandidate>) =
+            pool.maxWithOrNull { a, b ->
+                rankCmp(
+                    phoneEntryRank(a.entry,
+                        nowEpochSecs),
+                    phoneEntryRank(b.entry,
+                        nowEpochSecs)) }
+        val chosen = best(judged.filter {
+                it.verifiedFresh && proven(it) })
+            ?: best(judged.filter { proven(it) })
+            ?: best(judged)
+        val disagreement = judged
+            .map { it.verdict.verdict }.distinct()
+            .size > 1
+        // Fill missing identity/patch fields on the
+        // chosen entry from the best-ranked other
+        // entries: Patch must never read blank when
+        // any computer's catalog knows the date.
+        val ranked = judged.sortedWith { a, b ->
+            rankCmp(phoneEntryRank(b.entry,
+                    nowEpochSecs),
+                phoneEntryRank(a.entry, nowEpochSecs)) }
+        var mergedApp = chosen?.entry?.app
+        if (mergedApp != null) {
+            for (c in ranked) {
+                val o = c.entry.app
+                val cur = mergedApp!!
+                mergedApp = cur.copy(
+                    latestVersion =
+                        cur.latestVersion
+                            ?: o.latestVersion,
+                    androidUrl = cur.androidUrl
+                        ?: o.androidUrl,
+                    androidSize = cur.androidSize
+                        ?: o.androidSize,
+                    androidDigest =
+                        cur.androidDigest
+                            ?: o.androidDigest,
+                    androidFingerprint =
+                        cur.androidFingerprint
+                            ?: o.androidFingerprint,
+                    androidPatchAt =
+                        cur.androidPatchAt
+                            ?: o.androidPatchAt,
+                    androidVariants =
+                        cur.androidVariants
+                            .ifEmpty {
+                                o.androidVariants },
+                    latestFingerprint =
+                        cur.latestFingerprint
+                            ?: o.latestFingerprint,
+                    latestFromOtherPc =
+                        cur.latestFromOtherPc ||
+                            c.entry.pcName !=
+                                chosen.entry.pcName)
+            }
+        }
+        val candidates = judged.map { c ->
+            if (c === chosen) c else c.copy(
+                discardReason = when {
+                    chosen != null && proven(chosen) &&
+                        c.verdict.verdict == "Unknown" ->
+                        "unknown-does-not-downgrade-" +
+                            "proven"
+                    !c.entry.reachable ->
+                        "unreachable-or-cached"
+                    !c.verifiedFresh &&
+                        chosen?.verifiedFresh == true ->
+                        "stale-verified"
+                    c.verifiedAt != null &&
+                        chosen?.verifiedAt != null &&
+                        c.verifiedAt < chosen.verifiedAt ->
+                        "older-verified"
+                    else -> "lower-rank"
+                })
+        }
+        val patch = mergedApp?.let { phonePatch(it) }
+            ?: (null to "none")
+        return PhoneMergeResult(
+            appId = appId,
+            chosenPc = chosen?.entry?.pcName,
+            app = mergedApp,
+            catalog = chosen?.entry?.catalog,
+            verdict = chosen?.verdict
+                ?: OwnVerdict("Unknown",
+                    "no-catalog-entry"),
+            candidates = candidates,
+            disagreement = disagreement,
+            verifiedAgeSecs =
+                chosen?.verifiedAgeSecs,
+            patchEpoch = patch.first,
+            patchSource = patch.second)
+    }
+
+    /** Merge decision line (pure): chosen computer,
+     *  verified age, every discarded computer's
+     *  verdict/reason/verified age/discard reason,
+     *  final verdict, variant + patch provenance. */
+    fun phoneMergeLine(result: PhoneMergeResult): String {
+        val discarded = result.candidates
+            .filter { it.discardReason != null }
+            .joinToString(";") { c ->
+                "${c.entry.pcName}:" +
+                    "${c.verdict.verdict}/" +
+                    "${c.verdict.reason}" +
+                    ":verified_age_s=" +
+                    "${c.verifiedAgeSecs ?: "unknown"}" +
+                    ":reachable=${c.entry.reachable}" +
+                    ":discard=${c.discardReason}" }
+            .ifEmpty { "none" }
+        return "fleet phone merge app=${result.appId} " +
+            "chosen_pc=${result.chosenPc ?: "none"} " +
+            "verified_age_s=" +
+            "${result.verifiedAgeSecs ?: "unknown"} " +
+            "final_verdict=${result.verdict.verdict} " +
+            "final_reason=${result.verdict.reason} " +
+            "variant_matched=" +
+            "${result.verdict.variantName ?: "none"} " +
+            "variants=" +
+            "${result.app?.androidVariants?.size ?: 0} " +
+            "patch_epoch=" +
+            "${result.patchEpoch ?: "unknown"} " +
+            "patch_source=${result.patchSource} " +
+            "disagreement=${result.disagreement} " +
+            "discarded=[$discarded]"
+    }
+
+    /** Discrepancy line when computers disagree on
+     *  the phone verdict, else null. Pure. */
+    fun phoneMergeDiscrepancyLine(
+        result: PhoneMergeResult): String? {
+        if (!result.disagreement) return null
+        val sides = result.candidates.joinToString(";") {
+            "${it.entry.pcName}=${it.verdict.verdict}/" +
+                "${it.verdict.reason}" +
+                "(verified_age_s=" +
+                "${it.verifiedAgeSecs ?: "unknown"})" }
+        return "fleet phone merge discrepancy " +
+            "app=${result.appId} sides=[$sides] " +
+            "chosen_pc=${result.chosenPc ?: "none"} " +
+            "final=${result.verdict.verdict}/" +
+            result.verdict.reason
+    }
+
+    private val phoneMergeLogged =
+        mutableMapOf<String, String>()
+    private val phonePatchBlankLogged =
+        mutableMapOf<String, String>()
+
+    /** Merged phone verdict across every computer in
+     *  [fleets] (transition-logged merge + discrepancy
+     *  + chosen verdict lines). [fallbackApp] covers
+     *  the no-catalog-anywhere case (synthesized
+     *  Companion tile / selected entry). */
+    fun phoneVerdictMerged(ctx: Context, appId: String,
+                           fleets: List<PcFleet>,
+                           install: PhoneInstall?,
+                           fallbackApp: FleetApp? = null,
+                           refresh: String =
+                               "not-evaluated")
+        : PhoneMergeResult {
+        val store = Store(ctx)
+        val now = System.currentTimeMillis() / 1000
+        val entries = fleets.mapNotNull { f ->
+            val app = f.catalog?.apps
+                ?.firstOrNull { it.id == appId }
+                ?: return@mapNotNull null
+            PhoneEntry(f.pcName, app, f.catalog,
+                fetchedAtMs = f.fetchedAtMs,
+                fromCache = f.fromCache,
+                reachable = !f.fromCache &&
+                    f.error == null && !f.pending)
+        }.ifEmpty {
+            fallbackApp?.let {
+                listOf(PhoneEntry("none", it, null,
+                    reachable = false)) }
+                ?: emptyList()
+        }
+        val result = mergePhoneVerdictPure(
+            appId, entries, install, now,
+            companionFingerprint = store.get(
+                "update_installed_fingerprint"),
+            companionFingerprintSource = store.get(
+                "update_installed_fingerprint_source"),
+            companionBuildStamp =
+                BuildConfig.BUILD_STAMP,
+            installedVersionOverride =
+                if (appId == "companion")
+                    Updater.VERSION else null)
+        val line = phoneMergeLine(result)
+        // Transition-only: identity of the decision,
+        // not ages (ages ride the line).
+        val key = "${result.chosenPc}|" +
+            "${result.verdict.verdict}|" +
+            "${result.verdict.reason}|" +
+            "${result.verdict.variantName}|" +
+            "${install?.versionName}|" +
+            "${digestHex(install?.apkDigest)?.take(12)}|" +
+            result.candidates.joinToString(",") {
+                "${it.entry.pcName}:" +
+                    "${it.verdict.verdict}/" +
+                    "${it.verdict.reason}:" +
+                    "${it.discardReason}" } + "|" +
+            "${result.patchEpoch}|${result.patchSource}"
+        synchronized(phoneMergeLogged) {
+            if (phoneMergeLogged[appId] != key) {
+                phoneMergeLogged[appId] = key
+                DiagLog.log(ctx, line)
+                phoneMergeDiscrepancyLine(result)?.let {
+                    DiagLog.log(ctx, it) }
+                result.app?.let { app ->
+                    DiagLog.log(ctx, phoneVerdictLine(
+                        app, result.catalog, install,
+                        result.verdict,
+                        result.chosenPc ?: "none", now,
+                        refresh) +
+                        " merge_chosen_pc=" +
+                        "${result.chosenPc ?: "none"}" +
+                        " merge_disagreement=" +
+                        "${result.disagreement}")
+                }
+            }
+        }
+        // Patch blank despite catalog fields present:
+        // name it once per change, never silently.
+        val fieldsPresent = entries.any {
+            phonePatchFieldsPresent(it.app) }
+        if (result.patchEpoch == null &&
+            fieldsPresent) {
+            val blankKey = entries.joinToString(",") {
+                "${it.pcName}:" +
+                    "${it.app.androidPatchAt}:" +
+                    "${it.app.androidFingerprint}:" +
+                    it.app.androidVariants.size
+                        .toString() }
+            synchronized(phonePatchBlankLogged) {
+                if (phonePatchBlankLogged[appId] !=
+                        blankKey) {
+                    phonePatchBlankLogged[appId] =
+                        blankKey
+                    DiagLog.log(ctx,
+                        "fleet phone patch app=$appId " +
+                            "patch=blank-despite-fields " +
+                            "chosen_pc=" +
+                            "${result.chosenPc} " +
+                            "fields=[" + entries
+                                .joinToString(";") {
+                                    "${it.pcName}:" +
+                                    "android_patch_at=" +
+                                    "${it.app.androidPatchAt}" +
+                                    ":fingerprint=" +
+                                    "${it.app.androidFingerprint != null}" +
+                                    ":variants=" +
+                                    "${it.app.androidVariants.size}" } +
+                            "]")
+                }
             }
         }
         return result
@@ -1994,26 +2658,18 @@ object Fleet {
      *  reason vs catalog, per phone app. Blocking
      *  (hashing is cached); call off the main thread. */
     fun phoneSection(ctx: Context,
-                     catalogs: List<Catalog>): String {
-        // Best catalog entry per phone app (asset
-        // identity included), not just its version.
-        val entries = mutableMapOf<String,
-            Pair<FleetApp, Catalog>>()
-        for (c in catalogs) for (a in c.apps) {
-            val cur = entries[a.id]?.first
-            if (cur == null ||
-                (cur.latestVersion == null &&
-                    a.latestVersion != null) ||
-                (cur.androidDigest == null &&
-                    a.androidDigest != null &&
-                    a.latestVersion ==
-                        cur.latestVersion) ||
-                (cur.catalogVerifiedAt == null &&
-                    a.catalogVerifiedAt != null &&
-                    a.latestVersion ==
-                        cur.latestVersion))
-                entries[a.id] = a to c
-        }
+                     catalogs: List<Catalog>): String =
+        phoneSectionMerged(ctx, catalogs.map {
+            PcFleet(it.computer, it) })
+
+    /** Phone section from per-computer fleets: the
+     *  verdict is the device-global merge across all
+     *  computers (freshest verified wins), with the
+     *  merge line, variant match, and patch
+     *  epoch/source named per app. */
+    fun phoneSectionMerged(ctx: Context,
+                           fleets: List<PcFleet>)
+        : String {
         val rows = listOf(
             "companion" to "Homestead Companion",
             "toolbox" to "Toolbox",
@@ -2022,37 +2678,56 @@ object Fleet {
         val now = System.currentTimeMillis() / 1000
         return buildString {
             append("phone fleet apps (this phone; " +
-                "<queries> packages only)")
+                "<queries> packages only; verdicts " +
+                "merged across computers, freshest " +
+                "verified wins)")
             for ((id, label) in rows) {
-                val entry = entries[id]?.first
-                val entryCatalog = entries[id]?.second
-                val probe = entry ?: FleetApp(
+                val fallback = FleetApp(
                     id = id, label = label,
                     logState = "phone_web_only",
-                    installed = null, installedVersion = null,
+                    installed = null,
+                    installedVersion = null,
                     latestVersion = null,
-                    patchAt = null, lastUpdatedAt = null,
+                    patchAt = null,
+                    lastUpdatedAt = null,
                     updateState = null)
                 val install =
-                    phoneInstallWithDigest(ctx, probe)
-                val verdict = phoneVerdictFor(ctx, probe,
-                    entryCatalog, install,
-                    computer = entryCatalog?.computer
-                        ?: "none",
+                    phoneInstallWithDigest(ctx, fallback)
+                val merge = phoneVerdictMerged(ctx, id,
+                    fleets, install,
+                    fallbackApp = fallback,
                     refresh = "copy-all-check")
+                val entry = merge.app ?: fallback
+                val verdict = merge.verdict
                 append("\n$id: package=" +
                     "${install?.packageName ?: "none (web)"} " +
                     "installed=${install?.installed ?: false} " +
                     "version=${install?.versionName ?: "—"} " +
                     "build=${install?.versionCode ?: "—"} " +
-                    "latest=${entry?.latestVersion
+                    "latest=${entry.latestVersion
                         ?: "unknown"} " +
                     "verdict=${verdict.verdict} " +
                     "reason=${verdict.reason} " +
+                    "chosen_pc=${merge.chosenPc ?: "none"} " +
+                    "verified_age_s=" +
+                    "${merge.verifiedAgeSecs ?: "unknown"} " +
+                    "variant_matched=" +
+                    "${verdict.variantName ?: "none"} " +
+                    "variants=${entry.androidVariants.size} " +
+                    "patch_epoch=" +
+                    "${merge.patchEpoch ?: "unknown"} " +
+                    "patch_source=${merge.patchSource} " +
+                    "updated_epoch=" +
+                    "${install?.lastUpdateTimeMs
+                        ?.div(1000) ?: "unknown"} " +
+                    "disagreement=${merge.disagreement} " +
                     "launchable=${install?.launchable ?: false}")
-                append("\n  " + phoneVerdictLine(probe,
-                    entryCatalog, install, verdict,
-                    entryCatalog?.computer ?: "none", now,
+                append("\n  " + phoneMergeLine(merge))
+                phoneMergeDiscrepancyLine(merge)?.let {
+                    append("\n  $it") }
+                append("\n  " + phoneVerdictLine(entry,
+                    merge.catalog, install, verdict,
+                    merge.chosenPc ?: "none", now,
                     "copy-all-check"))
                 if (id == "companion") append(
                     "\n  build_stamp=" +
@@ -2061,9 +2736,10 @@ object Fleet {
                     "\n  note=web shortcut not detectable " +
                         "without broad launcher access")
             }
-            for (c in catalogs) {
+            for (f in fleets) {
+                val c = f.catalog ?: continue
                 append("\n" + staleCatalogSummary(
-                    c.computer, c, now))
+                    f.pcName, c, now))
             }
         }
     }
@@ -2415,13 +3091,17 @@ object Fleet {
     }
 
     fun appLogs(ctx: Context, pc: PairedPc, app: FleetApp,
-                lines: Int = 300, offset: Long? = null): AppLogs {
+                lines: Int = 300, offset: Long? = null,
+                timeoutMs: Int = 20000,
+                ladderCapMs: Long? = null): AppLogs {
         val bounded = lines.coerceIn(1, 1000)
         val path = "/power/logs?app=${app.id}&lines=$bounded" +
             "&gzip=1" + (offset?.let { "&offset=$it" } ?: "")
         try {
             val o = Power.call(ctx, "GET", path,
-                timeoutMs = 20000, pc = pc, body = peerBody())
+                timeoutMs = timeoutMs, pc = pc,
+                body = peerBody(),
+                ladderCapMs = ladderCapMs)
             val returnedApp = str(o, "app")
             if (returnedApp != null && returnedApp != app.id) {
                 throw ApiException(
@@ -2594,9 +3274,75 @@ object Fleet {
 
     // ---- Copy all logs (one press) ----
 
+    /** Copy-all budgets (pure-tested): computers run
+     *  in parallel under one per-computer deadline;
+     *  every network call inside carries the fleet
+     *  ladder cap (15 s max) further bounded by the
+     *  time left, so an asleep/off computer costs one
+     *  ladder climb (~15 s), never a hang, and the
+     *  whole bundle is produced inside the total
+     *  budget plus assembly/delivery. */
+    const val COPY_ALL_PC_BUDGET_MS = 60_000L
+    const val COPY_ALL_PHONE_BUDGET_MS = 15_000L
+
+    fun copyAllRemainingMs(deadlineMs: Long,
+                           nowMs: Long): Long =
+        (deadlineMs - nowMs).coerceAtLeast(0)
+
+    /** Per-call timeout inside Copy-all (pure): the
+     *  fleet timeout, never past the budget left. */
+    fun copyAllCallTimeoutMs(remainingMs: Long,
+                             knownRoute: String?): Int =
+        minOf(fleetTimeoutMs(knownRoute).toLong(),
+            remainingMs.coerceAtLeast(1))
+            .toInt().coerceAtLeast(1)
+
+    /** Per-call ladder cap inside Copy-all (pure). */
+    fun copyAllLadderCapMs(remainingMs: Long,
+                           knownRoute: String?): Long =
+        minOf(fleetLadderCapMs(
+                fleetTimeoutMs(knownRoute)),
+            remainingMs.coerceAtLeast(1))
+
+    /** One computer's Copy-all outcome for the
+     *  manifest: outcome, timing, last proof age. */
+    data class CopyAllComputer(
+        val name: String, val outcome: String,
+        val elapsedMs: Long,
+        val proofAgeSecs: Long?,
+        val sections: Int, val included: Int,
+        val missing: Int, val failed: Int,
+    )
+
+    fun copyAllComputerLine(c: CopyAllComputer): String =
+        "manifest computer ${c.name}: " +
+            "outcome=${c.outcome} " +
+            "elapsed_ms=${c.elapsedMs} " +
+            "last_proof_age_s=" +
+            "${c.proofAgeSecs ?: "unknown"} " +
+            "sections=${c.sections} " +
+            "included=${c.included} " +
+            "missing=${c.missing} failed=${c.failed}"
+
+    /** Bundle manifest + per-computer outcome/timing
+     *  lines (pure). Reconcile stays in the first
+     *  line so logs can carry it verbatim. */
+    fun copyAllManifest(sections: List<BundleSection>,
+                        expected: Int,
+                        computers: List<CopyAllComputer>,
+                        totalElapsedMs: Long): String =
+        bundleManifest(sections, expected) +
+            "\nmanifest timing: total_elapsed_ms=" +
+                "$totalElapsedMs pc_budget_ms=" +
+                "$COPY_ALL_PC_BUDGET_MS" +
+            computers.joinToString("") {
+                "\n" + copyAllComputerLine(it) }
+
     private data class PcSections(
         val sections: List<BundleSection>,
-        val catalog: Catalog?)
+        val catalog: Catalog?,
+        val outcome: String = "ok",
+        val elapsedMs: Long = 0)
 
     /** Explicit placeholder sections for a computer that
      *  could not be cataloged: inventory failed + every
@@ -2628,23 +3374,53 @@ object Fleet {
         return sections
     }
 
-    /** Sections for one computer: inventory + one section
-     *  per expected app (catalog apps union the canonical
-     *  12); missing/phone-only/not-installed apps are
-     *  explicit placeholders, failures named per section. */
-    private fun pcSections(ctx: Context, pc: PairedPc)
+    /** Sections for one computer under a deadline:
+     *  inventory + one section per expected app
+     *  (catalog apps union the canonical 12);
+     *  missing/phone-only/not-installed apps are
+     *  explicit placeholders, failures named per
+     *  section. An unreachable computer (asleep/off/
+     *  no route) gets ONE ladder-capped catalog climb
+     *  and named missing sections — the old-desktop
+     *  fallback only runs when the computer answered
+     *  (HTTP status present), never as a second climb
+     *  against a sleeping machine. */
+    private fun pcSections(ctx: Context, pc: PairedPc,
+                           deadlineMs: Long)
         : PcSections {
+        val started = System.currentTimeMillis()
+        fun elapsed() =
+            System.currentTimeMillis() - started
         val catalog = try {
             catalog(ctx, pc)
-        } catch (e: Exception) {
-            val reason = e.message ?: "unreachable"
-            // Old desktop fallback: Homestead logs may
-            // still answer even when the catalog endpoint
-            // does not. It fills the Homestead section;
-            // every other app stays explicitly missing.
-            val homestead = try {
+        } catch (e: Throwable) {
+            val status = (e as? ApiException)?.status
+            val proof = Power.proofAgeSecs(ctx, pc)
+            val unreachable = unreachableLabel(
+                pc.name, proof)
+            val reason = (e.message ?: "unreachable") +
+                " — $unreachable; elapsed_ms=" +
+                "${elapsed()}"
+            // Old-desktop fallback only when the
+            // computer answered but has no catalog
+            // endpoint (404): Homestead logs may still
+            // answer there. Bounded by the same
+            // deadline + fleet ladder cap.
+            val homestead = if (status == null) null
+            else try {
+                val remaining = copyAllRemainingMs(
+                    deadlineMs,
+                    System.currentTimeMillis())
+                if (remaining <= 0) throw ApiException(
+                    "copy-all budget exhausted before " +
+                        "fallback logs")
+                val route = Power.lastRouteLabel(pc)
                 val logs = Power.desktopLogs(ctx, pc,
-                    lines = 120)
+                    lines = 120,
+                    timeoutMs = copyAllCallTimeoutMs(
+                        remaining, route),
+                    ladderCapMs = copyAllLadderCapMs(
+                        remaining, route))
                 if (logs.text.isBlank()) BundleSection(
                     "Homestead logs — ${pc.name}",
                     "(log empty — 0 lines returned)",
@@ -2653,10 +3429,10 @@ object Fleet {
                     group = pc.name,
                     sourceLines = logs.totalLines)
                 else BundleSection(
-                    "Homestead logs — ${pc.name}", logs.text,
-                    group = pc.name,
+                    "Homestead logs — ${pc.name}",
+                    logs.text, group = pc.name,
                     sourceLines = logs.totalLines)
-            } catch (e2: Exception) {
+            } catch (e2: Throwable) {
                 BundleSection(
                     "Homestead logs — ${pc.name}", null,
                     e2.message ?: "unreachable",
@@ -2665,9 +3441,19 @@ object Fleet {
                     group = pc.name)
             }
             val sections = unreachableSections(pc,
-                "fleet catalog failed: $reason", homestead)
+                reason, homestead)
             logSectionCounts(ctx, pc.name, sections)
-            return PcSections(sections, null)
+            DiagLog.log(ctx, "copy-all-logs: ${pc.name} " +
+                "outcome=" +
+                (if (status == null) "unreachable"
+                    else "catalog-failed") +
+                " elapsed_ms=${elapsed()} " +
+                "last_proof_age_s=${proof ?: "unknown"} " +
+                "status=${status ?: "none"} — $reason")
+            return PcSections(sections, null,
+                outcome = if (status == null)
+                    "unreachable" else "catalog-failed",
+                elapsedMs = elapsed())
         }
         val sections = mutableListOf<BundleSection>()
         val inventory = buildString {
@@ -2722,9 +3508,34 @@ object Fleet {
         for (app in ordered) {
             when (app.logState) {
                 "available" -> {
+                    val remaining = copyAllRemainingMs(
+                        deadlineMs,
+                        System.currentTimeMillis())
+                    if (remaining <= 0) {
+                        sections += BundleSection(
+                            "${app.label} logs — " +
+                                pc.name,
+                            "(not fetched — copy-all " +
+                                "per-computer budget " +
+                                "exhausted after " +
+                                "${elapsed()}ms)",
+                            status = "missing",
+                            reason = "copy-all budget " +
+                                "exhausted",
+                            group = pc.name)
+                        continue
+                    }
                     try {
+                        val route =
+                            Power.lastRouteLabel(pc)
                         val logs = appLogs(ctx, pc, app,
-                            lines = 120)
+                            lines = 120,
+                            timeoutMs =
+                                copyAllCallTimeoutMs(
+                                    remaining, route),
+                            ladderCapMs =
+                                copyAllLadderCapMs(
+                                    remaining, route))
                         if (logs.text.isBlank())
                             sections += BundleSection(
                                 "${app.label} logs — " +
@@ -2742,7 +3553,7 @@ object Fleet {
                             "${app.label} logs — ${pc.name}",
                             logs.text, group = pc.name,
                             sourceLines = logs.totalLines)
-                    } catch (e: Exception) {
+                    } catch (e: Throwable) {
                         sections += BundleSection(
                             "${app.label} logs — ${pc.name}",
                             null,
@@ -2788,7 +3599,12 @@ object Fleet {
             }
         }
         logSectionCounts(ctx, pc.name, sections)
-        return PcSections(sections, catalog)
+        DiagLog.log(ctx, "copy-all-logs: ${pc.name} " +
+            "outcome=ok elapsed_ms=${elapsed()} " +
+            "last_proof_age_s=" +
+            "${Power.proofAgeSecs(ctx, pc) ?: "unknown"}")
+        return PcSections(sections, catalog,
+            outcome = "ok", elapsedMs = elapsed())
     }
 
     /** One summary line per computer per copy-all-logs
@@ -2809,57 +3625,85 @@ object Fleet {
 
     /** ONE-PRESS Copy all logs: health line + manifest,
      *  Companion diagnostics + phone fleet section +
-     *  every paired computer (parallel, per-computer
-     *  timeout) with inventory + every expected app
-     *  section. Expected = 2 phone sections + per
-     *  computer (1 inventory + 12 apps, plus catalog
-     *  extras); every expected section is included,
-     *  explicitly missing, or failed — the manifest
-     *  reconciles the counts. Readback-verified
-     *  clipboard copy. Blocking. */
+     *  every paired computer (parallel, one bounded
+     *  per-computer budget, fleet ladder cap on every
+     *  call) with inventory + every expected app
+     *  section. A partial bundle is ALWAYS produced:
+     *  asleep/off/no-route computers are named missing
+     *  with last-proof age and timing in the manifest,
+     *  one computer hanging or failing never blocks
+     *  or fails the rest, and delivery is a verified
+     *  clipboard copy or a byte-verified Downloads
+     *  file + share sheet — never an unverified
+     *  "copied". Blocking. */
     fun copyAllLogs(ctx: Context, pcs: List<PairedPc>): String {
+        val started = System.currentTimeMillis()
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
             Locale.US).format(Date())
         val expectedPerPc = 1 + EXPECTED_FLEET_APPS.size
         DiagLog.log(ctx, "copy-all-logs: start computers=" +
             "${pcs.size} expected_sections=" +
             "${2 + pcs.size * expectedPerPc} " +
-            "(+ catalog extras); ${Power.ownLabel()}")
+            "(+ catalog extras) pc_budget_ms=" +
+            "$COPY_ALL_PC_BUDGET_MS; ${Power.ownLabel()}")
+        val pcDeadline = started + COPY_ALL_PC_BUDGET_MS
         val perPc = ConcurrentLinkedQueue<
             Pair<Int, PcSections>>()
         val threads = pcs.mapIndexed { i, pc ->
             Thread {
+                // Failure isolation: any throwable from
+                // one computer becomes its own named
+                // missing sections, nothing more.
                 val result = try {
-                    pcSections(ctx, pc)
-                } catch (e: Exception) {
-                    val reason = e.message ?: "unreachable"
+                    pcSections(ctx, pc, pcDeadline)
+                } catch (e: Throwable) {
+                    val proof =
+                        Power.proofAgeSecs(ctx, pc)
+                    val reason = (e.message
+                        ?: e.javaClass.simpleName) +
+                        " — " + unreachableLabel(
+                            pc.name, proof)
                     val sections = unreachableSections(pc,
                         reason)
                     logSectionCounts(ctx, pc.name, sections)
-                    PcSections(sections, null)
+                    PcSections(sections, null,
+                        outcome = "failed",
+                        elapsedMs = System
+                            .currentTimeMillis() - started)
                 }
                 perPc += i to result
             }.apply { isDaemon = true; start() }
         }
-        // Bounded wait: a dead computer must not hang the
-        // bundle; its sections are named as timed out.
-        val deadline = System.currentTimeMillis() + 90_000
+        // Bounded wait: a dead computer must not hang
+        // the bundle; its sections are named timed out
+        // with last-proof age. Late answers are
+        // discarded (the thread is a daemon; its log
+        // lines still land in diagnostics).
         for (t in threads) {
-            val wait = deadline - System.currentTimeMillis()
+            val wait = pcDeadline -
+                System.currentTimeMillis()
             if (wait > 0) t.join(wait)
         }
         val byIndex = perPc.toMap()
         // Fresh catalogs from this run judge the phone
-        // section; cache only fills computers that did
-        // not answer.
-        val catalogs = pcs.mapIndexedNotNull { i, pc ->
-            byIndex[i]?.catalog
-                ?: cachedFleet(ctx, pc)?.catalog }
+        // section (merged across computers); cache only
+        // fills computers that did not answer, flagged
+        // cached so they cannot downgrade a proof.
+        val fleets = pcs.mapIndexed { i, pc ->
+            val found = byIndex[i]
+            when {
+                found?.catalog != null -> PcFleet(
+                    pc.name, found.catalog,
+                    fetchedAtMs =
+                        System.currentTimeMillis(),
+                    fromCache = false)
+                else -> cachedFleet(ctx, pc)
+                    ?: PcFleet(pc.name, null,
+                        error = found?.outcome
+                            ?: "timed out")
+            }
+        }
         val sections = mutableListOf<BundleSection>()
-        // Companion's own log FIRST, with the same newest
-        // tail Copy diagnostics uses (400 lines / 24k chars):
-        // at the fleet 120/6000 bound only ~40 of its long
-        // lines survived, hiding the newest evidence.
         sections += try {
             val text = DiagLog.text(ctx)
             if (text.isBlank()) BundleSection(
@@ -2874,7 +3718,7 @@ object Fleet {
                     "phone (newest lines)",
                 text, maxLines = 400, maxChars = 24_000,
                 group = "this phone")
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             BundleSection(
                 "Homestead Companion diagnostics — this " +
                     "phone (newest lines)",
@@ -2883,43 +3727,99 @@ object Fleet {
                 reason = e.message ?: "diagnostics failed",
                 group = "this phone")
         }
-        sections += try {
-            BundleSection(
+        // Phone section under its own bound (APK
+        // hashing is cached, but a first hash of a
+        // 60 MB app must not hang the bundle either).
+        val phoneSectionRef = arrayOfNulls<String>(1)
+        val phoneErrorRef = arrayOfNulls<String>(1)
+        val phoneThread = Thread {
+            try {
+                phoneSectionRef[0] =
+                    phoneSectionMerged(ctx, fleets)
+            } catch (e: Throwable) {
+                phoneErrorRef[0] = e.message
+                    ?: e.javaClass.simpleName
+            }
+        }.apply { isDaemon = true; start() }
+        phoneThread.join(COPY_ALL_PHONE_BUDGET_MS)
+        val anyCatalog = fleets.any { it.catalog != null }
+        sections += when {
+            phoneSectionRef[0] != null -> BundleSection(
                 "Phone fleet apps — this phone",
-                phoneSection(ctx, catalogs) +
-                    if (catalogs.isEmpty())
+                phoneSectionRef[0] +
+                    if (!anyCatalog)
                         "\ncatalog latest unknown: no " +
                             "computer catalog answered or " +
                             "was cached"
                     else "",
                 group = "this phone")
-        } catch (e: Exception) {
-            BundleSection(
+            phoneErrorRef[0] != null -> BundleSection(
                 "Phone fleet apps — this phone", null,
-                e.message ?: "phone section failed",
+                phoneErrorRef[0],
                 status = "failed",
-                reason = e.message
-                    ?: "phone section failed",
+                reason = phoneErrorRef[0],
+                group = "this phone")
+            else -> BundleSection(
+                "Phone fleet apps — this phone", null,
+                "timed out after " +
+                    "${COPY_ALL_PHONE_BUDGET_MS}ms",
+                status = "failed",
+                reason = "phone section timed out " +
+                    "after ${COPY_ALL_PHONE_BUDGET_MS}ms",
                 group = "this phone")
         }
         var expected = 2
+        val computers = mutableListOf<CopyAllComputer>()
         pcs.forEachIndexed { i, pc ->
             val found = byIndex[i]
+            val proof = Power.proofAgeSecs(ctx, pc)
             if (found != null) {
                 sections += found.sections
                 expected += found.sections.size
+                computers += CopyAllComputer(
+                    pc.name, found.outcome,
+                    found.elapsedMs, proof,
+                    found.sections.size,
+                    found.sections.count {
+                        it.status == "included" },
+                    found.sections.count {
+                        it.status == "missing" },
+                    found.sections.count {
+                        it.status == "failed" })
             } else {
-                val reason = "timed out after 90s " +
+                val elapsed = System.currentTimeMillis() -
+                    started
+                val reason = "timed out after " +
+                    "${COPY_ALL_PC_BUDGET_MS}ms " +
                     "(asleep, off, or no direct route — " +
-                    "relay is not used for logs)"
+                    "relay is not used for logs) — " +
+                    unreachableLabel(pc.name, proof) +
+                    "; elapsed_ms=$elapsed"
                 val timedOut =
                     unreachableSections(pc, reason)
                 logSectionCounts(ctx, pc.name, timedOut)
+                DiagLog.log(ctx, "copy-all-logs: " +
+                    "${pc.name} outcome=timeout " +
+                    "elapsed_ms=$elapsed " +
+                    "last_proof_age_s=" +
+                    "${proof ?: "unknown"}")
                 sections += timedOut
                 expected += timedOut.size
+                computers += CopyAllComputer(
+                    pc.name, "timeout", elapsed, proof,
+                    timedOut.size,
+                    timedOut.count {
+                        it.status == "included" },
+                    timedOut.count {
+                        it.status == "missing" },
+                    timedOut.count {
+                        it.status == "failed" })
             }
         }
-        val manifest = bundleManifest(sections, expected)
+        val totalElapsed = System.currentTimeMillis() -
+            started
+        val manifest = copyAllManifest(sections,
+            expected, computers, totalElapsed)
         val header = DiagLog.healthLine(ctx) + "\n" +
             "Homestead fleet logs (copied $stamp)\n" +
             "${Power.ownLabel()}\n" +
@@ -2929,12 +3829,22 @@ object Fleet {
             "lines / 6000 chars (newest kept, truncation " +
             "noted with total counts)\n" + manifest
         val bundle = assembleBundle(header, sections)
-        val result = DiagLog.copyTextToClipboard(ctx,
-            "Homestead fleet logs", bundle)
+        val delivery = DiagLog.deliverText(ctx,
+            "Homestead fleet logs", bundle,
+            "Homestead-Companion-fleet-logs")
         DiagLog.log(ctx, "copy-all-logs: done " +
             manifest.substringBefore("\n") +
-            " chars=${bundle.length} — $result")
-        return result
+            " chars=${delivery.chars} " +
+            "bytes=${delivery.bytes} " +
+            "delivery_path=${delivery.path} " +
+            "clipboard_readback_chars=" +
+            "${delivery.readbackChars} " +
+            "file=${delivery.fileName ?: "none"} " +
+            "verified=${delivery.verified} " +
+            "total_elapsed_ms=" +
+            "${System.currentTimeMillis() - started} " +
+            "— ${delivery.message}")
+        return delivery.message
     }
 
     // One in-flight catalog fetch per computer, shared by
@@ -3052,6 +3962,22 @@ object Fleet {
                         f.pcName, f.catalog,
                         phoneInstalls, verdicts, nowSecs))
                     DiagLog.log(ctx, line)
+            }
+            // Device-global merged phone verdicts from
+            // the RAW per-computer entries (not the
+            // latest-filled copies): merge/discrepancy
+            // lines name every computer's side, so a
+            // stale selected computer overwriting a
+            // proven verdict is visible in the log.
+            val rawFleets = results.map { it!! }
+            for (id in listOf("companion", "toolbox",
+                    "photocraft", "lumpiacraft")) {
+                if (rawFleets.any { f ->
+                        f.catalog?.apps?.any {
+                            it.id == id } == true })
+                    phoneVerdictMerged(ctx, id,
+                        rawFleets, phoneInstalls[id],
+                        refresh = "settle-merge")
             }
             val health = health(filled)
             DiagLog.log(ctx, "fleet timing: settled " +

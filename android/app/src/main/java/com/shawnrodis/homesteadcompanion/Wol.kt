@@ -503,13 +503,17 @@ object Power {
      *  most-recently-active default, so logs from several
      *  computers cannot get mixed up. Blocking. */
     fun desktopLogs(ctx: Context, pc: PairedPc,
-                    lines: Int = 300): DesktopLogs {
+                    lines: Int = 300,
+                    timeoutMs: Int = 15000,
+                    ladderCapMs: Long? = null)
+        : DesktopLogs {
         val bounded = lines.coerceIn(1, 1000)
         try {
             val o = call(ctx, "GET",
                 "/power/logs?lines=$bounded",
-                timeoutMs = 15000, pc = pc,
-                body = JSONObject().put("_peer", peerJson()))
+                timeoutMs = timeoutMs, pc = pc,
+                body = JSONObject().put("_peer", peerJson()),
+                ladderCapMs = ladderCapMs)
             val result = DesktopLogs(
                 computer = cleanStr(o, "computer") ?: pc.name,
                 text = o.optString("log"),

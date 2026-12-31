@@ -1577,15 +1577,23 @@ class PhoneVerdictTest {
             verdict(assetEpoch = now - 3600,
                 verifiedAt = now - 7200))
         // Asset predates the install: variant (arm64
-        // vs universal) or phone ahead — Unknown, and
-        // no re-check while verification is fresh.
+        // vs universal) or phone ahead — Unknown.
+        // No android_variants published (old LR):
+        // targeted re-check queues even when fresh,
+        // so LR publishes the variant list.
         val variant = verdict(assetEpoch = now - 90_000)
         assertEquals(Fleet.OwnVerdict("Unknown",
             "variant-or-ahead-digest-differs"), variant)
-        assertEquals(false, Fleet.phoneRefreshNeeded(
+        assertTrue(Fleet.phoneRefreshNeeded(
             variant, verifiedFresh = true))
+        // Variants published and still no match: a
+        // true variant — no re-check while fresh.
+        assertEquals(false, Fleet.phoneRefreshNeeded(
+            variant, verifiedFresh = true,
+            variantsPresent = true))
         assertTrue(Fleet.phoneRefreshNeeded(variant,
-            verifiedFresh = false))
+            verifiedFresh = false,
+            variantsPresent = true))
         // No asset epoch: fresh catalog checked well
         // after install, different digest = owed.
         assertEquals("Update owed",
@@ -1765,5 +1773,440 @@ class PhoneVerdictTest {
             Fleet.fleetLadderCapMs(12_000))
         assertEquals(15_000L,
             Fleet.fleetLadderCapMs(20_000))
+    }
+}
+
+class PhoneMergeTest {
+    private val now = 1_800_000_000L
+    private val own = "a".repeat(64)
+    private val cat = "b".repeat(64)
+    private val other = "c".repeat(64)
+
+    private fun catalog(name: String,
+                        age: Long? = 60,
+                        stale: Boolean = false) =
+        Fleet.Catalog(name, "2.11.0", "b", "desktop",
+            true, "0.2.0", 10, false, null, age, null,
+            null, emptyList(), catalogStale = stale)
+
+    private fun phoneApp(
+        id: String = "toolbox",
+        lv: String? = "1.3.22",
+        digest: String? = cat,
+        verifiedAt: Long? = now - 600,
+        assetEpoch: Long? = now - 3600,
+        patchAt: Long? = assetEpoch,
+        variants: List<String> = emptyList(),
+    ) = Fleet.FleetApp(id, id, "phone_web_only",
+        false, null, lv, null, null, null,
+        androidDigest = digest?.let { "sha256:$it" },
+        androidFingerprint = assetEpoch?.let {
+            "${id}_v$lv.apk|10|$it|sha256:" +
+                "${digest ?: cat}" },
+        androidPatchAt = patchAt,
+        catalogVerifiedAt = verifiedAt,
+        androidVariants = variants)
+
+    private fun install(digest: String? = own,
+                        lastUpdate: Long = now - 86_400) =
+        Fleet.PhoneInstall("com.shawnrodis.toolbox",
+            true, "1.3.22", 5, true,
+            lastUpdateTimeMs = lastUpdate * 1000,
+            apkDigest = digest)
+
+    @Test fun staleSelectedUnknownNeverDowngradesProven() {
+        // Field 2026-12-30 21:59: SERVER fresh verified
+        // proves Toolbox Update owed (patch asset newer
+        // than install, digest differs); selected BOSS
+        // MAC stale catalog reads Unknown. Merge must
+        // keep SERVER's owed, name BOSS MAC discarded.
+        val server = Fleet.PhoneEntry("SERVER",
+            phoneApp(), catalog("SERVER"),
+            fetchedAtMs = now * 1000, reachable = true)
+        val bossMac = Fleet.PhoneEntry("BOSS MAC",
+            phoneApp(digest = null,
+                verifiedAt = now - 86_400,
+                assetEpoch = null, patchAt = null),
+            catalog("BOSS MAC", age = 86_400,
+                stale = true),
+            fetchedAtMs = (now - 3600) * 1000,
+            fromCache = true, reachable = false)
+        val merged = Fleet.mergePhoneVerdictPure(
+            "toolbox", listOf(bossMac, server),
+            install(), now)
+        assertEquals("Update owed", merged.verdict.verdict)
+        assertEquals("patch-digest-differs",
+            merged.verdict.reason)
+        assertEquals("SERVER", merged.chosenPc)
+        assertTrue(merged.disagreement)
+        // Patch date from the chosen entry, not blank.
+        assertEquals(now - 3600, merged.patchEpoch)
+        assertEquals("android_patch_at",
+            merged.patchSource)
+        val line = Fleet.phoneMergeLine(merged)
+        assertTrue(line, line.contains(
+            "chosen_pc=SERVER"))
+        assertTrue(line, line.contains("BOSS MAC:Unknown"))
+        assertTrue(line, line.contains(
+            "discard=unknown-does-not-downgrade-proven"))
+        val discrepancy =
+            Fleet.phoneMergeDiscrepancyLine(merged)
+        assertTrue(discrepancy != null &&
+            discrepancy.contains("SERVER=Update owed"))
+    }
+
+    @Test fun freshDigestMatchCurrentBeatsStaleUnknown() {
+        // Companion shape: fresh verified digest-match
+        // Current vs stale Unknown.
+        val fresh = Fleet.PhoneEntry("SERVER",
+            phoneApp(id = "companion", lv = "0.14.0",
+                digest = own),
+            catalog("SERVER"), reachable = true)
+        val stale = Fleet.PhoneEntry("BOSS MAC",
+            phoneApp(id = "companion", lv = "0.14.0",
+                digest = null,
+                verifiedAt = now - 7200,
+                assetEpoch = null, patchAt = null),
+            catalog("BOSS MAC", age = 7200,
+                stale = true),
+            fromCache = true, reachable = false)
+        val merged = Fleet.mergePhoneVerdictPure(
+            "companion", listOf(stale, fresh),
+            install().copy(
+                packageName =
+                    "com.shawnrodis.homesteadcompanion",
+                versionName = "0.14.0"),
+            now, companionBuildStamp =
+                "${now - 90_000}-abc1234",
+            installedVersionOverride = "0.14.0")
+        assertEquals("Current", merged.verdict.verdict)
+        assertEquals("digest-match", merged.verdict.reason)
+        assertEquals("SERVER", merged.chosenPc)
+    }
+
+    @Test fun freshestVerifiedWinsAmongProven() {
+        // Both fresh + proven but disagreeing: the
+        // freshest verified entry decides (a newer
+        // catalog knowing the installed digest is
+        // Current beats an older fresh owed).
+        val olderOwed = Fleet.PhoneEntry("OLD",
+            phoneApp(verifiedAt = now - 1800),
+            catalog("OLD"), reachable = true)
+        val newerCurrent = Fleet.PhoneEntry("NEW",
+            phoneApp(digest = own,
+                verifiedAt = now - 60),
+            catalog("NEW"), reachable = true)
+        val merged = Fleet.mergePhoneVerdictPure(
+            "toolbox", listOf(olderOwed, newerCurrent),
+            install(), now)
+        assertEquals("Current", merged.verdict.verdict)
+        assertEquals("NEW", merged.chosenPc)
+        assertEquals(60L, merged.verifiedAgeSecs)
+    }
+
+    @Test fun rankingVerifiedThenStaleThenAsset() {
+        fun entry(pc: String, verifiedAt: Long?,
+                  stale: Boolean, age: Long?,
+                  asset: Long?, reachable: Boolean =
+                      true) = Fleet.PhoneEntry(pc,
+            phoneApp(digest = null,
+                verifiedAt = verifiedAt,
+                assetEpoch = asset, patchAt = asset),
+            catalog(pc, age = age, stale = stale),
+            reachable = reachable)
+        val a = entry("A", now - 100, false, 60,
+            now - 3600)
+        val b = entry("B", now - 200, false, 60,
+            now - 3600)
+        // Fresher verified ranks higher.
+        assertTrue(Fleet.phoneEntryRank(a, now)
+            .zip(Fleet.phoneEntryRank(b, now))
+            .first { it.first != it.second }
+            .let { it.first > it.second })
+        // Same verified: reachable + not stale wins.
+        val c = entry("C", now - 100, true, 7200,
+            now - 3600, reachable = false)
+        val merged = Fleet.mergePhoneVerdictPure(
+            "toolbox", listOf(c, a), install(), now)
+        assertEquals("A", merged.chosenPc)
+        // No entries: honest Unknown.
+        val none = Fleet.mergePhoneVerdictPure(
+            "toolbox", emptyList(), install(), now)
+        assertEquals("Unknown", none.verdict.verdict)
+        assertEquals("no-catalog-entry",
+            none.verdict.reason)
+        assertEquals(null, none.chosenPc)
+    }
+
+    @Test fun patchFilledFromOtherComputer() {
+        // Chosen entry has no patch fields; another
+        // computer knows android_patch_at. Patch must
+        // not read blank.
+        val chosen = Fleet.PhoneEntry("SERVER",
+            phoneApp(digest = own, assetEpoch = null,
+                patchAt = null),
+            catalog("SERVER"), reachable = true)
+        val otherPc = Fleet.PhoneEntry("DESKTOP",
+            phoneApp(digest = null,
+                verifiedAt = now - 7200,
+                assetEpoch = now - 5000,
+                patchAt = now - 5000),
+            catalog("DESKTOP", age = 7200),
+            reachable = true)
+        val merged = Fleet.mergePhoneVerdictPure(
+            "toolbox", listOf(otherPc, chosen),
+            install(), now)
+        assertEquals("SERVER", merged.chosenPc)
+        assertEquals(now - 5000, merged.patchEpoch)
+        assertEquals("android_patch_at",
+            merged.patchSource)
+    }
+
+    @Test fun variantMatchProvesCurrent() {
+        // PhotoCraft: installed digest matches the
+        // arm64 variant, not the single catalog digest.
+        val variants = listOf(
+            "PhotoCraftExpress_v0.2.11.apk|10|" +
+                "${now - 7200}|sha256:$cat",
+            "PhotoCraftExpress_v0.2.11-arm64.apk|9|" +
+                "${now - 7200}|sha256:$own")
+        val v = Fleet.phoneVerdictPure(
+            appId = "photocraft",
+            packageName =
+                "com.shawnrodis.photocraftexpress",
+            installed = true,
+            installedVersion = "0.2.11",
+            latestVersion = "0.2.11",
+            installedDigest = own,
+            catalogDigest = cat,
+            assetEpochSecs = now - 7200,
+            installedLastUpdateEpochSecs = now - 3600,
+            catalogVerifiedAt = now - 600,
+            nowEpochSecs = now,
+            androidVariants = variants)
+        assertEquals("Current", v.verdict)
+        assertEquals("digest-match", v.reason)
+        assertEquals(
+            "PhotoCraftExpress_v0.2.11-arm64.apk",
+            v.variantName)
+        assertTrue(v.variantsPresent)
+        // Stale verification: variant match still
+        // cannot prove Current.
+        val stale = Fleet.phoneVerdictPure(
+            appId = "photocraft",
+            packageName =
+                "com.shawnrodis.photocraftexpress",
+            installed = true,
+            installedVersion = "0.2.11",
+            latestVersion = "0.2.11",
+            installedDigest = own,
+            catalogDigest = cat,
+            installedLastUpdateEpochSecs = now - 3600,
+            catalogVerifiedAt = now - 7200,
+            nowEpochSecs = now,
+            androidVariants = variants)
+        assertEquals("Unknown", stale.verdict)
+        assertEquals("stale-catalog-digest-match",
+            stale.reason)
+        assertEquals(
+            "PhotoCraftExpress_v0.2.11-arm64.apk",
+            stale.variantName)
+    }
+
+    @Test fun variantEpochOrderingAndAbsentVariants() {
+        val variants = listOf(
+            "PhotoCraftExpress_v0.2.11.apk|10|" +
+                "${now - 1800}|sha256:$cat",
+            "PhotoCraftExpress_v0.2.11-arm64.apk|9|" +
+                "${now - 1800}|sha256:$other")
+        fun verdict(variants: List<String>,
+                    lastUpdate: Long) =
+            Fleet.phoneVerdictPure(
+                appId = "photocraft",
+                packageName =
+                    "com.shawnrodis.photocraftexpress",
+                installed = true,
+                installedVersion = "0.2.11",
+                latestVersion = "0.2.11",
+                installedDigest = own,
+                catalogDigest = cat,
+                assetEpochSecs = now - 1800,
+                installedLastUpdateEpochSecs =
+                    lastUpdate,
+                catalogVerifiedAt = now - 600,
+                nowEpochSecs = now,
+                androidVariants = variants)
+        // Newest variant uploaded after this install,
+        // no variant matches: owed.
+        assertEquals("Update owed",
+            verdict(variants, now - 86_400).verdict)
+        // Variants all predate the install, no match:
+        // variant-or-ahead Unknown, no re-check while
+        // fresh (variants are published).
+        val ahead = verdict(variants, now - 600)
+        assertEquals("Unknown", ahead.verdict)
+        assertEquals("variant-or-ahead-digest-differs",
+            ahead.reason)
+        assertEquals(false, Fleet.phoneRefreshNeeded(
+            ahead, verifiedFresh = true))
+        // Variants absent (old LR): same shape stays
+        // Unknown and queues the targeted re-check.
+        val absent = verdict(emptyList(), now - 600)
+        assertEquals("Unknown", absent.verdict)
+        assertEquals(false, absent.variantsPresent)
+        assertTrue(Fleet.phoneRefreshNeeded(absent,
+            verifiedFresh = true))
+    }
+
+    @Test fun parseAndroidVariantsShapes() {
+        val fp = "PhotoCraftExpress_v0.2.11-arm64.apk" +
+            "|9|${now - 7200}|sha256:$own"
+        val o = org.json.JSONObject(
+            """{"apps":[{"id":"photocraft",
+              "log_state":"phone_web_only",
+              "latest_version":"0.2.11",
+              "android_variants":["$fp",
+                {"name":"PhotoCraftExpress_v0.2.11.apk",
+                 "size":10,
+                 "updated_at":${now - 7200},
+                 "digest":"sha256:$cat"},
+                "junk"]}]}""")
+        val app = Fleet.parseCatalog(o, "x").apps[0]
+        assertEquals(2, app.androidVariants.size)
+        assertEquals(fp, app.androidVariants[0])
+        assertEquals("PhotoCraftExpress_v0.2.11.apk",
+            Fleet.androidVariantsOf(app)[1].name)
+        assertEquals(cat,
+            Fleet.androidVariantsOf(app)[1].digest)
+        assertEquals(now - 7200,
+            Fleet.newestVariantEpoch(
+                app.androidVariants))
+        assertEquals(
+            "PhotoCraftExpress_v0.2.11-arm64.apk",
+            Fleet.matchedVariant(app.androidVariants,
+                own)?.name)
+        // Absent field degrades to empty.
+        val old = Fleet.parseCatalog(
+            org.json.JSONObject(
+                """{"apps":[{"id":"photocraft",
+                  "log_state":"phone_web_only"}]}"""),
+            "x").apps[0]
+        assertTrue(old.androidVariants.isEmpty())
+        // Patch source falls to the variant epoch.
+        val variantOnly = old.copy(
+            androidVariants = listOf(fp))
+        assertEquals(now - 7200,
+            Fleet.phonePatchEpoch(variantOnly))
+        assertEquals("android_variant",
+            Fleet.phonePatch(variantOnly).second)
+        // Fingerprint epoch beats variant epoch;
+        // android_patch_at beats both.
+        val withFp = variantOnly.copy(
+            androidFingerprint =
+                "x.apk|1|${now - 100}|sha256:$cat")
+        assertEquals("android_fingerprint",
+            Fleet.phonePatch(withFp).second)
+        assertEquals("android_patch_at",
+            Fleet.phonePatch(withFp.copy(
+                androidPatchAt = now - 50)).second)
+    }
+}
+
+class CopyAllDeliveryTest {
+    @Test fun copyAllBudgetMath() {
+        // Remaining never negative; per-call timeout
+        // and ladder cap never exceed the budget left
+        // or the fleet caps.
+        assertEquals(0L, Fleet.copyAllRemainingMs(
+            1000, 2000))
+        assertEquals(500L, Fleet.copyAllRemainingMs(
+            1500, 1000))
+        assertEquals(6_000, Fleet.copyAllCallTimeoutMs(
+            60_000, "LAN"))
+        assertEquals(12_000,
+            Fleet.copyAllCallTimeoutMs(60_000, null))
+        assertEquals(3_000,
+            Fleet.copyAllCallTimeoutMs(3_000, "LAN"))
+        assertEquals(9_000L, Fleet.copyAllLadderCapMs(
+            60_000, "LAN"))
+        assertEquals(15_000L, Fleet.copyAllLadderCapMs(
+            60_000, null))
+        assertEquals(2_000L, Fleet.copyAllLadderCapMs(
+            2_000, null))
+        assertTrue(Fleet.COPY_ALL_PC_BUDGET_MS in
+            30_000..90_000)
+    }
+
+    @Test fun copyAllManifestNamesUnreachable() {
+        val sections = listOf(
+            Fleet.BundleSection("Companion — phone",
+                "ok", group = "this phone"),
+            Fleet.BundleSection("Phone fleet apps",
+                "ok", group = "this phone"),
+            Fleet.BundleSection(
+                "BOSS MAC — version inventory", null,
+                "unreachable", status = "failed",
+                reason = "unreachable — asleep, off, " +
+                    "or no direct route; last proof " +
+                    "2h old ago",
+                group = "BOSS MAC"),
+            Fleet.BundleSection(
+                "Toolbox logs — BOSS MAC",
+                "(not fetched)", status = "missing",
+                reason = "computer unreachable",
+                group = "BOSS MAC"))
+        val manifest = Fleet.copyAllManifest(
+            sections, 4,
+            listOf(Fleet.CopyAllComputer(
+                "BOSS MAC", "unreachable", 15_123,
+                7200, 2, 0, 1, 1)),
+            totalElapsedMs = 16_000)
+        assertTrue(manifest, manifest.contains(
+            "reconcile=ok"))
+        assertTrue(manifest, manifest.contains(
+            "manifest computer BOSS MAC: " +
+                "outcome=unreachable " +
+                "elapsed_ms=15123 " +
+                "last_proof_age_s=7200"))
+        assertTrue(manifest, manifest.contains(
+            "total_elapsed_ms=16000"))
+        // A timed-out computer reconciles too: its
+        // placeholder sections are counted, not lost.
+        val timedOut = Fleet.copyAllManifest(
+            sections, 4,
+            listOf(Fleet.CopyAllComputer(
+                "BOSS MAC", "timeout", 60_000, null,
+                2, 0, 1, 1)), 61_000)
+        assertTrue(timedOut.contains(
+            "outcome=timeout"))
+        assertTrue(timedOut.contains(
+            "last_proof_age_s=unknown"))
+    }
+
+    @Test fun clipboardVerificationNeverClaimsUnverified() {
+        // The 98k field failure: readback -1.
+        assertEquals(false, DiagLog.clipboardVerified(
+            98_265, -1, false))
+        assertEquals(false, DiagLog.clipboardVerified(
+            98_265, 98_265, false))
+        assertEquals(false, DiagLog.clipboardVerified(
+            98_265, 50_000, true))
+        assertTrue(DiagLog.clipboardVerified(
+            98_265, 98_265, true))
+        val saved = DiagLog.bundleDeliveryMessage(
+            "Homestead fleet logs", 98_265, 99_000, -1,
+            "Homestead-Companion-fleet-logs-x.log",
+            shareOpened = true)
+        assertTrue(saved, saved.contains(
+            "Downloads/Homestead-Companion-" +
+                "fleet-logs-x.log"))
+        assertTrue(saved, saved.contains(
+            "Nothing was claimed copied"))
+        assertTrue(saved, !saved.contains("copied ("))
+        val failed = DiagLog.bundleDeliveryMessage(
+            "Homestead fleet logs", 98_265, 99_000, -1,
+            null, shareOpened = false)
+        assertTrue(failed, failed.contains(
+            "nothing was copied or saved"))
     }
 }
