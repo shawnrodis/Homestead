@@ -508,6 +508,33 @@ class RouteBudgetTest {
         assertEquals(0L, rungBudgetMs(15_000, 500, 0))
         assertEquals(5_000L, rungBudgetMs(15_000, 5_000, 0))
     }
+    @Test fun fleetCapAndSubBudgetSharing() {
+        // Fleet catalog cap beats manual timeout+25 s;
+        // manual actions without a cap are unchanged.
+        assertEquals(15_000L, ladderBudgetMs(12_000,
+            RouteUrgency.MANUAL, capMs = 15_000))
+        assertEquals(9_000L, ladderBudgetMs(6_000,
+            RouteUrgency.MANUAL, capMs = 9_000))
+        assertEquals(45_000L, ladderBudgetMs(20_000,
+            RouteUrgency.MANUAL))
+        assertEquals(12_000L, ladderBudgetMs(3_000,
+            RouteUrgency.POLL_FOREGROUND, capMs = 15_000))
+        // Sub-steps share one rung budget with reserve.
+        assertEquals(5_400L, subBudgetMs(6_000, 600, 8_000))
+        assertEquals(4_000L, subBudgetMs(6_000, 600, 4_000))
+        assertEquals(0L, subBudgetMs(500, 600, 8_000))
+        // A whole fleet ladder of rung budgets fits the
+        // 15 s cap: reserves keep later rungs alive and
+        // no rung exceeds what remains.
+        var remaining = 15_000L
+        for (left in 5 downTo 0) {
+            val rung = rungBudgetMs(12_000, remaining,
+                left)
+            assertTrue(rung in 0..remaining)
+            remaining -= rung
+        }
+        assertTrue(remaining >= 0)
+    }
     @Test fun lanTargetsIncludeAdvertised() {
         assertEquals(listOf("192.168.1.20"),
             lanTargets("192.168.1.20", "192.168.1.20"))

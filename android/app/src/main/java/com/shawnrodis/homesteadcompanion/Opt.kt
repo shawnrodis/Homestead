@@ -855,16 +855,21 @@ fun lanTargets(pairedHost: String, advertisedHost: String): List<String> =
  * caller's full timeout (or more), so a 15 s fleet call
  * could climb for 100 s+, blow the 45 s fleet deadline,
  * and hold the per-PC call lock the whole time. Manual
- * work gets caller timeout + 25 s for the extra rungs
- * (fleet: 40 s inside its 45 s deadline); polling gets
- * 4x its short timeout, still bounded.
+ * work gets caller timeout + 25 s for the extra rungs;
+ * polling gets 4x its short timeout, still bounded. A
+ * caller may cap the whole ladder tighter (fleet
+ * catalog fetch: 15 s) without touching manual-action
+ * or Test-routes budgets, which pass no cap.
  */
-fun ladderBudgetMs(timeoutMs: Int, urgency: RouteUrgency): Long =
-    when (urgency) {
+fun ladderBudgetMs(timeoutMs: Int, urgency: RouteUrgency,
+                   capMs: Long? = null): Long {
+    val base = when (urgency) {
         RouteUrgency.MANUAL ->
             minOf(timeoutMs.toLong() + 25_000L, 60_000L)
         else -> minOf(timeoutMs.toLong() * 4, 30_000L)
     }
+    return if (capMs != null) minOf(base, capMs) else base
+}
 
 /** One rung's share of the remaining ladder budget: its
  *  own cap, but never so much that later rungs starve
@@ -877,6 +882,18 @@ fun rungBudgetMs(capMs: Long, remainingMs: Long,
     return minOf(capMs, maxOf(800L, remainingMs - reserve))
         .coerceAtMost(remainingMs)
 }
+
+/** Sub-step share inside one rung attempt (pure): a
+ *  rung's steps (presence, publish, TCP, UDP, request)
+ *  share the rung budget instead of each taking the
+ *  full timeout — that stacking is how a 6 s fleet
+ *  timeout produced 12-13 s LAN/Mapped rungs and a
+ *  51 s Apps fetch (2026-12-30). [reserveMs] is kept
+ *  for the steps after this one; 0 = no time left. */
+fun subBudgetMs(remainingMs: Long, reserveMs: Long,
+                capMs: Long): Long =
+    minOf(capMs, remainingMs - reserveMs)
+        .coerceAtLeast(0L)
 
 /** Broadcast discovery targets for a phone LAN address:
  *  subnet broadcast (assumes /24, the home norm) plus the

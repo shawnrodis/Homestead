@@ -1425,6 +1425,17 @@ object Routes {
 
     fun lastRouteLabel(pcId: String): String? = lastRoute[pcId]?.label
 
+    /** Seconds since any route last proved this computer
+     *  reachable (in-memory, else the persisted proven
+     *  route stamp), or null when never proven. */
+    fun proofAgeSecs(ctx: Context, pcId: String): Long? {
+        val at = lastRouteAt[pcId] ?: Store(ctx)
+            .get("last_route_$pcId")?.split("|")
+            ?.getOrNull(1)?.toLongOrNull() ?: return null
+        return ((System.currentTimeMillis() - at) / 1000)
+            .coerceAtLeast(0)
+    }
+
     /** Plain-words failure reason for the UI. Raw socket
      *  messages carry public IPs and ports and mean nothing to
      *  read; diagnostics keep the exception class only. */
@@ -1660,6 +1671,17 @@ object Routes {
         method: String, path: String, body: JSONObject?,
         requestId: String, timeoutMs: Int, explicitTest: Boolean = false,
     ): JSONObject {
+        // One deadline for the whole rung: sub-steps
+        // (targets, discovery, presence, publish, TCP,
+        // UDP, request) share timeoutMs instead of each
+        // taking it in full. Explicit Test routes keep
+        // its longer per-rung windows.
+        val attemptStartMs = System.currentTimeMillis()
+        val attemptDeadlineMs = attemptStartMs +
+            if (explicitTest) timeoutMs + 15_000L
+            else timeoutMs.toLong()
+        fun remainingMs(): Long =
+            attemptDeadlineMs - System.currentTimeMillis()
         when (rung) {
             Rung.LAN -> {
                 // Paired address, then the desktop-advertised
@@ -1723,9 +1745,8 @@ object Routes {
                 // hello, machine-pinned; only this desktop
                 // can ack. Source logged for recovery proof.
                 val phoneLan = FindPhone.lanIp()
-                val discoveryLeft = timeoutMs -
-                    (System.currentTimeMillis() - rungStart).toInt()
-                if (explicitTest || discoveryLeft >= 800) {
+                val discoveryLeft = remainingMs().toInt()
+                if (explicitTest || discoveryLeft >= 1_400) {
                     val bTargets = broadcastTargets(phoneLan ?: "")
                         .map { InetSocketAddress(
                             InetAddress.getByName(it), pc.port) }
@@ -1734,10 +1755,13 @@ object Routes {
                             "discovery broadcast " +
                             "(known addresses failed; phone_lan=" +
                             "${maskHost(phoneLan ?: "")})")
+                        // Reserve 600 ms for the HS1
+                        // request after discovery answers.
                         val session = UdpEndpoint.punch(ctx, pc, token,
                             bTargets,
-                            maxOf(discoveryLeft, 800).toLong()
-                                .coerceAtMost(4_000))
+                            subBudgetMs(remainingMs(),
+                                if (explicitTest) 0 else 600,
+                                4_000).coerceAtLeast(800))
                         if (session != null) {
                             val foundHost = session.peer.address
                                 ?.hostAddress ?: ""
@@ -1749,7 +1773,8 @@ object Routes {
                                     pc.port)
                             return hs1Request(pc, session, method,
                                 path, body, requestId,
-                                maxOf(timeoutMs, 3_000))
+                                remainingMs().toInt()
+                                    .coerceAtLeast(400))
                         }
                         DiagLog.log(ctx, "routes: ${pc.name} LAN " +
                             "discovery broadcast unanswered")
@@ -1768,7 +1793,11 @@ object Routes {
                 // traffic enters the tunnel (per-app allow-list).
                 OpenVpn.ensureConnected(
                     ctx,
-                    waitMs = if (explicitTest) 25_000 else timeoutMs.toLong(),
+                    // Reserve time for the HTTP request
+                    // after the tunnel comes up.
+                    waitMs = if (explicitTest) 25_000
+                        else subBudgetMs(remainingMs(),
+                            1_500, timeoutMs.toLong()),
                     explicitTest = explicitTest,
                 )?.let { throw RouteFailure(rung, it) }
                 if (!isPrivateHost(pc.host))
@@ -1783,7 +1812,10 @@ object Routes {
                             "Content-Type" to "application/json",
                         ),
                         body = body?.toString(),
-                        timeoutMs = minOf(timeoutMs, 5000))
+                            timeoutMs = minOf(
+                                remainingMs().toInt()
+                                    .coerceAtLeast(400),
+                                5000))
                 } catch (e: Exception) {
                     throw RouteFailure(rung,
                         "tunnel is up but ${pc.name} did not answer at its LAN address (${e.javaClass.simpleName})")
@@ -1796,10 +1828,20 @@ object Routes {
                 if (candidates.isEmpty())
                     throw RouteFailure(rung, "no IPv6 address known for this computer")
                 var last: Exception? = null
-                for (host in candidates) {
+                for ((index, host) in
+                        candidates.withIndex()) {
+                    val left = remainingMs()
+                    if (left < 400 && index > 0) break
+                    // Candidates share the rung budget;
+                    // later candidates keep a slice.
+                    val share = subBudgetMs(left,
+                        (candidates.size - index - 1) *
+                            800L, left)
+                        .coerceAtLeast(400)
                     try {
                         return hs1Tcp(ctx, pc, token, host, pc.port,
-                            method, path, body, requestId, timeoutMs)
+                            method, path, body, requestId,
+                            share.toInt())
                     } catch (e: ApiException) {
                         if (e.message?.contains("refused the") == true) throw e
                         last = e
@@ -1812,7 +1854,9 @@ object Routes {
             }
             Rung.MAPPED -> {
                 val presence = presence(ctx, pc,
-                    maxWaitMs = minOf(5_000, timeoutMs))
+                    maxWaitMs = subBudgetMs(remainingMs(),
+                        1_500, 5_000).toInt()
+                        .coerceAtLeast(400))
                     ?: throw RouteFailure(rung,
                         "no presence from the desktop (off or asleep)")
                 val cand = presence.first
@@ -1830,8 +1874,14 @@ object Routes {
                                 " — ${cand.mappingError.take(180)}"
                             else " (UPnP/PCP/NAT-PMP unavailable or off)")
                 try {
+                    // TCP gets half of what is left so a
+                    // hanging TCP still leaves UDP a real
+                    // window inside the same rung budget.
                     return hs1Tcp(ctx, pc, token, cand.mappedHost, cand.mappedPort,
-                        method, path, body, requestId, timeoutMs)
+                        method, path, body, requestId,
+                        subBudgetMs(remainingMs(), 800,
+                            maxOf(800L, remainingMs() / 2))
+                            .toInt())
                 } catch (e: Exception) {
                     if (e is ApiException && e.message?.contains("refused the") == true)
                         throw e
@@ -1844,17 +1894,21 @@ object Routes {
                         DnsCache.resolve(cand.mappedHost), udpPort)
                     val session = UdpEndpoint.punch(ctx, pc, token,
                         listOf(target),
-                        timeoutMs.toLong().coerceIn(800, 8_000))
+                        subBudgetMs(remainingMs(), 600,
+                            8_000).coerceAtLeast(400))
                         ?: throw RouteFailure(rung,
                             "mapped port ${plainReason(e)} — the router " +
                                 "mapping exists but nothing answered; check " +
                                 "outside access on the desktop")
-                    return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+                    return hs1Request(pc, session, method, path, body, requestId,
+                        remainingMs().toInt().coerceAtLeast(400))
                 }
             }
             Rung.PUNCH -> {
                 val presence = presence(ctx, pc,
-                    maxWaitMs = minOf(5_000, timeoutMs))
+                    maxWaitMs = subBudgetMs(remainingMs(),
+                        1_500, 5_000).toInt()
+                        .coerceAtLeast(400))
                     ?: throw RouteFailure(rung,
                         "no presence from the desktop (off or asleep)")
                 val cand = presence.first
@@ -1876,7 +1930,8 @@ object Routes {
                 val (pubStatus, pubRetry) = Mailbox.publishOutcome(
                     keys.topic(toDesktop = true),
                     Hs1.sealMailbox(keys, offer, Hs1.OFFER_PAD),
-                    minOf(5_000, maxOf(1_000, timeoutMs / 2)))
+                    subBudgetMs(remainingMs(), 1_000,
+                        5_000).toInt().coerceAtLeast(400))
                 if (pubStatus == null || pubStatus !in 200..299) {
                     DiagLog.log(ctx, "routes: punch offer for " +
                         "${pc.name} mailbox publish failed " +
@@ -1903,7 +1958,8 @@ object Routes {
                 // Explicit tests get the full window; background
                 // polling must not block stats for 12 s a tick.
                 val budget = if (explicitTest) 12_000L
-                    else timeoutMs.toLong().coerceIn(800, 8_000)
+                    else subBudgetMs(remainingMs(), 600,
+                        8_000).coerceAtLeast(400)
                 val session = UdpEndpoint.punch(ctx, pc, token, targets, budget)
                     ?: throw RouteFailure(rung, when {
                         cand.nat == "symmetric" ->
@@ -1913,7 +1969,8 @@ object Routes {
                         else ->
                             "hole-punch failed — NAT on one side would not open (symmetric NAT?)"
                     })
-                return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+                return hs1Request(pc, session, method, path, body, requestId,
+                    remainingMs().toInt().coerceAtLeast(400))
             }
             Rung.RELAY -> return relayRequest(ctx, pc, token, method, path,
                 body, requestId, timeoutMs)
@@ -1957,7 +2014,7 @@ object Routes {
                 .put("_peer", Power.peerJson())
         val (status, respBody) = session.request(
             requestId, method, path, payload,
-            timeoutMs.toLong().coerceAtLeast(1_000))
+            timeoutMs.toLong().coerceAtLeast(400))
         if (status == 401)
             throw ApiException("${pc.name} refused the pairing — pair with it again.")
         if (status != 200)
@@ -2134,11 +2191,17 @@ object Routes {
                 session.close()
             }
         }
+        val tcpStartMs = System.currentTimeMillis()
         val session = TcpHs1Session.connect(ctx, host, port, token, pc.machineId,
-            minOf(timeoutMs, 6000).coerceAtLeast(800))
+            // Connect and request share timeoutMs.
+            subBudgetMs(timeoutMs.toLong(), 600, 6000)
+                .toInt().coerceAtLeast(400))
         tcpSessions[cacheKey] = session
         DiagLog.log(ctx, "routes: HS1/TCP session to ${pc.name} established")
-        return hs1Request(pc, session, method, path, body, requestId, timeoutMs)
+        val requestLeft = timeoutMs -
+            (System.currentTimeMillis() - tcpStartMs).toInt()
+        return hs1Request(pc, session, method, path, body, requestId,
+            requestLeft.coerceAtLeast(400))
     }
 
     /**
@@ -2154,6 +2217,7 @@ object Routes {
         ctx: Context, pc: PairedPc, method: String, path: String,
         body: JSONObject? = null, timeoutMs: Int = 4000,
         urgency: RouteUrgency = RouteUrgency.MANUAL,
+        ladderCapMs: Long? = null,
     ): JSONObject {
         val token = Pcs.token(ctx, pc)
             ?: throw ApiException("No paired desktop power endpoint — pair with desktop in Accounts.")
@@ -2258,7 +2322,9 @@ object Routes {
                     "order=" + rungs.joinToString(">") { it.label } +
                     " urgency=" + urgency.name.lowercase() +
                     " budget=" +
-                    "${ladderBudgetMs(timeoutMs, urgency) / 1000}s" +
+                    "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs) / 1000}s" +
+                    (ladderCapMs?.let {
+                        " ladder_cap_ms=$it" } ?: "") +
                     (if (homeLanLead)
                         " lan_proof_age_s=" +
                             "${HomeProof.ageSecs(
@@ -2281,8 +2347,9 @@ object Routes {
             // instead of timing out at 45 s unnamed.
             val ladderStartMs = System.currentTimeMillis()
             val ladderDeadlineMs = ladderStartMs +
-                ladderBudgetMs(timeoutMs, urgency)
+                ladderBudgetMs(timeoutMs, urgency, ladderCapMs)
             val rungTimings = mutableMapOf<Rung, Long>()
+            val rungCaps = mutableMapOf<Rung, Long>()
             if (relayExcluded(path)) outcomes[Rung.RELAY] =
                 "not used for logs/Launching Reality (size + privacy)"
             for ((rungIndex, rung) in rungs.withIndex()) {
@@ -2359,10 +2426,20 @@ object Routes {
                     rungs.size - rungIndex - 1)
                 if (budgetLong == 0L) {
                     outcomes[rung] = "skipped (ladder budget " +
-                        "${ladderBudgetMs(timeoutMs, urgency) / 1000}s exhausted)"
+                        "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs) / 1000}s exhausted)"
+                    DiagLog.log(ctx, "routes: budget " +
+                        "${pc.name} path=$path rung=" +
+                        "${rung.label} budget_exhausted=true " +
+                        "budget_ms=" +
+                        "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)} " +
+                        "elapsed_ms=" +
+                        "${System.currentTimeMillis() - ladderStartMs} " +
+                        "proof_age_s=" +
+                        "${proofAgeSecs(ctx, pc.id) ?: "none"}")
                     continue
                 }
                 val budget = budgetLong.toInt()
+                rungCaps[rung] = budgetLong
                 val rungStartMs = System.currentTimeMillis()
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
@@ -2389,7 +2466,10 @@ object Routes {
                             "via ${rung.label} after ${ladderMs}ms " +
                             "rungs=" + rungTimings.entries
                                 .joinToString(",") {
-                                    "${it.key.label}:${it.value}ms" })
+                                    "${it.key.label}:${it.value}ms" +
+                                        "(cap ${rungCaps[it.key] ?: -1}ms)" } +
+                            " budget_ms=" +
+                            "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)}")
                     return result
                 } catch (e: RouteFailure) {
                     rungTimings[rung] =
@@ -2421,7 +2501,13 @@ object Routes {
                     } else rungCooldownMs.remove("${pc.id}|$rung")
                     outcomes[rung] = e.message ?: "failed"
                     logThrottled(ctx, "rung-${pc.id}-${rung.label}",
-                        "routes: ${pc.name} ${rung.label} failed — ${e.message}")
+                        "routes: ${pc.name} ${rung.label} failed — ${e.message} " +
+                            "cap_ms=${rungCaps[rung] ?: -1} " +
+                            "actual_ms=${rungTimings[rung] ?: -1} " +
+                            "budget_ms=" +
+                            "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)} " +
+                            "remaining_ms=" +
+                            "${(ladderDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0)}")
                 } catch (e: ApiException) {
                     // Definitive answer from a route (401 token
                     // refused, 404, broker error): name the
@@ -2445,10 +2531,18 @@ object Routes {
             val routeDetail = Rung.values().joinToString("; ") {
                 r -> "${r.label}: ${outcomes[r] ?: "not tried"}" } +
                 " [ladder ${System.currentTimeMillis() - ladderStartMs}ms " +
+                "budget_ms=" +
+                "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)} " +
                 "rungs=" + rungTimings.entries.joinToString(",") {
-                    "${it.key.label}:${it.value}ms" } + "]"
-            val message = "${pc.name} unreachable. " +
-                "Routes: $routeDetail"
+                    "${it.key.label}:${it.value}ms" +
+                        "(cap ${rungCaps[it.key] ?: -1}ms)" } + "]"
+            val proofAge = proofAgeSecs(ctx, pc.id)
+            val message = "${pc.name} unreachable — " +
+                "asleep, off, or no direct route; " +
+                "last proof " +
+                (proofAge?.let { "${it}s ago" }
+                    ?: "none yet") +
+                ". Routes: $routeDetail"
             val recentlyReachable =
                 System.currentTimeMillis() -
                     (lastRouteAt[pc.id] ?: 0L) < 10 * 60_000L

@@ -12,6 +12,7 @@ import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -71,6 +72,16 @@ object Fleet {
         val androidUrl: String? = null,
         val androidSize: Long? = null,
         val androidDigest: String? = null,
+        // Android asset identity / verification (null on
+        // old LR/broker; phone verdicts then degrade to
+        // Unknown at equal version, never false Current).
+        // androidFingerprint: name|size|updated_at|digest.
+        // androidPatchAt / catalogVerifiedAt /
+        // catalogFeedAt: epoch secs.
+        val androidFingerprint: String? = null,
+        val androidPatchAt: Long? = null,
+        val catalogVerifiedAt: Long? = null,
+        val catalogFeedAt: Long? = null,
         // Platform verdict on that computer (false =
         // Windows-only app on a Mac, etc.; null on old
         // desktops). Install actions hide, reason shows.
@@ -102,6 +113,9 @@ object Fleet {
         // LR's own owed count from state.json, raw.
         val lrOwedCount: Long? = null,
         val alwaysForceUpdate: Boolean? = null,
+        // Catalog feed fetch epoch secs, when LR
+        // publishes it (per-app verified is preferred).
+        val catalogFeedAt: Long? = null,
     )
 
     data class AppLogs(
@@ -136,6 +150,40 @@ object Fleet {
         if (o == null || o.isNull(k)) return null
         return o.optLong(k, -1).takeIf { it >= 0 }
     }
+
+    /** Epoch secs from a number (secs or ms) or an
+     *  ISO-8601 UTC string; null when absent/unparseable.
+     *  New LR fields are epoch secs, but degrade honestly
+     *  if a broker passes ms or ISO instead. Pure. */
+    fun epochSecsOf(raw: Any?): Long? {
+        if (raw == null) return null
+        if (raw is Number) {
+            val n = raw.toLong()
+            return if (n <= 0) null
+                else if (n > 1_000_000_000_000L) n / 1000
+                else n
+        }
+        val t = raw.toString().trim()
+            .takeIf { it.isNotEmpty() && it != "null" }
+            ?: return null
+        t.toLongOrNull()?.let {
+            return if (it <= 0) null
+                else if (it > 1_000_000_000_000L) it / 1000
+                else it }
+        return try {
+            val fmt = SimpleDateFormat(
+                "yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            fmt.timeZone =
+                java.util.TimeZone.getTimeZone("UTC")
+            fmt.isLenient = false
+            fmt.parse(t)?.time?.div(1000)
+        } catch (e: Exception) { null }
+    }
+
+    private fun epochOrNull(o: JSONObject?,
+                            k: String): Long? =
+        if (o == null || o.isNull(k)) null
+        else epochSecsOf(o.opt(k))
 
     /** Timestamp display: epoch secs/ms -> local date-time,
      *  ISO strings pass through, null stays unknown. */
@@ -182,6 +230,16 @@ object Fleet {
         secs < 172_800 -> "${secs / 3600}h old"
         else -> "${secs / 86_400}d old"
     }
+
+    /** Honest unreachable wording (pure): asleep is a
+     *  guess, never a fact — name the alternatives and
+     *  how old the last proof of life is. */
+    fun unreachableLabel(pcName: String,
+                         proofAgeSecs: Long?): String =
+        "$pcName unreachable — asleep, off, or no " +
+            "direct route; last proof " +
+            (proofAgeSecs?.let { ageLabel(it) + " ago" }
+                ?: "none yet")
 
     /** Presence verdict, mirroring the desktop broker:
      *  bundle/exe evidence or LR installed = true; log-only
@@ -365,6 +423,14 @@ object Fleet {
                 androidUrl = str(a, "android_url"),
                 androidSize = longOrNull(a, "android_size"),
                 androidDigest = str(a, "android_digest"),
+                androidFingerprint =
+                    str(a, "android_fingerprint"),
+                androidPatchAt =
+                    epochOrNull(a, "android_patch_at"),
+                catalogVerifiedAt =
+                    epochOrNull(a, "catalog_verified_at"),
+                catalogFeedAt =
+                    epochOrNull(a, "catalog_feed_at"),
                 platformSupported =
                     boolOrNull(a, "platform_supported"),
                 platformReason =
@@ -395,6 +461,10 @@ object Fleet {
             nextCheckAt = if (catalog == null
                 || catalog.isNull("next_check_at")) null
                 else catalog.opt("next_check_at")?.toString(),
+            catalogFeedAt = epochOrNull(catalog,
+                "catalog_feed_at")
+                ?: epochOrNull(catalog, "feed_at")
+                ?: epochOrNull(lr, "catalog_feed_at"),
             apps = apps,
         )
     }
@@ -434,6 +504,8 @@ object Fleet {
                     val c = cmpVer(lv, cur.latestVersion!!)
                     fun ident(a: FleetApp) =
                         if (a.androidDigest != null ||
+                            a.androidFingerprint != null ||
+                            a.catalogVerifiedAt != null ||
                             a.latestFingerprint != null) 1
                         else 0
                     c > 0 || (c == 0 &&
@@ -459,6 +531,12 @@ object Fleet {
                         k.latestVersion!!) == 0 &&
                         ((app.androidDigest == null &&
                             k.androidDigest != null) ||
+                            (app.androidFingerprint == null &&
+                                k.androidFingerprint !=
+                                    null) ||
+                            (app.catalogVerifiedAt == null &&
+                                k.catalogVerifiedAt !=
+                                    null) ||
                             (app.latestFingerprint == null &&
                                 k.latestFingerprint !=
                                     null)))) {
@@ -476,6 +554,16 @@ object Fleet {
                             ?: k.androidSize,
                         androidDigest = app.androidDigest
                             ?: k.androidDigest,
+                        androidFingerprint =
+                            app.androidFingerprint
+                                ?: k.androidFingerprint,
+                        androidPatchAt = app.androidPatchAt
+                            ?: k.androidPatchAt,
+                        catalogVerifiedAt =
+                            app.catalogVerifiedAt
+                                ?: k.catalogVerifiedAt,
+                        catalogFeedAt = app.catalogFeedAt
+                            ?: k.catalogFeedAt,
                         latestFromOtherPc = true)
                 } else app
             }))
@@ -744,7 +832,10 @@ object Fleet {
     /** Health header + version drift across computers.
      *  Drift = same app, known installed version (or patch
      *  stamp) differs between two reachable computers. */
-    fun health(pcs: List<PcFleet>): Health {
+    fun health(pcs: List<PcFleet>,
+               nowEpochSecs: Long =
+                   System.currentTimeMillis() / 1000)
+        : Health {
         val reachable = pcs.count { it.catalog != null }
         var owed = 0
         var crashes = 0
@@ -777,6 +868,28 @@ object Fleet {
                     c.catalogAgeSecs > 3600)) {
                 stale += "${pc.pcName}: catalog rate-limited " +
                     "until ${timeLabel(c.rateLimitUntil)}"
+            }
+            // Per-app verification present but stale for
+            // a phone app: its tile cannot prove Current.
+            // Absent fields (old LR) log in the stale
+            // summary instead of warning here forever.
+            val verifiedStale = c.apps.filter { app ->
+                phoneWeb(app)?.androidPackage != null &&
+                    (app.catalogVerifiedAt != null ||
+                        app.catalogFeedAt != null ||
+                        c.catalogFeedAt != null) &&
+                    !catalogVerifiedFresh(
+                        app.catalogVerifiedAt,
+                        app.catalogFeedAt
+                            ?: c.catalogFeedAt,
+                        nowEpochSecs)
+            }.map { it.label }
+            if (verifiedStale.isNotEmpty()) {
+                stale += "${pc.pcName}: catalog verification " +
+                    "stale for " +
+                    verifiedStale.joinToString(", ") +
+                    " — phone verdicts unproven until " +
+                    "re-checked"
             }
         }
         val drift = mutableListOf<String>()
@@ -868,28 +981,106 @@ object Fleet {
     }
 
     /** Installed Android copy of a phone/web fleet app,
-     *  detected via the manifest <queries> packages only. */
+     *  detected via the manifest <queries> packages only.
+     *  apkDigest is the SHA-256 of the installed APK
+     *  file(s), filled asynchronously (hashing must never
+     *  run on composition); digestPending marks that gap
+     *  so the verdict says pending, not unproven. */
     data class PhoneInstall(
         val packageName: String?,
         val installed: Boolean,
         val versionName: String?,
         val versionCode: Long?,
         val launchable: Boolean,
+        val lastUpdateTimeMs: Long? = null,
+        val apkPaths: List<String> = emptyList(),
+        val apkDigest: String? = null,
+        val apkDigestSource: String? = null,
+        val apkHashMs: Long? = null,
+        val apkHashCacheHit: Boolean = false,
+        val digestPending: Boolean = false,
     )
 
-    /** Current/owed verdict for a phone install vs the
-     *  catalog latest (pure). Same version = current;
-     *  older = owed; unknown latest = unknown, never
-     *  dressed up. Lumpiacraft has no Android package:
-     *  a web shortcut is not detectable without broad
-     *  launcher access, so it reports web-only. */
-    fun phoneVerdict(install: PhoneInstall?,
-                     latestVersion: String?): String {
-        if (install?.packageName == null) return "Web only"
-        if (!install.installed) return "Not installed"
-        val iv = install.versionName ?: return "Unknown"
-        val lv = latestVersion ?: return "Unknown"
-        fun parts(v: String) = v.trim().trimStart('v')
+    /** Catalog verification freshness line for phone
+     *  verdicts: LR re-checks hourly, so per-app
+     *  verified (or feed) knowledge up to 65 min old
+     *  may prove Current at equal version; older or
+     *  absent verification may not (a same-version
+     *  patch shipped after the last check would read
+     *  false Current — Toolbox v1.3.22, 2026-12-30). */
+    const val PHONE_CATALOG_FRESH_SECS = 3900L
+
+    /** Asset-vs-install ordering margin: an Android
+     *  asset uploaded this soon after the phone
+     *  installed cannot be ordered against that
+     *  install (clock skew / install completing). */
+    const val PHONE_ASSET_MARGIN_SECS = 120L
+
+    /** True when per-app catalog knowledge is fresh
+     *  enough to prove Current. Absent verified/feed
+     *  stamps (old LR/broker) are NOT fresh, whatever
+     *  the whole-catalog age says: the catalog may
+     *  have checked other repos since. Pure. */
+    fun catalogVerifiedFresh(verifiedAt: Long?,
+                             feedAt: Long?,
+                             nowEpochSecs: Long): Boolean {
+        val newest = listOfNotNull(verifiedAt, feedAt)
+            .maxOrNull() ?: return false
+        val age = nowEpochSecs - newest
+        return age in -300..PHONE_CATALOG_FRESH_SECS
+    }
+
+    fun catalogVerifiedAgeSecs(verifiedAt: Long?,
+                               feedAt: Long?,
+                               nowEpochSecs: Long): Long? =
+        listOfNotNull(verifiedAt, feedAt).maxOrNull()
+            ?.let { nowEpochSecs - it }
+
+    /** Generic This-phone verdict for every Android
+     *  fleet app (pure). Version orders first; at equal
+     *  version only asset identity decides — installed
+     *  APK digest vs catalog digest, asset upload epoch
+     *  vs installed lastUpdateTime, and how fresh the
+     *  per-app catalog verification is. Never a
+     *  version-only Current, never owed on stale or
+     *  unorderable knowledge. Companion keeps its
+     *  recorded-fingerprint / build-stamp logic (see
+     *  companionVerdict) merged in: its owed/ahead
+     *  calls stand, its digest-match Current still
+     *  needs fresh verification, and the installed-APK
+     *  digest can decide what the record could not. */
+    fun phoneVerdictPure(
+        appId: String,
+        packageName: String?,
+        installed: Boolean,
+        installedVersion: String?,
+        latestVersion: String?,
+        installedDigest: String? = null,
+        catalogDigest: String? = null,
+        assetEpochSecs: Long? = null,
+        installedLastUpdateEpochSecs: Long? = null,
+        catalogVerifiedAt: Long? = null,
+        catalogFeedAt: Long? = null,
+        catalogAgeSecs: Long? = null,
+        catalogStale: Boolean = false,
+        nowEpochSecs: Long = 0L,
+        digestPending: Boolean = false,
+        companionFingerprint: String? = null,
+        companionFingerprintSource: String? = null,
+        companionCatalogFingerprint: String? = null,
+        companionBuildStamp: String? = null,
+    ): OwnVerdict {
+        fun v(verdict: String, reason: String) =
+            OwnVerdict(verdict, reason)
+        if (packageName == null)
+            return v("Web only", "web-only")
+        if (!installed)
+            return v("Not installed", "not-installed")
+        val iv = installedVersion
+            ?: return v("Unknown", "no-installed-version")
+        val lv = latestVersion
+            ?: return v("Unknown", "no-catalog-latest")
+        fun parts(s: String) = s.trim().trimStart('v')
             .split('.').map {
                 it.takeWhile { c -> c.isDigit() }
                     .toLongOrNull() ?: 0L }
@@ -897,11 +1088,182 @@ object Fleet {
         for (i in 0 until maxOf(a.size, b.size)) {
             val x = a.getOrElse(i) { 0L }
             val y = b.getOrElse(i) { 0L }
-            if (x < y) return "Update owed"
-            if (x > y) return "Current"
+            if (x < y) return v("Update owed",
+                "version-older")
+            if (x > y) return v("Current",
+                "version-ahead-of-catalog")
         }
-        return "Current"
+        // Equal version from here.
+        val fresh = catalogVerifiedFresh(
+            catalogVerifiedAt, catalogFeedAt, nowEpochSecs)
+        val ownDigest = digestHex(installedDigest)
+        val catDigest = digestHex(catalogDigest)
+        if (appId == "companion") {
+            val own = companionVerdict(
+                iv, lv, companionFingerprint,
+                companionFingerprintSource,
+                companionCatalogFingerprint,
+                catalogDigest, companionBuildStamp,
+                catalogAgeSecs = catalogAgeSecs,
+                catalogStale = catalogStale,
+                nowEpochSecs =
+                    nowEpochSecs.takeIf { it > 0 })
+            when {
+                own.verdict == "Update owed" -> return own
+                own.verdict == "Current" &&
+                    own.reason != "digest-match" &&
+                    own.reason !=
+                        "fingerprint-not-older" ->
+                    return own
+                own.reason == "digest-match" ||
+                    own.reason ==
+                        "fingerprint-not-older" ->
+                    return if (fresh) own else v(
+                        "Unknown",
+                        "stale-catalog-digest-match")
+                // Companion record unproven: fall through
+                // to the installed-APK digest below; if
+                // that cannot decide either, its reason
+                // (asset window etc.) is kept at the end.
+                else -> {
+                    val generic = phoneDigestVerdict(
+                        ownDigest, catDigest, assetEpochSecs,
+                        installedLastUpdateEpochSecs,
+                        catalogVerifiedAt, catalogFeedAt,
+                        catalogAgeSecs, fresh,
+                        nowEpochSecs, digestPending)
+                    return generic ?: own
+                }
+            }
+        }
+        return phoneDigestVerdict(
+            ownDigest, catDigest, assetEpochSecs,
+            installedLastUpdateEpochSecs,
+            catalogVerifiedAt, catalogFeedAt,
+            catalogAgeSecs, fresh, nowEpochSecs,
+            digestPending)
+            ?: v("Unknown", "same-version-unproven")
     }
+
+    /** Equal-version digest decision, or null when it
+     *  has nothing to say (caller keeps its own
+     *  unproven reason). Pure. */
+    private fun phoneDigestVerdict(
+        ownDigest: String?, catDigest: String?,
+        assetEpochSecs: Long?,
+        installedLastUpdateEpochSecs: Long?,
+        catalogVerifiedAt: Long?, catalogFeedAt: Long?,
+        catalogAgeSecs: Long?, fresh: Boolean,
+        nowEpochSecs: Long, digestPending: Boolean,
+    ): OwnVerdict? {
+        fun v(verdict: String, reason: String) =
+            OwnVerdict(verdict, reason)
+        if (digestPending && ownDigest == null)
+            return v("Unknown", "installed-digest-pending")
+        if (ownDigest != null && catDigest != null) {
+            if (ownDigest == catDigest)
+                return if (fresh) v("Current",
+                        "digest-match")
+                    else v("Unknown",
+                        "stale-catalog-digest-match")
+            // Digests differ. Asset upload vs install
+            // time orders them when both are known: an
+            // asset uploaded after this install cannot
+            // be what is installed, however stale the
+            // catalog carrying it is.
+            if (assetEpochSecs != null &&
+                installedLastUpdateEpochSecs != null) {
+                return if (assetEpochSecs >
+                        installedLastUpdateEpochSecs +
+                            PHONE_ASSET_MARGIN_SECS)
+                    v("Update owed",
+                        "patch-digest-differs")
+                else v("Unknown",
+                    "variant-or-ahead-digest-differs")
+            }
+            // No asset epoch: catalog knowledge time vs
+            // install time. A fresh catalog that checked
+            // well after this install and still knows a
+            // different digest proves a patch; knowledge
+            // predating the install may just lag it.
+            val knowledge = listOfNotNull(
+                catalogVerifiedAt, catalogFeedAt)
+                .maxOrNull() ?: catalogAgeSecs?.let {
+                    nowEpochSecs - it }
+            if (knowledge != null &&
+                installedLastUpdateEpochSecs != null) {
+                return when {
+                    knowledge <=
+                        installedLastUpdateEpochSecs ->
+                        v("Unknown",
+                            "variant-or-ahead-" +
+                                "digest-differs")
+                    fresh && knowledge >
+                        installedLastUpdateEpochSecs +
+                            PATCH_UPLOAD_MARGIN_SECS ->
+                        v("Update owed",
+                            "patch-digest-differs")
+                    else -> v("Unknown",
+                        "digest-differs-unproven")
+                }
+            }
+            return v("Unknown", "digest-differs-unproven")
+        }
+        // A digest is missing. An asset uploaded after
+        // this install still proves a same-version
+        // patch exists that this install predates.
+        if (assetEpochSecs != null &&
+            installedLastUpdateEpochSecs != null &&
+            assetEpochSecs >
+                installedLastUpdateEpochSecs +
+                    PHONE_ASSET_MARGIN_SECS)
+            return v("Update owed",
+                "asset-newer-than-install")
+        return null
+    }
+
+    /** Verdict reasons that queue a targeted catalog
+     *  re-check for that app (throttled, rate-limit
+     *  aware). Variant-or-ahead queues only when the
+     *  verification is stale — a fresh catalog knowing
+     *  a different digest than a newer install is a
+     *  variant (arm64 vs universal), and re-checking
+     *  cannot change it. Pure. */
+    fun phoneRefreshNeeded(verdict: OwnVerdict,
+                           verifiedFresh: Boolean)
+        : Boolean = when (verdict.reason) {
+        "stale-catalog-digest-match",
+        "digest-differs-unproven",
+        "same-version-unproven",
+        "no-catalog-latest",
+        "catalog-stale-digest-differs",
+        "catalog-knowledge-in-upload-window",
+        "asset-in-upload-window",
+        "ahead-of-catalog-digest",
+        "build-newer-than-catalog-asset",
+        "catalog-predates-build",
+        "version-ahead-of-catalog" -> true
+        "variant-or-ahead-digest-differs" ->
+            !verifiedFresh
+        else -> false
+    }
+
+    /** Phone verdict from an install snapshot + catalog
+     *  entry (pure wrapper; logging lives in
+     *  phoneVerdictFor). */
+    fun phoneVerdict(install: PhoneInstall?,
+                     latestVersion: String?): String =
+        phoneVerdictPure(
+            appId = "", packageName =
+                install?.packageName,
+            installed = install?.installed == true,
+            installedVersion = install?.versionName,
+            latestVersion = latestVersion,
+            installedDigest = install?.apkDigest,
+            installedLastUpdateEpochSecs =
+                install?.lastUpdateTimeMs?.div(1000),
+            digestPending =
+                install?.digestPending == true).verdict
 
     /** Tile version line (pure). Phone/web tiles judge
      *  the phone copy: the catalog entry's installed
@@ -1189,6 +1551,8 @@ object Fleet {
      *  (rate-limit aware) instead of owing on stale
      *  knowledge. */
     val COMPANION_REFRESH_REASONS = setOf(
+        "stale-catalog-digest-match",
+        "variant-or-ahead-digest-differs",
         "ahead-of-catalog-digest",
         "build-newer-than-catalog-asset",
         "catalog-predates-build",
@@ -1199,129 +1563,436 @@ object Fleet {
         "same-version-unproven",
         "no-catalog-latest")
 
-    /** True once per catalog-digest/build pair per
-     *  30 min: the re-check ask for a lagging catalog
-     *  must not re-queue on every tab open while LR is
-     *  rate-limited or still catching up. Records the
-     *  ask when it returns true. */
-    fun companionRefreshDue(ctx: Context,
-                            app: FleetApp): Boolean {
+    /** True once per app + installed/catalog digest
+     *  pair per 30 min: the targeted re-check ask for
+     *  a lagging catalog must not re-queue on every
+     *  tab open while LR is rate-limited or still
+     *  catching up. Records the ask when it returns
+     *  true; the skip is logged by the caller with
+     *  its reason. */
+    fun phoneRefreshDue(ctx: Context, app: FleetApp,
+                        installedDigest: String?,
+                        reason: String): Boolean {
         val store = Store(ctx)
-        val key = (digestHex(app.androidDigest)
-            ?.take(12) ?: "none") + "|" +
-            BuildConfig.BUILD_STAMP
+        val key = app.id + "|" +
+            (digestHex(installedDigest)?.take(12)
+                ?: "none") + "|" +
+            (digestHex(app.androidDigest)?.take(12)
+                ?: fingerprintDigest(
+                    app.androidFingerprint)?.take(12)
+                ?: "none")
         val now = System.currentTimeMillis()
         val last = store.get(
-            "companion_catalog_refresh_ask")
+            "phone_catalog_refresh_ask_${app.id}")
             ?.split("|")?.let {
-                if (it.size == 3 &&
-                    it[0] + "|" + it[1] == key)
-                    it[2].toLongOrNull() else null }
+                if (it.size == 4 &&
+                    it.take(3).joinToString("|") == key)
+                    it[3].toLongOrNull() else null }
         if (last != null && now - last < 30 * 60_000L)
             return false
-        store.put("companion_catalog_refresh_ask",
+        store.put("phone_catalog_refresh_ask_${app.id}",
             "$key|$now")
-        DiagLog.log(ctx, "fleet companion tile: catalog " +
-            "re-check queued reason=digest-differs " +
-            "catalog_digest=${key.substringBefore('|')} " +
-            "build=${BuildConfig.BUILD_STAMP} " +
-            "throttle=30m-per-digest-pair")
+        DiagLog.log(ctx, "fleet phone refresh: queued " +
+            "app=${app.id} reason=$reason " +
+            "installed_digest=" +
+            "${key.split("|")[1]} catalog_digest=" +
+            "${key.split("|")[2]} " +
+            "throttle=30m-per-app-digest-pair")
         return true
     }
 
-    // Last companion-tile verdict logged, so tile
-    // recompositions do not spam the log; a changed
-    // verdict/reason/identity logs once.
-    private var ownVerdictLogged: String? = null
+    /** Companion-only name kept for older callers. */
+    fun companionRefreshDue(ctx: Context,
+                            app: FleetApp): Boolean =
+        phoneRefreshDue(ctx, app, null,
+            "companion-digest-differs")
 
-    /** Companion verdict for a catalog entry, with the
-     *  reason logged once per change. Installed
-     *  identity is this phone's: version, build stamp,
-     *  and the fingerprint Updater recorded. The
-     *  catalog (when the caller has it) supplies the
-     *  age/staleness that keeps a lagging catalog from
-     *  false-owing this build. */
-    fun companionVerdictFor(ctx: Context,
-                            app: FleetApp,
-                            catalog: Catalog? = null)
-        : OwnVerdict {
-        val store = Store(ctx)
-        val ownFp = store.get("update_installed_fingerprint")
-        val source =
-            store.get("update_installed_fingerprint_source")
-        val result = companionVerdict(
-            Updater.VERSION, app.latestVersion, ownFp,
-            source, app.latestFingerprint,
-            app.androidDigest, BuildConfig.BUILD_STAMP,
-            catalogAgeSecs = catalog?.catalogAgeSecs,
-            catalogStale = catalog?.catalogStale == true,
-            nowEpochSecs =
-                System.currentTimeMillis() / 1000)
-        val line = "fleet companion tile: " +
-            "verdict=${result.verdict} " +
-            "reason=${result.reason} " +
-            "installed=v${Updater.VERSION} " +
-            "build=${BuildConfig.BUILD_STAMP} " +
-            "own_build_epoch=" +
-            "${buildStampEpoch(BuildConfig.BUILD_STAMP)
+    // Last phone verdict logged per app+computer, so
+    // recompositions/refreshes do not spam the log; a
+    // changed verdict/reason/identity logs once. Ages
+    // ride in the line but not in the dedupe key.
+    private val phoneVerdictLogged =
+        mutableMapOf<String, String>()
+
+    /** Catalog Android asset epoch: android_fingerprint
+     *  updated_at, else android_patch_at, else (for
+     *  Companion only, whose latest fingerprint IS the
+     *  Android asset) latest_fingerprint. Pure. */
+    fun androidAssetEpoch(app: FleetApp): Long? =
+        fingerprintUpdatedEpoch(app.androidFingerprint)
+            ?: app.androidPatchAt
+            ?: if (app.id == "companion")
+                fingerprintUpdatedEpoch(
+                    app.latestFingerprint)
+            else null
+
+    fun androidCatalogDigest(app: FleetApp): String? =
+        digestHex(app.androidDigest)
+            ?: fingerprintDigest(app.androidFingerprint)
+            ?: if (app.id == "companion")
+                fingerprintDigest(app.latestFingerprint)
+            else null
+
+    /** Patch date for a phone tile/panel: the Android
+     *  asset's own date, never the platform patch_at
+     *  (which stayed old when an Android patch shipped
+     *  — Toolbox 2026-12-30). Null = unknown, shown
+     *  as an em dash. Pure. */
+    fun phonePatchEpoch(app: FleetApp): Long? =
+        app.androidPatchAt
+            ?: fingerprintUpdatedEpoch(
+                app.androidFingerprint)
+            ?: if (app.id == "companion")
+                fingerprintUpdatedEpoch(
+                    app.latestFingerprint)
+            else null
+
+    /** One phone verdict line with every identity the
+     *  decision used (pure). */
+    fun phoneVerdictLine(
+        app: FleetApp, catalog: Catalog?,
+        install: PhoneInstall?, verdict: OwnVerdict,
+        computer: String, nowEpochSecs: Long,
+        refresh: String,
+    ): String {
+        val verifiedAt = app.catalogVerifiedAt
+        val feedAt = app.catalogFeedAt
+            ?: catalog?.catalogFeedAt
+        val verifiedAge = catalogVerifiedAgeSecs(
+            verifiedAt, feedAt, nowEpochSecs)
+        val assetEpoch = androidAssetEpoch(app)
+        val lastUpdate = install?.lastUpdateTimeMs
+            ?.div(1000)
+        return "fleet phone verdict app=${app.id} " +
+            "computer=$computer " +
+            "verdict=${verdict.verdict} " +
+            "reason=${verdict.reason} " +
+            "installed=" +
+            "${install?.versionName ?: "unknown"} " +
+            "build=${install?.versionCode ?: "unknown"} " +
+            "last_update_epoch=" +
+            "${lastUpdate ?: "unknown"} " +
+            "last_update_age_s=" +
+            "${lastUpdate?.let { nowEpochSecs - it }
                 ?: "unknown"} " +
+            "installed_digest=" +
+            "${digestHex(install?.apkDigest)?.take(12)
+                ?: "none"} " +
+            "installed_digest_source=" +
+            "${install?.apkDigestSource ?: "none"} " +
             "latest=${app.latestVersion ?: "unknown"} " +
             "catalog_digest=" +
-            "${digestHex(app.androidDigest)
-                ?.take(12) ?: "none"} " +
-            "catalog_asset_epoch=" +
-            "${fingerprintUpdatedEpoch(
-                app.latestFingerprint) ?: "unknown"} " +
+            "${androidCatalogDigest(app)?.take(12)
+                ?: "none"} " +
+            "asset_epoch=${assetEpoch ?: "unknown"} " +
+            "asset_age_s=" +
+            "${assetEpoch?.let { nowEpochSecs - it }
+                ?: "unknown"} " +
+            "android_patch_at=" +
+            "${app.androidPatchAt ?: "unknown"} " +
+            "catalog_verified_at=" +
+            "${verifiedAt ?: "unknown"} " +
+            "catalog_verified_age_s=" +
+            "${verifiedAge ?: "unknown"} " +
+            "catalog_feed_at=${feedAt ?: "unknown"} " +
+            "verified_fresh=" +
+            "${catalogVerifiedFresh(verifiedAt, feedAt,
+                nowEpochSecs)} " +
             "catalog_age_s=" +
             "${catalog?.catalogAgeSecs ?: "unknown"} " +
             "catalog_stale=" +
             "${catalog?.catalogStale ?: "unknown"} " +
-            "decision=${result.verdict}/${result.reason} " +
-            "refresh=" +
-            (if (result.reason in COMPANION_REFRESH_REASONS)
-                "catalog-recheck-queued" else "none") +
-            " catalog_fingerprint=" +
-            "${Updater.fingerprintShort(
-                app.latestFingerprint)} " +
-            "installed_fingerprint=" +
-            "${Updater.fingerprintShort(ownFp)} " +
-            "fingerprint_source=${source ?: "none"} " +
-            "patch_at=${app.patchAt ?: "unknown"}"
-        synchronized(this) {
-            if (ownVerdictLogged != line) {
-                ownVerdictLogged = line
+            "latest_from_other_pc=" +
+            "${app.latestFromOtherPc} " +
+            "refresh=$refresh"
+    }
+
+    /** Verdict for one phone app against one
+     *  computer's catalog entry, transition-logged.
+     *  [refresh] names what the caller did about a
+     *  re-check need (queued / skipped-… / none /
+     *  not-evaluated); callers that only render pass
+     *  the default and the queue decision logs its
+     *  own line when it happens. */
+    fun phoneVerdictFor(ctx: Context, app: FleetApp,
+                        catalog: Catalog?,
+                        install: PhoneInstall?,
+                        computer: String =
+                            catalog?.computer ?: "unknown",
+                        refresh: String = "not-evaluated")
+        : OwnVerdict {
+        val store = Store(ctx)
+        val now = System.currentTimeMillis() / 1000
+        val result = phoneVerdictPure(
+            appId = app.id,
+            packageName = install?.packageName
+                ?: phoneWeb(app)?.androidPackage,
+            installed = install?.installed == true,
+            installedVersion = if (app.id == "companion")
+                Updater.VERSION
+                else install?.versionName,
+            latestVersion = app.latestVersion,
+            installedDigest = install?.apkDigest,
+            catalogDigest = androidCatalogDigest(app),
+            assetEpochSecs = androidAssetEpoch(app),
+            installedLastUpdateEpochSecs =
+                install?.lastUpdateTimeMs?.div(1000),
+            catalogVerifiedAt = app.catalogVerifiedAt,
+            catalogFeedAt = app.catalogFeedAt
+                ?: catalog?.catalogFeedAt,
+            catalogAgeSecs = catalog?.catalogAgeSecs,
+            catalogStale = catalog?.catalogStale == true,
+            nowEpochSecs = now,
+            digestPending =
+                install?.digestPending == true,
+            companionFingerprint = store.get(
+                "update_installed_fingerprint"),
+            companionFingerprintSource = store.get(
+                "update_installed_fingerprint_source"),
+            companionCatalogFingerprint =
+                app.latestFingerprint,
+            companionBuildStamp =
+                BuildConfig.BUILD_STAMP)
+        val line = phoneVerdictLine(app, catalog,
+            install, result, computer, now, refresh)
+        // Dedupe on identity, not on ages/refresh text.
+        val key = "${app.id}|$computer|" +
+            "${result.verdict}|${result.reason}|" +
+            "${install?.versionName}|" +
+            "${digestHex(install?.apkDigest)?.take(12)}|" +
+            "${androidCatalogDigest(app)?.take(12)}|" +
+            "${androidAssetEpoch(app)}|" +
+            "${app.catalogVerifiedAt}|" +
+            "${app.latestVersion}"
+        synchronized(phoneVerdictLogged) {
+            if (phoneVerdictLogged["${app.id}|$computer"]
+                    != key) {
+                phoneVerdictLogged["${app.id}|$computer"] =
+                    key
                 DiagLog.log(ctx, line)
             }
         }
         return result
     }
 
+    /** Companion verdict (older callers): same generic
+     *  path, install snapshot detected without hashing
+     *  (composition-safe); the tile passes its async
+     *  snapshot through phoneVerdictFor instead. */
+    fun companionVerdictFor(ctx: Context,
+                            app: FleetApp,
+                            catalog: Catalog? = null)
+        : OwnVerdict = phoneVerdictFor(ctx, app, catalog,
+            detectPhoneApp(ctx, app))
+
+    /** Package snapshot only — no file hashing, safe
+     *  on composition. digestPending is set when the
+     *  app is installed so verdicts say pending until
+     *  phoneInstallWithDigest lands. */
     fun detectPhoneApp(ctx: Context, app: FleetApp)
         : PhoneInstall? {
-        val pkg = phoneWeb(app)?.androidPackage ?: return null
+        val pkg = phoneWeb(app)?.androidPackage
+            ?: return null
         return try {
             val pm = ctx.packageManager
-            val info = if (android.os.Build.VERSION.SDK_INT >= 33)
+            val info = if (android.os.Build.VERSION
+                    .SDK_INT >= 33)
                 pm.getPackageInfo(pkg,
                     android.content.pm.PackageManager
                         .PackageInfoFlags.of(0))
             else @Suppress("DEPRECATION")
                 pm.getPackageInfo(pkg, 0)
+            val paths = listOfNotNull(
+                info.applicationInfo?.sourceDir) +
+                (info.applicationInfo?.splitSourceDirs
+                    ?.toList() ?: emptyList())
             PhoneInstall(pkg, true, info.versionName,
                 if (android.os.Build.VERSION.SDK_INT >= 28)
                     info.longVersionCode
                 else @Suppress("DEPRECATION")
                     info.versionCode.toLong(),
-                pm.getLaunchIntentForPackage(pkg) != null)
+                pm.getLaunchIntentForPackage(pkg) != null,
+                lastUpdateTimeMs =
+                    info.lastUpdateTime.takeIf { it > 0 },
+                apkPaths = paths,
+                digestPending = paths.isNotEmpty())
         } catch (e: Exception) {
             PhoneInstall(pkg, false, null, null, false)
         }
     }
 
-    /** Phone section for Copy-all-logs: package, version,
-     *  build, verdict vs catalog latest, per phone app.
-     *  Discrepancy = catalog says owed/current while the
-     *  phone copy disagrees. */
+    // Installed-APK digest cache: memory + Store,
+    // keyed by path|size|mtime|versionCode per file,
+    // so a 60 MB hash runs once per install, off the
+    // main thread, and never on recomposition.
+    private val apkDigestMem =
+        java.util.concurrent.ConcurrentHashMap<
+            String, String>()
+    private val apkHashLogged = mutableSetOf<String>()
+
+    /** SHA-256 of the installed APK file(s). Blocking —
+     *  call off the main thread. Split APKs hash as
+     *  one stream in path order (sourceDir first);
+     *  that digest will not match a single-APK catalog
+     *  digest, which the verdict reads honestly as
+     *  variant-or-ahead, never owed on that alone. */
+    fun phoneInstallWithDigest(ctx: Context,
+                               app: FleetApp)
+        : PhoneInstall? {
+        val base = detectPhoneApp(ctx, app) ?: return null
+        if (!base.installed || base.apkPaths.isEmpty())
+            return base.copy(digestPending = false)
+        val files = base.apkPaths.map { File(it) }
+        val keyParts = files.map {
+            "${it.absolutePath}|${it.length()}|" +
+                "${it.lastModified()}" }
+        val cacheKey = (keyParts +
+            "code=${base.versionCode}").joinToString(";")
+        val storeKey = "apk_digest_${app.id}"
+        val started = System.currentTimeMillis()
+        var source = "hashed"
+        var digest = apkDigestMem[cacheKey]
+        if (digest != null) source = "memory-cache"
+        if (digest == null) {
+            val stored = Store(ctx).get(storeKey)
+                ?.split("|", limit = 2)
+            if (stored != null && stored.size == 2 &&
+                stored[0] == cacheKey &&
+                digestHex(stored[1]) != null) {
+                digest = digestHex(stored[1])
+                source = "store-cache"
+                apkDigestMem[cacheKey] = digest!!
+            }
+        }
+        if (digest == null) {
+            digest = try {
+                val md = MessageDigest
+                    .getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                for (f in files) {
+                    f.inputStream().use { input ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            md.update(buf, 0, n)
+                        }
+                    }
+                }
+                md.digest().joinToString("") {
+                    "%02x".format(it) }
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "fleet phone digest " +
+                    "app=${app.id} FAILED " +
+                    "(${e.javaClass.simpleName}) — " +
+                    "verdict stays unproven")
+                return base.copy(digestPending = false,
+                    apkDigestSource = "hash-failed")
+            }
+            apkDigestMem[cacheKey] = digest
+            Store(ctx).put(storeKey, "$cacheKey|$digest")
+        }
+        val ms = System.currentTimeMillis() - started
+        val hit = source != "hashed"
+        val logKey = "${app.id}|${digest.take(12)}|$source"
+        synchronized(apkHashLogged) {
+            if (apkHashLogged.add(logKey))
+                DiagLog.log(ctx, "fleet phone digest " +
+                    "app=${app.id} digest=" +
+                    "${digest.take(12)} source=$source " +
+                    "cache_hit=$hit hash_ms=$ms " +
+                    "files=${files.size} bytes=" +
+                    "${files.sumOf { it.length() }} " +
+                    "version=${base.versionName} " +
+                    "build=${base.versionCode}")
+        }
+        return base.copy(apkDigest = digest,
+            apkDigestSource = source, apkHashMs = ms,
+            apkHashCacheHit = hit, digestPending = false)
+    }
+
+    /** Stale-catalog summary for one computer (pure):
+     *  every app whose per-app verification is older
+     *  than the freshness line or absent, named. Always
+     *  emitted at settle so a clean log proves the
+     *  check ran. */
+    fun staleCatalogSummary(pcName: String,
+                            c: Catalog,
+                            nowEpochSecs: Long): String {
+        val stale = mutableListOf<String>()
+        var fresh = 0
+        for (app in c.apps) {
+            val feedAt = app.catalogFeedAt
+                ?: c.catalogFeedAt
+            if (catalogVerifiedFresh(
+                    app.catalogVerifiedAt, feedAt,
+                    nowEpochSecs)) fresh++
+            else {
+                val age = catalogVerifiedAgeSecs(
+                    app.catalogVerifiedAt, feedAt,
+                    nowEpochSecs)
+                stale += "${app.id}:" +
+                    (age?.let { "${it}s" } ?: "unknown")
+            }
+        }
+        return "fleet stale-catalog $pcName " +
+            "verified_fresh=$fresh/${c.apps.size} " +
+            "threshold_s=$PHONE_CATALOG_FRESH_SECS " +
+            "catalog_age_s=" +
+            "${c.catalogAgeSecs ?: "unknown"} " +
+            "catalog_stale=${c.catalogStale} " +
+            "stale_or_unknown=" +
+            stale.joinToString(",").ifEmpty { "none" }
+    }
+
+    /** Phone-vs-catalog discrepancy lines for one
+     *  computer (pure): equal version but verdict not
+     *  Current, digest mismatch, or stale verification
+     *  behind a Current-looking version pair. */
+    fun phoneDiscrepancyLines(
+        pcName: String, c: Catalog,
+        installs: Map<String, PhoneInstall?>,
+        verdicts: Map<String, OwnVerdict>,
+        nowEpochSecs: Long,
+    ): List<String> {
+        val out = mutableListOf<String>()
+        for (app in c.apps) {
+            if (phoneWeb(app)?.androidPackage == null)
+                continue
+            val verdict = verdicts[app.id] ?: continue
+            val install = installs[app.id]
+            val reasons = mutableListOf<String>()
+            if (install?.installed == true &&
+                install.versionName != null &&
+                install.versionName ==
+                    app.latestVersion &&
+                verdict.verdict != "Current")
+                reasons += "equal-version-not-current"
+            val own = digestHex(install?.apkDigest)
+            val cat = androidCatalogDigest(app)
+            if (own != null && cat != null && own != cat)
+                reasons += "digest-differs"
+            if (!catalogVerifiedFresh(
+                    app.catalogVerifiedAt,
+                    app.catalogFeedAt ?: c.catalogFeedAt,
+                    nowEpochSecs))
+                reasons += "verified-stale-or-unknown"
+            if (app.latestFromOtherPc)
+                reasons += "latest-filled-from-other-pc"
+            if (reasons.isEmpty()) continue
+            out += "fleet phone discrepancy $pcName " +
+                phoneVerdictLine(app, c, install,
+                    verdict, pcName, nowEpochSecs,
+                    "settle-check") +
+                " discrepancy=" +
+                reasons.joinToString(",")
+        }
+        return out
+    }
+
+    /** Phone section for Copy-all-logs: package,
+     *  version, build, digest identity, verdict +
+     *  reason vs catalog, per phone app. Blocking
+     *  (hashing is cached); call off the main thread. */
     fun phoneSection(ctx: Context,
                      catalogs: List<Catalog>): String {
         // Best catalog entry per phone app (asset
@@ -1336,6 +2007,10 @@ object Fleet {
                 (cur.androidDigest == null &&
                     a.androidDigest != null &&
                     a.latestVersion ==
+                        cur.latestVersion) ||
+                (cur.catalogVerifiedAt == null &&
+                    a.catalogVerifiedAt != null &&
+                    a.latestVersion ==
                         cur.latestVersion))
                 entries[a.id] = a to c
         }
@@ -1344,6 +2019,7 @@ object Fleet {
             "toolbox" to "Toolbox",
             "photocraft" to "PhotoCraft",
             "lumpiacraft" to "Lumpiacraft")
+        val now = System.currentTimeMillis() / 1000
         return buildString {
             append("phone fleet apps (this phone; " +
                 "<queries> packages only)")
@@ -1357,15 +2033,13 @@ object Fleet {
                     latestVersion = null,
                     patchAt = null, lastUpdatedAt = null,
                     updateState = null)
-                val install = detectPhoneApp(ctx, probe)
-                // Companion judges itself by patch
-                // identity, not version alone.
-                val own = if (id == "companion")
-                    companionVerdictFor(ctx, probe,
-                        entryCatalog)
-                    else null
-                val verdict = own?.verdict ?: phoneVerdict(
-                    install, entry?.latestVersion)
+                val install =
+                    phoneInstallWithDigest(ctx, probe)
+                val verdict = phoneVerdictFor(ctx, probe,
+                    entryCatalog, install,
+                    computer = entryCatalog?.computer
+                        ?: "none",
+                    refresh = "copy-all-check")
                 append("\n$id: package=" +
                     "${install?.packageName ?: "none (web)"} " +
                     "installed=${install?.installed ?: false} " +
@@ -1373,31 +2047,23 @@ object Fleet {
                     "build=${install?.versionCode ?: "—"} " +
                     "latest=${entry?.latestVersion
                         ?: "unknown"} " +
-                    "verdict=$verdict " +
+                    "verdict=${verdict.verdict} " +
+                    "reason=${verdict.reason} " +
                     "launchable=${install?.launchable ?: false}")
-                if (own != null) append(
-                    " reason=${own.reason} " +
-                    "build_stamp=${BuildConfig.BUILD_STAMP} " +
-                    "own_build_epoch=" +
-                    "${buildStampEpoch(
-                        BuildConfig.BUILD_STAMP)
-                        ?: "unknown"} " +
-                    "catalog_digest=" +
-                    "${digestHex(entry?.androidDigest)
-                        ?.take(12) ?: "none"} " +
-                    "catalog_asset_epoch=" +
-                    "${fingerprintUpdatedEpoch(
-                        entry?.latestFingerprint)
-                        ?: "unknown"} " +
-                    "catalog_age_s=" +
-                    "${entryCatalog?.catalogAgeSecs
-                        ?: "unknown"} " +
-                    "catalog_stale=" +
-                    "${entryCatalog?.catalogStale
-                        ?: "unknown"}")
+                append("\n  " + phoneVerdictLine(probe,
+                    entryCatalog, install, verdict,
+                    entryCatalog?.computer ?: "none", now,
+                    "copy-all-check"))
+                if (id == "companion") append(
+                    "\n  build_stamp=" +
+                        "${BuildConfig.BUILD_STAMP}")
                 if (id == "lumpiacraft") append(
-                    " note=web shortcut not detectable " +
+                    "\n  note=web shortcut not detectable " +
                         "without broad launcher access")
+            }
+            for (c in catalogs) {
+                append("\n" + staleCatalogSummary(
+                    c.computer, c, now))
             }
         }
     }
@@ -1466,11 +2132,14 @@ object Fleet {
                 // the route was just proven by the catalog
                 // fetch — never hold a tile (or the per-PC
                 // route lock) for a full ladder climb.
+                val iconTimeout = fleetTimeoutMs(
+                    Power.lastRouteLabel(pc))
                 val o = Power.call(ctx, "GET",
                     "/power/lr-icon?app=${app.id}",
-                    timeoutMs = fleetTimeoutMs(
-                        Power.lastRouteLabel(pc)),
-                    pc = pc, body = peerBody())
+                    timeoutMs = iconTimeout,
+                    pc = pc, body = peerBody(),
+                    ladderCapMs =
+                        fleetLadderCapMs(iconTimeout))
                 val b64 = str(o, "icon_png_b64") ?: run {
                     synchronized(iconMiss) { iconMiss += key }
                     return null
@@ -1513,6 +2182,16 @@ object Fleet {
     fun fleetTimeoutMs(knownRoute: String?): Int =
         if (knownRoute != null) 6_000 else 12_000
 
+    /** Whole-ladder cap for a catalog fetch (pure):
+     *  an awake LAN/Mapped computer answers in under a
+     *  second, so the catalog ladder gets the caller
+     *  timeout plus 3 s for extra rungs, hard-capped
+     *  at 15 s — never the manual timeout+25 s that
+     *  let an Apps fetch run 51 s (2026-12-30). Manual
+     *  actions and Test routes keep their budgets. */
+    fun fleetLadderCapMs(timeoutMs: Int): Long =
+        minOf(timeoutMs.toLong() + 3_000L, 15_000L)
+
     /** "cached copy from 5m old" wording (pure): cached
      *  data is always labeled with its age. */
     fun cachedLabel(fetchedAtMs: Long?, nowMs: Long): String =
@@ -1550,7 +2229,9 @@ object Fleet {
 
     fun catalogRecheck(c: Catalog?,
                        nowMs: Long,
-                       companionRefresh: Boolean = false)
+                       companionRefresh: Boolean = false,
+                       phoneRefreshApps: List<String> =
+                           emptyList())
         : CatalogRecheck {
         if (c == null)
             return CatalogRecheck(false, "unreachable")
@@ -1567,6 +2248,10 @@ object Fleet {
         // heals to digest-match instead of owing (or
         // sitting Unknown) on stale knowledge. The
         // caller throttles asks per digest pair.
+        if (phoneRefreshApps.isNotEmpty())
+            return CatalogRecheck(true,
+                "phone-verdict-recheck:" +
+                    phoneRefreshApps.joinToString(","))
         if (companionRefresh)
             return CatalogRecheck(true,
                 "companion-digest-differs")
@@ -1678,11 +2363,13 @@ object Fleet {
 
     fun catalog(ctx: Context, pc: PairedPc): Catalog {
         try {
+            val timeout = fleetTimeoutMs(
+                Power.lastRouteLabel(pc))
             val o = Power.call(ctx, "GET",
                 "/power/logs?catalog=1",
-                timeoutMs = fleetTimeoutMs(
-                    Power.lastRouteLabel(pc)),
-                pc = pc, body = peerBody())
+                timeoutMs = timeout,
+                pc = pc, body = peerBody(),
+                ladderCapMs = fleetLadderCapMs(timeout))
             saveCatalogCache(ctx, pc, o)
             val result = parseCatalog(o, pc.name)
             DiagLog.log(ctx, "fleet catalog ${pc.name}: " +
@@ -1708,10 +2395,12 @@ object Fleet {
 
     fun lrState(ctx: Context, pc: PairedPc): Catalog {
         try {
+            val timeout = fleetTimeoutMs(
+                Power.lastRouteLabel(pc))
             val o = Power.call(ctx, "GET", "/power/lr-state",
-                timeoutMs = fleetTimeoutMs(
-                    Power.lastRouteLabel(pc)),
-                pc = pc, body = peerBody())
+                timeoutMs = timeout,
+                pc = pc, body = peerBody(),
+                ladderCapMs = fleetLadderCapMs(timeout))
             saveCatalogCache(ctx, pc, o)
             return parseCatalog(o, pc.name)
         } catch (e: Exception) {
@@ -2010,6 +2699,9 @@ object Fleet {
             }
         }
         val inventoryFull = inventory + "\n" +
+            staleCatalogSummary(pc.name, catalog,
+                System.currentTimeMillis() / 1000) +
+            "\n" +
             discrepancySummary(pc.name, catalog) +
             discrepancyLines(pc.name, catalog)
                 .joinToString("") { "\n$it" }
@@ -2250,9 +2942,13 @@ object Fleet {
     // the tab reopening) joins the established route
     // session instead of queueing a second ladder climb
     // behind the per-PC route lock.
+    // pcId -> (fetch start ms, callbacks): a joined
+    // refresh logs how old the fetch it joined is, so
+    // a long join is named instead of looking like a
+    // fresh 51 s fetch (2026-12-30).
     private val catalogInFlight = java.util.concurrent
         .ConcurrentHashMap<String,
-            MutableList<(PcFleet) -> Unit>>()
+            Pair<Long, MutableList<(PcFleet) -> Unit>>>()
     // Discrepancy lines already logged, by pc|fetchedAt:
     // a joined/late result must not log them twice.
     private val discrepancyLogged = mutableSetOf<String>()
@@ -2301,8 +2997,35 @@ object Fleet {
             if (remaining.decrementAndGet() != 0) return
             val filled = withKnownLatest(
                 results.map { it!! })
+            // Phone installs + digests once per settle
+            // (worker thread, hash cached): every phone
+            // verdict transition, phone-vs-catalog
+            // discrepancy, and stale-catalog summary is
+            // logged here even if no tile rendered.
+            val nowSecs = System.currentTimeMillis() / 1000
+            val phoneInstalls = mutableMapOf<String,
+                PhoneInstall?>()
+            for (f in filled) {
+                for (app in f.catalog?.apps
+                        ?: emptyList()) {
+                    if (phoneWeb(app)?.androidPackage
+                            != null &&
+                        app.id !in phoneInstalls)
+                        phoneInstalls[app.id] =
+                            phoneInstallWithDigest(
+                                ctx, app)
+                }
+            }
             for ((j, f) in filled.withIndex()) {
-                if (f.catalog == null) continue
+                if (f.catalog == null) {
+                    DiagLog.log(ctx, "fleet fetch: " +
+                        unreachableLabel(f.pcName,
+                            Power.proofAgeSecs(ctx,
+                                pcs[j])) +
+                        " fetch_ms=${fetchMs[j]} " +
+                        "error=${f.error ?: "unknown"}")
+                    continue
+                }
                 val key = "${pcs[j].id}|${f.fetchedAtMs}"
                 val first = synchronized(discrepancyLogged) {
                     discrepancyLogged.add(key) }
@@ -2311,6 +3034,23 @@ object Fleet {
                     discrepancySummary(f.pcName, f.catalog))
                 for (line in discrepancyLines(
                         f.pcName, f.catalog))
+                    DiagLog.log(ctx, line)
+                DiagLog.log(ctx, staleCatalogSummary(
+                    f.pcName, f.catalog, nowSecs))
+                val verdicts = mutableMapOf<String,
+                    OwnVerdict>()
+                for (app in f.catalog.apps) {
+                    if (phoneWeb(app)?.androidPackage
+                            == null) continue
+                    verdicts[app.id] = phoneVerdictFor(
+                        ctx, app, f.catalog,
+                        phoneInstalls[app.id],
+                        computer = f.pcName,
+                        refresh = "settle-check")
+                }
+                for (line in phoneDiscrepancyLines(
+                        f.pcName, f.catalog,
+                        phoneInstalls, verdicts, nowSecs))
                     DiagLog.log(ctx, line)
             }
             val health = health(filled)
@@ -2340,19 +3080,30 @@ object Fleet {
                     fleet.fetchedAtMs?.let {
                         (it - startMs).coerceAtLeast(0) } ?: -1)
             }
+            var joinedAgeMs = -1L
             val joined = synchronized(catalogInFlight) {
                 val existing = catalogInFlight[pc.id]
                 if (existing != null) {
-                    existing += callback; true
+                    existing.second += callback
+                    joinedAgeMs =
+                        System.currentTimeMillis() -
+                            existing.first
+                    true
                 } else {
                     catalogInFlight[pc.id] =
-                        mutableListOf(callback); false
+                        System.currentTimeMillis() to
+                            mutableListOf(callback)
+                    false
                 }
             }
             if (joined) {
                 DiagLog.log(ctx, "fleet fetch: ${pc.name} " +
                     "trigger=$trigger joined in-flight " +
-                    "fetch (no second ladder climb)")
+                    "fetch joined_age_ms=$joinedAgeMs " +
+                    "ladder_cap_ms=" +
+                    "${fleetLadderCapMs(fleetTimeoutMs(
+                        Power.lastRouteLabel(pc)))} " +
+                    "(no second ladder climb)")
                 return@forEachIndexed
             }
             Thread {
@@ -2374,6 +3125,11 @@ object Fleet {
                     "route_after=" +
                     (Power.lastRouteLabel(pc) ?: "unknown") +
                     " fetch_ms=$ms timeout_ms=$timeout " +
+                    "ladder_cap_ms=" +
+                    "${fleetLadderCapMs(timeout)} " +
+                    "proof_age_s=" +
+                    "${Power.proofAgeSecs(ctx, pc)
+                        ?: "none"} " +
                     if (fleet.catalog != null)
                         "ok apps=${fleet.catalog.apps.size} " +
                             verdictSummary(fleet.catalog) + " " +
@@ -2382,7 +3138,7 @@ object Fleet {
                             "catalog_stale=${fleet.catalog.catalogStale}"
                     else "FAILED — ${fleet.error}")
                 val callbacks = synchronized(catalogInFlight) {
-                    catalogInFlight.remove(pc.id)
+                    catalogInFlight.remove(pc.id)?.second
                         ?: mutableListOf()
                 }
                 for (cb in callbacks) try { cb(fleet) }

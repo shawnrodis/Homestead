@@ -222,6 +222,28 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         mutableStateOf<Fleet.FleetApp?>(null) }
     var expandedId by remember { mutableStateOf<String?>(null) }
     var fallbackLogs by remember { mutableStateOf(false) }
+    // This phone's Android installs + APK digests,
+    // computed off the main thread (hashing 60 MB on
+    // composition would jank); tiles read the snapshot
+    // and show digest-pending until it lands.
+    var phoneInstalls by remember {
+        mutableStateOf<Map<String, Fleet.PhoneInstall?>>(
+            emptyMap()) }
+    fun detectPhoneInstalls() {
+        Thread {
+            val found = listOf("companion", "toolbox",
+                "photocraft").associateWith { id ->
+                Fleet.phoneInstallWithDigest(ctx,
+                    Fleet.FleetApp(id, id,
+                        "phone_web_only", null, null, null,
+                        null, null, null))
+            }
+            android.os.Handler(
+                android.os.Looper.getMainLooper()).post {
+                phoneInstalls = found
+            }
+        }.apply { isDaemon = true }.start()
+    }
     var actionMsg by remember { mutableStateOf<String?>(null) }
 
     fun queueAction(pc: PairedPc, action: String,
@@ -289,6 +311,72 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         return true
     }
 
+    // Targeted catalog re-check for phone apps whose
+    // verdict needs fresher catalog knowledge: queue
+    // check-updates WITH the app (LR forces that repo),
+    // throttled per app+digest pair, rate-limit aware
+    // via catalogRecheck. Returns true when anything
+    // was queued. Every queue/skip is logged.
+    fun queuePhoneRechecks(pc: PairedPc,
+                           catalog: Fleet.Catalog?,
+                           trigger: String): Boolean {
+        val c = catalog ?: return false
+        val nowSecs = System.currentTimeMillis() / 1000
+        val needs = mutableListOf<Pair<Fleet.FleetApp,
+            Fleet.OwnVerdict>>()
+        for (app in c.apps) {
+            if (Fleet.phoneWeb(app)?.androidPackage
+                    == null) continue
+            val install = phoneInstalls[app.id]
+                ?: continue
+            val verdict = Fleet.phoneVerdictFor(ctx, app,
+                c, install, computer = pc.name,
+                refresh = "queue-check:$trigger")
+            val fresh = Fleet.catalogVerifiedFresh(
+                app.catalogVerifiedAt,
+                app.catalogFeedAt ?: c.catalogFeedAt,
+                nowSecs)
+            if (Fleet.phoneRefreshNeeded(verdict, fresh))
+                needs += app to verdict
+        }
+        if (needs.isEmpty()) return false
+        val gate = Fleet.catalogRecheck(c,
+            System.currentTimeMillis(),
+            phoneRefreshApps = needs.map { it.first.id })
+        if (!gate.ask) {
+            DiagLog.log(ctx, "fleet phone refresh: " +
+                "${pc.name} skipped apps=" +
+                needs.joinToString(",") { it.first.id } +
+                " reason=${gate.reason} " +
+                "trigger=$trigger")
+            return false
+        }
+        var queuedAny = false
+        for ((app, verdict) in needs) {
+            val install = phoneInstalls[app.id]
+            if (!Fleet.phoneRefreshDue(ctx, app,
+                    install?.apkDigest, verdict.reason)) {
+                DiagLog.log(ctx, "fleet phone refresh: " +
+                    "${pc.name} app=${app.id} skipped " +
+                    "reason=throttled-30m " +
+                    "verdict=${verdict.verdict} " +
+                    "verdict_reason=${verdict.reason} " +
+                    "trigger=$trigger")
+                continue
+            }
+            val queued = queueAction(pc,
+                "check-updates", app) {
+                refresh("phone-catalog-recheck") }
+            DiagLog.log(ctx, "fleet phone refresh: " +
+                "${pc.name} app=${app.id} " +
+                "action=check-updates queued=$queued " +
+                "verdict_reason=${verdict.reason} " +
+                "trigger=$trigger")
+            if (queued) queuedAny = true
+        }
+        return queuedAny
+    }
+
     // Every trigger (tab open, pull-down, an action landing)
     // runs this same cache-first progressive path: cached
     // catalogs stay on screen labeled with their age, each
@@ -311,6 +399,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             return
         }
         loading = true
+        detectPhoneInstalls()
         // Clear last round's errors; computers without a
         // cache go back to "checking", cached ones keep
         // showing (labeled) until their answer lands.
@@ -339,11 +428,16 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
         main.postDelayed({
             if (gen == refreshGen && loading) {
                 loading = false
-                fleets = fleets.map { f ->
+                fleets = fleets.mapIndexed { i, f ->
                     if (f.pending) f.copy(pending = false,
                         error = "still checking — no answer " +
                             "after 20s (asleep, off, or no " +
-                            "direct route)")
+                            "direct route; last proof " +
+                            (Power.proofAgeSecs(ctx, pcs[i])
+                                ?.let {
+                                    Fleet.ageLabel(it) +
+                                        " ago" }
+                                ?: "none yet") + ")")
                     else f
                 }
                 DiagLog.log(ctx, "fleet fetch: soft " +
@@ -364,30 +458,22 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     if (source == "tab-open" ||
                         source == "pull-down") {
                         val c = incoming.catalog
-                        // Companion digest differs from a
-                        // possibly lagging catalog: ask
-                        // for a re-check (throttled per
-                        // digest pair, rate-limit aware
-                        // in catalogRecheck) so the tile
-                        // never owes on stale knowledge.
-                        val companionEntry = c?.apps
-                            ?.firstOrNull {
-                                it.id == "companion" }
-                        val companionRefresh =
-                            companionEntry != null &&
-                            Fleet.companionVerdictFor(ctx,
-                                companionEntry, c).reason in
-                                Fleet.COMPANION_REFRESH_REASONS &&
-                            Fleet.companionRefreshDue(ctx,
-                                companionEntry)
+                        // Phone verdicts needing fresher
+                        // catalog knowledge queue a
+                        // targeted check-updates per app;
+                        // the general stale-catalog ask
+                        // only runs when none queued.
+                        val phoneQueued =
+                            queuePhoneRechecks(pcs[i], c,
+                                source)
                         val verdict = Fleet.catalogRecheck(
-                            c, System.currentTimeMillis(),
-                            companionRefresh)
+                            c, System.currentTimeMillis())
                         DiagLog.log(ctx,
                             "fleet catalog-auto ${pcs[i].name}: " +
                             "trigger=$source " +
-                            "ask=${verdict.ask} " +
+                            "ask=${verdict.ask && !phoneQueued} " +
                             "reason=${verdict.reason} " +
+                            "phone_queued=$phoneQueued " +
                             "catalog_age_s=" +
                             "${c?.catalogAgeSecs ?: "unknown"} " +
                             "threshold_s=" +
@@ -397,10 +483,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             "stale_reason=" +
                             "${c?.catalogStaleReason ?: "none"} " +
                             "rate_limit_until=" +
-                            "${c?.rateLimitUntil ?: "none"} " +
-                            "companion_refresh=" +
-                            "$companionRefresh")
-                        if (verdict.ask) {
+                            "${c?.rateLimitUntil ?: "none"}")
+                        if (verdict.ask && !phoneQueued) {
                             val queued = queueAction(
                                 pcs[i], "refresh", null) {
                                 refresh("catalog-auto") }
@@ -444,6 +528,20 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             refresh("pull-down")
     }
     LaunchedEffect(loading) { onRefreshingChanged(loading) }
+    // Digests may land after a catalog: re-run the
+    // targeted re-check decision for fresh catalogs
+    // (throttle dedupes; cached catalogs never queue).
+    LaunchedEffect(phoneInstalls,
+        fleets.map { it.fetchedAtMs }) {
+        if (phoneInstalls.isNotEmpty()) {
+            fleets.forEachIndexed { i, f ->
+                if (f.catalog != null && !f.fromCache &&
+                    f.error == null)
+                    queuePhoneRechecks(pcs[i], f.catalog,
+                        "digest-landed")
+            }
+        }
+    }
 
     val selected = pcs.firstOrNull { it.id == selectedId }
         ?: pcs.firstOrNull()
@@ -526,10 +624,16 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             health.staleWarnings.forEach {
                 Text(it, color = Orange, fontSize = 11.sp)
             }
-            all.filter { it.catalog == null && !it.pending }
-                .forEach {
-                    Text("${it.pcName}: " +
-                        (it.error ?: "unreachable"),
+            all.withIndex().filter {
+                    it.value.catalog == null &&
+                        !it.value.pending }
+                .forEach { (i, f) ->
+                    val err = f.error ?: "unreachable"
+                    Text("${f.pcName}: $err" +
+                        if ("last proof" in err) ""
+                        else " — " + Fleet.unreachableLabel(
+                            f.pcName,
+                            Power.proofAgeSecs(ctx, pcs[i])),
                         color = Danger, fontSize = 11.sp)
                 }
         }
@@ -561,6 +665,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             Text(selectedFleet?.error
                 ?: "No answer from ${selected.name} yet.",
                 color = Danger, fontSize = 12.sp)
+            Text(Fleet.unreachableLabel(selected.name,
+                Power.proofAgeSecs(ctx, selected)),
+                color = Dim, fontSize = 11.sp)
             Text("Logs and Launching Reality need a direct " +
                 "route (LAN, VPN, IPv6, mapped, or punch) — " +
                 "they never ride relay.",
@@ -737,23 +844,28 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     val expandedPanel: @Composable (Fleet.FleetApp) -> Unit =
         { app ->
         val phoneOnly = app.logState == "phone_web_only"
-        // Phone tiles judge the phone copy (Companion by
-        // patch identity), not the desktop verdict.
-        val ownVerdict = remember(app.id,
+        // Phone tiles judge the phone copy by patch
+        // identity (digest / asset epoch / verified
+        // freshness), not version alone.
+        val phoneInstall = if (phoneOnly)
+            phoneInstalls[app.id]
+                ?: Fleet.detectPhoneApp(ctx, app)
+            else null
+        val phoneVerdict = remember(app.id,
             app.latestVersion, app.androidDigest,
+            app.androidFingerprint,
+            app.catalogVerifiedAt, app.catalogFeedAt,
             app.latestFingerprint, catalog?.catalogAgeSecs,
-            catalog?.catalogStale) {
-            if (app.id == "companion")
-                Fleet.companionVerdictFor(ctx, app, catalog)
+            catalog?.catalogStale,
+            phoneInstall?.apkDigest,
+            phoneInstall?.versionName,
+            phoneInstall?.digestPending) {
+            if (phoneOnly) Fleet.phoneVerdictFor(ctx, app,
+                catalog, phoneInstall,
+                computer = selected.name)
             else null }
-        val phoneInstall = remember(app.id,
-            app.latestVersion) {
-            if (phoneOnly)
-                Fleet.detectPhoneApp(ctx, app) else null }
-        val verdict = ownVerdict?.verdict
-            ?: if (phoneOnly) Fleet.phoneVerdict(
-                phoneInstall, app.latestVersion)
-            else Fleet.updateVerdict(app)
+        val verdict = phoneVerdict?.verdict
+            ?: Fleet.updateVerdict(app)
         val appBusy = busyApps[selected.id + "|" + app.id] == true
         Column(Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
@@ -786,11 +898,15 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         }
                         .padding(start = 10.dp, end = 2.dp))
             }
-            Text("Patch: " +
-                Fleet.timeLabel(app.installedPatchAt
-                    ?: app.patchAt) +
-                " · Last updated: " +
-                Fleet.timeLabel(app.lastUpdatedAt) +
+            Text("Patch: " + Fleet.timeLabel(
+                if (phoneOnly)
+                    Fleet.phonePatchEpoch(app)?.toString()
+                else app.installedPatchAt ?: app.patchAt) +
+                " · Last updated: " + Fleet.timeLabel(
+                    if (phoneOnly)
+                        phoneInstall?.lastUpdateTimeMs
+                            ?.div(1000)?.toString()
+                    else app.lastUpdatedAt) +
                 " · Log: ${logLabel(app)}",
                 color = Dim, fontSize = 11.sp)
             app.busy?.takeIf { it.isNotEmpty() }?.let {
@@ -813,13 +929,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
             progress[selected.id + "|" + app.id]?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
             if (phoneOnly) {
-                val install = remember(app.id,
-                    app.latestVersion) {
-                    Fleet.detectPhoneApp(ctx, app) }
+                val install = phoneInstall
                 val pw = Fleet.phoneWeb(app)
-                val pVerdict = ownVerdict?.verdict
-                    ?: Fleet.phoneVerdict(
-                        install, app.latestVersion)
+                val pVerdict = phoneVerdict?.verdict
+                    ?: "Unknown"
                 Text(when {
                     app.id == "companion" ->
                         "This phone — you're in it. " +
@@ -832,7 +945,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             "${Fleet.versionLabel(
                                 app.latestVersion)} · " +
                             "$pVerdict" +
-                            (ownVerdict?.let {
+                            (phoneVerdict?.let {
                                 " (${it.reason})" } ?: "") +
                             ". Updates are in Settings."
                     install?.packageName == null ->
@@ -845,6 +958,8 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                             "· v${install.versionName} " +
                             "build ${install.versionCode} · " +
                             "$pVerdict" +
+                            (phoneVerdict?.let {
+                                " (${it.reason})" } ?: "") +
                             (app.latestVersion?.let {
                                 " (latest v$it)" } ?: "")
                     else ->
@@ -876,11 +991,16 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     }
                     if (pw?.apkUrl != null &&
                         app.id != "companion" &&
-                        pVerdict in listOf("Update owed",
-                            "Not installed")) {
+                        (pVerdict in listOf("Update owed",
+                            "Not installed") ||
+                            phoneVerdict?.reason in listOf(
+                                "variant-or-ahead-" +
+                                    "digest-differs",
+                                "digest-differs-" +
+                                    "unproven"))) {
                         ActionChip(
-                            if (pVerdict == "Update owed")
-                                "Update" else "Install",
+                            if (pVerdict == "Not installed")
+                                "Install" else "Update",
                             filled = true) {
                             confirmPhoneInstall = app }
                     }
@@ -1004,34 +1124,29 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                     queueAction(selected, action,
                                         app) { refresh("app-action") }
                                 },
-                                phoneInstall = remember(
-                                    app.id, app.latestVersion) {
+                                phoneInstall =
                                     if (app.logState ==
                                         "phone_web_only")
-                                        Fleet.detectPhoneApp(ctx, app)
-                                    else null
-                                },
+                                        phoneInstalls[app.id]
+                                    else null,
                                 onPhonePrimary = {
                                     val pw = Fleet.phoneWeb(app)
                                     val install =
-                                        Fleet.detectPhoneApp(ctx, app)
-                                    val own = if (
-                                        app.id == "companion")
-                                        Fleet.companionVerdictFor(
-                                            ctx, app, catalog)
-                                        else null
-                                    val verdict = own?.verdict
-                                        ?: Fleet.phoneVerdict(
+                                        phoneInstalls[app.id]
+                                            ?: Fleet.detectPhoneApp(
+                                                ctx, app)
+                                    val own =
+                                        Fleet.phoneVerdictFor(
+                                            ctx, app, catalog,
                                             install,
-                                            app.latestVersion)
+                                            computer =
+                                                selected.name)
+                                    val verdict = own.verdict
                                     DiagLog.log(ctx,
                                         "fleet tile ${app.id}: " +
                                             "phone primary " +
                                             "verdict=$verdict " +
-                                            (own?.let {
-                                                "reason=" +
-                                                    "${it.reason} "
-                                            } ?: "") +
+                                            "reason=${own.reason} " +
                                             "installed=" +
                                             "${install?.installed} " +
                                             "version=" +
@@ -1321,21 +1436,24 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             onTap: () -> Unit) {
     val phoneOnly = app.logState == "phone_web_only"
     val ctx = LocalContext.current
-    // Companion's tile judges patch identity (digest /
-    // build stamp vs catalog asset), not version alone:
-    // same version with a newer patch is owed, and
-    // same version with no identity proof is Unknown.
+    // Phone tiles judge patch identity (installed APK
+    // digest / asset epoch / verified freshness), not
+    // version alone: same version with a newer patch
+    // is owed, unproven is Unknown, never Current.
+    val install = phoneInstall
+        ?: if (phoneOnly) Fleet.detectPhoneApp(ctx, app)
+            else null
     val ownVerdict = remember(app.id, app.latestVersion,
-        app.androidDigest, app.latestFingerprint,
-        catalog?.catalogAgeSecs, catalog?.catalogStale) {
-        if (app.id == "companion")
-            Fleet.companionVerdictFor(ctx, app, catalog)
+        app.androidDigest, app.androidFingerprint,
+        app.catalogVerifiedAt, app.catalogFeedAt,
+        app.latestFingerprint, catalog?.catalogAgeSecs,
+        catalog?.catalogStale, install?.apkDigest,
+        install?.versionName, install?.digestPending) {
+        if (phoneOnly) Fleet.phoneVerdictFor(ctx, app,
+            catalog, install, computer = pc.name)
         else null }
     val verdict = ownVerdict?.verdict
-        ?: if (phoneOnly)
-            Fleet.phoneVerdict(phoneInstall,
-                app.latestVersion)
-        else Fleet.updateVerdict(app)
+        ?: Fleet.updateVerdict(app)
     // Fixed height in every section: text slots are
     // reserved (installed line always two lines) and a
     // weighted spacer pins the primary action to the
@@ -1363,14 +1481,21 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         Text(app.label, fontWeight = FontWeight.Bold,
             color = Txt, fontSize = 13.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
-        Text(Fleet.tileInstalledLine(app, phoneInstall),
+        Text(Fleet.tileInstalledLine(app, install),
             color = Dim, fontSize = 10.sp,
             minLines = 2, maxLines = 2,
             overflow = TextOverflow.Ellipsis)
-        Text("Patch ${Fleet.timeLabel(app.installedPatchAt ?: app.patchAt)}",
+        Text("Patch " + Fleet.timeLabel(
+            if (phoneOnly)
+                Fleet.phonePatchEpoch(app)?.toString()
+            else app.installedPatchAt ?: app.patchAt),
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
-        Text("Updated ${Fleet.timeLabel(app.lastUpdatedAt)}",
+        Text("Updated " + Fleet.timeLabel(
+            if (phoneOnly)
+                install?.lastUpdateTimeMs?.div(1000)
+                    ?.toString()
+            else app.lastUpdatedAt),
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.weight(1f))

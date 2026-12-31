@@ -584,11 +584,19 @@ object Power {
     fun call(ctx: Context, method: String, path: String, timeoutMs: Int = 4000,
              pc: PairedPc? = Pcs.selected(ctx),
              body: org.json.JSONObject? = null,
-             urgency: RouteUrgency = RouteUrgency.MANUAL): org.json.JSONObject {
+             urgency: RouteUrgency = RouteUrgency.MANUAL,
+             ladderCapMs: Long? = null): org.json.JSONObject {
         val target = pc ?: throw ApiException(
             "No paired desktop power endpoint — pair with desktop in Accounts.")
-        return Routes.call(ctx, target, method, path, body, timeoutMs, urgency)
+        return Routes.call(ctx, target, method, path, body,
+            timeoutMs, urgency, ladderCapMs)
     }
+
+    /** Seconds since this computer last proved reachable
+     *  (any route), or null when never. For honest
+     *  unreachable wording — asleep is a guess. */
+    fun proofAgeSecs(ctx: Context, pc: PairedPc): Long? =
+        Routes.proofAgeSecs(ctx, pc.id)
 
     // Shared stats sampler: Computers card (1 s), Home card,
     // Home activity check (5 s) and the widget all subscribe

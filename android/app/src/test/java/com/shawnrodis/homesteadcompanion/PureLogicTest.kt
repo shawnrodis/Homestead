@@ -816,7 +816,10 @@ class SendLogIssueUrlTest {
         fun inst(v: String?) = Fleet.PhoneInstall(
             "com.shawnrodis.toolbox", v != null, v,
             if (v == null) null else 7L, v != null)
-        assertEquals("Current",
+        // Equal version alone never proves Current:
+        // a same-version patch may exist (Toolbox
+        // v1.3.22, 2026-12-30).
+        assertEquals("Unknown",
             Fleet.phoneVerdict(inst("1.3.22"), "1.3.22"))
         assertEquals("Update owed",
             Fleet.phoneVerdict(inst("1.3.21"), "1.3.22"))
@@ -1488,5 +1491,279 @@ class ExpandedRowTest {
         assertEquals("e", expandedInRow(rows[2], "e") { it })
         assertNull(expandedInRow(rows[0], null) { it })
         assertNull(expandedInRow(rows[0], "gone") { it })
+    }
+}
+
+
+class PhoneVerdictTest {
+    private val now = 1_800_000_000L
+    private val own = "a".repeat(64)
+    private val cat = "b".repeat(64)
+    private fun verdict(
+        iv: String? = "1.3.22", lv: String? = "1.3.22",
+        ownDigest: String? = own,
+        catDigest: String? = cat,
+        assetEpoch: Long? = null,
+        lastUpdate: Long? = now - 86_400,
+        verifiedAt: Long? = now - 600,
+        feedAt: Long? = null,
+        catalogAge: Long? = 600,
+        pending: Boolean = false,
+        appId: String = "toolbox",
+    ) = Fleet.phoneVerdictPure(
+        appId = appId,
+        packageName = "com.shawnrodis.toolbox",
+        installed = true, installedVersion = iv,
+        latestVersion = lv, installedDigest = ownDigest,
+        catalogDigest = catDigest,
+        assetEpochSecs = assetEpoch,
+        installedLastUpdateEpochSecs = lastUpdate,
+        catalogVerifiedAt = verifiedAt,
+        catalogFeedAt = feedAt,
+        catalogAgeSecs = catalogAge,
+        nowEpochSecs = now, digestPending = pending)
+
+    @Test fun versionOrderingAndAbsence() {
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "version-older"), verdict(iv = "1.3.21"))
+        assertEquals(Fleet.OwnVerdict("Current",
+            "version-ahead-of-catalog"),
+            verdict(iv = "1.4.0"))
+        assertEquals("no-catalog-latest",
+            verdict(lv = null).reason)
+        assertEquals("Web only", Fleet.phoneVerdictPure(
+            "lumpiacraft", null, false, null, "1.2.0",
+            nowEpochSecs = now).verdict)
+        assertEquals("Not installed",
+            Fleet.phoneVerdictPure("toolbox",
+                "com.shawnrodis.toolbox", false, null,
+                "1.3.22", nowEpochSecs = now).verdict)
+    }
+
+    @Test fun digestMatchNeedsFreshVerification() {
+        assertEquals(Fleet.OwnVerdict("Current",
+            "digest-match"),
+            verdict(catDigest = own))
+        // Verified 2 h ago: a patch shipped since
+        // would be invisible — Unknown + re-check.
+        val stale = verdict(catDigest = own,
+            verifiedAt = now - 7200)
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "stale-catalog-digest-match"), stale)
+        assertTrue(Fleet.phoneRefreshNeeded(stale,
+            verifiedFresh = false))
+        // Old LR: no verified/feed stamps at all is
+        // unproven however fresh the catalog age is.
+        assertEquals("stale-catalog-digest-match",
+            verdict(catDigest = own, verifiedAt = null,
+                catalogAge = 60).reason)
+        // Fresh feed stamp proves it too; exactly at
+        // the 65 min line still counts.
+        assertEquals("Current", verdict(catDigest = own,
+            verifiedAt = null,
+            feedAt = now - Fleet.PHONE_CATALOG_FRESH_SECS)
+            .verdict)
+        assertEquals("Unknown", verdict(catDigest = own,
+            verifiedAt = null,
+            feedAt = now - Fleet.PHONE_CATALOG_FRESH_SECS
+                - 1).verdict)
+    }
+
+    @Test fun digestDiffersOrdering() {
+        // Asset uploaded after this install: patch owed
+        // even if the catalog carrying it is stale.
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "patch-digest-differs"),
+            verdict(assetEpoch = now - 3600,
+                verifiedAt = now - 7200))
+        // Asset predates the install: variant (arm64
+        // vs universal) or phone ahead — Unknown, and
+        // no re-check while verification is fresh.
+        val variant = verdict(assetEpoch = now - 90_000)
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "variant-or-ahead-digest-differs"), variant)
+        assertEquals(false, Fleet.phoneRefreshNeeded(
+            variant, verifiedFresh = true))
+        assertTrue(Fleet.phoneRefreshNeeded(variant,
+            verifiedFresh = false))
+        // No asset epoch: fresh catalog checked well
+        // after install, different digest = owed.
+        assertEquals("Update owed",
+            verdict(assetEpoch = null).verdict)
+        // Knowledge predates install: may lag, Unknown.
+        assertEquals("variant-or-ahead-digest-differs",
+            verdict(assetEpoch = null,
+                lastUpdate = now - 300,
+                verifiedAt = now - 600).reason)
+        // No ordering proof at all: Unknown + re-check.
+        val unproven = verdict(assetEpoch = null,
+            verifiedAt = null, catalogAge = null)
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "digest-differs-unproven"), unproven)
+        assertTrue(Fleet.phoneRefreshNeeded(unproven,
+            verifiedFresh = false))
+    }
+
+    @Test fun missingDigestAndPending() {
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "installed-digest-pending"),
+            verdict(ownDigest = null, pending = true))
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "same-version-unproven"),
+            verdict(ownDigest = null))
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "same-version-unproven"),
+            verdict(catDigest = null))
+        // Asset newer than install proves a patch even
+        // without a catalog digest (old LR).
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "asset-newer-than-install"),
+            verdict(catDigest = null,
+                assetEpoch = now - 3600))
+    }
+
+    @Test fun companionMergesGenericDigest() {
+        // Recorded fingerprint unproven, installed APK
+        // digest differs from a newer asset: owed.
+        val v = Fleet.phoneVerdictPure(
+            appId = "companion",
+            packageName =
+                "com.shawnrodis.homesteadcompanion",
+            installed = true,
+            installedVersion = "0.14.0",
+            latestVersion = "0.14.0",
+            installedDigest = own, catalogDigest = cat,
+            assetEpochSecs = now - 3600,
+            installedLastUpdateEpochSecs = now - 86_400,
+            catalogVerifiedAt = now - 600,
+            nowEpochSecs = now,
+            companionBuildStamp = "${now - 90_000}-abc1234")
+        assertEquals("Update owed", v.verdict)
+        // Digest match on a stale catalog downgrades
+        // Companion's Current to Unknown + re-check.
+        val stale = Fleet.phoneVerdictPure(
+            appId = "companion",
+            packageName =
+                "com.shawnrodis.homesteadcompanion",
+            installed = true,
+            installedVersion = "0.14.0",
+            latestVersion = "0.14.0",
+            installedDigest = own, catalogDigest = own,
+            catalogVerifiedAt = now - 7200,
+            nowEpochSecs = now,
+            companionFingerprint =
+                "Homestead-Companion-v0.14.0.apk|1|" +
+                    "2026-12-30T00:00:00Z|sha256:$own",
+            companionFingerprintSource = "confirmed",
+            companionBuildStamp = "${now - 90_000}-abc1234")
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "stale-catalog-digest-match"), stale)
+    }
+
+    @Test fun parseNewAndroidFieldsAndDegrade() {
+        val o = org.json.JSONObject("""
+            {"computer":"DESKTOP","lr":{"installed":true,
+              "catalog":{"age_secs":60,
+                "catalog_feed_at":${now - 300}}},
+             "apps":[{"id":"toolbox","label":"Toolbox",
+               "log_state":"phone_web_only",
+               "latest_version":"1.3.22",
+               "patch_at":111,
+               "android_digest":"sha256:$cat",
+               "android_fingerprint":
+                 "Toolbox_v1.3.22.apk|10|${now - 3600}|sha256:$cat",
+               "android_patch_at":${now - 3600},
+               "catalog_verified_at":${now - 600}}]}
+        """)
+        val c = Fleet.parseCatalog(o, "fallback")
+        val app = c.apps[0]
+        assertEquals(now - 3600, app.androidPatchAt)
+        assertEquals(now - 600, app.catalogVerifiedAt)
+        assertEquals(now - 300, c.catalogFeedAt)
+        assertEquals(now - 3600,
+            Fleet.androidAssetEpoch(app))
+        assertEquals(cat, Fleet.androidCatalogDigest(app))
+        // Phone patch date is the Android asset's, not
+        // the old platform patch_at.
+        assertEquals(now - 3600, Fleet.phonePatchEpoch(app))
+        // Old broker: fields absent, all null.
+        val old = Fleet.parseCatalog(org.json.JSONObject(
+            """{"apps":[{"id":"toolbox",
+              "log_state":"phone_web_only",
+              "latest_version":"1.3.22",
+              "patch_at":111}]}"""), "x").apps[0]
+        assertEquals(null, old.androidFingerprint)
+        assertEquals(null, old.catalogVerifiedAt)
+        assertEquals(null, Fleet.phonePatchEpoch(old))
+        // Epoch parsing: ms and ISO degrade too.
+        assertEquals(now, Fleet.epochSecsOf(now * 1000))
+        assertEquals(1798676254L, Fleet.epochSecsOf(
+            "2026-12-31T00:17:34Z"))
+        assertEquals(null, Fleet.epochSecsOf("junk"))
+    }
+
+    @Test fun staleSummaryAndUnreachableLabel() {
+        val catalog = Fleet.Catalog(
+            computer = "DESKTOP", homesteadVersion = null,
+            buildStamp = null, servedBy = null,
+            lrInstalled = true, lrVersion = null,
+            lrAgeSecs = 10, lrStale = false,
+            lrStaleReason = null, catalogAgeSecs = 60,
+            rateLimitUntil = null, nextCheckAt = null,
+            apps = listOf(
+                Fleet.FleetApp("toolbox", "Toolbox",
+                    "phone_web_only", null, null, "1.3.22",
+                    null, null, null,
+                    catalogVerifiedAt = now - 7200),
+                Fleet.FleetApp("photocraft", "PhotoCraft",
+                    "phone_web_only", null, null, "0.2.11",
+                    null, null, null,
+                    catalogVerifiedAt = now - 60),
+                Fleet.FleetApp("picket", "Picket",
+                    "available", true, "1.3.0", "1.3.0",
+                    null, null, null)))
+        val line = Fleet.staleCatalogSummary(
+            "DESKTOP", catalog, now)
+        assertTrue(line, line.contains(
+            "verified_fresh=1/3"))
+        assertTrue(line, line.contains("toolbox:7200s"))
+        assertTrue(line, line.contains(
+            "picket:unknown"))
+        assertTrue(Fleet.unreachableLabel("MAC", 2328)
+            .contains("asleep, off, or no direct route"))
+        assertTrue(Fleet.unreachableLabel("MAC", 2328)
+            .contains("last proof"))
+        assertTrue(Fleet.unreachableLabel("MAC", null)
+            .contains("none yet"))
+    }
+
+    @Test fun catalogRecheckPhoneGate() {
+        val nowMs = now * 1000
+        val catalog = Fleet.Catalog(
+            computer = "DESKTOP", homesteadVersion = null,
+            buildStamp = null, servedBy = null,
+            lrInstalled = true, lrVersion = null,
+            lrAgeSecs = 10, lrStale = false,
+            lrStaleReason = null, catalogAgeSecs = 60,
+            rateLimitUntil = null, nextCheckAt = null,
+            apps = emptyList())
+        // Fresh catalog still asks for a phone verdict
+        // re-check, naming the apps.
+        assertEquals("phone-verdict-recheck:toolbox",
+            Fleet.catalogRecheck(catalog, nowMs,
+                phoneRefreshApps = listOf("toolbox"))
+                .reason)
+        // Rate limit gates it.
+        val limited = catalog.copy(
+            rateLimitUntil = "${now + 600}")
+        assertEquals(false, Fleet.catalogRecheck(
+            limited, nowMs,
+            phoneRefreshApps = listOf("toolbox")).ask)
+        // Fleet ladder cap: 9 s known route, 15 s cap.
+        assertEquals(9_000L, Fleet.fleetLadderCapMs(6_000))
+        assertEquals(15_000L,
+            Fleet.fleetLadderCapMs(12_000))
+        assertEquals(15_000L,
+            Fleet.fleetLadderCapMs(20_000))
     }
 }
