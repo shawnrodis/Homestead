@@ -717,9 +717,24 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // tile above already carries icon/name/versions.
     val expandedPanel: @Composable (Fleet.FleetApp) -> Unit =
         { app ->
-        val verdict = Fleet.updateVerdict(app)
-        val appBusy = busyApps[selected.id + "|" + app.id] == true
         val phoneOnly = app.logState == "phone_web_only"
+        // Phone tiles judge the phone copy (Companion by
+        // patch identity), not the desktop verdict.
+        val ownVerdict = remember(app.id,
+            app.latestVersion, app.androidDigest,
+            app.latestFingerprint) {
+            if (app.id == "companion")
+                Fleet.companionVerdictFor(ctx, app)
+            else null }
+        val phoneInstall = remember(app.id,
+            app.latestVersion) {
+            if (phoneOnly && app.id != "companion")
+                Fleet.detectPhoneApp(ctx, app) else null }
+        val verdict = ownVerdict?.verdict
+            ?: if (phoneOnly) Fleet.phoneVerdict(
+                phoneInstall, app.latestVersion)
+            else Fleet.updateVerdict(app)
+        val appBusy = busyApps[selected.id + "|" + app.id] == true
         Column(Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(Card)
@@ -781,15 +796,24 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     app.latestVersion) {
                     Fleet.detectPhoneApp(ctx, app) }
                 val pw = Fleet.phoneWeb(app)
-                val pVerdict = Fleet.phoneVerdict(
-                    install, app.latestVersion)
+                val pVerdict = ownVerdict?.verdict
+                    ?: Fleet.phoneVerdict(
+                        install, app.latestVersion)
                 Text(when {
                     app.id == "companion" ->
                         "This phone — you're in it. " +
                             "Package ${install?.packageName} · " +
                             "v${install?.versionName} " +
-                            "build ${install?.versionCode}. " +
-                            "Updates are in Settings."
+                            "build ${install?.versionCode} · " +
+                            "build stamp " +
+                            "${BuildConfig.BUILD_STAMP}. " +
+                            "Latest " +
+                            "${Fleet.versionLabel(
+                                app.latestVersion)} · " +
+                            "$pVerdict" +
+                            (ownVerdict?.let {
+                                " (${it.reason})" } ?: "") +
+                            ". Updates are in Settings."
                     install?.packageName == null ->
                         "${app.label} is web only — a home-" +
                             "screen shortcut can't be " +
@@ -969,17 +993,34 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                                     val pw = Fleet.phoneWeb(app)
                                     val install =
                                         Fleet.detectPhoneApp(ctx, app)
-                                    val verdict = Fleet.phoneVerdict(
-                                        install, app.latestVersion)
+                                    val own = if (
+                                        app.id == "companion")
+                                        Fleet.companionVerdictFor(
+                                            ctx, app)
+                                        else null
+                                    val verdict = own?.verdict
+                                        ?: Fleet.phoneVerdict(
+                                            install,
+                                            app.latestVersion)
                                     DiagLog.log(ctx,
                                         "fleet tile ${app.id}: " +
                                             "phone primary " +
                                             "verdict=$verdict " +
+                                            (own?.let {
+                                                "reason=" +
+                                                    "${it.reason} "
+                                            } ?: "") +
                                             "installed=" +
                                             "${install?.installed} " +
                                             "version=" +
                                             "${install?.versionName}")
                                     when {
+                                        // Companion updates
+                                        // itself via Settings;
+                                        // the tile expands to
+                                        // the verdict detail.
+                                        app.id == "companion" ->
+                                            expandedId = app.id
                                         verdict == "Update owed" ||
                                             verdict ==
                                                 "Not installed" ->
@@ -1264,9 +1305,20 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             onPhonePrimary: () -> Unit = {},
             onTap: () -> Unit) {
     val phoneOnly = app.logState == "phone_web_only"
-    val verdict = if (phoneOnly)
-        Fleet.phoneVerdict(phoneInstall, app.latestVersion)
-    else Fleet.updateVerdict(app)
+    val ctx = LocalContext.current
+    // Companion's tile judges patch identity (digest /
+    // build stamp vs catalog asset), not version alone:
+    // same version with a newer patch is owed, and
+    // same version with no identity proof is Unknown.
+    val ownVerdict = remember(app.id, app.latestVersion,
+        app.androidDigest, app.latestFingerprint) {
+        if (app.id == "companion")
+            Fleet.companionVerdictFor(ctx, app) else null }
+    val verdict = ownVerdict?.verdict
+        ?: if (phoneOnly)
+            Fleet.phoneVerdict(phoneInstall,
+                app.latestVersion)
+        else Fleet.updateVerdict(app)
     // Fixed height in every section: text slots are
     // reserved (installed line always two lines) and a
     // weighted spacer pins the primary action to the
@@ -1312,12 +1364,16 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             val primary = Fleet.primaryAction(app)
             if (phoneOnly) {
-                val label = when (verdict) {
-                    "Update owed" -> "Update"
-                    "Not installed" -> "Install"
-                    "Web only" -> "Open web"
-                    else -> if (app.id == "companion")
-                        "Details" else "Open"
+                // Companion's own update runs from
+                // Settings; its tile action stays Details
+                // even when a patch is owed (the verdict
+                // above carries the owed state).
+                val label = when {
+                    app.id == "companion" -> "Details"
+                    verdict == "Update owed" -> "Update"
+                    verdict == "Not installed" -> "Install"
+                    verdict == "Web only" -> "Open web"
+                    else -> "Open"
                 }
                 ActionChip(label,
                     filled = label == "Update" ||

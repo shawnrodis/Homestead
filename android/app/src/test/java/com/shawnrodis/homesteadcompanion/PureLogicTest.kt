@@ -1027,6 +1027,109 @@ class FleetTileTest {
             Fleet.updateVerdict(filled[0].catalog!!.apps[0]))
     }
 
+    @Test fun knownLatestFillsAssetIdentity() {
+        fun catalog(apps: List<Fleet.FleetApp>) =
+            Fleet.Catalog("PC", "2.11.0", "b", "desktop",
+                false, null, null, true, null, null, null,
+                null, apps)
+        val digest = "sha256:" + "a".repeat(64)
+        val bare = Fleet.FleetApp("companion",
+            "Homestead Companion", "phone_web_only", null,
+            null, "0.14.0", null, null, null)
+        val withDigest = bare.copy(androidDigest = digest)
+        val filled = Fleet.withKnownLatest(listOf(
+            Fleet.PcFleet("A", catalog(listOf(bare))),
+            Fleet.PcFleet("B", catalog(listOf(withDigest)))))
+        assertEquals(digest,
+            filled[0].catalog!!.apps[0].androidDigest)
+        assertTrue(
+            filled[0].catalog!!.apps[0].latestFromOtherPc)
+    }
+
+    @Test fun companionVerdictPatchIdentity() {
+        // Build compiled 2026-12-30T23:30Z; its asset
+        // uploaded 23:36Z; a same-version patch asset
+        // uploaded 2026-12-31T00:17:34Z is within the
+        // upload margin of that build, so only the
+        // digest can call it — and must.
+        val build = "1798673400-471bf84"
+        fun fp(updated: String, d: String) =
+            "Homestead-Companion-v0.14.0.apk|9555212|" +
+                "$updated|sha256:$d"
+        val own = fp("2026-12-30T23:36:33Z", "a".repeat(64))
+        val patch = fp("2026-12-31T00:17:34Z",
+            "b".repeat(64))
+        fun verdict(iv: String? = "0.14.0",
+                    lv: String? = "0.14.0",
+                    ownFp: String? = own,
+                    source: String? = "confirmed",
+                    catFp: String? = null,
+                    catDigest: String? = null,
+                    stamp: String? = build) =
+            Fleet.companionVerdict(iv, lv, ownFp, source,
+                catFp, catDigest, stamp)
+        // Version ordering still wins first.
+        assertEquals("Update owed",
+            verdict(lv = "0.15.0").verdict)
+        assertEquals("Current",
+            verdict(iv = "0.15.0").verdict)
+        assertEquals("Unknown", verdict(lv = null).verdict)
+        // Same version, catalog digest = installed
+        // asset: Current, proven.
+        assertEquals(Fleet.OwnVerdict("Current",
+            "digest-match"),
+            verdict(catDigest = "sha256:" + "a".repeat(64)))
+        // Same version, catalog digest is the patch:
+        // owed even though versions match.
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "patch-digest-differs"),
+            verdict(catDigest = "b".repeat(64)))
+        assertEquals("Update owed",
+            verdict(catFp = patch).verdict)
+        // Baseline record naming an asset uploaded long
+        // after this build: the record describes the
+        // patch, not this build — owed, not Current.
+        val latePatch = fp("2027-01-02T00:00:00Z",
+            "b".repeat(64))
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "recorded-fingerprint-newer-than-build"),
+            verdict(ownFp = latePatch, source = "baseline",
+                catDigest = "b".repeat(64)))
+        // Install-confirmed record is trusted over
+        // build-stamp ordering (delayed upload).
+        assertEquals("Current",
+            verdict(ownFp = latePatch, source = "confirmed",
+                catDigest = "b".repeat(64)).verdict)
+        // No recorded fingerprint: asset updated_at vs
+        // build stamp orders the builds.
+        assertEquals(Fleet.OwnVerdict("Update owed",
+            "asset-newer-than-build"),
+            verdict(ownFp = null, catFp = latePatch))
+        assertEquals("Current", verdict(ownFp = null,
+            catFp = fp("2026-12-30T20:00:00Z",
+                "c".repeat(64))).verdict)
+        assertEquals("Unknown", verdict(ownFp = null,
+            catFp = patch).verdict)
+        // No identity proof at all: Unknown, never a
+        // version-only Current.
+        assertEquals(Fleet.OwnVerdict("Unknown",
+            "same-version-unproven"),
+            verdict(ownFp = null))
+        // Stale catalog behind an already-patched
+        // phone: recorded asset is the newer upload.
+        assertEquals("Current", verdict(ownFp = latePatch,
+            catFp = own).verdict)
+        // Fingerprint parsing helpers.
+        assertEquals(1798676254L,
+            Fleet.fingerprintUpdatedEpoch(patch))
+        assertEquals(1798673400L,
+            Fleet.buildStampEpoch(build))
+        assertTrue(Fleet.assetNewerThanBuild(
+            latePatch, build))
+        assertTrue(!Fleet.assetNewerThanBuild(
+            patch, build))
+    }
+
     @Test fun manualTapBypassesRungCooldown() {
         // Every rung failed 1 s ago, 60 s cooldown: polling
         // skips, an explicit tap never does.

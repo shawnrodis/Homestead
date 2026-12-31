@@ -404,37 +404,78 @@ object Fleet {
      *  it to Unknown when another paired computer's LR
      *  catalog already knows it. Fill null latest versions
      *  from any catalog in the sweep; installed versions
-     *  stay strictly per-computer. Pure. */
+     *  stay strictly per-computer. The asset identity
+     *  (fingerprint / Android digest / patch time) fills
+     *  with it: a latest version without its digest left
+     *  the Companion tile unable to prove a same-version
+     *  patch either way. Pure. */
     fun withKnownLatest(fleets: List<PcFleet>): List<PcFleet> {
         fun verKey(v: String): List<Long> =
             v.trim().trimStart('v').split('.')
                 .map { it.takeWhile { c -> c.isDigit() }
                     .toLongOrNull() ?: 0L }
-        val known = mutableMapOf<String, String>()
+        fun cmpVer(a: String, b: String): Int {
+            val x = verKey(a); val y = verKey(b)
+            for (i in 0 until maxOf(x.size, y.size)) {
+                val d = x.getOrElse(i) { 0L } -
+                    y.getOrElse(i) { 0L }
+                if (d != 0L) return if (d > 0) 1 else -1
+            }
+            return 0
+        }
+        // Best entry per app: highest latest, then the
+        // one carrying asset identity, then latest patch.
+        val known = mutableMapOf<String, FleetApp>()
         for (f in fleets) {
             for (app in f.catalog?.apps ?: emptyList()) {
                 val lv = app.latestVersion ?: continue
                 val cur = known[app.id]
-                val newer = cur == null || run {
-                    val a = verKey(lv); val b = verKey(cur)
-                    var r = false
-                    for (i in 0 until maxOf(a.size, b.size)) {
-                        val x = a.getOrElse(i) { 0L }
-                        val y = b.getOrElse(i) { 0L }
-                        if (x != y) { r = x > y; break }
-                    }
-                    r
+                val better = cur == null || run {
+                    val c = cmpVer(lv, cur.latestVersion!!)
+                    fun ident(a: FleetApp) =
+                        if (a.androidDigest != null ||
+                            a.latestFingerprint != null) 1
+                        else 0
+                    c > 0 || (c == 0 &&
+                        (ident(app) > ident(cur) ||
+                            (ident(app) == ident(cur) &&
+                                (app.patchAt?.toLongOrNull()
+                                    ?: 0L) >
+                                    (cur.patchAt
+                                        ?.toLongOrNull()
+                                        ?: 0L))))
                 }
-                if (newer) known[app.id] = lv
+                if (better) known[app.id] = app
             }
         }
         if (known.isEmpty()) return fleets
         return fleets.map { f ->
             val c = f.catalog ?: return@map f
             f.copy(catalog = c.copy(apps = c.apps.map { app ->
-                if (app.latestVersion == null &&
-                    known[app.id] != null) {
-                    app.copy(latestVersion = known[app.id],
+                val k = known[app.id]
+                if (k == null || k === app) app
+                else if (app.latestVersion == null ||
+                    (cmpVer(app.latestVersion,
+                        k.latestVersion!!) == 0 &&
+                        ((app.androidDigest == null &&
+                            k.androidDigest != null) ||
+                            (app.latestFingerprint == null &&
+                                k.latestFingerprint !=
+                                    null)))) {
+                    app.copy(
+                        latestVersion =
+                            app.latestVersion
+                                ?: k.latestVersion,
+                        latestFingerprint =
+                            app.latestFingerprint
+                                ?: k.latestFingerprint,
+                        patchAt = app.patchAt ?: k.patchAt,
+                        androidUrl = app.androidUrl
+                            ?: k.androidUrl,
+                        androidSize = app.androidSize
+                            ?: k.androidSize,
+                        androidDigest = app.androidDigest
+                            ?: k.androidDigest,
                         latestFromOtherPc = true)
                 } else app
             }))
@@ -743,6 +784,229 @@ object Fleet {
         return "Current"
     }
 
+    // ---- Companion's own tile verdict ----
+
+    /** Asset upload lag allowance: an APK is compiled
+     *  (build stamp) minutes before it is uploaded
+     *  (asset updated_at), so updated_at alone never
+     *  proves a patch until it is this far past the
+     *  running build's stamp. CI runs ~5 min; an hour
+     *  is generous without swallowing real patches,
+     *  which the digest check catches regardless. */
+    const val PATCH_UPLOAD_MARGIN_SECS = 3600L
+
+    data class OwnVerdict(val verdict: String,
+                          val reason: String)
+
+    /** Normalized SHA-256 hex from a catalog digest or
+     *  fingerprint part ("sha256:…" or bare), else null. */
+    fun digestHex(raw: String?): String? {
+        val d = raw?.trim()?.lowercase()
+            ?.removePrefix("sha256:") ?: return null
+        return d.takeIf {
+            it.length == 64 &&
+                it.all { c -> c in '0'..'9' ||
+                    c in 'a'..'f' } }
+    }
+
+    /** Fingerprint parts (name|size|updated_at|digest),
+     *  the shape Updater records and LR publishes. */
+    fun fingerprintParts(fp: String?): List<String>? =
+        fp?.split("|")?.takeIf { it.size == 4 }
+
+    fun fingerprintDigest(fp: String?): String? =
+        digestHex(fingerprintParts(fp)?.get(3))
+
+    /** Asset updated_at (ISO-8601 UTC) as epoch secs. */
+    fun fingerprintUpdatedEpoch(fp: String?): Long? {
+        val raw = fingerprintParts(fp)?.get(2)
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        raw.toLongOrNull()?.let {
+            return if (it > 1_000_000_000_000L) it / 1000
+                else it }
+        return try {
+            val fmt = SimpleDateFormat(
+                "yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            fmt.timeZone =
+                java.util.TimeZone.getTimeZone("UTC")
+            fmt.isLenient = false
+            fmt.parse(raw)?.time?.div(1000)
+        } catch (e: Exception) { null }
+    }
+
+    /** Build-stamp epoch ("<epoch>-<shortsha>"). */
+    fun buildStampEpoch(stamp: String?): Long? =
+        stamp?.substringBefore('-')?.toLongOrNull()
+            ?.takeIf { it > 0 }
+
+    /** True when an asset fingerprint's updated_at is
+     *  far enough past this build's stamp that the
+     *  asset cannot be this build (pure). */
+    fun assetNewerThanBuild(fp: String?,
+                            buildStamp: String?): Boolean {
+        val updated = fingerprintUpdatedEpoch(fp)
+            ?: return false
+        val built = buildStampEpoch(buildStamp)
+            ?: return false
+        return updated > built + PATCH_UPLOAD_MARGIN_SECS
+    }
+
+    /** Companion's own This-phone verdict (pure).
+     *  Version alone cannot tell same-version patches
+     *  apart, so at equal version the catalog asset
+     *  identity decides: digest match = this exact
+     *  build is the catalog build (Current), digest
+     *  differs = a patch is owed. The recorded
+     *  installed fingerprint is cross-checked against
+     *  the running build stamp: a baseline-recorded
+     *  fingerprint (assumed, not install-confirmed)
+     *  naming an asset uploaded long after this build
+     *  was compiled cannot describe this build — that
+     *  was a false Current after a hand install. With
+     *  no digest proof, asset updated_at vs build
+     *  stamp orders the builds; with neither, the
+     *  honest answer is Unknown, never Current.
+     *  patch_at is deliberately not used: for
+     *  Companion the catalog carries the release
+     *  publish time there, which does not move when
+     *  the asset is patched in place. */
+    fun companionVerdict(
+        installedVersion: String?,
+        latestVersion: String?,
+        installedFingerprint: String?,
+        fingerprintSource: String?,
+        catalogFingerprint: String?,
+        catalogDigest: String?,
+        buildStamp: String?,
+    ): OwnVerdict {
+        fun v(verdict: String, reason: String) =
+            OwnVerdict(verdict, reason)
+        val iv = installedVersion
+            ?: return v("Unknown", "no-installed-version")
+        val lv = latestVersion
+            ?: return v("Unknown", "no-catalog-latest")
+        fun parts(s: String) = s.trim().trimStart('v')
+            .split('.').map {
+                it.takeWhile { c -> c.isDigit() }
+                    .toLongOrNull() ?: 0L }
+        val a = parts(iv); val b = parts(lv)
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val x = a.getOrElse(i) { 0L }
+            val y = b.getOrElse(i) { 0L }
+            if (x < y) return v("Update owed",
+                "version-older")
+            if (x > y) return v("Current",
+                "version-ahead-of-catalog")
+        }
+        // Same version: patch identity decides. A
+        // recorded fingerprint naming another version's
+        // APK is stale and proves nothing here.
+        val ownFp = installedFingerprint?.takeIf {
+            fingerprintParts(it)?.get(0) ==
+                "Homestead-Companion-v$iv.apk" }
+        val ownDigest = fingerprintDigest(ownFp)
+        val ownUpdated = fingerprintUpdatedEpoch(ownFp)
+        val catDigest = digestHex(catalogDigest)
+            ?: fingerprintDigest(catalogFingerprint)
+        val catUpdated =
+            fingerprintUpdatedEpoch(catalogFingerprint)
+        val built = buildStampEpoch(buildStamp)
+        if (ownDigest != null && catDigest != null) {
+            if (ownDigest == catDigest) {
+                // Exact asset match — unless the record
+                // was only assumed (baseline) and the
+                // asset postdates this build by far
+                // more than upload lag: then the record
+                // describes the patch, not this build.
+                return if (fingerprintSource !=
+                        "confirmed" &&
+                    assetNewerThanBuild(ownFp, buildStamp))
+                    v("Update owed",
+                        "recorded-fingerprint-" +
+                            "newer-than-build")
+                else v("Current", "digest-match")
+            }
+            // Digests differ. A stale catalog can lag a
+            // phone that already took the patch: only
+            // call it ahead when the recorded asset is
+            // provably the newer upload.
+            if (ownUpdated != null && catUpdated != null &&
+                ownUpdated > catUpdated +
+                    PATCH_UPLOAD_MARGIN_SECS)
+                return v("Current",
+                    "ahead-of-catalog-digest")
+            return v("Update owed",
+                "patch-digest-differs")
+        }
+        if (catUpdated != null && built != null) {
+            return when {
+                catUpdated > built +
+                    PATCH_UPLOAD_MARGIN_SECS ->
+                    v("Update owed",
+                        "asset-newer-than-build")
+                catUpdated <= built ->
+                    // Uploaded before this build was even
+                    // compiled: running build is that
+                    // asset's successor or newer.
+                    v("Current",
+                        "build-newer-than-asset")
+                else -> v("Unknown",
+                    "asset-in-upload-window")
+            }
+        }
+        if (ownUpdated != null && catUpdated != null) {
+            return if (ownUpdated >= catUpdated)
+                v("Current", "fingerprint-not-older")
+            else v("Update owed",
+                "fingerprint-older-than-catalog")
+        }
+        return v("Unknown", "same-version-unproven")
+    }
+
+    // Last companion-tile verdict logged, so tile
+    // recompositions do not spam the log; a changed
+    // verdict/reason/identity logs once.
+    private var ownVerdictLogged: String? = null
+
+    /** Companion verdict for a catalog entry, with the
+     *  reason logged once per change. Installed
+     *  identity is this phone's: version, build stamp,
+     *  and the fingerprint Updater recorded. */
+    fun companionVerdictFor(ctx: Context,
+                            app: FleetApp): OwnVerdict {
+        val store = Store(ctx)
+        val ownFp = store.get("update_installed_fingerprint")
+        val source =
+            store.get("update_installed_fingerprint_source")
+        val result = companionVerdict(
+            Updater.VERSION, app.latestVersion, ownFp,
+            source, app.latestFingerprint,
+            app.androidDigest, BuildConfig.BUILD_STAMP)
+        val line = "fleet companion tile: " +
+            "verdict=${result.verdict} " +
+            "reason=${result.reason} " +
+            "installed=v${Updater.VERSION} " +
+            "build=${BuildConfig.BUILD_STAMP} " +
+            "latest=${app.latestVersion ?: "unknown"} " +
+            "catalog_digest=" +
+            "${digestHex(app.androidDigest)
+                ?.take(12) ?: "none"} " +
+            "catalog_fingerprint=" +
+            "${Updater.fingerprintShort(
+                app.latestFingerprint)} " +
+            "installed_fingerprint=" +
+            "${Updater.fingerprintShort(ownFp)} " +
+            "fingerprint_source=${source ?: "none"} " +
+            "patch_at=${app.patchAt ?: "unknown"}"
+        synchronized(this) {
+            if (ownVerdictLogged != line) {
+                ownVerdictLogged = line
+                DiagLog.log(ctx, line)
+            }
+        }
+        return result
+    }
+
     fun detectPhoneApp(ctx: Context, app: FleetApp)
         : PhoneInstall? {
         val pkg = phoneWeb(app)?.androidPackage ?: return null
@@ -771,10 +1035,20 @@ object Fleet {
      *  phone copy disagrees. */
     fun phoneSection(ctx: Context,
                      catalogs: List<Catalog>): String {
-        val latest = mutableMapOf<String, String?>()
-        for (c in catalogs) for (a in c.apps)
-            if (latest[a.id] == null)
-                latest[a.id] = a.latestVersion
+        // Best catalog entry per phone app (asset
+        // identity included), not just its version.
+        val entries = mutableMapOf<String, FleetApp>()
+        for (c in catalogs) for (a in c.apps) {
+            val cur = entries[a.id]
+            if (cur == null ||
+                (cur.latestVersion == null &&
+                    a.latestVersion != null) ||
+                (cur.androidDigest == null &&
+                    a.androidDigest != null &&
+                    a.latestVersion ==
+                        cur.latestVersion))
+                entries[a.id] = a
+        }
         val rows = listOf(
             "companion" to "Homestead Companion",
             "toolbox" to "Toolbox",
@@ -784,23 +1058,37 @@ object Fleet {
             append("phone fleet apps (this phone; " +
                 "<queries> packages only)")
             for ((id, label) in rows) {
-                val probe = FleetApp(id = id, label = label,
+                val entry = entries[id]
+                val probe = entry ?: FleetApp(
+                    id = id, label = label,
                     logState = "phone_web_only",
                     installed = null, installedVersion = null,
-                    latestVersion = latest[id],
+                    latestVersion = null,
                     patchAt = null, lastUpdatedAt = null,
                     updateState = null)
                 val install = detectPhoneApp(ctx, probe)
-                val verdict = phoneVerdict(
-                    install, latest[id])
+                // Companion judges itself by patch
+                // identity, not version alone.
+                val own = if (id == "companion")
+                    companionVerdictFor(ctx, probe)
+                    else null
+                val verdict = own?.verdict ?: phoneVerdict(
+                    install, entry?.latestVersion)
                 append("\n$id: package=" +
                     "${install?.packageName ?: "none (web)"} " +
                     "installed=${install?.installed ?: false} " +
                     "version=${install?.versionName ?: "—"} " +
                     "build=${install?.versionCode ?: "—"} " +
-                    "latest=${latest[id] ?: "unknown"} " +
+                    "latest=${entry?.latestVersion
+                        ?: "unknown"} " +
                     "verdict=$verdict " +
                     "launchable=${install?.launchable ?: false}")
+                if (own != null) append(
+                    " reason=${own.reason} " +
+                    "build_stamp=${BuildConfig.BUILD_STAMP} " +
+                    "catalog_digest=" +
+                    "${digestHex(entry?.androidDigest)
+                        ?.take(12) ?: "none"}")
                 if (id == "lumpiacraft") append(
                     " note=web shortcut not detectable " +
                         "without broad launcher access")

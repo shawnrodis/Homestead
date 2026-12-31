@@ -169,16 +169,49 @@ object Updater {
             // Baseline: no recorded fingerprint, or one naming
             // another version's APK (fresh or hand install of
             // this version) — record it instead of reinstalling
-            // the running build once as a phantom patch.
+            // the running build once as a phantom patch. But
+            // only when the candidate asset could be this
+            // build: an asset uploaded long after this build
+            // was compiled is a same-version patch this phone
+            // does not have, and baselining it swallowed the
+            // patch forever (tile said Current on digest
+            // match). Offer it as a patch instead; a build
+            // whose upload merely lagged >1 h reinstalls
+            // once, confirmed, and never again. The same
+            // cross-check un-swallows an already-recorded
+            // baseline fingerprint naming a newer asset.
             val baselineStale = installed == null ||
                 installed.substringBefore("|") !=
                     "Homestead-Companion-v$VERSION.apk"
-            if (cmp == 0 && baselineStale) {
+            val assetNewer = Fleet.assetNewerThanBuild(
+                candidate.fingerprint,
+                BuildConfig.BUILD_STAMP)
+            val recordedNewer = !baselineStale &&
+                installed == candidate.fingerprint &&
+                store.get(
+                    "update_installed_fingerprint_source") !=
+                    "confirmed" && assetNewer
+            if (cmp == 0 && baselineStale && !assetNewer) {
                 store.put("update_installed_fingerprint", candidate.fingerprint)
+                store.put("update_installed_fingerprint_source",
+                    "baseline")
+            }
+            if (cmp == 0 && (recordedNewer ||
+                    (baselineStale && assetNewer))) {
+                DiagLog.log(ctx, "update: same-version " +
+                    "asset newer than build " +
+                    "${BuildConfig.BUILD_STAMP} — patch " +
+                    "offered, not baselined " +
+                    "fingerprint=" +
+                    fingerprintShort(candidate.fingerprint))
             }
             when {
                 candidate.fingerprint == pending && !clearPending -> null
                 cmp > 0 -> candidate.copy(patched = false)
+                cmp == 0 && recordedNewer ->
+                    candidate.copy(patched = true)
+                cmp == 0 && baselineStale && assetNewer ->
+                    candidate.copy(patched = true)
                 cmp == 0 && !baselineStale &&
                     installed != candidate.fingerprint ->
                     candidate.copy(patched = true)
@@ -246,7 +279,17 @@ object Updater {
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
         val installed = store.get("update_installed_fingerprint")
-        if (cmp == 0 && (update.fingerprint == installed ||
+        // A baseline-recorded fingerprint naming an asset
+        // newer than this build does not prove the patch
+        // is installed (see check); keep offering it.
+        val recordedNewer = cmp == 0 &&
+            update.fingerprint == installed &&
+            store.get("update_installed_fingerprint_source") !=
+                "confirmed" &&
+            Fleet.assetNewerThanBuild(update.fingerprint,
+                BuildConfig.BUILD_STAMP)
+        if (cmp == 0 && !recordedNewer &&
+            (update.fingerprint == installed ||
             installed == null ||
             installed.substringBefore("|") !=
                 "Homestead-Companion-v$VERSION.apk")) return null
@@ -343,6 +386,11 @@ object Updater {
         when {
             compareVersions(VERSION, pendingVersion) > 0 || lastUpdate > pendingAt -> {
                 store.put("update_installed_fingerprint", pending)
+                // Install-confirmed, unlike a baseline
+                // assumption: the tile verdict trusts
+                // this record over build-stamp ordering.
+                store.put("update_installed_fingerprint_source",
+                    "confirmed")
                 // Changelog toast, once, on the next open.
                 store.put("update_changelog_version", pendingVersion)
                 store.put("update_changelog_notes",
