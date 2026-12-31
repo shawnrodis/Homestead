@@ -1566,20 +1566,28 @@ fn fleet_dispatch(
                 "detail": "Launching Reality is not installed on this computer, or has never run" }),
                 None);
         };
-        // Audit both ends: Companion logs the press, this
-        // line (with the peer version) logs the queueing.
-        crate::hap::tstat_log(&format!(
-            "power: lr-action action={action} app={} id={id} confirm={confirm} served_by={served_by} peer={}",
-            if app.is_empty() { "(catalog)" } else { app },
-            peer_identity_label(body)));
         // LR resolves commands by repo/name; Companion
-        // speaks slugs. Translate here, at the broker.
+        // speaks slugs. Translate here, at the broker —
+        // a targeted check-updates keeps its app through
+        // translation (toolbox -> Toolbox, photocraft ->
+        // PhotoCraftExpress, companion ->
+        // HomesteadCompanion); no app stays catalog-wide.
         let lr_app = if app.is_empty() { String::new() }
             else { lr_command_app(app, &lr) };
+        // Audit both ends: Companion logs the press, this
+        // line (with the peer version) logs the queueing
+        // and the slug -> LR id translation.
+        crate::hap::tstat_log(&format!(
+            "power: lr-action action={action} app={} lr_app={} id={id} confirm={confirm} served_by={served_by} peer={}",
+            if app.is_empty() { "(catalog)" } else { app },
+            if lr_app.is_empty() { "(catalog)" }
+                else { &lr_app },
+            peer_identity_label(body)));
         return match write_lr_command(
             &base, id, action, &lr_app, confirm, now) {
             Ok((state, existing)) => (200, envelope(json!({
                 "id": id, "action": action, "app": app,
+                "lr_app": lr_app,
                 "state": state, "existing": existing,
             })), None),
             Err(e) if e == "id_conflict" => (409, json!({

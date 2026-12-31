@@ -100,7 +100,10 @@ pub fn lr_action_needs_confirm(action: &str) -> bool {
 /// an app with no build for this computer (Picket on a
 /// Mac) are refused at the broker with LR's reason,
 /// even if a client still shows Install. Read-only /
-/// catalog actions (check-updates, refresh) pass.
+/// catalog actions (check-updates, refresh) pass —
+/// including a targeted check-updates naming a phone
+/// app (toolbox/photocraft/companion), which is exactly
+/// how Companion asks LR to re-verify that repo.
 /// Unknown verdict (old LR) passes — LR re-checks.
 pub fn platform_reject(action: &str, app: &str,
                        lr: &Value) -> Option<String> {
@@ -859,6 +862,16 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         "android_size": v["android_size"].clone(),
         "android_digest":
             clean_str_n(&v["android_digest"], 80),
+        // Phone verdict facts: chosen Android asset
+        // fingerprint + patch epoch, and per-app catalog
+        // trust stamps (API-verified vs feed-checked).
+        // Null from an older LR = unknown, never fresh.
+        "android_fingerprint":
+            clean_str_n(&v["android_fingerprint"], 220),
+        "android_patch_at": v["android_patch_at"].clone(),
+        "catalog_verified_at":
+            v["catalog_verified_at"].clone(),
+        "catalog_feed_at": v["catalog_feed_at"].clone(),
         "download_size": v["download_size"].clone(),
         // Platform verdict on this computer (Picket on a
         // Mac): Companion hides install, broker refuses.
@@ -907,6 +920,7 @@ pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
                 "last_success_at": null, "last_attempt_at": null,
                 "rate_limit_until": null, "stale_reason": null,
                 "age_secs": null, "next_check_at": null,
+                "api_verified_at": null,
             },
             "apps": [],
         });
@@ -951,6 +965,8 @@ pub fn read_lr_state_ex(base: Option<&Path>, now: u64,
             "stale_reason": lr_stale_reason,
             "age_secs": catalog_age,
             "next_check_at": catalog["next_check_at"].clone(),
+            "api_verified_at":
+                catalog["api_verified_at"].clone(),
         },
         "apps": apps,
     })
@@ -1311,6 +1327,17 @@ pub fn catalog_json_with_base(
                 .unwrap_or(Value::Null),
             "android_digest": entry.and_then(|e|
                 clean_str_n(&e["android_digest"], 80)),
+            "android_fingerprint": entry.and_then(|e|
+                clean_str_n(&e["android_fingerprint"], 220)),
+            "android_patch_at": entry
+                .map(|e| e["android_patch_at"].clone())
+                .unwrap_or(Value::Null),
+            "catalog_verified_at": entry
+                .map(|e| e["catalog_verified_at"].clone())
+                .unwrap_or(Value::Null),
+            "catalog_feed_at": entry
+                .map(|e| e["catalog_feed_at"].clone())
+                .unwrap_or(Value::Null),
             "download_size": entry
                 .map(|e| e["download_size"].clone())
                 .unwrap_or(Value::Null),
@@ -2155,6 +2182,10 @@ mod tests {
             "force_backoff": null, "rollback_available": true,
             "rollback_version": "0.0.9", "busy": "", "note": "",
             "latest_fingerprint": "App-Setup.exe@2026-12-30 size=1 digest=abc",
+            "android_fingerprint": "App.apk|42|2026-12-30T21:20:00Z|sha256:abc",
+            "android_patch_at": 998_000,
+            "catalog_verified_at": 999_000,
+            "catalog_feed_at": 998_500,
         });
         std::fs::write(base.join("state.json"), json!({
             "schema": 1, "schema_version": 1,
@@ -2191,6 +2222,14 @@ mod tests {
             assert_eq!(a["lr_installed"], true, "{slug}");
             assert!(a["latest_fingerprint"].as_str()
                 .unwrap().contains("digest=abc"), "{slug}");
+            // Phone verdict facts pass through untouched.
+            assert_eq!(a["android_fingerprint"],
+                "App.apk|42|2026-12-30T21:20:00Z|sha256:abc",
+                "{slug}");
+            assert_eq!(a["android_patch_at"], 998_000, "{slug}");
+            assert_eq!(a["catalog_verified_at"], 999_000,
+                       "{slug}");
+            assert_eq!(a["catalog_feed_at"], 998_500, "{slug}");
         }
         // LR self tile from its own state.
         let lr_tile = by_id("launching-reality");
@@ -2225,6 +2264,16 @@ mod tests {
         assert_eq!(lr_command_app("photocraft", &lr),
                    "PhotoCraftExpress");
         assert_eq!(lr_command_app("picket", &lr), "Picket");
+        // Targeted check-updates ids: phone slugs land on
+        // the repo ids LR resolves.
+        assert_eq!(lr_command_app("toolbox", &lr), "Toolbox");
+        assert_eq!(lr_command_app("companion", &lr),
+                   "HomesteadCompanion");
+        for slug in ["toolbox", "photocraft", "companion"] {
+            assert!(platform_reject("check-updates", slug,
+                                    &lr).is_none(), "{slug}");
+            assert!(valid_action_app(slug, &lr), "{slug}");
+        }
         // Icon: thumbnail preferred, fingerprint stable.
         let thumbs = base.join("cache").join("icons")
             .join("thumbs");
