@@ -23,11 +23,16 @@ OutFile "Homestead-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Homestead"
 RequestExecutionLevel user
 ShowInstDetails show
-; Solid LZMA (patched 2026-12-24): the payload is mostly two
-; large exes (Homestead + FFmpeg); solid compression across
-; them shrinks the download well past the old per-file zlib.
-; Install time grows a little; silent auto-update is unaffected.
-SetCompressor /SOLID lzma
+; Per-file LZMA (patched 2026-12-31, was solid since
+; 2026-12-24): solid compression made every bsdiff delta
+; the size of the whole installer (measured 33.5 MB delta
+; vs 33.5 MB full), because one changed byte recompresses
+; the single stream. Per-file, the unchanged FFmpeg block
+; is byte-identical between patches and only the changed
+; Homestead.exe block rides the delta. The full installer
+; grows a little; delta updates shrink a lot. Silent
+; auto-update is unaffected either way.
+SetCompressor lzma
 SetCompressorDictSize 64
 
 !include "MUI2.nsh"
