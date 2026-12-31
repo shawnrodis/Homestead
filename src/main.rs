@@ -13096,7 +13096,10 @@ impl App {
     }
 
     fn spawn_resideo_browser_complete(&mut self) {
-        if self.resideo_busy {
+        if self.resideo_busy || self.tstat_fetch_busy || self.tstat_set_busy {
+            crate::hap::tstat_log(
+                "resideo auth state: sign-in completion deferred, cloud call in flight",
+            );
             return;
         }
         let Some(request) = self.resideo_browser.clone() else {
@@ -13148,6 +13151,9 @@ impl App {
     /// Adopt a cloud outcome: persist rotated token/device, keep
     /// the session, and mirror the reading into the tile state.
     fn adopt_resideo_outcome(&mut self, outcome: crate::resideo::CloudOutcome) {
+        if self.resideo_needs_sign_in || self.resideo_error.is_some() {
+            crate::hap::tstat_log("resideo auth state: -> signed-in (reading ok)");
+        }
         self.cfg.resideo = Some(outcome.config);
         self.resideo_session = Some(outcome.session);
         self.resideo_needs_sign_in = false;
@@ -13163,9 +13169,42 @@ impl App {
     }
 
     fn note_resideo_error(&mut self, e: &crate::resideo::ResideoError) {
+        let was_needs = self.resideo_needs_sign_in;
         if e.kind == crate::resideo::ResideoErrorKind::NeedsSignIn {
             self.resideo_needs_sign_in = true;
             self.resideo_session = None;
+            // Dead grant: drop the stored token so restarts do not
+            // hammer it; email/device stay for the re-sign-in label.
+            if let Some(cfg) = self.cfg.resideo.as_mut() {
+                cfg.refresh_token.clear();
+            }
+            self.save();
+            if !was_needs {
+                crate::hap::tstat_log(
+                    "resideo auth state: signed-in -> needs-sign-in (polling paused until re-sign-in)",
+                );
+            }
+        } else if let Some(session) = &e.session {
+            // Refresh rotated before a later call failed: persist
+            // the new token or reuse detection revokes the grant.
+            match self.cfg.resideo.as_mut() {
+                Some(cfg) => cfg.refresh_token = session.refresh_token.clone(),
+                None => {
+                    self.cfg.resideo = Some(crate::resideo::ResideoConfig {
+                        email: session.email.clone(),
+                        refresh_token: session.refresh_token.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+            self.resideo_session = Some(session.clone());
+            self.save();
+            crate::hap::tstat_log(&format!(
+                "resideo auth state: {:?} (rotated session preserved)",
+                e.kind
+            ));
+        } else {
+            crate::hap::tstat_log(&format!("resideo auth state: {:?}", e.kind));
         }
         self.resideo_poll_interval_secs = crate::resideo::POLL_BACKOFF_SECS;
         self.resideo_error = Some(e.message.clone());
@@ -22243,6 +22282,10 @@ impl App {
                             self.tstat_last_fetch = None;
                             if self.tstat_source() == TstatSource::Cloud {
                                 self.spawn_tstat_fetch();
+                            } else if self.tstat_fetch_busy || self.tstat_set_busy {
+                                crate::hap::tstat_log(
+                                    "resideo auth state: manual refresh skipped, cloud call in flight",
+                                );
                             } else {
                                 // HomeKit drives the tile;
                                 // still verify the cloud
@@ -23442,7 +23485,10 @@ impl App {
             }
         }
         // Thermostat (HomeKit or Resideo cloud).
-        if self.thermostat_available() && (!retry || self.tstat_error.is_some()) {
+        if self.thermostat_available()
+            && !(self.tstat_source() == TstatSource::Cloud && self.resideo_needs_sign_in)
+            && (!retry || self.tstat_error.is_some())
+        {
             self.tstat_last_fetch = None;
             self.resideo_last_attempt = None;
             if self.spawn_tstat_fetch() {
@@ -23551,6 +23597,7 @@ impl App {
     fn maybe_poll_thermostat(&mut self, ctx: &egui::Context) {
         let on_screen = window_on_screen(ctx, self.window_hidden);
         if self.view == View::Dashboard && self.thermostat_available() && !self.tstat_busy && !self.tstat_fetch_busy && !self.tstat_set_busy
+            && !(self.tstat_source() == TstatSource::Cloud && self.resideo_needs_sign_in)
             && !(self.cfg.server_mode && !on_screen) {
             let interval = if self.tstat_source() == TstatSource::Cloud {
                 self.resideo_poll_interval_secs

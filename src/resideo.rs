@@ -100,6 +100,15 @@ pub struct AuthSession {
     pub email: String,
 }
 
+impl std::fmt::Debug for AuthSession {
+    // Redacted: tokens must never reach a log via {:?}.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSession")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AuthSession {
     fn is_fresh(&self, now_ms: i64) -> bool {
         // 5-minute margin, matching the reference client.
@@ -127,11 +136,16 @@ pub enum ResideoErrorKind {
 pub struct ResideoError {
     pub kind: ResideoErrorKind,
     pub message: String,
+    /// Session as it stood when the operation failed. If the
+    /// refresh rotated the token and a later call failed, this
+    /// carries the NEW token — dropping it and reusing the old
+    /// one trips Auth0 reuse detection and revokes the grant.
+    pub session: Option<AuthSession>,
 }
 
 impl ResideoError {
     fn new(kind: ResideoErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: message.into(), session: None }
     }
     fn transient(message: impl Into<String>) -> Self {
         Self::new(ResideoErrorKind::Transient, message)
@@ -358,16 +372,18 @@ fn auth0_error(body: &str) -> (Option<String>, Option<String>) {
             .iter()
             .find_map(|k| v.get(k).and_then(|x| x.as_str()).map(str::to_string));
     }
-    if code.is_none() && (body.contains("Wrong email or password") || body.contains("invalid_grant"))
-    {
+    if code.is_none() && body.contains("Wrong email or password") {
         code = Some("invalid_user_password".to_string());
+    }
+    if code.is_none() && body.contains("invalid_grant") {
+        code = Some("invalid_grant".to_string());
     }
     (code, description)
 }
 
 fn classify_auth_error(code: Option<&str>, fallback: String) -> ResideoError {
     match code {
-        Some("invalid_user_password") | Some("invalid_grant") | Some("invalid_credentials") => {
+        Some("invalid_user_password") | Some("invalid_credentials") => {
             ResideoError::new(
                 ResideoErrorKind::InvalidCredentials,
                 "Resideo rejected that sign-in. Check your email and password on Resideo's page and try again.",
@@ -387,6 +403,46 @@ fn classify_auth_error(code: Option<&str>, fallback: String) -> ResideoError {
         ),
         Some(other) => ResideoError::rejected(format!("Resideo sign-in failed ({other}). {fallback}")),
         None => ResideoError::rejected(fallback),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TokenOp {
+    Exchange,
+    Refresh,
+}
+
+/// Token-endpoint failures by operation. `invalid_grant` means
+/// different things per grant: on refresh the stored token is
+/// expired/revoked (sign in again — the password was never
+/// entered here, so never blame it); on code exchange the pasted
+/// code expired or was already used. 429/5xx are transient.
+fn classify_token_error(
+    op: TokenOp,
+    status: u16,
+    code: Option<&str>,
+    fallback: String,
+) -> ResideoError {
+    if status == 429 || status >= 500 {
+        return ResideoError::transient(
+            "Resideo's sign-in service is busy right now. Homestead will retry; the last reading stays on screen.",
+        );
+    }
+    match (op, code) {
+        (TokenOp::Refresh, Some("invalid_grant") | Some("invalid_credentials")) => {
+            ResideoError::new(
+            ResideoErrorKind::NeedsSignIn,
+                "Your Resideo Connect sign-in expired or was revoked. Sign in again in Settings \u{2192} Thermostat.",
+            )
+        }
+        (TokenOp::Refresh, _) if status == 401 => ResideoError::new(
+            ResideoErrorKind::NeedsSignIn,
+            "Your Resideo Connect sign-in expired or was revoked. Sign in again in Settings \u{2192} Thermostat.",
+        ),
+        (TokenOp::Exchange, Some("invalid_grant")) => ResideoError::rejected(
+            "That sign-in code expired or was already used. Press \u{201c}Sign in with browser\u{201d} again and paste the new redirect.",
+        ),
+        _ => classify_auth_error(code, fallback),
     }
 }
 
@@ -540,6 +596,7 @@ fn token_post(
     client: &reqwest::blocking::Client,
     body: Value,
     what: &str,
+    op: TokenOp,
 ) -> ResideoResult<AuthSession> {
     let resp = client
         .post(format!("{AUTH0_BASE}/oauth/token"))
@@ -561,16 +618,14 @@ fn token_post(
             status.as_u16(),
             code.as_ref().map(|c| format!(" ({c})")).unwrap_or_default()
         ));
-        if what == "refresh the sign-in" && status.as_u16() == 401 {
-            return Err(ResideoError::new(
-                ResideoErrorKind::NeedsSignIn,
-                "Your Resideo Connect sign-in expired. Sign in again in Settings → Thermostat.",
-            ));
-        }
-        return Err(classify_auth_error(
+        let err = classify_token_error(
+            op,
+            status.as_u16(),
             code.as_deref(),
             desc.unwrap_or_else(|| format!("Resideo returned HTTP {}.", status.as_u16())),
-        ));
+        );
+        log(&format!("resideo auth state: {what} -> {:?}", err.kind));
+        return Err(err);
     }
     let v: Value = serde_json::from_str(&text)
         .map_err(|_| ResideoError::rejected("Resideo sent an unreadable sign-in response."))?;
@@ -592,6 +647,7 @@ fn exchange_code(
             "grant_type": "authorization_code",
         }),
         "finish sign-in",
+        TokenOp::Exchange,
     )
 }
 
@@ -613,6 +669,7 @@ fn refresh_session(
             "client_id": OAUTH_CLIENT_ID,
         }),
         "refresh the sign-in",
+        TokenOp::Refresh,
     )?;
     // Rotation: a fresh refresh token replaces the old; if the
     // response omits one, the old token remains valid.
@@ -857,6 +914,20 @@ fn fan_body(on: bool) -> Value {
 
 fn finish(
     mut api: Api,
+    config: ResideoConfig,
+    discover: bool,
+) -> ResideoResult<CloudOutcome> {
+    let r = finish_inner(&mut api, config, discover);
+    attach_session(r, api.session.clone())
+        .map(|mut outcome| {
+            outcome.session = api.session.clone();
+            outcome.config.refresh_token = api.session.refresh_token.clone();
+            outcome
+        })
+}
+
+fn finish_inner(
+    api: &mut Api,
     mut config: ResideoConfig,
     discover: bool,
 ) -> ResideoResult<CloudOutcome> {
@@ -881,7 +952,17 @@ fn finish(
         config.device_name = state.name.clone();
     }
     config.refresh_token = api.session.refresh_token.clone();
-    Ok(CloudOutcome { config, session: api.session, state })
+    Ok(CloudOutcome { config, session: api.session.clone(), state })
+}
+
+fn attach_session<T>(r: ResideoResult<T>, session: AuthSession) -> ResideoResult<T> {
+    r.map_err(|mut e| {
+        if e.session.is_none() && !session.refresh_token.is_empty() {
+            log("resideo auth state: preserving rotated session after failed call");
+            e.session = Some(session);
+        }
+        e
+    })
 }
 
 fn api_for(config: &ResideoConfig, session: Option<AuthSession>) -> ResideoResult<Api> {
@@ -944,6 +1025,20 @@ pub fn apply_changes(
     changes: &crate::hap::ThermostatChanges,
 ) -> ResideoResult<CloudOutcome> {
     let mut api = api_for(config, session)?;
+    let r = apply_inner(&mut api, config, prev, changes);
+    attach_session(r, api.session.clone()).map(|mut o| {
+        o.session = api.session.clone();
+        o.config.refresh_token = api.session.refresh_token.clone();
+        o
+    })
+}
+
+fn apply_inner(
+    api: &mut Api,
+    config: &ResideoConfig,
+    prev: &CloudThermostat,
+    changes: &crate::hap::ThermostatChanges,
+) -> ResideoResult<CloudOutcome> {
     let mac = config.device_mac.clone();
     if mac.is_empty() {
         return Err(ResideoError::new(
@@ -988,7 +1083,7 @@ pub fn apply_changes(
                     state.mac = mac.clone();
                 }
                 config.refresh_token = api.session.refresh_token.clone();
-                return Ok(CloudOutcome { config, session: api.session, state });
+                return Ok(CloudOutcome { config, session: api.session.clone(), state });
             }
             Err(e) => {
                 if attempt == 0 {
@@ -1002,7 +1097,7 @@ pub fn apply_changes(
     config.refresh_token = api.session.refresh_token.clone();
     Ok(CloudOutcome {
         config,
-        session: api.session,
+        session: api.session.clone(),
         state: prev.patched(changes),
     })
 }
@@ -1080,6 +1175,25 @@ mod tests {
         // HTML error page fallback.
         let (code, _) = auth0_error("<html>Wrong email or password</html>");
         assert_eq!(code.as_deref(), Some("invalid_user_password"));
+    }
+
+    #[test]
+    fn token_error_classification_by_operation() {
+        // Dead refresh token: sign in again, never blame password.
+        let e = classify_token_error(TokenOp::Refresh, 403, Some("invalid_grant"), String::new());
+        assert_eq!(e.kind, ResideoErrorKind::NeedsSignIn);
+        assert!(!e.message.contains("password"));
+        assert_eq!(classify_token_error(TokenOp::Refresh, 401, None, String::new()).kind, ResideoErrorKind::NeedsSignIn);
+        // Expired/reused pasted code.
+        let e = classify_token_error(TokenOp::Exchange, 403, Some("invalid_grant"), String::new());
+        assert_eq!(e.kind, ResideoErrorKind::Rejected);
+        assert!(e.message.contains("expired or was already used"));
+        // Busy service is transient on either operation.
+        assert_eq!(classify_token_error(TokenOp::Refresh, 503, None, String::new()).kind, ResideoErrorKind::Transient);
+        assert_eq!(classify_token_error(TokenOp::Exchange, 429, None, String::new()).kind, ResideoErrorKind::Transient);
+        // invalid_grant in a non-JSON body is not a bad password.
+        let (code, _) = auth0_error("error: invalid_grant");
+        assert_eq!(code.as_deref(), Some("invalid_grant"));
     }
 
     #[test]
