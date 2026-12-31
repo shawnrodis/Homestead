@@ -319,7 +319,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
     // was queued. Every queue/skip is logged.
     fun queuePhoneRechecks(pc: PairedPc,
                            catalog: Fleet.Catalog?,
-                           trigger: String): Boolean {
+                           trigger: String,
+                           onRecheckDone: () -> Unit)
+        : Boolean {
         val c = catalog ?: return false
         val nowSecs = System.currentTimeMillis() / 1000
         val needs = mutableListOf<Pair<Fleet.FleetApp,
@@ -365,8 +367,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 continue
             }
             val queued = queueAction(pc,
-                "check-updates", app) {
-                refresh("phone-catalog-recheck") }
+                "check-updates", app) { onRecheckDone() }
             DiagLog.log(ctx, "fleet phone refresh: " +
                 "${pc.name} app=${app.id} " +
                 "action=check-updates queued=$queued " +
@@ -465,7 +466,10 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                         // only runs when none queued.
                         val phoneQueued =
                             queuePhoneRechecks(pcs[i], c,
-                                source)
+                                source) {
+                                refresh(
+                                    "phone-catalog-recheck")
+                            }
                         val verdict = Fleet.catalogRecheck(
                             c, System.currentTimeMillis())
                         DiagLog.log(ctx,
@@ -538,7 +542,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 if (f.catalog != null && !f.fromCache &&
                     f.error == null)
                     queuePhoneRechecks(pcs[i], f.catalog,
-                        "digest-landed")
+                        "digest-landed") {
+                        refresh("phone-catalog-recheck")
+                    }
             }
         }
     }
