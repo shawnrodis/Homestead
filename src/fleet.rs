@@ -824,6 +824,15 @@ fn clean_text(v: &Value, cap: usize) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+/// Android variant fingerprints from LR state: strings
+/// only, each capped, count capped. Empty when absent
+/// (older LR) — Companion then falls back to primary.
+pub fn android_variants(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().take(16)
+        .filter_map(|x| clean_str_n(x, 220)).collect())
+        .unwrap_or_default()
+}
+
 /// Normalize one LR state app entry: contract fields only,
 /// strings capped, unknowns explicit nulls.
 pub fn normalize_lr_app(v: &Value) -> Value {
@@ -868,6 +877,8 @@ pub fn normalize_lr_app(v: &Value) -> Value {
         // Null from an older LR = unknown, never fresh.
         "android_fingerprint":
             clean_str_n(&v["android_fingerprint"], 220),
+        "android_variants": android_variants(
+            &v["android_variants"]),
         "android_patch_at": v["android_patch_at"].clone(),
         "catalog_verified_at":
             v["catalog_verified_at"].clone(),
@@ -1329,6 +1340,10 @@ pub fn catalog_json_with_base(
                 clean_str_n(&e["android_digest"], 80)),
             "android_fingerprint": entry.and_then(|e|
                 clean_str_n(&e["android_fingerprint"], 220)),
+            "android_variants": entry
+                .map(|e| android_variants(
+                    &e["android_variants"]))
+                .unwrap_or_default(),
             "android_patch_at": entry
                 .map(|e| e["android_patch_at"].clone())
                 .unwrap_or(Value::Null),
@@ -2183,6 +2198,9 @@ mod tests {
             "rollback_version": "0.0.9", "busy": "", "note": "",
             "latest_fingerprint": "App-Setup.exe@2026-12-30 size=1 digest=abc",
             "android_fingerprint": "App.apk|42|2026-12-30T21:20:00Z|sha256:abc",
+            "android_variants": [
+                "App.apk|42|2026-12-30T21:20:00Z|sha256:abc",
+                "App-arm64.apk|40|2026-12-30T21:20:00Z|sha256:def"],
             "android_patch_at": 998_000,
             "catalog_verified_at": 999_000,
             "catalog_feed_at": 998_500,
@@ -2227,6 +2245,10 @@ mod tests {
                 "App.apk|42|2026-12-30T21:20:00Z|sha256:abc",
                 "{slug}");
             assert_eq!(a["android_patch_at"], 998_000, "{slug}");
+            assert_eq!(a["android_variants"].as_array()
+                .unwrap().len(), 2, "{slug}");
+            assert!(a["android_variants"][1].as_str().unwrap()
+                .starts_with("App-arm64.apk|40|"), "{slug}");
             assert_eq!(a["catalog_verified_at"], 999_000,
                        "{slug}");
             assert_eq!(a["catalog_feed_at"], 998_500, "{slug}");
