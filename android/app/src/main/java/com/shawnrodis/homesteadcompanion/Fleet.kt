@@ -100,6 +100,12 @@ object Fleet {
         val logMtime: Long? = null,
         val logAgeSecs: Long? = null,
         val logStale: Boolean? = null,
+        // Delta-vs-full verdict of the last update LR
+        // performed for this app (last_delta / delta_result;
+        // null on old LR/broker, tile then shows nothing
+        // rather than inventing a verdict). Patched
+        // 2026-12-31.
+        val lastDelta: String? = null,
     )
 
     data class Catalog(
@@ -144,6 +150,12 @@ object Fleet {
         val logMtime: Long? = null,
         val logAgeSecs: Long? = null,
         val logStale: Boolean? = null,
+        // Delta-vs-full verdict of the last update LR
+        // performed for this app (last_delta / delta_result;
+        // null on old LR/broker, tile then shows nothing
+        // rather than inventing a verdict). Patched
+        // 2026-12-31.
+        val lastDelta: String? = null,
     )
 
     data class LrStatus(
@@ -464,6 +476,8 @@ object Fleet {
                 logMtime = epochOrNull(a, "log_mtime"),
                 logAgeSecs = longOrNull(a, "log_age_secs"),
                 logStale = boolOrNull(a, "log_stale"),
+                lastDelta = str(a, "last_delta")
+                    ?: str(a, "delta_result"),
             )
         }
         return Catalog(

@@ -23,3 +23,8 @@
 # Diagnostics: keep line numbers for stack traces.
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
+
+# Delta updates: only the bzip2 stream is used; the rest of
+# commons-compress references optional codecs R8 strips.
+-keep class org.apache.commons.compress.compressors.bzip2.** { *; }
+-dontwarn org.apache.commons.compress.**

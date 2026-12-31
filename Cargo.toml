@@ -20,6 +20,10 @@ serde_json = "1.0"
 # built without its gzip feature, so src/drone.rs gunzips defensively
 # if a response ever arrives compressed anyway.
 flate2 = "1.1"
+# bzip2 block decoding for BSDIFF40 delta updates
+# (src/delta.rs). Default backend is the pure-Rust
+# libbz2-rs; no C toolchain needed on any platform.
+bzip2 = "0.6"
 # PNG encoding for the dashboard screenshot (Settings ->
 # Diagnostics). Already in the tree transitively via eframe.
 png = "0.18"

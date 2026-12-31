@@ -29,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod crash;
+mod delta;
 mod send_log;
 mod hap;
 mod bridge;
@@ -1160,6 +1161,13 @@ struct UpdateCfg {
     /// Fleet status: last check outcome, for diagnostics.
     #[serde(default)]
     last_result: String,
+    /// Last download's delta verdict (delta-applied /
+    /// full + reason), for the fleet status line and
+    /// diagnostics bundles (patched 2026-12-31).
+    #[serde(default)]
+    last_delta_result: String,
+    #[serde(default)]
+    pending_manifest_url: String,
     #[serde(default)]
     changelog_toast_fingerprint: String,
 }
@@ -7144,7 +7152,7 @@ enum NetResult {
     ControlDone { id: String, ok: bool, backup: String, announce: bool },
     UpdateChecked { manual: bool, reinstall: bool, trigger: &'static str, took_ms: u64, result: Result<Option<(ReleaseInfo, String)>, String> },
     UpdateProgress { got: u64, total: u64 },
-    UpdateDownloaded { took_ms: u64, result: Result<std::path::PathBuf, String> },
+    UpdateDownloaded { took_ms: u64, delta_outcome: String, result: Result<std::path::PathBuf, String> },
     UpdatePrepared { took_ms: u64, result: Result<UpdatePlan, String>, dmg: std::path::PathBuf },
     GroupDone { title: String, total: usize, failed: Vec<String> },
 }
@@ -7617,6 +7625,11 @@ struct ReleaseInfo {
     /// First line/bullet of the release notes, for the
     /// post-update changelog toast.
     notes: String,
+    /// delta-manifest.json download URL on the same release,
+    /// empty when the release carries none (patched
+    /// 2026-12-31). Delta asset URLs derive from its
+    /// directory: same release, plain filename.
+    manifest_url: String,
 }
 impl ReleaseInfo {
     fn fingerprint(&self) -> String {
@@ -7937,7 +7950,10 @@ if (-not $healthy) {
 }
 Log 'helper: update installed, relaunched and healthy'
 if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
-Remove-Item $Installer -Force -ErrorAction SilentlyContinue
+# Keep the verified installer cached: it is the next
+# delta update's base (patched 2026-12-31). The app
+# prunes the cache to the newest two.
+Log "helper: keeping installer cached as delta base"
 Log "helper: exit code=0"; exit 0
 "#;
 
@@ -7965,12 +7981,161 @@ fn verify_downloaded_asset(path: &std::path::Path, info: &ReleaseInfo) -> Result
     Ok(())
 }
 
-/// Where downloaded installers and the update helper live
-/// on Windows: %LOCALAPPDATA%\Homestead\updates.
+/// Where downloaded installers and the update helper live:
+/// %LOCALAPPDATA%\Homestead\updates on Windows,
+/// ~/Library/Application Support/Homestead/updates on
+/// macOS (patched 2026-12-31: the .dmg moved out of Temp
+/// so the verified installer stays cached as the next
+/// delta update's base).
 fn update_cache_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| config_dir())
         .join("Homestead").join("updates")
+}
+
+/// A verified installer filename for this platform — the
+/// delta-base cache contents. `.download` partials are
+/// excluded by the caller (delta::find_cached_base).
+fn is_cached_installer_name(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        name.starts_with("Homestead-v") && name.ends_with(".dmg")
+    } else {
+        name.starts_with("Homestead-Setup-v") && name.ends_with(".exe")
+    }
+}
+
+/// Stream a URL to a file, reporting progress. The caller
+/// owns verification; nothing here trusts the bytes.
+fn download_url_to_file(
+    url: &str,
+    path: &std::path::Path,
+    tx: &Sender<NetResult>,
+) -> Result<u64, String> {
+    let mut resp = http_client()
+        .get(url)
+        .header("User-Agent",
+            concat!("Homestead/", env!("CARGO_PKG_VERSION")))
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download failed (HTTP {})",
+            resp.status().as_u16()));
+    }
+    crate::crash::log_clock_skew(
+        resp.headers().get("date").and_then(|h| h.to_str().ok()));
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut got: u64 = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = std::io::Read::read(&mut resp, &mut buf)
+            .map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        std::io::Write::write_all(&mut file, &buf[..n])
+            .map_err(|e| e.to_string())?;
+        got += n as u64;
+        let _ = tx.send(NetResult::UpdateProgress { got, total });
+    }
+    Ok(got)
+}
+
+/// Delta path (patched 2026-12-31): fetch the release's
+/// delta-manifest.json, find a cached previous installer
+/// hashing to a manifest from_sha256, download that delta,
+/// verify it, reconstruct, and verify the reconstruction
+/// against the release digest/size. Ok = (path, outcome
+/// line) with the reconstructed installer at
+/// `<asset>.download`, indistinguishable from a full
+/// download downstream. Err = the fallback reason; the
+/// caller logs it and full-downloads. Never partial: the
+/// `.download` file is only written after every hash in
+/// the chain has passed.
+fn try_delta_download(
+    info: &ReleaseInfo,
+    tx: &Sender<NetResult>,
+) -> Result<(std::path::PathBuf, String), String> {
+    if info.manifest_url.is_empty() {
+        return Err("no-manifest".into());
+    }
+    let full_sha = info.asset_digest.strip_prefix("sha256:")
+        .filter(|d| d.len() == 64)
+        .ok_or("release provides no SHA-256 digest")?;
+    // Manifest is small; cap the read so a wrong asset
+    // cannot balloon memory.
+    let mut resp = http_client()
+        .get(&info.manifest_url)
+        .header("User-Agent",
+            concat!("Homestead/", env!("CARGO_PKG_VERSION")))
+        .send()
+        .map_err(|e| format!("manifest fetch: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("manifest fetch HTTP {}",
+            resp.status().as_u16()));
+    }
+    let mut raw = Vec::new();
+    std::io::Read::take(&mut resp, 1_000_000)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("manifest read: {e}"))?;
+    let manifest: crate::delta::Manifest = serde_json::from_slice(&raw)
+        .map_err(|e| format!("manifest parse: {e}"))?;
+    let platform = if cfg!(target_os = "macos") { "macos" } else { "windows" };
+    let entry = crate::delta::select_asset(
+        &manifest, "homestead", &info.version, platform,
+        &info.asset_name, full_sha, info.asset_size)?;
+    let dir = update_cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let (base_path, delta) = crate::delta::find_cached_base(
+        &dir, is_cached_installer_name, &entry.deltas)
+        .ok_or("no cached previous installer matching manifest")?;
+    crate::hap::tstat_log(&format!(
+        "update: delta base {} ({} bytes) matches manifest; downloading delta {} ({} bytes vs {} full)",
+        base_path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        delta.from_size, delta.delta_asset, delta.delta_size,
+        info.asset_size));
+    // Delta asset sits on the same release as the manifest.
+    let delta_url = match info.manifest_url.rfind('/') {
+        Some(i) => format!("{}/{}", &info.manifest_url[..i],
+                           delta.delta_asset),
+        None => return Err("manifest URL has no directory".into()),
+    };
+    let delta_path = dir.join(format!("{}.download", delta.delta_asset));
+    let got = download_url_to_file(&delta_url, &delta_path, tx)
+        .map_err(|e| format!("delta download: {e}"))?;
+    let delta_bytes = std::fs::read(&delta_path)
+        .map_err(|e| format!("delta read: {e}"))?;
+    let _ = std::fs::remove_file(&delta_path);
+    if got != delta.delta_size
+        || delta_bytes.len() as u64 != delta.delta_size
+        || !crate::delta::sha256_hex(&delta_bytes)
+            .eq_ignore_ascii_case(&delta.delta_sha256)
+    {
+        return Err("delta size/SHA-256 mismatch".into());
+    }
+    let old = std::fs::read(&base_path)
+        .map_err(|e| format!("cached base read: {e}"))?;
+    if !crate::delta::sha256_hex(&old)
+        .eq_ignore_ascii_case(&delta.from_sha256)
+    {
+        return Err("cached base changed under us".into());
+    }
+    let new = crate::delta::apply_bsdiff(&old, &delta_bytes)
+        .map_err(|e| format!("delta apply: {e}"))?;
+    if new.len() as u64 != info.asset_size
+        || !crate::delta::sha256_hex(&new)
+            .eq_ignore_ascii_case(full_sha)
+    {
+        return Err("reconstructed installer hash mismatch".into());
+    }
+    let path = dir.join(format!("{}.download", info.asset_name));
+    std::fs::write(&path, &new)
+        .map_err(|e| format!("reconstructed write: {e}"))?;
+    let outcome = format!(
+        "delta-applied delta_bytes={} full_bytes={} saved={}",
+        delta.delta_size, info.asset_size,
+        info.asset_size.saturating_sub(delta.delta_size));
+    crate::hap::tstat_log(&format!("update: {outcome}"));
+    Ok((path, outcome))
 }
 
 /// Verify a downloaded update asset (size + SHA-256), then
@@ -7998,6 +8163,11 @@ fn finalize_downloaded_asset(path: &std::path::Path,
 /// Verify a downloaded Windows installer and write the helper script.
 fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
     let installer_owned = finalize_downloaded_asset(installer, info)?;
+    // Verified installer is the next delta's base; keep the
+    // newest two, drop older bases and stale partials.
+    crate::delta::prune_installer_cache(
+        &update_cache_dir(), is_cached_installer_name, 2,
+        &installer_owned);
     let installer = &installer_owned;
     let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
     let install_dir = exe_path.parent().map(|p| p.to_path_buf())
@@ -8111,7 +8281,9 @@ if [ "$healthy" != "1" ]; then
 fi
 echo "helper: update installed, relaunched and healthy"
 rm -rf "$BACKUP"
-rm -f "$DMG"
+# Keep the verified .dmg cached as the next delta
+# update's base (patched 2026-12-31); the app prunes.
+echo "helper: keeping dmg cached as delta base"
 exit 0
 "#;
 
@@ -8139,6 +8311,9 @@ fn run_cmd(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// thread; the swap itself happens after quit via the helper.
 fn prepare_mac_update(dmg: &std::path::Path, info: &ReleaseInfo) -> Result<MacUpdatePlan, String> {
     let dmg_owned = finalize_downloaded_asset(dmg, info)?;
+    crate::delta::prune_installer_cache(
+        &update_cache_dir(), is_cached_installer_name, 2,
+        &dmg_owned);
     let dmg = &dmg_owned;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let target_app = mac_bundle_from_exe(&exe)
@@ -8241,6 +8416,12 @@ fn parse_release(v: &Value) -> Option<ReleaseInfo> {
         asset_updated_at: asset.get("updated_at").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
         asset_digest: asset.get("digest").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
         notes: changelog_snippet(v.get("body").and_then(|b| b.as_str()).unwrap_or("")),
+        manifest_url: assets.iter()
+            .find(|a| a.get("name").and_then(|n| n.as_str())
+                == Some("delta-manifest.json"))
+            .and_then(|a| a.get("browser_download_url"))
+            .and_then(|u| u.as_str())
+            .unwrap_or_default().to_string(),
     })
 }
 
@@ -10640,6 +10821,7 @@ impl App {
         u.pending_asset_updated_at = info.asset_updated_at.clone();
         u.pending_asset_digest = info.asset_digest.clone();
         u.pending_notes = info.notes.clone();
+        u.pending_manifest_url = info.manifest_url.clone();
         u.dismissed.clear();
         u.dismissed_patch.clear();
         self.save();
@@ -10652,6 +10834,7 @@ impl App {
         u.pending_asset_size = 0;
         u.pending_asset_updated_at.clear();
         u.pending_asset_digest.clear();
+        u.pending_manifest_url.clear();
         self.save();
     }
     fn pending_update(&self) -> Option<ReleaseInfo> {
@@ -10668,6 +10851,7 @@ impl App {
             asset_updated_at: u.pending_asset_updated_at.clone(),
             asset_digest: u.pending_asset_digest.clone(),
             notes: u.pending_notes.clone(),
+            manifest_url: u.pending_manifest_url.clone(),
         })
     }
     /// Schedule the next automatic retry with backoff (check
@@ -10681,6 +10865,12 @@ impl App {
         crate::hap::tstat_log(&format!(
             "update: {why} — automatic retry {} in {secs}s",
             self.update_auto_retries));
+        if self.update_auto_retries == 3 {
+            crate::hap::tstat_log(
+                "update: update-loop-suspected — 3 consecutive failed attempts; diagnostics exported to Downloads");
+            let _ = crate::crash::export_diagnostics(
+                "update-loop", true);
+        }
     }
 
     /// Confirm a staged install after the relaunch: promote
@@ -10858,7 +11048,7 @@ impl App {
             } else { &self.cfg.update.last_result });
         let role = if self.cfg.server_mode { "server" }
             else if cfg!(target_os = "macos") { "mac" } else { "main" };
-        format!("fleet: Homestead {} build={} fingerprint={} role={} last-update-check={} result={}",
+        format!("fleet: Homestead {} build={} fingerprint={} role={} last-update-check={} result={} delta={}",
             APP_VERSION, crate::crash::BUILD_STAMP,
             fingerprint_short(&self.cfg.update.installed_fingerprint),
             role,
@@ -10869,7 +11059,10 @@ impl App {
                     .unwrap_or_else(|| "unknown".into())
             } else { "never".into() },
             if self.cfg.update.last_result.is_empty() { "none yet" }
-            else { &self.cfg.update.last_result })
+            else { &self.cfg.update.last_result },
+            if self.cfg.update.last_delta_result.is_empty() {
+                "none yet"
+            } else { &self.cfg.update.last_delta_result })
     }
 
     fn spawn_update_download(&mut self) {
@@ -10896,76 +11089,50 @@ impl App {
         // Disk + clock preflight before download bytes move.
         // Warns only; a skewed clock never blocks the update.
         crate::crash::set_update_status("downloading");
-        let target_dir = if cfg!(target_os = "windows") {
-            update_cache_dir()
-        } else {
-            std::env::temp_dir()
-        };
+        let target_dir = update_cache_dir();
         crate::crash::log_update_preflight(
             &info.asset_name, info.asset_size, &target_dir);
         self.update_error = None;
         self.update_stage = Some(format!("Downloading version {}…", info.version));
         self.update_dl = Some((0, info.asset_size));
         let tx = self.tx.clone();
-        let url = info.asset_url.clone();
-        let name = info.asset_name.clone();
         std::thread::spawn(move || {
             let phase_started = Instant::now();
             lower_download_thread_priority();
-            let result: Result<std::path::PathBuf, String> = (|| {
-                let mut resp = http_client()
-                    .get(&url)
-                    .header(
-                        "User-Agent",
-                        concat!("Homestead/", env!("CARGO_PKG_VERSION")),
-                    )
-                    .send()
-                    .map_err(|e| e.to_string())?;
-                if !resp.status().is_success() {
-                    return Err(format!("download failed (HTTP {})", resp.status().as_u16()));
-                }
-                crate::crash::log_clock_skew(
-                    resp.headers().get("date")
-                        .and_then(|h| h.to_str().ok()));
-                let total = resp.content_length().unwrap_or(0);
-                // Installer cache (patched 2026-12-28): on
-                // Windows the verified installer lives in
-                // LocalAppData under its real release name,
-                // not Temp — download-and-exec from Temp is a
-                // Defender heuristic staple. macOS keeps Temp
-                // for the .dmg staging flow.
-                // In-flight downloads carry a .download
-                // suffix, never the real .exe/.dmg name
-                // (2026-12-28: Defender blocked a
-                // Homestead-Setup-….exe.part in Temp as a
-                // Trojan; a partial executable under any
-                // exe-like name is the trigger). The real
-                // name appears only after size+SHA-256
-                // verification, via rename in
-                // finalize_downloaded_asset.
-                let path = if cfg!(target_os = "windows") {
+            // Delta first (patched 2026-12-31), full on any
+            // mismatch/missing/error — never partial. The
+            // outcome line lands in the log, the fleet
+            // status line, and diagnostics bundles.
+            let (result, delta_outcome) = match try_delta_download(&info, &tx) {
+                Ok((path, outcome)) => (Ok(path), outcome),
+                Err(reason) => {
+                    let outcome = format!("full reason={reason}");
+                    crate::hap::tstat_log(&format!(
+                        "update: delta fallback — {outcome}; downloading full {} ({} bytes)",
+                        info.asset_name, info.asset_size));
+                    // Installer cache (patched 2026-12-28):
+                    // the verified installer lives in the
+                    // per-user updates dir under its real
+                    // release name, not Temp — download-and-
+                    // exec from Temp is a Defender heuristic
+                    // staple. In-flight downloads carry a
+                    // .download suffix, never the real
+                    // .exe/.dmg name; the real name appears
+                    // only after size+SHA-256 verification,
+                    // via rename in finalize_downloaded_asset.
+                    // The verified file then stays cached as
+                    // the next delta's base.
                     let dir = update_cache_dir();
                     let _ = std::fs::create_dir_all(&dir);
-                    dir.join(format!("{name}.download"))
-                } else {
-                    std::env::temp_dir()
-                        .join(format!("{name}.download"))
-                };
-                let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                let mut got: u64 = 0;
-                let mut buf = [0u8; 65536];
-                loop {
-                    let n = std::io::Read::read(&mut resp, &mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
-                    }
-                    std::io::Write::write_all(&mut file, &buf[..n]).map_err(|e| e.to_string())?;
-                    got += n as u64;
-                    let _ = tx.send(NetResult::UpdateProgress { got, total });
+                    let path = dir.join(format!("{}.download", info.asset_name));
+                    let result = download_url_to_file(
+                        &info.asset_url, &path, &tx).map(|_| path);
+                    (result, outcome)
                 }
-                Ok(path)
-            })();
-            let _ = tx.send(NetResult::UpdateDownloaded { took_ms: phase_started.elapsed().as_millis() as u64, result });
+            };
+            let _ = tx.send(NetResult::UpdateDownloaded {
+                took_ms: phase_started.elapsed().as_millis() as u64,
+                delta_outcome, result });
         });
     }
 
@@ -15360,7 +15527,9 @@ impl App {
                 NetResult::UpdateProgress { got, total } => {
                     self.update_dl = Some((got, total));
                 }
-                NetResult::UpdateDownloaded { took_ms, result } => {
+                NetResult::UpdateDownloaded { took_ms, delta_outcome, result } => {
+                    self.cfg.update.last_delta_result = delta_outcome;
+                    self.save();
                     self.update_dl = None;
                     self.update_stage = None;
                     match result {
@@ -28078,7 +28247,7 @@ mod tests {
     fn patch_detection_fingerprint() {
         let info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
             asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(), asset_size: 100,
-            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into(), notes: String::new() };
+            asset_updated_at: "2026-12-17T00:00:00Z".into(), asset_digest: "sha256:abc".into(), notes: String::new(), manifest_url: String::new() };
         // Same asset name, older build of it: a real patch.
         let old = format!("{}|1|t|d", expected_update_asset_name(APP_VERSION));
         assert!(!patch_available(&info, "", ""));
@@ -28203,7 +28372,7 @@ mod tests {
         let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let mut info = ReleaseInfo { version: APP_VERSION.into(), page_url: String::new(),
             asset_name: expected_update_asset_name(APP_VERSION), asset_url: String::new(),
-            asset_size: 3, asset_updated_at: String::new(), asset_digest: digest.into(), notes: String::new() };
+            asset_size: 3, asset_updated_at: String::new(), asset_digest: digest.into(), notes: String::new(), manifest_url: String::new() };
         assert!(verify_downloaded_asset(&path, &info).is_ok());
         // No size from the release: refuse, don't wave through.
         info.asset_size = 0;

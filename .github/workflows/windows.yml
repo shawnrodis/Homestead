@@ -4,10 +4,29 @@ name: Build Windows
 # ports were parked) and the per-user NSIS installer. The previous
 # version of this file built the parked Flutter app; it built the
 # wrong program, so it was replaced, not repaired.
+#
+# Cache (patched 2026-12-31): exact-key only — OS/arch, target,
+# rustc version, MinGW version, and the Cargo.lock hash. No
+# restore-keys: a partial restore of compiled artifacts is how
+# a stale object ships. Hit/miss, key, and build duration are
+# logged every run. The weekly scheduled run skips the cache
+# entirely: that is the cold-build baseline the cached runs
+# are judged against (dispatch with cold=true does the same).
+# Post-build verification is fail-closed: installer name,
+# Cargo/installer version agreement, size, and SHA-256.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cold:
+        description: "Cold build (skip cache) for baseline timing"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly cold-build baseline (cache skipped, see below).
+    - cron: "17 6 * * 1"
 
 jobs:
   build-windows:
@@ -29,12 +48,52 @@ jobs:
           $windres = Get-ChildItem -Path C:\ProgramData\mingw64 -Recurse -Filter windres.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $windres) { throw "windres not found after mingw install" }
           $windres.Directory.FullName >> $env:GITHUB_PATH
+      - name: Compute cache key
+        id: cachekey
+        shell: pwsh
+        run: |
+          $rustc = (rustc --version) -replace '[^A-Za-z0-9._-]', '-'
+          $mingw = ((windres --version | Select-Object -First 1) -replace '[^A-Za-z0-9._-]', '-')
+          $key = "windows-x64-x86_64-pc-windows-gnu-$rustc-$mingw-${{ hashFiles('Cargo.lock') }}"
+          "key=$key" >> $env:GITHUB_OUTPUT
+          Write-Host "cache: key=$key"
+      - name: Restore cargo cache (exact key only)
+        id: cache
+        if: ${{ github.event_name != 'schedule' && inputs.cold != true }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/x86_64-pc-windows-gnu
+          key: ${{ steps.cachekey.outputs.key }}
+      - name: Log cache result
+        shell: pwsh
+        run: |
+          $cold = ("${{ github.event_name }}" -eq "schedule") -or ("${{ inputs.cold }}" -eq "true")
+          $hit = "${{ steps.cache.outputs.cache-hit }}"
+          if ($cold) { $hit = "cold-baseline (cache skipped)" }
+          elseif ($hit -ne "true") { $hit = "miss" }
+          Write-Host "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}"
+          "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}" >> $env:GITHUB_STEP_SUMMARY
       # Same GNU target as the build below (plain `cargo test` would
       # use the MSVC host target and the windres resource object).
       - name: Run the test suite
-        run: cargo test --target x86_64-pc-windows-gnu
+        shell: pwsh
+        run: |
+          $t = Get-Date
+          cargo test --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          Write-Host "cache: test_duration_s=$([int]((Get-Date)-$t).TotalSeconds)"
       - name: Build the egui app (Windows, GNU target)
-        run: cargo build --release --target x86_64-pc-windows-gnu
+        shell: pwsh
+        run: |
+          $t = Get-Date
+          cargo build --release --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $secs = [int]((Get-Date)-$t).TotalSeconds
+          Write-Host "cache: build_duration_s=$secs"
+          "build_duration_s=$secs" >> $env:GITHUB_STEP_SUMMARY
       # Pinned FFmpeg for the installer bundle: the gyan.dev 7.1.1
       # essentials build, fetched instead of committed (it is 84 MB).
       # Both the archive and the extracted ffmpeg.exe are checksum
@@ -72,8 +131,55 @@ jobs:
           Copy-Item -Force target/x86_64-pc-windows-gnu/release/Homestead.exe installer/
           cd installer
           makensis installer.nsi
+      # Fail-closed post-build verification: the artifact is
+      # exactly this version's installer, versions agree
+      # everywhere, and its hash is on the record.
+      - name: Verify installer (version, size, SHA-256)
+        id: verify
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $nsi = (Select-String -Path installer/installer.nsi -Pattern '!define APP_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargo -ne $nsi) { throw "version mismatch: Cargo.toml $cargo vs installer.nsi $nsi" }
+          $exe = "installer/Homestead-Setup-v$cargo.exe"
+          if (-not (Test-Path $exe)) { throw "installer missing: $exe" }
+          $item = Get-Item $exe
+          if ($item.Length -le 0) { throw "installer empty: $exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host "verify: $exe version=$cargo size=$($item.Length) sha256=$hash"
+          "verify: $exe version=$cargo size=$($item.Length) sha256=$hash" >> $env:GITHUB_STEP_SUMMARY
+          "version=$cargo" >> $env:GITHUB_OUTPUT
+          "installer=$exe" >> $env:GITHUB_OUTPUT
+      # Delta producer (patched 2026-12-31): bsdiff deltas
+      # from the asset this build replaces on the release
+      # (patch-to-patch) and from the previous release,
+      # merged into delta-manifest.json. Uploaded as
+      # artifacts beside the installer; whoever uploads the
+      # installer to the release uploads these with it. A
+      # producer failure never blocks the full installer —
+      # consumers full-download — but it is loud in the log.
+      - name: Generate delta update assets
+        if: ${{ github.event_name != 'schedule' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\delta-venv"
+          & "$env:RUNNER_TEMP\delta-venv\Scripts\pip" install --quiet bsdiff4
+          & "$env:RUNNER_TEMP\delta-venv\Scripts\python" tools/test_delta_manifest.py
+          & "$env:RUNNER_TEMP\delta-venv\Scripts\python" tools/delta_manifest.py `
+            --app homestead `
+            --version "${{ steps.verify.outputs.version }}" `
+            --tag "v${{ steps.verify.outputs.version }}" `
+            --tag-prefix v `
+            --platform windows `
+            --asset "${{ steps.verify.outputs.installer }}" `
+            --out-dir delta-out
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::delta producer failed; full installer only" }
+          Get-ChildItem delta-out -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: homestead-windows
           path: |
             installer/Homestead-Setup-*.exe
+            delta-out/*
+          if-no-files-found: error

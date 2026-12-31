@@ -959,6 +959,9 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Text(it, color = Orange, fontSize = 11.sp) }
             app.note?.takeIf { it.isNotEmpty() }?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
+            app.lastDelta?.takeIf { it.isNotEmpty() }?.let {
+                Text("Last update: $it", color = Dim,
+                    fontSize = 11.sp) }
             if (app.crashSuspected) {
                 Text("Crash suspected in log tail" +
                     (app.crashHint?.let { ": $it" } ?: ""),

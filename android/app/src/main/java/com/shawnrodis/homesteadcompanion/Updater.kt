@@ -64,6 +64,9 @@ object Updater {
     data class Update(
         val version: String, val url: String, val fingerprint: String,
         val patched: Boolean, val notes: String = "",
+        // delta-manifest.json on the same release, "" when
+        // the release carries none (patched 2026-12-31).
+        val manifestUrl: String = "",
     )
 
     fun changelogSnippet(body: String): String {
@@ -107,7 +110,8 @@ object Updater {
         return "fleet: Homestead Companion v$VERSION role=companion " +
             "fingerprint=${fingerprintShort(store.get("update_installed_fingerprint"))} " +
             "last-update-check=${if (last > 0) java.util.Date(last).toString() else "never"} " +
-            "result=${store.get("update_last_result") ?: "none yet"}"
+            "result=${store.get("update_last_result") ?: "none yet"} " +
+            "delta=${store.get("update_last_delta") ?: "none yet"}"
     }
 
     /** Blocking; call off-main. Returns update or null.
@@ -223,6 +227,7 @@ object Updater {
                 found.version, found.url, found.fingerprint,
                 if (found.patched) "1" else "0",
                 found.notes.replace("\n", " "),
+                found.manifestUrl,
             ).joinToString("\n"))
             store.put("update_last_result",
                 "${if (found.patched) "patched" else "newer"} v${found.version} (installed v$VERSION)")
@@ -274,7 +279,7 @@ object Updater {
         val parts = store.get("update_cached")?.split("\n") ?: return null
         if (parts.size < 4) return null
         val update = Update(parts[0], parts[1], parts[2], parts[3] == "1",
-            parts.getOrNull(4) ?: "")
+            parts.getOrNull(4) ?: "", parts.getOrNull(5) ?: "")
         if (update.fingerprint == store.get("update_pending_fingerprint")) return null
         val cmp = compareVersions(update.version, VERSION)
         if (cmp < 0) return null
@@ -356,6 +361,14 @@ object Updater {
                 if (apk == null) apk = a
             }
             val a = apk ?: continue
+            var manifestUrl = ""
+            for (j in 0 until assets.length()) {
+                val m = assets.optJSONObject(j) ?: continue
+                if (m.optString("name") == "delta-manifest.json") {
+                    manifestUrl = m.optString("browser_download_url")
+                    break
+                }
+            }
             val updated = a.optString("updated_at")
             val better = best == null ||
                 compareVersions(version, best!!.version) > 0 ||
@@ -366,7 +379,7 @@ object Updater {
                 updated, a.optString("digest"),
             ).joinToString("|")
             best = Update(version, a.optString("browser_download_url"), fp, false,
-                changelogSnippet(rel.optString("body")))
+                changelogSnippet(rel.optString("body")), manifestUrl)
             bestUpdated = updated
         }
         return best
@@ -395,12 +408,20 @@ object Updater {
                 store.put("update_changelog_version", pendingVersion)
                 store.put("update_changelog_notes",
                     store.get("update_pending_notes") ?: "")
+                store.put("update_pending_reoffers", null)
                 clearPending(store)
                 DiagLog.log(ctx, "update: install of v$pendingVersion confirmed")
             }
             force || System.currentTimeMillis() - pendingAt > PENDING_GRACE_MS -> {
                 clearPending(store)
-                DiagLog.log(ctx, "update: pending install of v$pendingVersion not confirmed, will re-offer")
+                val reoffers = (store.get("update_pending_reoffers")
+                    ?.toIntOrNull() ?: 0) + 1
+                store.put("update_pending_reoffers",
+                    reoffers.toString())
+                DiagLog.log(ctx, "update: pending install of v$pendingVersion not confirmed, will re-offer (reoffers=$reoffers)")
+                if (reoffers >= 3) {
+                    DiagLog.log(ctx, "update: update-loop-suspected — $reoffers unconfirmed installs in a row")
+                }
             }
         }
     }
@@ -475,7 +496,13 @@ object Updater {
         return true
     }
 
-    /** Download APK and hand to the system installer. Blocking. */
+    /** Download APK and hand to the system installer. Blocking.
+     *  Delta first (patched 2026-12-31), full on any
+     *  mismatch/missing/error — never partial. The verified
+     *  APK stays in filesDir/updates as the next delta's
+     *  base (newest two kept); in-flight bytes carry a
+     *  .download suffix and only take the real .apk name
+     *  after size + SHA-256 + signer verification. */
     fun downloadAndInstall(ctx: Context, update: Update) {
         if (!ctx.packageManager.canRequestPackageInstalls()) {
             ctx.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
@@ -484,9 +511,13 @@ object Updater {
             })
             throw ApiException("Allow installing apps from Homestead Companion, then tap Update again.")
         }
-        val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
-        dir.listFiles()?.forEach { it.delete() } // no stale APKs pile up
+        val dir = File(ctx.filesDir, "updates").apply { mkdirs() }
+        // Older builds cached in cacheDir; a base there still
+        // counts, then everything lives in filesDir (the
+        // system may clear cacheDir under storage pressure).
+        val legacyDir = File(ctx.cacheDir, "updates")
         val file = File(dir, "Homestead-Companion-v${update.version}.apk")
+        val partial = File(dir, file.name + ".download")
         DiagLog.noteServerDate(lastServerDate)
         DiagLog.logUpdatePreflight(ctx, file.name,
             update.fingerprint.split("|").getOrNull(1)
@@ -495,10 +526,21 @@ object Updater {
             "(patched=${update.patched})")
         val downloadStarted = System.currentTimeMillis()
         var verifyStarted = 0L
+        val store = Store(ctx)
         try {
-            Http.download(ctx, update.url, file)
+            val outcome = try {
+                tryDeltaDownload(ctx, update, dir, legacyDir, partial)
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                DiagLog.log(ctx, "update: delta fallback — " +
+                    "full reason=$reason; downloading full " +
+                    "${file.name}")
+                Http.download(ctx, update.url, partial)
+                "full reason=$reason"
+            }
+            store.put("update_last_delta", outcome)
             DiagLog.log(ctx, "update: download complete " +
-                "bytes=${file.length()} " +
+                "bytes=${partial.length()} " +
                 "ms=${System.currentTimeMillis() - downloadStarted}")
             verifyStarted = System.currentTimeMillis()
             val parts = update.fingerprint.split("|")
@@ -506,31 +548,105 @@ object Updater {
             val expectedDigest = parts.getOrNull(3)
                 ?.removePrefix("sha256:")?.takeIf { it.length == 64 }
             val magic = ByteArray(2)
-            val magicLen = file.inputStream().use { it.read(magic) }
+            val magicLen = partial.inputStream().use { it.read(magic) }
             val digestOk = expectedDigest != null &&
-                sha256(file).equals(expectedDigest, ignoreCase = true)
-            if (file.length() == 0L ||
+                sha256(partial).equals(expectedDigest, ignoreCase = true)
+            if (partial.length() == 0L ||
                 expectedSize == null || expectedSize <= 0 ||
-                file.length() != expectedSize ||
+                partial.length() != expectedSize ||
                 magicLen < 2 || magic[0] != 'P'.code.toByte() || magic[1] != 'K'.code.toByte() ||
                 !digestOk
             ) {
                 DiagLog.log(ctx, "update: download of v${update.version} failed verification — not installing, current version untouched")
                 throw ApiException("Download failed verification — try again.")
             }
-            verifySignerAndPackage(ctx, file, update)
-        } catch (e: Exception) {
+            verifySignerAndPackage(ctx, partial, update)
             file.delete()
+            check(partial.renameTo(file)) {
+                "verified APK rename failed"
+            }
+            Delta.pruneCache(dir, 2, file)
+        } catch (e: Exception) {
+            partial.delete()
             throw e
         }
         DiagLog.log(ctx, "update: v${update.version} verified (size + SHA-256 + signer) in ${System.currentTimeMillis() - verifyStarted}ms — installing automatically")
-        val store = Store(ctx)
         store.put("update_pending_fingerprint", update.fingerprint)
         store.put("update_pending_version", update.version)
         store.put("update_pending_at", System.currentTimeMillis().toString())
         store.put("update_pending_notes", update.notes)
         store.put("update_cached", null)
         installViaSession(ctx, file, update)
+    }
+
+    /** Delta path: manifest -> cached base -> delta ->
+     *  reconstruct into [partial], every hash verified.
+     *  Returns the outcome line; throws with the fallback
+     *  reason on anything missing or mismatched. */
+    private fun tryDeltaDownload(
+        ctx: Context, update: Update, dir: File,
+        legacyDir: File, partial: File,
+    ): String {
+        if (update.manifestUrl.isEmpty()) {
+            throw IllegalStateException("no-manifest")
+        }
+        val parts = update.fingerprint.split("|")
+        val assetName = parts.getOrNull(0)
+            ?: throw IllegalStateException("fingerprint malformed")
+        val fullSize = parts.getOrNull(1)?.toLongOrNull()
+            ?: throw IllegalStateException("fingerprint malformed")
+        val fullSha = parts.getOrNull(3)?.removePrefix("sha256:")
+            ?.takeIf { it.length == 64 }
+            ?: throw IllegalStateException(
+                "release provides no SHA-256 digest")
+        val r = Http.request("GET", update.manifestUrl, headers = mapOf(
+            "Accept" to "application/json",
+            "User-Agent" to "HomesteadCompanion/$VERSION"))
+        if (r.status != 200) {
+            throw IllegalStateException(
+                "manifest fetch HTTP ${r.status}")
+        }
+        require(r.body.length <= 1_000_000) { "manifest implausibly large" }
+        val deltas = Delta.selectDeltas(
+            r.body, "homestead-companion", update.version,
+            "android", assetName, fullSha, fullSize)
+        val (base, delta) = Delta.findCachedBase(
+            listOf(dir, legacyDir), deltas)
+            ?: throw IllegalStateException(
+                "no cached previous installer matching manifest")
+        DiagLog.log(ctx, "update: delta base ${base.name} " +
+            "(${delta.fromSize} bytes) matches manifest; " +
+            "downloading delta ${delta.deltaAsset} " +
+            "(${delta.deltaSize} bytes vs $fullSize full)")
+        val deltaUrl = update.manifestUrl
+            .substringBeforeLast('/') + "/" + delta.deltaAsset
+        val deltaFile = File(dir, delta.deltaAsset + ".download")
+        try {
+            Http.download(ctx, deltaUrl, deltaFile)
+            val deltaBytes = deltaFile.readBytes()
+            require(deltaBytes.size.toLong() == delta.deltaSize &&
+                Delta.sha256(deltaBytes)
+                    .equals(delta.deltaSha256, ignoreCase = true)) {
+                "delta size/SHA-256 mismatch"
+            }
+            val old = base.readBytes()
+            require(Delta.sha256(old)
+                .equals(delta.fromSha256, ignoreCase = true)) {
+                "cached base changed under us"
+            }
+            val new = Delta.applyBsdiff(old, deltaBytes)
+            require(new.size.toLong() == fullSize &&
+                Delta.sha256(new).equals(fullSha, ignoreCase = true)) {
+                "reconstructed installer hash mismatch"
+            }
+            partial.writeBytes(new)
+        } finally {
+            deltaFile.delete()
+        }
+        val outcome = "delta-applied delta_bytes=${delta.deltaSize} " +
+            "full_bytes=$fullSize saved=${fullSize - delta.deltaSize}"
+        DiagLog.log(ctx, "update: $outcome")
+        return outcome
     }
 
     /** The APK must be this package, not a downgrade, and

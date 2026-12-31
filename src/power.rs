@@ -2035,10 +2035,28 @@ fn dispatch_inner(
                     let reason = o.get("cpu_temp_missing_reason")
                         .and_then(|v| v.as_str()).unwrap_or("")
                         .to_string();
+                    // Sustained naming (patched 2026-12-31):
+                    // the transition + 10-minute heartbeat
+                    // line carries the measured value and the
+                    // service build, not just present/absent,
+                    // so a sustained via/service_build is
+                    // provable from the log alone. Value and
+                    // build stay out of the dedupe key.
+                    let temp_c = o.get("cpu_temp_c")
+                        .and_then(|v| v.as_f64())
+                        .map(|t| format!("{t:.0}"))
+                        .unwrap_or_else(|| "none".into());
+                    let svc_build = if ctx.service {
+                        crate::crash::BUILD_STAMP.to_string()
+                    } else {
+                        o.get("cpu_sensor_build")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown").to_string()
+                    };
                     log_sensor_diag(
                         format!("stats|{served}|via={via}|temp={present}|cpu_w={cpu_w}|throttling={throttling}|{}|{reason}",
                             age_bucket(age)),
-                        format!("served_by={served} cpu_sensor_via={via} cpu_temp_present={present} cpu_watts_present={cpu_w} cpu_thermal_throttling={throttling} sample_age_ms={}{}",
+                        format!("served_by={served} cpu_sensor_via={via} service_build={svc_build} cpu_temp_present={present} cpu_temp_c={temp_c} cpu_watts_present={cpu_w} cpu_thermal_throttling={throttling} sample_age_ms={}{}",
                             age.map(|a| a.to_string())
                                 .unwrap_or_else(|| "none".into()),
                             if reason.is_empty() { String::new() }

@@ -92,6 +92,10 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    // BZip2 block decoding for BSDIFF40 delta updates
+    // (Delta.kt); Android's stdlib has no bzip2. R8 keeps
+    // only the bzip2 stream classes.
+    implementation("org.apache.commons:commons-compress:1.26.2")
     testImplementation("junit:junit:4.13.2")
     // Real org.json for JVM unit tests (android.jar's is stubbed);
     // delta/relay codec tests exercise JSONObject directly.

@@ -40,6 +40,11 @@ on:
         description: "Optional code ref to build instead of the tag (e.g. a main commit for a patched build of an existing version)"
         required: false
         type: string
+      cold:
+        description: "Cold build (skip cache) for baseline timing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write # gh release upload
@@ -77,14 +82,57 @@ jobs:
       - name: Install the Apple Rust targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          rustc_v=$(rustc --version | tr -cs 'A-Za-z0-9._-' '-')
+          xcode_v=$(xcodebuild -version 2>/dev/null | head -1 | tr -cs 'A-Za-z0-9._-' '-' || echo no-xcode)
+          key="macos-$(uname -m)-aarch64+x86_64-apple-darwin-${rustc_v}-xcode-${xcode_v}-${{ hashFiles('Cargo.lock') }}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "cache: key=$key"
+
+      - name: Restore cargo cache (exact key only)
+        id: cache
+        if: ${{ inputs.cold != true }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cachekey.outputs.key }}
+
+      - name: Log cache result
+        run: |
+          if [ "${{ inputs.cold }}" = "true" ]; then
+            hit="cold-baseline (cache skipped)"
+          elif [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            hit="hit"
+          else
+            hit="miss"
+          fi
+          echo "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}"
+          echo "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run the test suite (host target)
-        run: cargo test
+        run: |
+          t=$SECONDS
+          cargo test
+          echo "cache: test_duration_s=$((SECONDS-t))"
 
       - name: Build — Apple Silicon
-        run: cargo build --release --target aarch64-apple-darwin
+        run: |
+          t=$SECONDS
+          cargo build --release --target aarch64-apple-darwin
+          echo "cache: build_arm64_duration_s=$((SECONDS-t))"
 
       - name: Build — Intel
-        run: cargo build --release --target x86_64-apple-darwin
+        run: |
+          t=$SECONDS
+          cargo build --release --target x86_64-apple-darwin
+          secs=$((SECONDS-t))
+          echo "cache: build_x86_64_duration_s=$secs"
+          echo "build_x86_64_duration_s=$secs" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Lipo into one universal binary
         run: |
@@ -225,10 +273,56 @@ jobs:
           ls -la "$DMG"
           echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
 
+      # Fail-closed post-build verification: DMG name,
+      # size, SHA-256 on the record, image readable.
+      - name: Verify DMG (version, size, SHA-256)
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+        run: |
+          DMG="Homestead-v${VERSION}.dmg"
+          test -s "$DMG"
+          hdiutil imageinfo "$DMG" >/dev/null
+          size=$(stat -f%z "$DMG")
+          hash=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
+          echo "verify: $DMG version=$VERSION size=$size sha256=$hash"
+          echo "verify: $DMG version=$VERSION size=$size sha256=$hash" >> "$GITHUB_STEP_SUMMARY"
+
+      # Delta producer (patched 2026-12-31): runs BEFORE
+      # the DMG upload clobbers the asset it replaces, so
+      # the patch-to-patch base is still fetchable; also
+      # deltas from the previous release. Merges into the
+      # release's delta-manifest.json (keeping the windows
+      # entry). Producer failure never blocks the DMG —
+      # consumers full-download — but is loud in the log.
+      - name: Generate delta update assets
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/delta-venv"
+          "$RUNNER_TEMP/delta-venv/bin/pip" install --quiet bsdiff4
+          "$RUNNER_TEMP/delta-venv/bin/python" tools/test_delta_manifest.py
+          "$RUNNER_TEMP/delta-venv/bin/python" tools/delta_manifest.py \
+            --app homestead \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --tag-prefix v \
+            --platform macos \
+            --asset "Homestead-v${VERSION}.dmg" \
+            --out-dir delta-out
+          ls -la delta-out
+
       - name: Upload the DMG to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ steps.rel.outputs.tag }}" "${{ steps.dmg.outputs.dmg }}" --clobber
+
+      - name: Upload delta assets to the release
+        if: ${{ hashFiles('delta-out/*') != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ steps.rel.outputs.tag }}" delta-out/* --clobber
 
       - name: Upload the web edition to the release
         env:

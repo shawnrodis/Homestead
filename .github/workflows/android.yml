@@ -3,13 +3,33 @@ name: Build Companion Android
 # Homestead Companion APK. Releases are tagged companion-vX.Y.Z
 # and are always full releases, never prereleases; this
 # workflow just builds the APK artifact.
+#
+# Cache (patched 2026-12-31): exact-key only — OS/arch, JDK,
+# and the hash of every Gradle build file. No restore-keys:
+# a partial restore of compiled artifacts is how a stale
+# object ships. Hit/miss, key, and build duration are logged
+# every run. The weekly scheduled run skips the cache: the
+# cold-build baseline (dispatch with cold=true likewise).
+# Post-build verification is fail-closed: APK filename,
+# versionName inside the APK, size, and SHA-256.
 on:
   push:
     branches: [main]
     paths:
       - 'android/**'
+      - 'tools/delta_manifest.py'
+      - 'tools/test_delta_manifest.py'
       - '.github/workflows/android.yml'
   workflow_dispatch:
+    inputs:
+      cold:
+        description: "Cold build (skip cache) for baseline timing"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly cold-build baseline (cache skipped, see below).
+    - cron: "23 6 * * 1"
 
 jobs:
   build-android:
@@ -20,6 +40,33 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Compute cache key
+        id: cachekey
+        run: |
+          jdk=$(java -version 2>&1 | head -1 | tr -cs 'A-Za-z0-9._-' '-')
+          key="android-$(uname -s)-$(uname -m)-jdk17-${jdk}-${{ hashFiles('android/app/build.gradle.kts', 'android/build.gradle.kts', 'android/settings.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "cache: key=$key"
+      - name: Restore Gradle cache (exact key only)
+        id: cache
+        if: ${{ github.event_name != 'schedule' && inputs.cold != true }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.cachekey.outputs.key }}
+      - name: Log cache result
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.cold }}" = "true" ]; then
+            hit="cold-baseline (cache skipped)"
+          elif [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            hit="hit"
+          else
+            hit="miss"
+          fi
+          echo "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}"
+          echo "cache: hit=$hit key=${{ steps.cachekey.outputs.key }}" >> "$GITHUB_STEP_SUMMARY"
       # ubuntu-latest already carries the Android SDK; just make
       # sure the platform/build-tools this app targets exist.
       - name: Ensure Android SDK packages
@@ -29,7 +76,10 @@ jobs:
             "platforms;android-35" "build-tools;35.0.0" >/dev/null
       - name: Run unit tests
         working-directory: android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: |
+          t=$SECONDS
+          ./gradlew :app:testDebugUnitTest --no-daemon
+          echo "cache: test_duration_s=$((SECONDS-t))"
       - name: Decode signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -42,15 +92,66 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          t=$SECONDS
+          ./gradlew :app:assembleRelease --no-daemon
+          secs=$((SECONDS-t))
+          echo "cache: build_duration_s=$secs"
+          echo "build_duration_s=$secs" >> "$GITHUB_STEP_SUMMARY"
       - name: Stage APK with release name
+        id: stage
         run: |
           version=$(grep -oP 'versionName = "\K[^"]+' android/app/build.gradle.kts)
           mkdir -p out
           cp android/app/build/outputs/apk/release/app-release.apk \
             "out/Homestead-Companion-v${version}.apk"
           ls -la out
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Fail-closed post-build verification: the APK's own
+      # versionName matches the release filename, size and
+      # SHA-256 are on the record.
+      - name: Verify APK (version, size, SHA-256)
+        run: |
+          version="${{ steps.stage.outputs.version }}"
+          apk="out/Homestead-Companion-v${version}.apk"
+          test -s "$apk"
+          badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" | head -1)
+          echo "verify: $badging"
+          case "$badging" in
+            *"versionName='$version'"*) ;;
+            *) echo "APK versionName does not match $version"; exit 1 ;;
+          esac
+          size=$(stat -c%s "$apk")
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          echo "verify: $apk version=$version size=$size sha256=$hash"
+          echo "verify: $apk version=$version size=$size sha256=$hash" >> "$GITHUB_STEP_SUMMARY"
+      # Delta producer (patched 2026-12-31): bsdiff deltas
+      # from the APK this build replaces on the companion
+      # release (patch-to-patch) and from the previous
+      # companion release, merged into delta-manifest.json.
+      # Artifacts beside the APK; whoever uploads the APK
+      # uploads these with it. Producer failure never blocks
+      # the full APK — consumers full-download — but is loud.
+      - name: Generate delta update assets
+        if: ${{ github.event_name != 'schedule' }}
+        continue-on-error: true
+        run: |
+          python3 -m venv "$RUNNER_TEMP/delta-venv"
+          "$RUNNER_TEMP/delta-venv/bin/pip" install --quiet bsdiff4
+          "$RUNNER_TEMP/delta-venv/bin/python" tools/test_delta_manifest.py
+          "$RUNNER_TEMP/delta-venv/bin/python" tools/delta_manifest.py \
+            --app homestead-companion \
+            --version "${{ steps.stage.outputs.version }}" \
+            --tag "companion-v${{ steps.stage.outputs.version }}" \
+            --tag-prefix companion-v \
+            --platform android \
+            --asset "out/Homestead-Companion-v${{ steps.stage.outputs.version }}.apk" \
+            --out-dir delta-out
+          ls -la delta-out
       - uses: actions/upload-artifact@v4
         with:
           name: homestead-companion-apk
-          path: out/*.apk
+          path: |
+            out/*.apk
+            delta-out/*
+          if-no-files-found: error
