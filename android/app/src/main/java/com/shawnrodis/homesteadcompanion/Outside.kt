@@ -782,7 +782,11 @@ class UdpHs1Session(
         val datagrams = sendData(req.toString().toByteArray(Charsets.UTF_8))
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            if (entry.first.await(700, TimeUnit.MILLISECONDS)) {
+            if (entry.first.await(
+                    minOf(700L, (deadline -
+                        System.currentTimeMillis())
+                        .coerceAtLeast(1L)),
+                    TimeUnit.MILLISECONDS)) {
                 return entry.second[0] ?: throw ApiException("outside session closed")
             }
             if (System.currentTimeMillis() >= deadline) {
@@ -887,6 +891,7 @@ object UdpEndpoint {
     fun punch(
         ctx: Context, pc: PairedPc, token: String,
         targets: List<InetSocketAddress>, budgetMs: Long,
+        deadlineMs: Long? = null,
     ): UdpHs1Session? {
         ensure(ctx, rebind = true)
         val keys = Hs1Keys(token)
@@ -894,7 +899,11 @@ object UdpEndpoint {
         val hello = Hs1.makeHello(keys, clientNonce, randomBytes(12),
             nowSecs(), pc.machineId, "companion")
         val helloPacket = packet(Hs1.T_HELLO, ByteArray(8), 0, 0, 1, hello)
-        val deadline = System.currentTimeMillis() + budgetMs
+        // Hard deadline wins over the budget: setup
+        // time (ensure/rebind) counts against the rung.
+        val deadline = minOf(
+            System.currentTimeMillis() + budgetMs,
+            deadlineMs ?: Long.MAX_VALUE)
         for (target in targets) {
             pendingInit[target] = PendingInit(clientNonce, pc.machineId, pc.id,
                 deadline + 5000)
@@ -923,7 +932,10 @@ object UdpEndpoint {
                 }
             }
             for (target in targets) sendRaw(helloPacket, target)
-            Thread.sleep(500)
+            Thread.sleep(minOf(500L,
+                deadlineRemainingMs(deadline,
+                    System.currentTimeMillis())
+                    .coerceAtLeast(1L)))
         }
         DiagLog.log(ctx, "outside: punch window ended without a session (${pc.name})")
         return targets.firstNotNullOfOrNull { sessions[it]?.takeIf { s -> s.pcId == pc.id } }
@@ -1757,13 +1769,46 @@ object Routes {
                             "${maskHost(advertised)} differs from " +
                             "paired ${maskHost(pc.host)}; trying both")
                 var lastErr: Exception? = null
-                val rungStart = System.currentTimeMillis()
+                // Hard LAN deadline: known-address
+                // connects, the GET retry inside
+                // Http.request, broadcast discovery and
+                // the HS1 request after it all share
+                // attemptDeadlineMs. Discovery keeps a
+                // reserved slice on manual/test calls so
+                // a hanging connect cannot starve it —
+                // and nothing floors itself past the
+                // deadline (field 2026-12-31:
+                // cap_ms=4200 actual_ms=9478, ladder
+                // budget 9000 exhausted, Apps 23 s).
+                val manualOrTest = explicitTest ||
+                    urgency == RouteUrgency.MANUAL
+                val discoveryReserve =
+                    lanDiscoveryReserveMs(
+                        timeoutMs.toLong(), manualOrTest)
+                // Known connects cap at the rung timeout
+                // even on explicit Test routes (whose
+                // attempt window is longer for
+                // discovery); discovery may use the rest.
+                val knownDeadlineMs = minOf(
+                    attemptDeadlineMs,
+                    attemptStartMs + timeoutMs) -
+                    discoveryReserve
+                val knownStartMs =
+                    System.currentTimeMillis()
+                var discoveryMs = 0L
+                var discoveryRan = false
                 for ((index, host) in targets.withIndex()) {
-                    val left = timeoutMs -
-                        (System.currentTimeMillis() - rungStart).toInt()
-                    if (left < 400 && index > 0) break
-                    val perTarget = if (targets.size > 1 && index == 0)
-                        minOf(left, 1_500) else maxOf(left, 400)
+                    val leftKnown = deadlineRemainingMs(
+                        knownDeadlineMs,
+                        System.currentTimeMillis())
+                    if (leftKnown < 300) break
+                    // Targets share the known-address
+                    // phase; later targets keep a slice.
+                    val perTarget = subBudgetMs(leftKnown,
+                        (targets.size - index - 1) * 600L,
+                        if (targets.size > 1 && index == 0)
+                            1_500L else leftKnown)
+                    if (perTarget < 200) break
                     val urlHost = if (host.contains(':')) "[$host]" else host
                     try {
                         val r = Http.request(method,
@@ -1775,7 +1820,11 @@ object Routes {
                                 "Content-Type" to "application/json",
                             ),
                             body = body?.toString(),
-                            timeoutMs = perTarget)
+                            timeoutMs = perTarget.toInt(),
+                            deadlineMs = minOf(
+                                knownDeadlineMs,
+                                System.currentTimeMillis() +
+                                    perTarget))
                         if (host != pc.host) {
                             DiagLog.log(ctx, "routes: ${pc.name} LAN " +
                                 "answered at advertised " +
@@ -1790,30 +1839,49 @@ object Routes {
                         lastErr = e
                     }
                 }
-                // Broadcast discovery (manual/test calls):
-                // every known address failed, so knock on the
-                // subnet broadcast — the desktop answers from
+                val knownMs = System.currentTimeMillis() -
+                    knownStartMs
+                // Broadcast discovery: every known
+                // address failed, so knock on the subnet
+                // broadcast — the desktop answers from
                 // wherever DHCP put it. Authenticated HS1
                 // hello, machine-pinned; only this desktop
-                // can ack. Source logged for recovery proof.
+                // can ack. Runs inside the reserved slice
+                // (or whatever a fast refusal left), never
+                // past the rung deadline.
                 val phoneLan = FindPhone.lanIp()
-                val discoveryLeft = remainingMs().toInt()
-                if (explicitTest || discoveryLeft >= 1_400) {
+                val discoveryLeft = remainingMs()
+                if (discoveryLeft >= 700) {
                     val bTargets = broadcastTargets(phoneLan ?: "")
                         .map { InetSocketAddress(
                             InetAddress.getByName(it), pc.port) }
                     if (bTargets.isNotEmpty()) {
+                        discoveryRan = true
+                        val discoveryStartMs =
+                            System.currentTimeMillis()
                         DiagLog.log(ctx, "routes: ${pc.name} LAN " +
                             "discovery broadcast " +
                             "(known addresses failed; phone_lan=" +
-                            "${maskHost(phoneLan ?: "")})")
-                        // Reserve 600 ms for the HS1
-                        // request after discovery answers.
-                        val session = UdpEndpoint.punch(ctx, pc, token,
-                            bTargets,
-                            subBudgetMs(remainingMs(),
-                                if (explicitTest) 0 else 600,
-                                4_000).coerceAtLeast(800))
+                            "${maskHost(phoneLan ?: "")} " +
+                            "cap_ms=$timeoutMs " +
+                            "known_ms=$knownMs " +
+                            "discovery_left_ms=" +
+                            "$discoveryLeft)")
+                        // Reserve 400 ms for the HS1
+                        // request after discovery answers;
+                        // the punch itself is deadline-
+                        // capped, no floor past it.
+                        val punchBudget = subBudgetMs(
+                            remainingMs(), 400, 4_000)
+                        val session = if (punchBudget < 200)
+                            null else UdpEndpoint.punch(
+                            ctx, pc, token, bTargets,
+                            punchBudget,
+                            deadlineMs = attemptDeadlineMs -
+                                400)
+                        discoveryMs =
+                            System.currentTimeMillis() -
+                                discoveryStartMs
                         if (session != null) {
                             val foundHost = session.peer.address
                                 ?.hostAddress ?: ""
@@ -1826,13 +1894,21 @@ object Routes {
                             return hs1Request(pc, session, method,
                                 path, body, requestId,
                                 remainingMs().toInt()
-                                    .coerceAtLeast(400))
+                                    .coerceAtLeast(1))
                         }
                         DiagLog.log(ctx, "routes: ${pc.name} LAN " +
                             "discovery broadcast unanswered")
                     }
                 }
                 OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
+                logThrottled(ctx, "lan-cap-${pc.id}",
+                    "routes: ${pc.name} LAN failed " +
+                        "cap_ms=$timeoutMs actual_ms=" +
+                        "${System.currentTimeMillis() - attemptStartMs} " +
+                        "known_ms=$knownMs " +
+                        "discovery_ms=$discoveryMs " +
+                        "discovery_ran=$discoveryRan " +
+                        "targets=${targets.size}")
                 throw RouteFailure(rung,
                     "LAN unreachable (${lastErr?.javaClass?.simpleName}" +
                         if (targets.size > 1)
@@ -1866,8 +1942,9 @@ object Routes {
                         body = body?.toString(),
                             timeoutMs = minOf(
                                 remainingMs().toInt()
-                                    .coerceAtLeast(400),
-                                5000))
+                                    .coerceAtLeast(1),
+                                5000),
+                            deadlineMs = attemptDeadlineMs)
                 } catch (e: Exception) {
                     throw RouteFailure(rung,
                         "tunnel is up but ${pc.name} did not answer at its LAN address (${e.javaClass.simpleName})")
@@ -2113,7 +2190,7 @@ object Routes {
                 .put("_peer", Power.peerJson())
         val (status, respBody) = session.request(
             requestId, method, path, payload,
-            timeoutMs.toLong().coerceAtLeast(400))
+            timeoutMs.toLong().coerceAtLeast(1))
         if (status == 401)
             throw ApiException("${pc.name} refused the pairing — pair with it again.")
         if (status != 200)
@@ -2641,6 +2718,14 @@ object Routes {
                                 "direct routes unaffected")
                     } else rungCooldownMs.remove("${pc.id}|$rung")
                     outcomes[rung] = e.message ?: "failed"
+                    if ((rungTimings[rung] ?: 0) >
+                        (rungCaps[rung] ?: Long.MAX_VALUE) + 250)
+                        DiagLog.log(ctx, "routes: CAP OVERRUN " +
+                            "${pc.name} rung=${rung.label} " +
+                            "cap_ms=${rungCaps[rung]} " +
+                            "actual_ms=${rungTimings[rung]} " +
+                            "budget_ms=" +
+                            "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)}")
                     logThrottled(ctx, "rung-${pc.id}-${rung.label}",
                         "routes: ${pc.name} ${rung.label} failed — ${e.message} " +
                             "cap_ms=${rungCaps[rung] ?: -1} " +

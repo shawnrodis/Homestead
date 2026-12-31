@@ -44,14 +44,37 @@ object Http {
         body: String? = null,
         followRedirects: Boolean = true,
         timeoutMs: Int = 30000,
+        // Hard epoch deadline for the WHOLE request,
+        // retry included. Without it a GET retry took
+        // timeoutMs a second time and connect+read each
+        // took it in full — a 4200 ms LAN cap ran
+        // 9478 ms (field 2026-12-31).
+        deadlineMs: Long? = null,
     ): HttpResult {
+        fun remaining(): Long = deadlineMs?.let {
+            deadlineRemainingMs(it,
+                System.currentTimeMillis()) }
+            ?: timeoutMs.toLong()
+        fun attemptTimeout(): Int =
+            minOf(timeoutMs.toLong(), remaining())
+                .toInt()
+        if (remaining() <= 0L)
+            throw java.net.SocketTimeoutException(
+                "request deadline already passed")
         try {
             return requestOnce(method, url, headers, body,
-                followRedirects, timeoutMs)
+                followRedirects, attemptTimeout(),
+                deadlineMs)
         } catch (e: java.io.IOException) {
-            if (method != "GET") throw e
+            // The pooled-connection retry shares the
+            // deadline: only with real time left, and
+            // only for what is left — never a fresh
+            // full timeout.
+            if (method != "GET" || remaining() < 400L)
+                throw e
             return requestOnce(method, url, headers, body,
-                followRedirects, timeoutMs)
+                followRedirects, attemptTimeout(),
+                deadlineMs)
         }
     }
 
@@ -61,12 +84,44 @@ object Http {
         body: String?,
         followRedirects: Boolean,
         timeoutMs: Int,
+        deadlineMs: Long? = null,
     ): HttpResult {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.instanceFollowRedirects = followRedirects
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
+        // Each phase is bounded by what is left, and a
+        // watchdog disconnects at the deadline so
+        // connect-then-read cannot stack two timeouts
+        // past the cap.
+        conn.connectTimeout = timeoutMs.coerceAtLeast(1)
+        conn.readTimeout = timeoutMs.coerceAtLeast(1)
+        val done = java.util.concurrent.atomic
+            .AtomicBoolean(false)
+        if (deadlineMs != null) {
+            val waitMs = deadlineRemainingMs(deadlineMs,
+                System.currentTimeMillis())
+            Thread {
+                try { Thread.sleep(waitMs) }
+                catch (e: InterruptedException) {}
+                if (!done.get()) try { conn.disconnect() }
+                    catch (e: Exception) {}
+            }.apply { isDaemon = true
+                name = "http-deadline"; start() }
+        }
+        try {
+            return requestConnected(conn, method, headers,
+                body, timeoutMs, deadlineMs)
+        } finally { done.set(true) }
+    }
+
+    private fun requestConnected(
+        conn: HttpURLConnection,
+        method: String,
+        headers: Map<String, String>,
+        body: String?,
+        timeoutMs: Int,
+        deadlineMs: Long?,
+    ): HttpResult {
         headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
         if (body != null) {
             conn.doOutput = true

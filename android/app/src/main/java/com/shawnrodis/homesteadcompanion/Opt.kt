@@ -895,6 +895,30 @@ fun subBudgetMs(remainingMs: Long, reserveMs: Long,
     minOf(capMs, remainingMs - reserveMs)
         .coerceAtLeast(0L)
 
+/** LAN discovery slice inside the LAN rung cap (pure):
+ *  known-address connects may not eat the whole cap on
+ *  manual/test calls — broadcast discovery (punch +
+ *  request) keeps a reserved share of the same cap, so
+ *  discovery and connects share one hard deadline
+ *  instead of stacking past it (field 2026-12-31:
+ *  cap_ms=4200 actual_ms=9478). Polling keeps the full
+ *  cap for known addresses; discovery there only runs
+ *  when a fast refusal leaves room. Small caps reserve
+ *  nothing — a slice too thin to answer helps nobody. */
+fun lanDiscoveryReserveMs(capMs: Long,
+                          manualOrTest: Boolean): Long {
+    if (!manualOrTest || capMs < 2_400L) return 0L
+    return minOf(1_600L, capMs / 3)
+}
+
+/** Milliseconds left until an epoch deadline (pure);
+ *  never negative. Every sub-attempt inside a rung
+ *  (connect, GET retry, discovery punch, request)
+ *  budgets from this, never from the rung cap afresh. */
+fun deadlineRemainingMs(deadlineMs: Long,
+                        nowMs: Long): Long =
+    (deadlineMs - nowMs).coerceAtLeast(0L)
+
 /** Broadcast discovery targets for a phone LAN address:
  *  subnet broadcast (assumes /24, the home norm) plus the
  *  limited broadcast. Empty when not on a LAN. Pure. */

@@ -792,6 +792,20 @@ object Fleet {
         }
         val absent = sections.filter {
             it.status != "included" }
+        // Dedupe (field 2026-12-31): one unreachable
+        // computer repeated its full route error on
+        // all 13 sections, bloating the bundle. A long
+        // reason shared by 2+ sections of one group is
+        // printed once as that group's manifest error;
+        // each section keeps a short pointer. Short
+        // reasons (asleep/off naming) stay per section.
+        // Counts above are untouched.
+        fun reasonOf(s: BundleSection) =
+            s.reason ?: s.error ?: "no reason recorded"
+        val shared = absent.groupBy {
+            (it.group ?: "ungrouped") to reasonOf(it) }
+            .filter { (key, gs) ->
+                gs.size >= 2 && key.second.length > 120 }
         return buildString {
             append("manifest: expected=$expected " +
                 "included=$included missing=$missing " +
@@ -801,12 +815,23 @@ object Fleet {
             append("manifest per-group: $perGroup\n")
             if (absent.isEmpty())
                 append("manifest missing: none")
-            else append("manifest missing/failed: " +
-                absent.joinToString("; ") {
-                    "${it.title} [${it.status}: " +
-                        "${it.reason ?: it.error
-                            ?: "no reason recorded"}]"
-                })
+            else {
+                append("manifest missing/failed: " +
+                    absent.joinToString("; ") {
+                        val key = (it.group
+                            ?: "ungrouped") to reasonOf(it)
+                        val shown = if (key in shared)
+                            "see manifest error " +
+                                (it.group ?: "ungrouped")
+                        else reasonOf(it)
+                        "${it.title} [${it.status}: $shown]"
+                    })
+                for ((key, gs) in shared) {
+                    append("\nmanifest error ${key.first}: " +
+                        "${key.second} (shared by " +
+                        "${gs.size} sections)")
+                }
+            }
         }
     }
 
@@ -3491,7 +3516,20 @@ object Fleet {
     private fun unreachableSections(pc: PairedPc,
                                     reason: String,
                                     homestead: BundleSection?
-                                        = null)
+                                        = null,
+                                    // Short per-section
+                                    // reason; the full
+                                    // error lives once,
+                                    // on the inventory
+                                    // section (field
+                                    // 2026-12-31: 13 copies
+                                    // bloated the bundle).
+                                    shortReason: String =
+                                        "computer unreachable " +
+                                        "— asleep, off, or " +
+                                        "no direct route " +
+                                        "(full error in " +
+                                        "version inventory)")
         : List<BundleSection> {
         val sections = mutableListOf<BundleSection>()
         sections += BundleSection(
@@ -3505,9 +3543,9 @@ object Fleet {
             }
             sections += BundleSection(
                 "$label logs — ${pc.name}",
-                "(not fetched — $reason)",
+                "(not fetched — $shortReason)",
                 status = "missing",
-                reason = "computer unreachable: $reason",
+                reason = shortReason,
                 group = pc.name)
         }
         return sections
@@ -3580,7 +3618,14 @@ object Fleet {
                     group = pc.name)
             }
             val sections = unreachableSections(pc,
-                reason, homestead)
+                reason, homestead,
+                shortReason = if (status == null)
+                    "computer unreachable — asleep, off, " +
+                        "or no direct route (full error " +
+                        "in version inventory)"
+                else "catalog failed — computer " +
+                    "answered but sent no catalog " +
+                    "(full error in version inventory)")
             logSectionCounts(ctx, pc.name, sections)
             DiagLog.log(ctx, "copy-all-logs: ${pc.name} " +
                 "outcome=" +
@@ -4029,7 +4074,11 @@ object Fleet {
                     unreachableLabel(pc.name, proof) +
                     "; elapsed_ms=$elapsed"
                 val timedOut =
-                    unreachableSections(pc, reason)
+                    unreachableSections(pc, reason,
+                        shortReason = "computer timed " +
+                            "out — asleep, off, or no " +
+                            "direct route (full error " +
+                            "in version inventory)")
                 logSectionCounts(ctx, pc.name, timedOut)
                 DiagLog.log(ctx, "copy-all-logs: " +
                     "${pc.name} outcome=timeout " +

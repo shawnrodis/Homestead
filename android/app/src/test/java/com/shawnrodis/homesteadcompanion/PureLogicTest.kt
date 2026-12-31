@@ -2137,6 +2137,89 @@ class CopyAllDeliveryTest {
             30_000..90_000)
     }
 
+    @Test fun manifestDedupesSharedFullError() {
+        // Field 2026-12-31: asleep Mac repeated its
+        // full route error on all 13 sections.
+        val full = "BOSS MAC unreachable — asleep, " +
+            "off, or no direct route; last proof 2h " +
+            "ago. Routes: LAN: unreachable; VPN: " +
+            "skipped; IPv6: no address; Mapped: no " +
+            "presence; Punch: no candidate"
+        val sections = listOf(
+            Fleet.BundleSection(
+                "BOSS MAC — version inventory", null,
+                full, status = "failed", reason = full,
+                group = "BOSS MAC")) +
+            Fleet.EXPECTED_FLEET_APPS.map { (_, label) ->
+                Fleet.BundleSection(
+                    "$label logs — BOSS MAC",
+                    "(not fetched — computer " +
+                        "unreachable — asleep, off, " +
+                        "or no direct route (full " +
+                        "error in version inventory))",
+                    status = "missing",
+                    reason = "computer unreachable — " +
+                        "asleep, off, or no direct " +
+                        "route (full error in " +
+                        "version inventory)",
+                    group = "BOSS MAC") }
+        val manifest = Fleet.bundleManifest(
+            sections, sections.size)
+        // Counts unchanged and reconciled.
+        assertTrue(manifest, manifest.contains(
+            "expected=13 included=0 missing=12 " +
+                "failed=1"))
+        assertTrue(manifest, manifest.contains(
+            "reconcile=ok"))
+        // Full error exactly once; short reason kept
+        // per section with honest asleep/off naming.
+        assertEquals(manifest, 1,
+            manifest.split(full).size - 1)
+        assertEquals(manifest, 12,
+            manifest.split("computer unreachable — " +
+                "asleep, off").size - 1)
+        // A long reason shared verbatim also dedupes
+        // to one manifest error line.
+        val sharedSections = (1..3).map {
+            Fleet.BundleSection("App$it logs — MAC",
+                null, full, status = "failed",
+                reason = full, group = "MAC") }
+        val sharedManifest = Fleet.bundleManifest(
+            sharedSections, 3)
+        assertEquals(sharedManifest, 1,
+            sharedManifest.split(full).size - 1)
+        assertTrue(sharedManifest, sharedManifest
+            .contains("manifest error MAC:"))
+        assertTrue(sharedManifest, sharedManifest
+            .contains("shared by 3 sections"))
+        assertTrue(sharedManifest, sharedManifest
+            .contains("[failed: see manifest " +
+                "error MAC]"))
+        assertTrue(sharedManifest, sharedManifest
+            .contains("reconcile=ok"))
+    }
+
+    @Test fun lanCapSharedByConnectAndDiscovery() {
+        // Field 2026-12-31: cap 4200, actual 9478.
+        // Discovery keeps a slice of the same cap.
+        assertEquals(1_400L,
+            lanDiscoveryReserveMs(4_200, true))
+        assertEquals(1_600L,
+            lanDiscoveryReserveMs(6_000, true))
+        assertEquals(0L,
+            lanDiscoveryReserveMs(4_200, false))
+        assertEquals(0L,
+            lanDiscoveryReserveMs(1_500, true))
+        // Known phase + discovery reserve = cap.
+        assertEquals(4_200L, 4_200L -
+            lanDiscoveryReserveMs(4_200, true) +
+            lanDiscoveryReserveMs(4_200, true))
+        assertEquals(0L,
+            deadlineRemainingMs(1_000, 2_000))
+        assertEquals(500L,
+            deadlineRemainingMs(1_500, 1_000))
+    }
+
     @Test fun copyAllManifestNamesUnreachable() {
         val sections = listOf(
             Fleet.BundleSection("Companion — phone",
