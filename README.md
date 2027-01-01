@@ -154,7 +154,17 @@ Reality got the last installer — Last update: delta,
 full (with the fallback reason when a delta fell back),
 or cache — read from Launching Reality's download_path
 through the desktop broker, with the raw value in
-diagnostics and the Copy all logs inventory. Full notes: [desktop](https://github.com/shawnrodis/Homestead/releases/tag/v2.11.0) · [Companion](https://github.com/shawnrodis/Homestead/releases/tag/companion-v0.14.0). Older versions are on the [Releases page](https://github.com/shawnrodis/Homestead/releases).
+diagnostics and the Copy all logs inventory. Patched
+2026-12-31: Apps tile icons stop 404ing — the broker
+searches every Launching Reality folder for the icon
+cache (not just the one holding state.json), Companion's
+tile uses Homestead's cached icon, and a fingerprint is
+only advertised for a real PNG. A missing icon backs off
+for 6 hours on the phone with one summary log line per
+computer instead of an error per tile. Homestead's own
+log_source/mtime/size are real values in the catalog and
+Copy all logs bundle, and loopback self-probes are
+labeled as such instead of an older Companion. Full notes: [desktop](https://github.com/shawnrodis/Homestead/releases/tag/v2.11.0) · [Companion](https://github.com/shawnrodis/Homestead/releases/tag/companion-v0.14.0). Older versions are on the [Releases page](https://github.com/shawnrodis/Homestead/releases).
 
 ## Build from source
 

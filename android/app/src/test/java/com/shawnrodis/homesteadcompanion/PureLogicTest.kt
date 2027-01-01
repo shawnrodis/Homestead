@@ -1248,6 +1248,25 @@ class DiagLogHealthTest {
         assertTrue(h.endsWith("errors_recent=3"))
         assertEquals(2, DiagLog.recentErrorCount(
             listOf("ok", "x failed", "ERROR y")))
+        // Icon negative cache: active until expiry, and
+        // the summary line must not count as an error.
+        assertTrue(Fleet.iconMissActive(2000L, 1000L))
+        assertTrue(!Fleet.iconMissActive(1000L, 1000L))
+        assertTrue(!Fleet.iconMissActive(null, 1000L))
+        val missLine = Fleet.iconMissLogLine(
+            "DESKTOP", "picket", 404)
+        assertEquals(0, DiagLog.recentErrorCount(
+            listOf(missLine)))
+        assertTrue(missLine.contains("backed off 6h"))
+        assertTrue(Fleet.downloadPathBundleValue(null)
+            .startsWith("none-recorded"))
+        assertEquals("delta 12 bytes",
+            Fleet.downloadPathBundleValue("delta 12 bytes"))
+        assertTrue(Fleet.logSourceBundleValue(null)
+            .contains("older build"))
+        assertEquals("Homestead/diagnostics.log",
+            Fleet.logSourceBundleValue(
+                "Homestead/diagnostics.log"))
         assertEquals(3000L, DiagLog.uiStallMs(3000, 500))
         assertEquals(null, DiagLog.uiStallMs(600, 500))
         assertEquals(null, DiagLog.uiStallMs(60_000, 500))

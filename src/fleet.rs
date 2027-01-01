@@ -375,6 +375,14 @@ fn candidate_paths_for(app: &FleetApp, root: &ProfileRoot,
         }).collect()
     };
     match app.slug {
+        // Homestead's own GUI diagnostics file:
+        // config dir/diagnostics.log (Roaming on Windows,
+        // Application Support on Mac — root.roaming is
+        // both). Without a candidate the catalog/bundle
+        // could only print log_source/mtime unknown for
+        // Homestead itself (field 2026-12-31).
+        "homestead" => vec![root.roaming.join("Homestead")
+            .join("diagnostics.log")],
         "picket" => vec![root.roaming.join("Picket")
             .join("diagnostics.log")],
         "utilitycloset" => vec![root.roaming.join("UtilityCloset")
@@ -1350,14 +1358,14 @@ pub fn lr_catalog_authority(lr: &Value, now: u64)
 /// Catalog metadata for every registry app. No absolute
 /// paths (log_source is candidate-relative only).
 pub fn catalog_json(roots: &[ProfileRoot], lr: &Value) -> Vec<Value> {
-    catalog_json_with_base(roots, lr, None)
+    catalog_json_with_base(roots, lr, &[])
 }
 
 /// Catalog with the LR base dir, so tiles can carry an
 /// icon fingerprint (the icon bytes ride /power/lr-icon,
 /// phone-cached by this fingerprint).
 pub fn catalog_json_with_base(
-    roots: &[ProfileRoot], lr: &Value, base: Option<&Path>,
+    roots: &[ProfileRoot], lr: &Value, bases: &[PathBuf],
 ) -> Vec<Value> {
     FLEET_APPS.iter().map(|app| {
         let (lr_installed, installed_version, latest) =
@@ -1367,8 +1375,6 @@ pub fn catalog_json_with_base(
              log_source) =
             if app.kind == "phone_web_only" {
                 ("phone_web_only", None, None, None, None)
-            } else if app.slug == "homestead" {
-                ("available", None, None, None, None)
             } else {
                 match find_app_log(app, roots) {
                     Some(path) => {
@@ -1384,6 +1390,13 @@ pub fn catalog_json_with_base(
                         ("available", mt, size, crash,
                          Some(log_source_label(&path)))
                     }
+                    // Homestead's log also lives in the
+                    // serving process's ring, so it is
+                    // available even with no diagnostics
+                    // file yet — say so instead of unknown.
+                    None if app.slug == "homestead" =>
+                        ("available", None, None, None,
+                         Some("in-memory ring (no Homestead/diagnostics.log found)".to_string())),
                     None => ("not_found", None, None, None,
                              None),
                 }
@@ -1422,8 +1435,8 @@ pub fn catalog_json_with_base(
             "installed_patch_at": entry
                 .map(|e| e["installed_patch_at"].clone())
                 .unwrap_or(Value::Null),
-            "icon_fingerprint": base
-                .and_then(|b| icon_fingerprint(b, app)),
+            "icon_fingerprint":
+                icon_fingerprint_in(bases, app),
             "last_updated_at": entry
                 .map(|e| e["last_updated_at"].clone())
                 .unwrap_or(Value::Null),
@@ -1508,10 +1521,20 @@ pub fn catalog_json_with_base(
 /// tiles show the real icon; slug-only, fixed repo name,
 /// PNG magic checked, size capped. None = no icon cached
 /// (Companion falls back to an initial-letter tile).
+/// Icon-cache repo name for a tile. Companion shares
+/// Homestead's icon and LR never caches a
+/// HomesteadCompanion icon (its own UI maps the tile to
+/// Homestead), so the broker must map it too — looking
+/// for HomesteadCompanion.png 404'd every time.
+fn icon_repo(app: &FleetApp) -> &'static str {
+    if app.slug == "companion" { "Homestead" }
+    else { app.lr_id }
+}
+
 pub fn find_app_icon(base: &Path, app: &FleetApp)
     -> Option<PathBuf> {
     let icons = base.join("cache").join("icons");
-    let prefix = format!("{}-", app.lr_id);
+    let prefix = format!("{}-", icon_repo(app));
     let mut thumbs: Vec<(u64, PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(icons.join("thumbs")) {
         for e in entries.flatten() {
@@ -1540,7 +1563,7 @@ pub fn find_app_icon(base: &Path, app: &FleetApp)
     if let Some((_, path)) = thumbs.into_iter().next() {
         return Some(path);
     }
-    let raw = icons.join(format!("{}.png", app.lr_id));
+    let raw = icons.join(format!("{}.png", icon_repo(app)));
     match std::fs::metadata(&raw) {
         Ok(m) if m.is_file() && m.len() <= 512 * 1024 => Some(raw),
         _ => None,
@@ -1573,6 +1596,68 @@ pub fn icon_b64(base: &Path, app: &FleetApp) -> Option<String> {
     use base64::Engine as _;
     read_app_icon(base, app).map(|b|
         base64::engine::general_purpose::STANDARD.encode(b))
+}
+
+/// Every LR base that could hold the icon cache, chosen
+/// state base first. The state base is picked by newest
+/// state.json across profiles/Documents candidates, but
+/// LR's icon cache lives in LR's own app dir — when the
+/// two disagree (Documents vs OneDrive Documents, a
+/// migrated Mac folder, service profile scan vs GUI),
+/// looking only in the state base 404'd every tile icon
+/// on every computer (field 2026-12-31, errors_recent=42
+/// from the repeated misses). Search them all; the
+/// catalog fingerprint and the icon endpoint use this
+/// same list, so an advertised fingerprint is servable.
+pub fn lr_icon_bases(roots: &[ProfileRoot],
+                     chosen: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(c) = chosen { bases.push(c.to_path_buf()); }
+    for b in lr_base_dirs_for(roots,
+            cfg!(target_os = "macos")) {
+        if !bases.contains(&b) { bases.push(b); }
+    }
+    bases
+}
+
+fn png_magic_ok(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut buf = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf)).is_ok()
+        && &buf[1..4] == b"PNG"
+}
+
+/// First servable icon across bases. A candidate whose
+/// bytes are not PNG is skipped, never advertised:
+/// fingerprint-from-metadata + magic-checked read was
+/// another way to advertise an icon that then 404s.
+pub fn find_app_icon_in(bases: &[PathBuf], app: &FleetApp)
+    -> Option<PathBuf> {
+    bases.iter().filter_map(|b| find_app_icon(b, app))
+        .find(|p| png_magic_ok(p))
+}
+
+pub fn icon_fingerprint_in(bases: &[PathBuf],
+                           app: &FleetApp) -> Option<String> {
+    let path = find_app_icon_in(bases, app)?;
+    let (mtime, size) = file_stamp(&path)?;
+    let secs = mtime.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    Some(format!("{size}-{secs}"))
+}
+
+pub fn icon_b64_in(bases: &[PathBuf], app: &FleetApp)
+    -> Option<String> {
+    use base64::Engine as _;
+    let path = find_app_icon_in(bases, app)?;
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() > 512 * 1024 || bytes.len() < 8
+        || &bytes[1..4] != b"PNG" {
+        return None;
+    }
+    Some(base64::engine::general_purpose::STANDARD
+        .encode(bytes))
 }
 
 // ---- query parsing ----
@@ -2584,6 +2669,40 @@ mod tests {
         assert!(icon_b64(&base, picket).is_some());
         assert!(icon_b64(&base,
             fleet_app("toolbox").unwrap()).is_none());
+        // Companion tile maps to Homestead's cached icon
+        // (LR never caches HomesteadCompanion).
+        let icons = base.join("cache").join("icons");
+        std::fs::write(icons.join("Homestead.png"),
+            b"\x89PNG\r\n\x1a\nhomestead-icon").unwrap();
+        assert!(icon_b64(&base,
+            fleet_app("companion").unwrap()).is_some());
+        // Multi-base: icon in the second base is found
+        // and fingerprinted; a non-PNG candidate is
+        // never advertised.
+        let empty = dir.join("empty-base");
+        std::fs::create_dir_all(&empty).unwrap();
+        let bases = vec![empty.clone(), base.clone()];
+        assert!(icon_b64_in(&bases, picket).is_some());
+        assert!(icon_fingerprint_in(&bases, picket).is_some());
+        std::fs::write(icons.join("Toolbox.png"),
+            b"not a png at all").unwrap();
+        assert!(icon_fingerprint_in(&bases,
+            fleet_app("toolbox").unwrap()).is_none());
+        assert!(icon_b64_in(&bases,
+            fleet_app("toolbox").unwrap()).is_none());
+        // Homestead's own log meta in the catalog: real
+        // source/mtime when diagnostics.log exists.
+        let hs_dir = root.roaming.join("Homestead");
+        std::fs::create_dir_all(&hs_dir).unwrap();
+        std::fs::write(hs_dir.join("diagnostics.log"),
+            "line\n").unwrap();
+        let catalog = catalog_json(&[root.clone()], &lr);
+        let hs = catalog.iter()
+            .find(|a| a["id"] == "homestead").unwrap();
+        assert_eq!(hs["log_source"],
+            "Homestead/diagnostics.log");
+        assert!(hs["log_mtime"].as_u64().is_some());
+        assert!(hs["log_size"].as_u64().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

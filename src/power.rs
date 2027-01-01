@@ -1412,12 +1412,41 @@ pub fn build_logs_text(
     }
 }
 
+/// Icon-miss log, transition + 10-min heartbeat per app
+/// (channel_log_due): the first miss names the reason
+/// (bases searched / icon-cache dirs present, no paths),
+/// repeats stay quiet.
+fn log_icon_miss(slug: &str, bases: usize, icon_dirs: usize,
+                 served_by: &str) {
+    use std::sync::{Mutex, OnceLock};
+    static STATE: OnceLock<Mutex<std::collections::HashMap<String, (String, i64)>>> =
+        OnceLock::new();
+    let key = format!("{bases}|{icon_dirs}|{served_by}");
+    let now = crate::outside::now_secs() as i64;
+    let due = match STATE.get_or_init(||
+            Mutex::new(std::collections::HashMap::new()))
+            .lock() {
+        Ok(mut state) => channel_log_due(&mut state,
+            &format!("lr-icon|{slug}"), key, now),
+        Err(_) => false,
+    };
+    if due {
+        crate::hap::tstat_log(&format!(
+            "power: lr-icon app={slug} not in Launching Reality icon cache (lr_bases_searched={bases} icon_cache_dirs_present={icon_dirs} served_by={served_by}) — initial-letter tile; repeats throttled"));
+    }
+}
+
 /// Fleet/LR dispatch (v2.11.0), split out of dispatch_inner.
 /// Auth already done by the caller (paired token / HS1).
 fn fleet_dispatch(
     method: &str, path: &str, body: &Value,
-    ctx: &Arc<PowerContext>,
+    ctx: &Arc<PowerContext>, loopback: bool,
 ) -> (u16, Value, Option<String>) {
+    // Loopback self-probes must not read as an older
+    // Companion in fleet log lines (field 2026-12-31):
+    // the flag existed at dispatch() but never reached
+    // here, so every peer= below said unknown/older.
+    let peer = peer_identity_label_from(body, loopback);
     use crate::fleet::*;
     let served_by = if ctx.service { "service" } else { "desktop" };
     let stamp = chrono::Local::now()
@@ -1464,30 +1493,48 @@ fn fleet_dispatch(
             return (400, json!({ "error": "unknown_app",
                 "app": slug }), None);
         };
-        let icon = base.as_deref()
-            .and_then(|b| icon_b64(b, app));
+        // Search every LR base, not just the chosen
+        // state base (see fleet::lr_icon_bases).
+        let bases = lr_icon_bases(&roots, base.as_deref());
+        let icon = icon_b64_in(&bases, app);
         return match icon {
             Some(b64) => (200, envelope(json!({
                 "app": slug,
                 "icon_png_b64": b64,
-                "icon_fingerprint": base.as_deref()
-                    .and_then(|b| icon_fingerprint(b, app)),
+                "icon_fingerprint":
+                    icon_fingerprint_in(&bases, app),
             })), None),
-            None => (404, json!({
-                "error": "icon_not_found", "app": slug,
-                "detail": "no cached Launching Reality icon for this app",
-            }), None),
+            None => {
+                // Reason without paths, logged on
+                // transition + heartbeat only: a missing
+                // icon is decoration, not an error storm.
+                let icons_dirs = bases.iter().filter(|b|
+                    b.join("cache").join("icons").is_dir())
+                    .count();
+                log_icon_miss(slug, bases.len(), icons_dirs,
+                    served_by);
+                (404, json!({
+                    "error": "icon_not_found", "app": slug,
+                    "detail": "no cached Launching Reality icon for this app",
+                    "lr_bases_searched": bases.len(),
+                    "icon_cache_dirs_present": icons_dirs,
+                }), None)
+            }
         };
     }
 
     if path.starts_with("/power/lr-state") {
-        let apps = catalog_json_with_base(
-            &roots, &lr, base.as_deref());
-        crate::hap::tstat_log(&format!(
-            "power: lr-state fetched installed={} lr_version={} stale={} served_by={served_by} peer={}",
-            lr["installed"], lr["lr_version"].as_str()
-                .unwrap_or("unknown"), lr["stale"],
-            peer_identity_label(body)));
+        let apps = catalog_json_with_base(&roots, &lr,
+            &lr_icon_bases(&roots, base.as_deref()));
+        // Loopback self-probes stay quiet here; the
+        // peer-identity heartbeat already names them.
+        if !loopback {
+            crate::hap::tstat_log(&format!(
+                "power: lr-state fetched installed={} lr_version={} stale={} served_by={served_by} peer={}",
+                lr["installed"], lr["lr_version"].as_str()
+                    .unwrap_or("unknown"), lr["stale"],
+                peer.clone()));
+        }
         return (200, envelope(json!({
             "lr": lr, "apps": apps,
         })), None);
@@ -1546,7 +1593,7 @@ fn fleet_dispatch(
             platform_reject(action, app, &lr) {
             crate::hap::tstat_log(&format!(
                 "power: lr-action REFUSED platform-incompatible action={action} app={app} reason={reason} peer={}",
-                peer_identity_label(body)));
+                peer.clone()));
             return (400, json!({
                 "error": "platform_incompatible",
                 "action": action, "app": app,
@@ -1561,7 +1608,7 @@ fn fleet_dispatch(
         let Some(base) = base else {
             crate::hap::tstat_log(&format!(
                 "power: lr-action refused (no Launching Reality) action={action} app={app} id={id} peer={}",
-                peer_identity_label(body)));
+                peer.clone()));
             return (404, json!({ "error": "lr_not_found",
                 "detail": "Launching Reality is not installed on this computer, or has never run" }),
                 None);
@@ -1582,7 +1629,7 @@ fn fleet_dispatch(
             if app.is_empty() { "(catalog)" } else { app },
             if lr_app.is_empty() { "(catalog)" }
                 else { &lr_app },
-            peer_identity_label(body)));
+            peer.clone()));
         return match write_lr_command(
             &base, id, action, &lr_app, confirm, now) {
             Ok((state, existing)) => (200, envelope(json!({
@@ -1607,12 +1654,14 @@ fn fleet_dispatch(
             "detail": "logs are fetched by app slug only" }), None);
     }
     if query_get(&pairs, "catalog") == Some("1") {
-        let apps = catalog_json_with_base(
-            &roots, &lr, base.as_deref());
-        crate::hap::tstat_log(&format!(
-            "power: fleet catalog fetched apps={} lr_installed={} served_by={served_by} peer={}",
-            apps.len(), lr["installed"],
-            peer_identity_label(body)));
+        let apps = catalog_json_with_base(&roots, &lr,
+            &lr_icon_bases(&roots, base.as_deref()));
+        if !loopback {
+            crate::hap::tstat_log(&format!(
+                "power: fleet catalog fetched apps={} lr_installed={} served_by={served_by} peer={}",
+                apps.len(), lr["installed"],
+                peer.clone()));
+        }
         return (200, envelope(json!({
             "catalog": true, "lr": lr, "apps": apps,
         })), None);
@@ -1667,11 +1716,28 @@ fn fleet_dispatch(
             &hostname(), served_by,
             desktop_build.as_deref(), service_build.as_deref(),
             &stamp, &sections, lines);
+        // Real provenance for Homestead's own log, same
+        // fields every other app carries — these were
+        // absent, so the bundle printed unknown for
+        // log_source/mtime/download_path context
+        // (field 2026-12-31). No file yet = explicit
+        // in-memory reason, never invented values.
+        let hs_path = find_app_log(app, &roots);
+        let hs_meta = hs_path.as_ref()
+            .and_then(|p| std::fs::metadata(p).ok());
+        let hs_mtime = hs_meta.as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(
+                std::time::SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let hs_source = hs_path.as_ref()
+            .map(|p| log_source_label(p))
+            .unwrap_or_else(|| "in-memory ring (no Homestead/diagnostics.log found)".to_string());
         crate::hap::tstat_log(&format!(
             "power: desktop logs fetched lines={kept}/{total} served_by={served_by} desktop_build={} service_build={} peer={}",
             desktop_build.as_deref().unwrap_or("unknown"),
             service_build.as_deref().unwrap_or("unknown"),
-            peer_identity_label(body)));
+            peer.clone()));
         return (200, envelope(json!({
             "app": "homestead", "label": "Homestead",
             "desktop_build": desktop_build,
@@ -1682,6 +1748,12 @@ fn fleet_dispatch(
             "download_path": download_path,
             "catalog_age_secs": lr["catalog"]["age_secs"],
             "catalog_stale": lr["stale"],
+            "log_source": hs_source,
+            "log_mtime": hs_mtime,
+            "log_age_secs": log_age_secs(hs_mtime, now),
+            "log_stale": hs_mtime.map(|_|
+                log_is_stale(hs_mtime, now)),
+            "log_size": hs_meta.map(|m| m.len()),
             "lines_requested": lines,
             "lines_returned": kept,
             "total_lines": total,
@@ -1717,7 +1789,7 @@ fn fleet_dispatch(
                 } else { None };
                 crate::hap::tstat_log(&format!(
                     "power: fleet logs delta app={slug} offset={offset} next_offset={next} rotated={rotated} gzip={} peer={}",
-                    gz.is_some(), peer_identity_label(body)));
+                    gz.is_some(), peer.clone()));
                 let dmeta = std::fs::metadata(&path).ok();
                 let dmtime = dmeta.as_ref()
                     .and_then(|m| m.modified().ok())
@@ -1753,7 +1825,7 @@ fn fleet_dispatch(
     let Some(fetched) = fetch_app_log(app, &roots, lines) else {
         crate::hap::tstat_log(&format!(
             "power: fleet logs app={slug} not found served_by={served_by} peer={}",
-            peer_identity_label(body)));
+            peer.clone()));
         return (404, json!({
             "error": "app_log_not_found", "app": slug,
             "label": app.label,
@@ -1784,7 +1856,7 @@ fn fleet_dispatch(
             .unwrap_or_else(|| "unknown".into()),
         log_stale.map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".into()),
-        crash.is_some(), peer_identity_label(body)));
+        crash.is_some(), peer.clone()));
     let gz = if want_gzip {
         gzip_b64(&text).filter(|g| g.len() < text.len())
     } else { None };
@@ -1843,7 +1915,8 @@ fn dispatch_inner(
             || path.starts_with("/power/lr-icon")
             || path.starts_with("/power/lr-action")
             || path.starts_with("/power/lr-status")) {
-        return fleet_dispatch(method, path, body, ctx);
+        return fleet_dispatch(method, path, body, ctx,
+            peer == PeerClass::Loopback && !via_hs1);
     }
     // Long-press top processes: /power/processes?metric=cpu|ram|gpu|vram
     // Same opt-in as stats — nothing sampled while stats are off.

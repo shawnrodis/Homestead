@@ -283,6 +283,18 @@ object Fleet {
         }
     }
 
+    /** Bundle wording for an absent LR download_path
+     *  (pure): explicit reason, never a bare unknown
+     *  that reads like missing plumbing. */
+    fun downloadPathBundleValue(raw: String?): String =
+        raw?.takeIf { it.isNotBlank() }
+            ?: "none-recorded (Launching Reality has not recorded a download for this app)"
+
+    /** Bundle wording for an absent log_source (pure). */
+    fun logSourceBundleValue(raw: String?): String =
+        raw?.takeIf { it.isNotBlank() }
+            ?: "unknown (desktop sent no log_source; older build?)"
+
     fun ageLabel(secs: Long?): String = when {
         secs == null -> "unknown age"
         secs < 90 -> "${secs}s old"
@@ -2939,7 +2951,83 @@ object Fleet {
     // Icons proven absent/unreachable this session, by
     // pc|app|fingerprint: a refresh must not re-climb the
     // route ladder for every tile that has no icon.
-    private val iconMiss = mutableSetOf<String>()
+    // Negative cache with expiry, persisted on disk:
+    // session-only misses re-fetched (and re-logged) on
+    // every app start — 42 icon lines in errors_recent
+    // (field 2026-12-31). A miss now backs off for
+    // ICON_MISS_TTL_MS; a changed fingerprint is a new
+    // key and retries at once.
+    private val iconMiss = mutableMapOf<String, Long>()
+    private var iconMissLoaded = false
+    private val iconMissLoggedPcs = mutableSetOf<String>()
+
+    const val ICON_MISS_TTL_MS = 6L * 60 * 60 * 1000
+
+    /** Negative-cache verdict (pure): retry only once
+     *  the recorded expiry has passed. */
+    fun iconMissActive(expiryMs: Long?, nowMs: Long): Boolean =
+        expiryMs != null && nowMs < expiryMs
+
+    /** One summary line per computer per session (pure
+     *  wording): a missing tile icon is decoration, so
+     *  the line carries no error/failed wording for the
+     *  health line to count. */
+    fun iconMissLogLine(pcName: String, appId: String,
+                        status: Int?): String =
+        "fleet icons $pcName: tile icon not cached there " +
+            "(first: $appId" +
+            (status?.let { ", status $it" } ?: "") +
+            ") — initial-letter tiles, backed off " +
+            "${ICON_MISS_TTL_MS / 3600000}h, further " +
+            "misses on this computer not logged"
+
+    private fun iconMissFile(ctx: Context): File =
+        File(File(ctx.cacheDir, "fleet-icons"), "misses.txt")
+
+    private fun iconMissLoad(ctx: Context) {
+        synchronized(iconMiss) {
+            if (iconMissLoaded) return
+            iconMissLoaded = true
+            try {
+                val f = iconMissFile(ctx)
+                if (f.isFile) for (line in f.readLines()) {
+                    val parts = line.split("\t")
+                    val expiry = parts.getOrNull(1)
+                        ?.toLongOrNull() ?: continue
+                    if (parts[0].isNotEmpty())
+                        iconMiss[parts[0]] = expiry
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun iconMissRecord(ctx: Context, pc: PairedPc,
+                               app: FleetApp, key: String,
+                               status: Int?) {
+        val now = System.currentTimeMillis()
+        val firstForPc: Boolean
+        synchronized(iconMiss) {
+            iconMiss[key] = now + ICON_MISS_TTL_MS
+            // Prune expired entries so the file stays small.
+            iconMiss.entries.removeAll { it.value <= now }
+            firstForPc = iconMissLoggedPcs.add(pc.id)
+            try {
+                val f = iconMissFile(ctx)
+                f.parentFile?.mkdirs()
+                f.writeText(iconMiss.entries.joinToString("\n") {
+                    "${it.key}\t${it.value}" })
+            } catch (_: Exception) {}
+        }
+        if (firstForPc) DiagLog.log(ctx,
+            iconMissLogLine(pc.name, app.id, status))
+    }
+
+    private fun iconMissed(ctx: Context, key: String): Boolean {
+        iconMissLoad(ctx)
+        return synchronized(iconMiss) {
+            iconMissActive(iconMiss[key],
+                System.currentTimeMillis()) }
+    }
     // One network fetch per icon at a time; duplicate
     // tiles (grid + expanded card) share the result.
     private val iconInFlight =
@@ -2977,12 +3065,12 @@ object Fleet {
     fun icon(ctx: Context, pc: PairedPc, app: FleetApp): Bitmap? {
         val key = iconKey(pc, app) ?: return null
         iconCached(ctx, pc, app)?.let { return it }
-        synchronized(iconMiss) { if (key in iconMiss) return null }
+        if (iconMissed(ctx, key)) return null
         val lock = iconInFlight.getOrPut(key) { Any() }
         synchronized(lock) {
             // Another tile may have fetched it while we waited.
             iconCached(ctx, pc, app)?.let { return it }
-            synchronized(iconMiss) { if (key in iconMiss) return null }
+            if (iconMissed(ctx, key)) return null
             return iconFetch(ctx, pc, app, key)
         }
     }
@@ -3006,7 +3094,7 @@ object Fleet {
                     ladderCapMs =
                         fleetLadderCapMs(iconTimeout))
                 val b64 = str(o, "icon_png_b64") ?: run {
-                    synchronized(iconMiss) { iconMiss += key }
+                    iconMissRecord(ctx, pc, app, key, null)
                     return null
                 }
                 val decoded = Base64.getDecoder().decode(b64)
@@ -3022,10 +3110,11 @@ object Fleet {
                 decoded
             }
         } catch (e: Exception) {
-            synchronized(iconMiss) { iconMiss += key }
-            DiagLog.log(ctx, "fleet icon ${pc.name}/${app.id}: " +
-                "unavailable (${e.message}) — initial tile, " +
-                "not retried this session")
+            // 404 icon_not_found and transport trouble
+            // alike: back off, one summary line per
+            // computer, no per-tile error spam.
+            iconMissRecord(ctx, pc, app, key,
+                (e as? ApiException)?.status)
             return null
         }
         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -3331,12 +3420,12 @@ object Fleet {
                 "${result.totalLines} lines " +
                 "installed=${result.installedVersion ?: "unknown"} " +
                 "latest=${result.latestVersion ?: "unknown"} " +
-                "log_source=${result.logSource ?: "unknown"} " +
+                "log_source=${logSourceBundleValue(result.logSource)} " +
                 "log_mtime_epoch=${result.logMtime ?: "unknown"} " +
                 "log_age_s=${result.logAgeSecs ?: "unknown"} " +
                 "log_stale=${result.logStale ?: "unknown"} " +
                 "download_path=" +
-                "${result.downloadPath ?: "unknown"}; " +
+                "${downloadPathBundleValue(result.downloadPath)}; " +
                 Power.ownLabel())
             return result
         } catch (e: Exception) {
@@ -3719,7 +3808,7 @@ object Fleet {
                     "verdict=${updateVerdict(app)} " +
                     "log=${app.logState} " +
                     "log_source=" +
-                    "${app.logSource ?: "unknown"} " +
+                    "${logSourceBundleValue(app.logSource)} " +
                     "log_mtime_epoch=" +
                     "${app.logMtime ?: "unknown"} " +
                     "log_age_s=" +
@@ -3727,7 +3816,7 @@ object Fleet {
                     "log_stale=" +
                     "${app.logStale ?: "unknown"} " +
                     "download_path=" +
-                    "${app.downloadPath ?: "unknown"}" +
+                    "${downloadPathBundleValue(app.downloadPath)}" +
                     if (app.crashSuspected)
                         " CRASH-SUSPECTED" else "")
             }
