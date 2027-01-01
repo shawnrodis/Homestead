@@ -573,6 +573,66 @@ fun tunnelPrewarmOnForeground(
     lastLanSuccessMs <= 0 ||
     nowMs - lastLanSuccessMs >= HomeProof.WINDOW_MS
 
+/** Tunnel-down verdict (pure, 2027-01-01 field: away,
+ *  tunnel stuck CONNECTING, EVERY request serially
+ *  burned ~2.8 s on the VPN rung before Mapped answered
+ *  in 20-100 ms — a Mapped success cleared the VPN
+ *  failure stamp and manual calls bypass cooldowns, so
+ *  nothing remembered the tunnel was down). One ladder
+ *  call waits for the tunnel (single-flight probe);
+ *  while its down verdict is fresh, or another call is
+ *  already waiting, later calls skip the VPN wait and
+ *  go straight to the next rung. The verdict never
+ *  blocks a tunnel that has since connected — callers
+ *  check connected first and clear it. TTL is short:
+ *  after it, one call re-probes. */
+object TunnelDown {
+    const val TTL_MS = 30_000L
+
+    /** Skip the VPN wait? Returns the named reason, or
+     *  null to probe (caller claims the single flight). */
+    fun skipReason(verdictAtMs: Long, verdictReason: String,
+                   probeInFlight: Boolean,
+                   nowMs: Long): String? = when {
+        probeInFlight ->
+            "tunnel probe already in flight (single-flight)"
+        verdictAtMs > 0 && nowMs - verdictAtMs < TTL_MS ->
+            "tunnel-down verdict cached " +
+                "${(nowMs - verdictAtMs) / 1000}s ago: " +
+                verdictReason
+        else -> null
+    }
+
+    /** Only a wait that actually expired (or a hard
+     *  tunnel failure) earns a verdict. Instant answers
+     *  (home proof, LAN deferral, tunnel up but the PC
+     *  silent) must not poison later calls. */
+    fun earnsVerdict(message: String?): Boolean {
+        val m = message ?: return false
+        return m.startsWith("still connecting") ||
+            m.startsWith("another VPN") ||
+            m.contains("could not connect") ||
+            m.contains("connection failed") ||
+            m.contains("Server unreachable") ||
+            m.contains("Server refused") ||
+            m.contains("did not resolve") ||
+            m.contains("TLS/certificate")
+    }
+}
+
+/** VPN wait cap by connecting age (pure): a tunnel
+ *  that just started gets the caller's full wait; one
+ *  already connecting for a while has had its chance
+ *  on earlier calls, so this call only glances at it
+ *  before falling to Mapped. Explicit Test routes
+ *  bypass this (their long wait is the point). */
+fun vpnWaitCapMs(connectingAgeMs: Long,
+                 requestedWaitMs: Long): Long = when {
+    connectingAgeMs < 10_000 -> requestedWaitMs
+    connectingAgeMs < 30_000 -> minOf(requestedWaitMs, 1_000L)
+    else -> minOf(requestedWaitMs, 300L)
+}
+
 /** Align periodic background work to a shared epoch grid so
  *  car/thermostat/widget wakeups land in the same window
  *  instead of scattering across the hour. Returns the initial

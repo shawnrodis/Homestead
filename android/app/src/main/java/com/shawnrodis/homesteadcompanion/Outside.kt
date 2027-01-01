@@ -1381,6 +1381,16 @@ object Routes {
         ConcurrentHashMap<String, Long>()
     fun probeCounters(): String = ProbeCounters.counters()
     private val rungCooldownMs = ConcurrentHashMap<String, Long>()
+    // Tunnel-down verdict + single-flight probe
+    // (2027-01-01): global, not per-PC — the tunnel is
+    // one. While fresh, ladder calls skip the VPN wait
+    // entirely instead of each serially burning ~2.8 s
+    // before Mapped answers. Cleared the moment the
+    // tunnel is up; re-probed by one call after TTL.
+    @Volatile private var tunnelDownAtMs = 0L
+    @Volatile private var tunnelDownReason = ""
+    private val tunnelProbeInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
     private val tcpSessions = ConcurrentHashMap<String, TcpHs1Session>()
     private val presenceCache = ConcurrentHashMap<String, Pair<Candidates, Long>>()
     private val presenceFetchedAt = ConcurrentHashMap<String, Long>()
@@ -1530,6 +1540,8 @@ object Routes {
      *  stale behind a successful Test routes. */
     private fun clearVpnCooldownsIfTunnelUp(ctx: Context) {
         if (OpenVpn.snapshot(ctx).connected) {
+            tunnelDownAtMs = 0L
+            tunnelDownReason = ""
             rungFailedAt.keys
                 .filter { it.endsWith("|${Rung.VPN}") }
                 .forEach {
@@ -2481,12 +2493,30 @@ object Routes {
                 .ReentrantReadWriteLock(true) }
         val parallel = parallelReadOnlyEligible(
             method, path, parallelReadOnly)
+        // Lock/semaphore queueing counts against the
+        // caller's ladder cap (2027-01-01 Copy-all:
+        // BOSS MAC elapsed 70 s vs its 60 s budget —
+        // time queued behind other calls was in no
+        // budget at all). The cap shrinks by the wait;
+        // a floor keeps one cheap rung attempt alive.
+        val lockStartMs = System.currentTimeMillis()
+        fun capAfterQueue(): Long? {
+            val waitMs = System.currentTimeMillis() -
+                lockStartMs
+            if (waitMs > 1_000)
+                logThrottled(ctx, "route-queue-${pc.id}",
+                    "routes: ${pc.name} queued ${waitMs}ms " +
+                        "for the route lock path=$path " +
+                        "ladder_cap_ms=${ladderCapMs ?: -1}")
+            return ladderCapMs?.let {
+                (it - waitMs).coerceAtLeast(800L) }
+        }
         if (!parallel) {
             rw.writeLock().lock()
             try {
                 return callLocked(ctx, pc, token, method,
                     path, body, timeoutMs, urgency,
-                    ladderCapMs, backoff)
+                    capAfterQueue(), backoff)
             } finally { rw.writeLock().unlock() }
         }
         val permits = parallelReadPermits.getOrPut(pc.id) {
@@ -2502,7 +2532,7 @@ object Routes {
         try {
             return callLocked(ctx, pc, token, method,
                 path, body, timeoutMs, urgency,
-                ladderCapMs, backoff)
+                capAfterQueue(), backoff)
         } finally {
             parallelReadsInFlight.decrementAndGet()
             rw.readLock().unlock()
@@ -2652,6 +2682,40 @@ object Routes {
             if (relayExcluded(path)) outcomes[Rung.RELAY] =
                 "not used for logs/Launching Reality (size + privacy)"
             for ((rungIndex, rung) in rungs.withIndex()) {
+                // Tunnel-down verdict / single-flight
+                // (2027-01-01): away with the tunnel stuck
+                // connecting, only ONE call waits for it;
+                // the rest skip straight to IPv6/Mapped
+                // instead of serially burning the VPN
+                // rung on every request. A connected
+                // tunnel is never skipped.
+                var vpnProbeClaimed = false
+                if (rung == Rung.VPN &&
+                    !OpenVpn.snapshot(ctx).connected) {
+                    val skip = TunnelDown.skipReason(
+                        tunnelDownAtMs, tunnelDownReason,
+                        tunnelProbeInFlight.get(),
+                        System.currentTimeMillis())
+                    if (skip != null) {
+                        outcomes[rung] = "skipped ($skip; " +
+                            OpenVpn.notUpReason() + ")"
+                        logThrottled(ctx,
+                            "vpn-verdict-${pc.id}",
+                            "routes: decision ${pc.name} " +
+                                "skip VPN reason=$skip " +
+                                OpenVpn.notUpReason())
+                        continue
+                    }
+                    vpnProbeClaimed =
+                        tunnelProbeInFlight
+                            .compareAndSet(false, true)
+                    if (!vpnProbeClaimed) {
+                        outcomes[rung] = "skipped (tunnel " +
+                            "probe already in flight " +
+                            "(single-flight))"
+                        continue
+                    }
+                }
                 // Cooldowns keep 1-second stats polling from
                 // paying the full ladder every tick while away:
                 // LAN is re-probed once a minute, punch once a
@@ -2675,6 +2739,8 @@ object Routes {
                     rung == Rung.RELAY, failedAt, cooldown,
                     System.currentTimeMillis())
                 if (skipSecs > 0) {
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
                     outcomes[rung] = "skipped (cooldown " +
                         "${skipSecs}s left after earlier failure)"
                     logThrottled(ctx,
@@ -2747,6 +2813,8 @@ object Routes {
                     ladderDeadlineMs - System.currentTimeMillis(),
                     rungs.size - rungIndex - 1)
                 if (budgetLong == 0L) {
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
                     outcomes[rung] = "skipped (ladder budget " +
                         "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs) / 1000}s exhausted)"
                     DiagLog.log(ctx, "routes: budget " +
@@ -2769,13 +2837,23 @@ object Routes {
                         urgency = urgency,
                         networkClass = networkClass)
                     // Proven contact invalidates every
-                    // rung's earlier failure for this PC.
+                    // rung's earlier failure for this PC —
+                    // except VPN's when another rung proved
+                    // it (2027-01-01): Mapped answering
+                    // says nothing about the tunnel, and
+                    // clearing its stamp made every next
+                    // request re-pay the VPN wait. Tunnel
+                    // up clears it (clearVpnCooldowns...).
                     rungFailedAt.keys
-                        .filter { it.startsWith("${pc.id}|") }
+                        .filter { it.startsWith("${pc.id}|") &&
+                            (rung == Rung.VPN ||
+                                !it.endsWith("|${Rung.VPN}")) }
                         .forEach {
                             rungFailedAt.remove(it)
                             rungCooldownMs.remove(it)
                         }
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
                     rungTimings[rung] =
                         System.currentTimeMillis() - rungStartMs
                     if (rung == Rung.PUNCH ||
@@ -2813,6 +2891,20 @@ object Routes {
                             "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs)}")
                     return result
                 } catch (e: RouteFailure) {
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
+                    if (rung == Rung.VPN &&
+                        TunnelDown.earnsVerdict(e.message)) {
+                        tunnelDownAtMs =
+                            System.currentTimeMillis()
+                        tunnelDownReason = e.message ?: ""
+                        DiagLog.log(ctx, "routes: tunnel-down " +
+                            "verdict cached ttl_s=" +
+                            "${TunnelDown.TTL_MS / 1000} " +
+                            "reason=${e.message} — ladder " +
+                            "calls skip the VPN wait until " +
+                            "it expires or the tunnel connects")
+                    }
                     rungTimings[rung] =
                         System.currentTimeMillis() - rungStartMs
                     rungFailedAt["${pc.id}|$rung"] = System.currentTimeMillis()
@@ -2858,6 +2950,8 @@ object Routes {
                             "remaining_ms=" +
                             "${(ladderDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0)}")
                 } catch (e: ApiException) {
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
                     // Definitive answer from a route (401 token
                     // refused, 404, broker error): name the
                     // route, keep status/errorCode, stop the
@@ -2875,6 +2969,11 @@ object Routes {
                         "${e.message} [${rung.label}] " +
                             "Routes: $detail",
                         status = e.status, errorCode = e.errorCode)
+                } catch (e: Exception) {
+                    // Never leak the single-flight claim.
+                    if (vpnProbeClaimed)
+                        tunnelProbeInFlight.set(false)
+                    throw e
                 }
             }
             val routeDetail = Rung.values().joinToString("; ") {

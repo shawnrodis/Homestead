@@ -88,7 +88,7 @@ The Windows installer is about 33 MB and the Mac DMG about 52 MB — both bundle
 - **Themes and density.** Dark, Light, and true-black themes, 7 accent colours, comfortable or compact cards, and search. Settings are remembered locally.
 - **Desktop extras.** Start with the OS, closing minimizes to the tray/menu bar by default, and (Windows only) snap the window to a chosen monitor from the header. Settings → Diagnostics log can save the full dashboard and Settings as tall PNGs in Downloads, for documentation. Those files stay on your machine. Send log there (and in Companion's Settings) opens a prefilled GitHub issue with the newest sanitized log lines — you review and submit it yourself; nothing uploads automatically.
 - **Backups.** Export your layout and settings to JSON, or let the desktop keep automatic daily backups (last 7) and restore from the list in Settings. Backups never contain passwords or tokens, and restoring never signs anyone out.
-- **Companion link.** Pair Homestead Companion by QR code for Computer stats, Wake/Hibernate/Reboot (Apple Silicon Macs get an off-by-default "Wake for fresh stats" toggle: while Companion is open, one rate-limited wake attempt when the Mac is unreachable — macOS may still ignore it lid-closed or on battery), and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). The wattage gauge (measured CPU+GPU watts, scaled dynamically per machine) lives in Companion's Computers card; the desktop apps only measure and serve the numbers, they do not display them. On Windows, a small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
+- **Companion link.** Pair Homestead Companion by QR code for Computer stats, Wake/Hibernate/Reboot, and Find My Phone (ring/stop/location from a dashboard widget or Settings → Accounts). The wattage gauge (measured CPU+GPU watts, scaled dynamically per machine) lives in Companion's Computers card; the desktop apps only measure and serve the numbers, they do not display them. On Windows, a small service (the same Homestead.exe, on by default, one admin prompt to install) answers the phone from boot, so reboot and stats work before sign-in. Server mode is separate and off by default: it keeps a lightweight tray shell and pauses background polling for a 24/7 server.
 - **More brands.** Settings → Accounts also has Philips Hue, TP-Link Kasa, Belkin Wemo, and ecobee. Untested — I don't own this hardware, so I can't officially support it.
 
 ## Thermostat, car, and weather
@@ -170,6 +170,19 @@ VPN-centered: off the home LAN the tunnel leads immediately
 longer mistaken for home proof), IPv6/mapped/punch/relay only
 follow if the tunnel is genuinely down, LAN is a last cheap
 probe, and the tunnel stays warm five minutes in background.
+
+Patched 2027-01-01: away with the tunnel stuck connecting,
+every request used to serially burn the VPN rung's wait
+before Mapped answered. Now one call waits for the tunnel
+(single-flight), a tunnel-down verdict is cached for 30 s
+so later calls skip straight to the next rung, the VPN
+wait shrinks when the tunnel has already been connecting
+a while, and a Mapped success no longer erases the VPN
+failure. OpenVPN logs name where establishment is stuck
+(last engine event, state age, failure category). Copy
+all logs charges route-lock queueing and its catalog call
+against the per-computer budget. The "Wake for fresh
+stats" toggle is removed; it never worked reliably.
 
 
 Companion has an Apps tab: pick a computer and see every app on it — installed version, latest version, whether an update is owed — and update, reinstall, install, uninstall, open, or close apps from the phone, with per-app logs and a Copy all logs bundle. Unreachable computers now say what each route (LAN, VPN, IPv6, mapped, punch, relay) actually did. Patched 2026-12-30: CPU temp/throttling read correctly on machines without wattage sensors, faster recovery when an awake computer stops answering, and Companion refresh cleanup (pull-to-refresh instead of Refresh buttons). Patched 2026-12-30: Companion's own This-phone tile judges same-version patches by build stamp and asset digest, so a patched build shows as owed instead of a version-only Current. Patched 2026-12-30: quieter, gentler fleet logs — a matched Android variant or a latest version filled from another computer no longer counts as a discrepancy, phone verdicts log only on transitions, Copy all logs fetches app sections in parallel (bounded to 3 per computer), identity/IPv6 probes are throttled and cached with counters in the log, and PaperTrail/File Namer AI logs on a Mac come from their real Application Support folders (legacy copy second) with source/mtime/age and a stale warning in the header. Patched 2026-12-31: the health line's errors_recent no longer counts zero counters (failures=0, crash_badges=0) as errors, so a clean fleet stops reporting 65+ phantom errors. Patched 2026-12-31: delta updates. Releases can carry a

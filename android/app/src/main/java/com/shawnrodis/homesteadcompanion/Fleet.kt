@@ -3315,15 +3315,18 @@ object Fleet {
     private fun peerBody(): JSONObject =
         JSONObject().put("_peer", Power.peerJson())
 
-    fun catalog(ctx: Context, pc: PairedPc): Catalog {
+    fun catalog(ctx: Context, pc: PairedPc,
+                timeoutOverrideMs: Int? = null,
+                ladderCapOverrideMs: Long? = null): Catalog {
         try {
-            val timeout = fleetTimeoutMs(
+            val timeout = timeoutOverrideMs ?: fleetTimeoutMs(
                 Power.lastRouteLabel(pc))
             val o = Power.call(ctx, "GET",
                 "/power/logs?catalog=1",
                 timeoutMs = timeout,
                 pc = pc, body = peerBody(),
-                ladderCapMs = fleetLadderCapMs(timeout))
+                ladderCapMs = ladderCapOverrideMs
+                    ?: fleetLadderCapMs(timeout))
             saveCatalogCache(ctx, pc, o)
             val result = parseCatalog(o, pc.name)
             val downloadPaths = result.apps
@@ -3711,8 +3714,22 @@ object Fleet {
         val started = System.currentTimeMillis()
         fun elapsed() =
             System.currentTimeMillis() - started
+        // Catalog bounded by the per-computer deadline
+        // too (2027-01-01: BOSS MAC elapsed 70 s against
+        // the 60 s budget — the catalog call carried no
+        // deadline at all, and lock queueing was in no
+        // budget; Routes now charges queueing to the cap).
         val catalog = try {
-            catalog(ctx, pc)
+            val remaining = copyAllRemainingMs(
+                deadlineMs, System.currentTimeMillis())
+            if (remaining <= 0) throw ApiException(
+                "copy-all budget exhausted before catalog")
+            val route = Power.lastRouteLabel(pc)
+            catalog(ctx, pc,
+                timeoutOverrideMs =
+                    copyAllCallTimeoutMs(remaining, route),
+                ladderCapOverrideMs =
+                    copyAllLadderCapMs(remaining, route))
         } catch (e: Throwable) {
             val status = (e as? ApiException)?.status
             val proof = Power.proofAgeSecs(ctx, pc)

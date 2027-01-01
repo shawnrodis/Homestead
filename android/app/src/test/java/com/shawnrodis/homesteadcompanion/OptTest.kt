@@ -732,3 +732,48 @@ class VpnFirstOrderTest {
             false, now - 60_000, now))
     }
 }
+
+class TunnelDownVerdictTest {
+    @Test fun freshVerdictSkipsExpiredProbes() {
+        val now = 10_000_000L
+        // No verdict, no probe: probe.
+        assertEquals(null, TunnelDown.skipReason(
+            0, "", false, now))
+        // Fresh verdict: skip, reason named.
+        val skip = TunnelDown.skipReason(
+            now - 5_000, "still connecting — state=connecting",
+            false, now)
+        assertTrue(skip!!.contains("cached 5s ago"))
+        assertTrue(skip.contains("still connecting"))
+        // Expired verdict: one call re-probes.
+        assertEquals(null, TunnelDown.skipReason(
+            now - TunnelDown.TTL_MS, "still connecting",
+            false, now))
+        // Single-flight: another call already waiting.
+        assertTrue(TunnelDown.skipReason(
+            0, "", true, now)!!.contains("single-flight"))
+    }
+
+    @Test fun onlyRealTunnelFailuresEarnVerdict() {
+        assertTrue(TunnelDown.earnsVerdict(
+            "still connecting — state=connecting"))
+        assertTrue(TunnelDown.earnsVerdict(
+            "another VPN is active (Android allows only one)"))
+        // Instant / PC-side answers never poison.
+        assertFalse(TunnelDown.earnsVerdict(
+            "home network reachable — tunnel not needed"))
+        assertFalse(TunnelDown.earnsVerdict(
+            "waiting for LAN probe verdict (on Wi-Fi)"))
+        assertFalse(TunnelDown.earnsVerdict(
+            "tunnel is up but BOSS MAC did not answer"))
+        assertFalse(TunnelDown.earnsVerdict(null))
+    }
+
+    @Test fun waitCapByConnectingAge() {
+        assertEquals(2_803L, vpnWaitCapMs(0, 2_803))
+        assertEquals(2_803L, vpnWaitCapMs(9_999, 2_803))
+        assertEquals(1_000L, vpnWaitCapMs(10_000, 2_803))
+        assertEquals(300L, vpnWaitCapMs(30_000, 2_803))
+        assertEquals(200L, vpnWaitCapMs(60_000, 200))
+    }
+}

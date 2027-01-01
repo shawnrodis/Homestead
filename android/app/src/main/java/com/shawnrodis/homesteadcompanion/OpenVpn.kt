@@ -229,6 +229,57 @@ object OpenVpn {
     @Volatile private var foreground = false
     @Volatile private var serviceRef: WeakReference<OpenVpnService>? = null
     @Volatile private var lastFailureCategory = ""
+    // Tunnel-not-establishing instrumentation
+    // (2027-01-01): when the state began, and the last
+    // engine event NAME (never info text — it can carry
+    // hosts). A stuck CONNECTING must name where it is
+    // stuck (RESOLVE/WAIT/RECONNECTING/...) and for how
+    // long, not just "still connecting".
+    @Volatile private var stateSinceMs = 0L
+    @Volatile private var lastEngineEvent = ""
+    @Volatile private var lastEngineEventMs = 0L
+    @Volatile private var engineEventCount = 0
+
+    fun connectingAgeMs(): Long =
+        if (state == VpnState.CONNECTING && stateSinceMs > 0)
+            System.currentTimeMillis() - stateSinceMs else 0L
+
+    /** Named reason the tunnel is not up, for ladder
+     *  outcomes and Copy-all. Event names and failure
+     *  categories only — no hosts, no profile text. */
+    fun notUpReason(): String {
+        val now = System.currentTimeMillis()
+        val ageS = if (stateSinceMs > 0)
+            (now - stateSinceMs) / 1000 else -1
+        val eventAgeS = if (lastEngineEventMs > 0)
+            (now - lastEngineEventMs) / 1000 else -1
+        return "state=${state.name.lowercase()} " +
+            "state_age_s=$ageS " +
+            "last_engine_event=" +
+            "${lastEngineEvent.ifEmpty { "none" }} " +
+            "event_age_s=$eventAgeS " +
+            "engine_events=$engineEventCount " +
+            "auto_started=$autoStarted" +
+            if (lastFailureCategory.isNotEmpty())
+                " last_failure=$lastFailureCategory" else ""
+    }
+
+    internal fun noteEngineEvent(ctx: Context, name: String) {
+        val clean = name.uppercase()
+            .filter { it.isLetterOrDigit() || it == '_' }
+            .take(32)
+        if (clean.isEmpty()) return
+        val changed = clean != lastEngineEvent
+        lastEngineEvent = clean
+        lastEngineEventMs = System.currentTimeMillis()
+        engineEventCount++
+        // Transition-only: a RECONNECTING loop logs its
+        // arrival once, not every retry.
+        if (changed) DiagLog.log(ctx,
+            "openvpn: engine event $clean " +
+                "state=${state.name.lowercase()} " +
+                "connecting_age_s=${connectingAgeMs() / 1000}")
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private var disconnectLater: Runnable? = null
@@ -476,10 +527,12 @@ object OpenVpn {
             serviceRef?.get() == null
         ) {
             state = VpnState.OFF
+            stateSinceMs = System.currentTimeMillis()
             detail = "Tunnel is off."
         }
         if (state == VpnState.NO_PROFILE) {
             state = VpnState.OFF
+            stateSinceMs = System.currentTimeMillis()
             detail = "Tunnel is off."
         }
         return VpnSnapshot(
@@ -492,6 +545,20 @@ object OpenVpn {
     internal fun setState(ctx: Context, next: VpnState, why: String) {
         if (state != next || detail != why) {
             DiagLog.log(ctx, "openvpn: ${state.name} -> ${next.name} ($why)")
+        }
+        if (state != next) {
+            // Capture the connecting spell before the
+            // clock resets: how long establishment took
+            // and the last engine event before CONNECTED.
+            if (next == VpnState.CONNECTED)
+                DiagLog.log(ctx, "openvpn: tunnel up " +
+                    "after_connecting=(${notUpReason()})")
+            stateSinceMs = System.currentTimeMillis()
+            if (next == VpnState.CONNECTING) {
+                engineEventCount = 0
+                lastEngineEvent = ""
+                lastEngineEventMs = 0L
+            }
         }
         state = next
         detail = why
@@ -883,7 +950,17 @@ object OpenVpn {
             start(ctx, if (explicitTest) "Test routes" else "route ladder")
                 ?.let { return it }
         }
-        val deadline = System.currentTimeMillis() + waitMs
+        // Cap the wait when the tunnel has already been
+        // connecting a long time (2027-01-01): earlier
+        // calls paid for this attempt; this one glances
+        // and falls through to Mapped. Test routes keep
+        // their full wait.
+        val effectiveWaitMs = if (explicitTest) waitMs
+            else vpnWaitCapMs(connectingAgeMs(), waitMs)
+        if (effectiveWaitMs < waitMs)
+            logThrottledWait(ctx, waitMs, effectiveWaitMs)
+        val deadline = System.currentTimeMillis() +
+            effectiveWaitMs
         while (System.currentTimeMillis() < deadline) {
             when (state) {
                 VpnState.CONNECTED -> return null
@@ -899,8 +976,25 @@ object OpenVpn {
                 VpnState.CONNECTING -> Thread.sleep(200)
             }
         }
-        return if (state == VpnState.CONNECTED) null
-        else "still connecting — server unreachable or slow to answer"
+        if (state == VpnState.CONNECTED) return null
+        val reason = "still connecting — " + notUpReason()
+        DiagLog.log(ctx, "openvpn: wait expired " +
+            "waited_ms=$effectiveWaitMs " +
+            "requested_ms=$waitMs reason=$reason " +
+            "(${proofInputs(ctx)})")
+        return reason
+    }
+
+    @Volatile private var lastWaitCapLogMs = 0L
+    private fun logThrottledWait(ctx: Context,
+                                 requestedMs: Long,
+                                 cappedMs: Long) {
+        val now = System.currentTimeMillis()
+        if (now - lastWaitCapLogMs < 30_000) return
+        lastWaitCapLogMs = now
+        DiagLog.log(ctx, "openvpn: VPN wait capped " +
+            "requested_ms=$requestedMs capped_ms=$cappedMs " +
+            "reason=${notUpReason()}")
     }
 
     fun isForeground(): Boolean = foreground
@@ -1030,6 +1124,7 @@ class OpenVpnService : VpnService(), IOpenVPNService {
     }
 
     private fun handleEvent(name: String, info: String, error: Boolean, fatal: Boolean) {
+        OpenVpn.noteEngineEvent(this, name)
         val combined = "$name $info".uppercase()
         when {
             name == "CONNECTED" -> {
@@ -1090,7 +1185,8 @@ class OpenVpnService : VpnService(), IOpenVPNService {
         }
         if (category != null && failureDetail == null) {
             failureDetail = category
-            DiagLog.log(this, "openvpn: failure category recorded")
+            DiagLog.log(this, "openvpn: failure category " +
+                "recorded: $category (${OpenVpn.notUpReason()})")
         }
     }
 
