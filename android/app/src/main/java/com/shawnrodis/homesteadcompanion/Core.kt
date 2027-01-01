@@ -124,6 +124,37 @@ data class ThermoState(
 
 // Gauge math copied from desktop (drone.rs / main.rs) so the
 // widgets read identically: 14 segments everywhere.
+/** Cross-surface car discrepancy (2027-01-01): desktop publishes
+ *  its car summary in stats; Companion compares against its own
+ *  reading and logs a sanitized WARN when they disagree — the
+ *  14.4V-unlocked desktop vs 11.9V-locked phone case. Pure. */
+object CarDiscrepancy {
+    fun verdict(phoneVoltage: Double?, phoneLocked: Boolean?,
+                phoneUpdatedMs: Long?,
+                deskVoltage: Double?, deskLocked: Boolean?,
+                deskUpdatedMs: Long?, nowMs: Long): String? {
+        if (deskUpdatedMs == null && deskVoltage == null) return null
+        val parts = mutableListOf<String>()
+        if (phoneVoltage != null && deskVoltage != null &&
+            kotlin.math.abs(phoneVoltage - deskVoltage) >= 0.5)
+            parts += "voltage_delta=" +
+                "%.1f".format(kotlin.math.abs(phoneVoltage - deskVoltage))
+        if (phoneLocked != null && deskLocked != null &&
+            phoneLocked != deskLocked)
+            parts += "lock_differs phone=$phoneLocked desktop=$deskLocked"
+        if (phoneUpdatedMs != null && deskUpdatedMs != null &&
+            kotlin.math.abs(phoneUpdatedMs - deskUpdatedMs) > 30 * 60_000L)
+            parts += "age_delta_min=" +
+                (kotlin.math.abs(phoneUpdatedMs - deskUpdatedMs) / 60_000L)
+        if (parts.isEmpty()) return null
+        fun age(u: Long?) = u?.let { ((nowMs - it) / 60_000L).coerceAtLeast(0) }
+        return "car WARN discrepancy " + parts.joinToString(" ") +
+            " phone_voltage=$phoneVoltage desktop_voltage=$deskVoltage" +
+            " phone_age_min=${age(phoneUpdatedMs) ?: "unknown"}" +
+            " desktop_age_min=${age(deskUpdatedMs) ?: "unknown"}"
+    }
+}
+
 object Gauges {
     const val SEGMENTS = 14
 
@@ -215,8 +246,23 @@ object Gauges {
      *  fetched DroneMobile's cache: a fresh fetch of an hours-old
      *  last_known_state (engine-running voltage, unlocked) must
      *  not read as fresh. Unknown data time counts as stale. */
+    // 30 min (2027-01-01: hour-old driving data read as current).
+    const val CAR_STALE_MS = 30 * 60_000L
     fun carDataStale(updatedMs: Long?, nowMs: Long = System.currentTimeMillis()) =
-        updatedMs == null || nowMs - updatedMs > 75 * 60_000L
+        updatedMs == null || nowMs - updatedMs > CAR_STALE_MS
+
+    fun carAsOfPrefix(updatedMs: Long?,
+                      nowMs: Long = System.currentTimeMillis()): String =
+        if (!carDataStale(updatedMs, nowMs)) ""
+        else if (updatedMs == null) "Last known: "
+        else "As of ${clock(updatedMs)}: "
+
+    /** Refresh-on-open wake gate: stale + no wake attempt in
+     *  2 h (<=12/day, inside ~500/month allowance). */
+    fun shouldOpenWake(updatedMs: Long?, nowMs: Long,
+                       lastWakeMs: Long): Boolean =
+        carDataStale(updatedMs, nowMs) &&
+            (lastWakeMs <= 0L || nowMs - lastWakeMs >= 2 * 3_600_000L)
 
     fun clock(ms: Long): String =
         java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)
@@ -230,13 +276,17 @@ object Gauges {
         nowMs: Long = System.currentTimeMillis(),
     ): String = when {
         updatedMs != null -> {
-            val base = "Car data ${ago(updatedMs, nowMs)} · ${clock(updatedMs)}"
-            if (fetchedMs != null && fetchedMs - updatedMs > 15 * 60_000L)
-                "$base · checked ${clock(fetchedMs)}" else base
+            val checked = if (fetchedMs != null &&
+                fetchedMs - updatedMs > 15 * 60_000L)
+                " · checked DroneMobile ${clock(fetchedMs)}" else ""
+            if (carDataStale(updatedMs, nowMs))
+                "⚠ Stale — car last reported ${clock(updatedMs)} " +
+                    "(${ago(updatedMs, nowMs)})$checked"
+            else "Car reported ${ago(updatedMs, nowMs)} · ${clock(updatedMs)}$checked"
         }
         fetchedMs != null ->
-            "Car data time unknown · checked ${ago(fetchedMs, nowMs)}"
-        else -> "Car data time unknown"
+            "⚠ Stale — car report time unknown · checked DroneMobile ${clock(fetchedMs)}"
+        else -> "⚠ Stale — car report time unknown"
     }
 }
 

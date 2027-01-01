@@ -1013,6 +1013,23 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 if (Repo.droneSignedIn(ctx)) try {
                     Repo.refreshCar(ctx,
                         trigger = HomeRefresh.TAB_OPEN)
+                    // Refresh-on-open: cached read still stale
+                    // (>30 min) wakes once, bounded to one open
+                    // wake per 2 h (~500/month allowance).
+                    val s2 = Store(ctx)
+                    val lastOpenWake =
+                        s2.get("drone_open_wake_ms")?.toLongOrNull() ?: 0L
+                    if (Gauges.shouldOpenWake(s2.car?.updatedMs,
+                            System.currentTimeMillis(), lastOpenWake)) {
+                        DiagLog.log(ctx, "car open refresh: " +
+                            "data_age_min=${s2.car?.updatedMs?.let {
+                                (System.currentTimeMillis() - it) / 60000 }
+                                ?: "unknown"} stale=true, waking")
+                        s2.put("drone_open_wake_ms",
+                            System.currentTimeMillis().toString())
+                        Repo.refreshCar(ctx, wake = true, force = true,
+                            trigger = "tab-open-wake")
+                    }
                 } catch (e: Exception) {
                     DiagLog.log(ctx, "home refresh: " +
                         "trigger=tab-open " +
@@ -1027,6 +1044,16 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         beforeThermo ||
                     after.car?.copy(fetchedMs = null)
                         ?.toJson() != beforeCar
+                val thermoAgeMin = after.thermo?.fetchedMs?.let {
+                    (System.currentTimeMillis() - it) / 60_000L }
+                if ((thermoAgeMin ?: 0) > 30 ||
+                    Gauges.carDataStale(after.car?.updatedMs,
+                        System.currentTimeMillis()))
+                    DiagLog.log(ctx, "home WARN stale-render " +
+                        "thermo_age_min=${thermoAgeMin ?: "unknown"} " +
+                        "car_data_age_min=${after.car?.updatedMs?.let {
+                            (System.currentTimeMillis() - it) / 60_000L }
+                            ?: "unknown"}")
                 DiagLog.log(ctx, "home refresh: " +
                     "trigger=tab-open source=home " +
                     "changed=$changed thermo_age=" +
@@ -1654,12 +1681,24 @@ fun HomeTab(
             // Title gets the full row; the (long) data-age label
             // sits below it, right-aligned — sharing a row squeezed
             // the title into per-letter wrapping.
-            Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt,
+            val carStale = Gauges.carDataStale(car.updatedMs)
+            val carAsOf = Gauges.carAsOfPrefix(car.updatedMs)
+            LaunchedEffect(car.updatedMs, carStale) {
+                DiagLog.log(ctx, "car render: data_age_min=" +
+                    "${car.updatedMs?.let {
+                        (System.currentTimeMillis() - it) / 60000 }
+                        ?: "unknown"} stale=$carStale " +
+                    "voltage=${car.voltage} locked=${car.armed}")
+            }
+            Text(car.name, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                color = if (carStale) Dim else Txt,
                 modifier = Modifier.fillMaxWidth())
             Text(
                 Gauges.carDataLabel(car.updatedMs, car.fetchedMs),
-                color = if (Gauges.carDataStale(car.updatedMs)) Orange else Dim,
-                fontSize = 12.sp,
+                color = if (carStale) Orange else Dim,
+                fontSize = if (carStale) 13.sp else 12.sp,
+                fontWeight = if (carStale) FontWeight.Bold
+                    else FontWeight.Normal,
                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1667,15 +1706,21 @@ fun HomeTab(
                 Text(
                     car.voltage?.let { "%.1f V".format(it) } ?: "Battery voltage unavailable",
                     fontSize = 26.sp, fontWeight = FontWeight.Bold,
-                    color = if (car.lowBattery == true) Danger else Txt,
+                    color = when {
+                        carStale -> Dim
+                        car.lowBattery == true -> Danger
+                        else -> Txt
+                    },
                 )
                 Spacer(Modifier.width(12.dp))
                 Box(Modifier.weight(1f)) {
-                    GaugeImage(Draw.voltageGauge(car.voltage ?: 11.0), Modifier.height(38.dp))
+                    GaugeImage(Draw.voltageGauge(car.voltage ?: 11.0, carStale), Modifier.height(38.dp))
                 }
             }
             if (car.lowBattery == true)
-                Text("⚠ Low battery", color = Danger, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(carAsOf + "⚠ Low battery",
+                    color = if (carStale) Dim else Danger,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp)
             // Same jump-start logic as desktop: <= 11.0 V, cold
             // outside air at the car's location makes it worse.
             // Weather follows the phone unless overridden below.
@@ -1729,22 +1774,25 @@ fun HomeTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Cabin", color = Dim, fontSize = 13.sp, modifier = Modifier.width(52.dp))
                     Box(Modifier.weight(1f)) {
-                        GaugeImage(Draw.tempGauge(Gauges.cabinLit(tempF)), Modifier.height(24.dp))
+                        GaugeImage(Draw.tempGauge(Gauges.cabinLit(tempF), stale = carStale), Modifier.height(24.dp))
                     }
                     Spacer(Modifier.width(10.dp))
                     Text("%.0f°F".format(tempF), fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold, color = Txt)
+                        fontWeight = FontWeight.Bold,
+                        color = if (carStale) Dim else Txt)
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Image(Draw.carDiagram(car).asImageBitmap(), null, Modifier.width(118.dp).height(64.dp), filterQuality = FilterQuality.High)
+                Image(Draw.carDiagram(car, carStale).asImageBitmap(), null, Modifier.width(118.dp).height(64.dp), filterQuality = FilterQuality.High)
                 Spacer(Modifier.width(14.dp))
                 Column {
                     car.armed?.let {
                         Text(
-                            if (it) "🔒 Locked · alarm armed" else "🔓 Unlocked · alarm disarmed",
+                            carAsOf + if (it) "🔒 Locked · alarm armed"
+                                else "🔓 Unlocked · alarm disarmed",
                             fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                            color = if (it) Green else Orange,
+                            color = if (carStale) Dim
+                                else if (it) Green else Orange,
                         )
                     }
                     val facts = mutableListOf<String>()
@@ -1752,7 +1800,8 @@ fun HomeTab(
                     car.doorOpen?.let { facts += "Doors ${if (it) "open" else "closed"}" }
                     car.trunkOpen?.let { facts += "Trunk ${if (it) "open" else "closed"}" }
                     car.hoodOpen?.let { facts += "Hood ${if (it) "open" else "closed"}" }
-                    if (facts.isNotEmpty()) Text(facts.joinToString(" · "), fontSize = 13.sp, color = Txt)
+                    if (facts.isNotEmpty()) Text(carAsOf + facts.joinToString(" · "),
+                        fontSize = 13.sp, color = if (carStale) Dim else Txt)
                 }
             }
             HorizontalDivider(color = Border)

@@ -136,6 +136,22 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: stale car data reads stale. Car data
+older than 30 minutes (was 75) now leads with a prominent
+"Stale — car last reported …" label naming both the car's
+report time and when DroneMobile was last checked, the
+voltage/cabin gauges and status dim and desaturate, and
+lock/engine/panel facts are prefixed "As of …" so hour-old
+driving data (charging voltage, unlocked) no longer reads
+as current after parking. The root cause was cadence: the
+hourly poll only re-read DroneMobile's cache and the auto
+wake waited for 2-hour-old data. Now stale data triggers
+the wake (attempts still spaced 2 hours apart, so at most
+12 wakes a day), reopening Homestead or Companion's Home
+tab with stale data wakes once, and the logs warn on stale
+fetches/renders and on desktop-vs-phone car mismatches.
+Companion widgets get the same treatment.
+
 Patched 2027-01-01: Companion polish. Apps tile badges
 no longer truncate ("Windows only", not "Windows only
 \u2014 no\u2026"), tiles are tall enough that the action

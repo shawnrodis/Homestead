@@ -119,25 +119,38 @@ object Draw {
         return bmp
     }
 
-    fun voltageGauge(v: Double): Bitmap {
-        val color = Gauges.voltageColor(v)
-        return gauge(Gauges.voltageLit(v), { color })
+    fun staleColor(c: Int): Int {
+        val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF
+        val b = c and 0xFF; val grey = (r + g + b) / 3
+        fun m(v: Int) = ((v + grey * 2) / 3) / 2 + 32
+        return (0xFF shl 24) or (m(r) shl 16) or (m(g) shl 8) or m(b)
     }
 
-    fun tempGauge(lit: Int, marker: Float? = null): Bitmap =
-        gauge(lit, { i -> Gauges.gradient((i + 0.5) / Gauges.SEGMENTS) }, marker)
+    fun voltageGauge(v: Double, stale: Boolean = false): Bitmap {
+        val color = Gauges.voltageColor(v)
+        return gauge(Gauges.voltageLit(v),
+            { if (stale) staleColor(color) else color })
+    }
+
+    fun tempGauge(lit: Int, marker: Float? = null,
+                  stale: Boolean = false): Bitmap =
+        gauge(lit, { i ->
+            val c = Gauges.gradient((i + 0.5) / Gauges.SEGMENTS)
+            if (stale) staleColor(c) else c
+        }, marker)
 
     /** Top-down car diagram, ported from desktop car_diagram
      *  (118x64 design space, trunk left / hood right, orange =
      *  open panel, swing lines on open doors). */
-    fun carDiagram(car: CarState?): Bitmap {
+    fun carDiagram(car: CarState?, stale: Boolean = false): Bitmap {
         val k = 8f // supersampled diagram
         val bmp = Bitmap.createBitmap((118 * k).toInt(), (64 * k).toInt(), Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
         fun r(x: Float, y: Float, w: Float, h: Float, radius: Float, color: Int) {
             c.drawRoundRect(RectF(x * k, y * k, (x + w) * k, (y + h) * k), radius * k, radius * k, paint(color))
         }
-        fun panel(open: Boolean?) = if (open == true) Pal.ORANGE else Pal.BORDER
+        fun panel(open: Boolean?) = if (open == true)
+            (if (stale) staleColor(Pal.ORANGE) else Pal.ORANGE) else Pal.BORDER
         for ((x, y) in listOf(18f to 3f, 84f to 3f, 18f to 55f, 84f to 55f)) r(x, y, 16f, 6f, 3f, Pal.FAINT)
         r(2f, 8f, 114f, 48f, 14f, Pal.TRACK)
         val stroke = paint(Pal.FAINT).apply { style = Paint.Style.STROKE; strokeWidth = 1.2f * k }
@@ -159,7 +172,7 @@ object Draw {
         r(44f, 9f, 30f, 6f, 3f, panel(car?.doorOpen))
         r(44f, 49f, 30f, 6f, 3f, panel(car?.doorOpen))
         if (car?.doorOpen == true) {
-            val p = paint(Pal.ORANGE).apply { strokeWidth = 2.5f * k; strokeCap = Paint.Cap.ROUND }
+            val p = paint(if (stale) staleColor(Pal.ORANGE) else Pal.ORANGE).apply { strokeWidth = 2.5f * k; strokeCap = Paint.Cap.ROUND }
             c.drawLine(74 * k, 11 * k, 85 * k, 2 * k, p)
             c.drawLine(74 * k, 53 * k, 85 * k, 62 * k, p)
         }
@@ -167,7 +180,9 @@ object Draw {
         val armed = car?.armed
         if (armed != null) {
             val cx = 108 * k; val cy = 54 * k; val rad = 9 * k
-            c.drawCircle(cx, cy, rad, paint(if (armed) Pal.GREEN else Pal.ORANGE))
+            c.drawCircle(cx, cy, rad, paint(
+                (if (armed) Pal.GREEN else Pal.ORANGE)
+                    .let { if (stale) staleColor(it) else it }))
             val body = paint(0xFF0B0E14.toInt())
             c.drawRoundRect(RectF(cx - 4 * k, cy - 1 * k, cx + 4 * k, cy + 5 * k), 1.5f * k, 1.5f * k, body)
             val shackle = paint(0xFF0B0E14.toInt()).apply {
@@ -226,16 +241,24 @@ object Widgets {
         val v = RemoteViews(ctx.packageName, layout)
         v.setOnClickPendingIntent(R.id.root, openApp(ctx))
         val voltage = car?.voltage
+        val stale = car != null && Gauges.carDataStale(car.updatedMs)
+        val asOf = if (car != null) Gauges.carAsOfPrefix(car.updatedMs) else ""
         v.setTextViewText(R.id.value, voltage?.let { "%.1f V".format(it) } ?: "--.- V")
-        if (voltage != null && car.lowBattery == true)
-            v.setTextColor(R.id.value, Pal.DANGER) else v.setTextColor(R.id.value, Pal.TEXT)
+        v.setTextColor(R.id.value, when {
+            stale -> Pal.DIM
+            voltage != null && car.lowBattery == true -> Pal.DANGER
+            else -> Pal.TEXT
+        })
         if (layout != R.layout.widget_car_strip)
-            try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0)) } catch (e: Exception) {}
+            try { v.setImageViewBitmap(R.id.gauge, Draw.voltageGauge(voltage ?: 11.0, stale)) } catch (e: Exception) {}
         if (layout != R.layout.widget_voltage)
-            try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car)) } catch (e: Exception) {}
+            try { v.setImageViewBitmap(R.id.diagram, Draw.carDiagram(car, stale)) } catch (e: Exception) {}
         val updated = if (car != null)
             Gauges.carDataLabel(car.updatedMs, car.fetchedMs) else ""
-        val stale = car != null && Gauges.carDataStale(car.updatedMs)
+        // Render-age instrumentation, throttled by the log itself.
+        if (car != null) DiagLog.log(ctx,
+            "car widget render: layout=$layout data_age_min=" +
+            "${car.updatedMs?.let { (System.currentTimeMillis() - it) / 60000 } ?: "unknown"} stale=$stale")
         val error = store.get("car_error")
         // Jump-start warning (desktop logic) with outside temp at
         // the car's location — phone GPS unless overridden.
@@ -252,26 +275,34 @@ object Widgets {
                     R.id.sub,
                     when {
                         car == null -> "Sign in"
+                        stale -> updated
                         jumpWarning != null -> jumpWarning
                         car.lowBattery == true -> "⚠ Low battery"
                         else -> updated
                     },
                 )
-                if (car?.lowBattery == true || jumpWarning != null)
+                if (stale) v.setTextColor(R.id.sub, Pal.ORANGE)
+                else if (car?.lowBattery == true || jumpWarning != null)
                     v.setTextColor(R.id.sub, Pal.DANGER)
-                else if (stale) v.setTextColor(R.id.sub, Pal.ORANGE)
             }
             R.layout.widget_car_strip -> {
-                v.setTextViewText(R.id.label1, car?.updatedMs?.let { Gauges.clock(it) } ?: "Battery")
+                v.setTextViewText(R.id.label1, car?.updatedMs?.let {
+                    Gauges.clock(it) + if (stale) " stale" else "" } ?: "Battery")
                 v.setTextColor(R.id.label1, if (stale) Pal.ORANGE else Pal.DIM)
                 v.setTextViewText(R.id.stat_lock, when (car?.armed) { true -> "Locked"; false -> "Unlocked"; null -> "—" })
                 v.setTextViewText(R.id.stat_engine, when (car?.engineOn) { true -> "On"; false -> "Off"; null -> "—" })
                 v.setTextViewText(R.id.stat_doors, when (car?.doorOpen) { true -> "Open"; false -> "Closed"; null -> "—" })
                 v.setTextViewText(R.id.stat_trunk, when (car?.trunkOpen) { true -> "Open"; false -> "Closed"; null -> "—" })
-                if (car?.armed == false) v.setTextColor(R.id.stat_lock, Pal.ORANGE)
-                if (car?.doorOpen == true) v.setTextColor(R.id.stat_doors, Pal.ORANGE)
-                if (car?.trunkOpen == true) v.setTextColor(R.id.stat_trunk, Pal.ORANGE)
-                if (car?.engineOn == true) v.setTextColor(R.id.stat_engine, Pal.GREEN)
+                if (stale) {
+                    listOf(R.id.stat_lock, R.id.stat_engine,
+                        R.id.stat_doors, R.id.stat_trunk)
+                        .forEach { v.setTextColor(it, Pal.DIM) }
+                } else {
+                    if (car?.armed == false) v.setTextColor(R.id.stat_lock, Pal.ORANGE)
+                    if (car?.doorOpen == true) v.setTextColor(R.id.stat_doors, Pal.ORANGE)
+                    if (car?.trunkOpen == true) v.setTextColor(R.id.stat_trunk, Pal.ORANGE)
+                    if (car?.engineOn == true) v.setTextColor(R.id.stat_engine, Pal.GREEN)
+                }
                 v.setOnClickPendingIntent(R.id.btn_refresh, action(ctx, "refresh_car"))
             }
             R.layout.widget_car_card -> {
@@ -280,10 +311,10 @@ object Widgets {
                 if (error == null && stale) v.setTextColor(R.id.sub, Pal.ORANGE)
                 v.setTextViewText(
                     R.id.cabin,
-                    car?.cabinTempF?.let { "Cabin %.0f°F".format(it) } ?: "",
+                    car?.cabinTempF?.let { "${asOf}Cabin %.0f°F".format(it) } ?: "",
                 )
                 val facts = mutableListOf<String>()
-                car?.armed?.let { facts += if (it) "🔒 Locked · alarm armed" else "🔓 Unlocked · alarm disarmed" }
+                car?.armed?.let { facts += asOf + if (it) "🔒 Locked · alarm armed" else "🔓 Unlocked · alarm disarmed" }
                 car?.engineOn?.let { facts += if (it) "Engine on" else "Engine off" }
                 car?.doorOpen?.let { facts += "Doors ${if (it) "open" else "closed"}" }
                 car?.trunkOpen?.let { facts += "Trunk ${if (it) "open" else "closed"}" }

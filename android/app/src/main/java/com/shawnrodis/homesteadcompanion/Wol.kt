@@ -511,6 +511,10 @@ object Power {
     )
     private val deltaBases =
         java.util.concurrent.ConcurrentHashMap<String, DeltaBase>()
+    private val carDiscrepancyLogged =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val staleStatsLogged =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
     val deltaBytes = java.util.concurrent.atomic.AtomicLong(0)
     val fullBytesEstimate = java.util.concurrent.atomic.AtomicLong(0)
 
@@ -1392,6 +1396,38 @@ object Power {
                     .takeIf { it != "null" } ?: ""
                 if (id != current.plugId || name != current.plugName)
                     syncPlugInBackground(ctx, current)
+            }
+        }
+        // Cross-surface car discrepancy + stale-computer warn
+        // (2027-01-01 instrumentation): desktop car summary vs
+        // this phone's reading; stats sampled long ago means the
+        // computer card is presenting old state. Throttled by
+        // verdict text so polls do not spam the log.
+        if (pc != null) {
+            val deskCar = o.optJSONObject("car")
+            val mine = Store(ctx).car
+            val verdict = if (deskCar != null && mine != null)
+                CarDiscrepancy.verdict(
+                    mine.voltage, mine.armed, mine.updatedMs,
+                    if (deskCar.has("voltage") && !deskCar.isNull("voltage"))
+                        deskCar.getDouble("voltage") else null,
+                    if (deskCar.has("locked") && !deskCar.isNull("locked"))
+                        deskCar.optBoolean("locked") else null,
+                    deskCar.optLong("updated_ms").takeIf { it > 0 },
+                    System.currentTimeMillis()) else null
+            if (verdict != null &&
+                carDiscrepancyLogged[pc.id] != verdict) {
+                carDiscrepancyLogged[pc.id] = verdict
+                DiagLog.log(ctx, "$verdict pc=${pc.name}")
+            }
+            val sampledMs = o.optLong("sampled_ms").takeIf { it > 0 }
+            val sampledAgeMin = sampledMs?.let {
+                (System.currentTimeMillis() - it) / 60_000L }
+            if (sampledAgeMin != null && sampledAgeMin > 10 &&
+                staleStatsLogged[pc.id] != sampledAgeMin / 10) {
+                staleStatsLogged[pc.id] = sampledAgeMin / 10
+                DiagLog.log(ctx, "stats WARN stale-computer " +
+                    "pc=${pc.name} sampled_age_min=$sampledAgeMin")
             }
         }
         fun d(k: String) = if (o.has(k) && !o.isNull(k)) o.getDouble(k) else null

@@ -532,6 +532,24 @@ fn plug_assoc_json(ctx: &PowerContext) -> Value {
     })
 }
 
+/// Latest car summary published by the GUI (voltage/locked/
+/// report time only — no VIN, no location) so Companion can
+/// log cross-surface discrepancies against its own reading.
+static CAR_SUMMARY: std::sync::OnceLock<
+    std::sync::Mutex<Option<Value>>> = std::sync::OnceLock::new();
+pub fn publish_car_summary(v: Value) {
+    if let Ok(mut g) = CAR_SUMMARY
+        .get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *g = Some(v);
+    }
+}
+fn car_summary_json() -> Value {
+    CAR_SUMMARY.get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+        .unwrap_or(Value::Null)
+}
+
 fn identity_json(ctx: &PowerContext) -> Value {
     json!({
         "machine_id": ctx.machine_id(),
@@ -2072,6 +2090,7 @@ fn dispatch_inner(
             if let Some(o) = full.as_object_mut() {
                 o.insert("outside".into(), outside_json(ctx));
                 o.insert("plug".into(), plug_assoc_json(ctx));
+                o.insert("car".into(), car_summary_json());
                 o.insert("version".into(),
                     json!(env!("CARGO_PKG_VERSION")));
                 // Patch identity (2026-12-28): same-version

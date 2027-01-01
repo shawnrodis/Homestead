@@ -229,14 +229,27 @@ class GaugesTest {
         // Unknown car timestamp is stale even if just fetched:
         // cached engine-running data must not read as fresh.
         assertEquals(true, Gauges.carDataStale(null, now))
-        assertEquals(false, Gauges.carDataStale(now - 60 * 60_000L, now))
-        assertEquals(true, Gauges.carDataStale(now - 76 * 60_000L, now))
+        assertEquals(false, Gauges.carDataStale(now - 29 * 60_000L, now))
+        // 2027-01-01 mismatch: 1 hr old is stale.
+        assertEquals(true, Gauges.carDataStale(now - 60 * 60_000L, now))
         assertEquals(true, Gauges.carDataLabel(now - 5 * 60_000L, now, now)
-            .startsWith("Car data 5 min ago · "))
-        assertEquals(true, Gauges.carDataLabel(now - 180 * 60_000L, now, now)
-            .contains("· checked "))
+            .startsWith("Car reported 5 min ago · "))
+        val stale = Gauges.carDataLabel(
+            now - 60 * 60_000L, now - 11 * 60_000L, now)
+        assertTrue(stale.startsWith("⚠ Stale — car last reported"))
+        assertTrue(stale.contains("(1 hr ago)"))
+        assertTrue(stale.contains("checked DroneMobile"))
         assertEquals(true, Gauges.carDataLabel(null, now, now)
-            .startsWith("Car data time unknown"))
+            .startsWith("⚠ Stale — car report time unknown"))
+        assertTrue(Gauges.carAsOfPrefix(now - 60 * 60_000L, now)
+            .startsWith("As of "))
+        assertEquals("", Gauges.carAsOfPrefix(now - 5 * 60_000L, now))
+        assertTrue(Gauges.shouldOpenWake(now - 60 * 60_000L, now, 0L))
+        assertEquals(false, Gauges.shouldOpenWake(
+            now - 60 * 60_000L, now, now - 30 * 60_000L))
+        assertTrue(Gauges.shouldOpenWake(
+            now - 60 * 60_000L, now, now - 2 * 3_600_000L))
+        assertEquals(false, Gauges.shouldOpenWake(now - 5 * 60_000L, now, 0L))
     }
 
     @Test fun droneTimestampParsing() {
@@ -405,8 +418,12 @@ class ReverseReconnectBackoffTest {
 class CarStaleWakeTest {
     @Test fun wakesOnlyBeyondThreshold() {
         val now = 100L * 3_600_000L
-        // 1 h old, 1 h interval: not stale enough.
+        // 20 min old: fresh enough, no wake.
         assertTrue(!CarStaleWake.shouldWake(
+            now, now - 20 * 60_000L, 60, 0L, 0))
+        // 1 h old (field 2027-01-01, driving data presented as
+        // current): stale, wake.
+        assertTrue(CarStaleWake.shouldWake(
             now, now - 3_600_000L, 60, 0L, 0))
         // 7 h old (field 2026-12-26): wake.
         assertTrue(CarStaleWake.shouldWake(
@@ -424,6 +441,23 @@ class CarStaleWakeTest {
             now, stale, 60, now - 5 * 3_600_000L, 1))
         // Gap caps at 12 h however long the streak.
         assertEquals(12L * 3_600_000L, CarStaleWake.retryGapMs(9))
+    }
+    @Test fun discrepancyVerdictNamesMismatch() {
+        val now = 100L * 3_600_000L
+        // Phone fresh 11.9V locked, desktop hour-old 14.4V
+        // unlocked (field 2027-01-01): WARN naming all three.
+        val v = CarDiscrepancy.verdict(11.9, true, now - 60_000L,
+            14.4, false, now - 3_600_000L, now)
+        assertTrue(v != null && v.contains("WARN discrepancy") &&
+            v.contains("voltage_delta=2.5") &&
+            v.contains("lock_differs") &&
+            v.contains("desktop_age_min=60"))
+        // Agreeing surfaces: silent.
+        assertEquals(null, CarDiscrepancy.verdict(11.9, true,
+            now - 60_000L, 11.8, true, now - 120_000L, now))
+        // No desktop summary (service/older build): silent.
+        assertEquals(null, CarDiscrepancy.verdict(11.9, true,
+            now, null, null, null, now))
     }
 }
 

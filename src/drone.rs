@@ -1656,18 +1656,44 @@ pub fn cabin_temp_f(temp_c: f64) -> f64 {
     temp_c * 9.0 / 5.0 + 32.0
 }
 
+/// Car data older than this renders stale (dimmed, "as of"):
+/// 30 min (2027-01-01 field mismatch: hour-old driving data —
+/// 14.4 V charging, unlocked — read as current after parking).
+pub const CAR_STALE_MS: i64 = 30 * 60 * 1000;
+
 /// Stale is about the car's data timestamp, not when we fetched
 /// DroneMobile's cache. Unknown data time counts as stale.
 pub fn car_data_stale(updated_at_ms: Option<i64>, now_ms: i64) -> bool {
     match updated_at_ms {
-        Some(u) => now_ms - u > 75 * 60 * 1000,
+        Some(u) => now_ms - u > CAR_STALE_MS,
         None => true,
     }
 }
 
-/// "Car data 5 min ago" from the car's own report time (clock
-/// appended by caller), checked-time appended when fetch and
-/// data diverge; plain about a missing timestamp.
+pub fn car_data_age_min(updated_at_ms: Option<i64>, now_ms: i64) -> Option<i64> {
+    updated_at_ms.map(|u| ((now_ms - u) / 60_000).max(0))
+}
+
+/// Refresh-on-open wake gate: stale data, and no wake attempt
+/// in the last 2 hours (bounds opens to <=12 wakes/day, well
+/// inside DroneMobile's ~500/month allowance even alongside
+/// launch/auto/manual wakes).
+pub fn should_open_wake(updated_at_ms: Option<i64>, now_ms: i64,
+                        last_wake_age_ms: Option<i64>) -> bool {
+    car_data_stale(updated_at_ms, now_ms)
+        && last_wake_age_ms.map(|a| a >= 2 * 3600 * 1000).unwrap_or(true)
+}
+
+fn clock_label(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.with_timezone(&chrono::Local).format("%-I:%M %p").to_string())
+        .unwrap_or_default()
+}
+
+/// Freshness label naming BOTH clocks plainly: when the car
+/// last reported (the data's age) vs when we last checked
+/// DroneMobile's cache (not a car report). Stale data leads
+/// with "Stale" so it cannot read as current.
 pub fn car_data_label(
     updated_at_ms: Option<i64>,
     fetched_ms: Option<i64>,
@@ -1675,18 +1701,33 @@ pub fn car_data_label(
 ) -> String {
     match updated_at_ms {
         Some(u) => {
-            let base = format!("Car data {}", updated_ago(u, now_ms));
-            match fetched_ms {
-                Some(f) if f - u > 15 * 60 * 1000 => {
-                    format!("{base} · checked {}", updated_ago(f, now_ms))
-                }
-                _ => base,
+            let checked = match fetched_ms {
+                Some(f) if f - u > 15 * 60 * 1000 =>
+                    format!(" · checked DroneMobile {}", clock_label(f)),
+                _ => String::new(),
+            };
+            if car_data_stale(updated_at_ms, now_ms) {
+                format!("⚠ Stale — car last reported {} ({}){checked}",
+                    clock_label(u), updated_ago(u, now_ms))
+            } else {
+                format!("Car reported {} · {}{checked}",
+                    updated_ago(u, now_ms), clock_label(u))
             }
         }
         None => match fetched_ms {
-            Some(f) => format!("Car data time unknown · checked {}", updated_ago(f, now_ms)),
-            None => "Car data time unknown".to_string(),
+            Some(f) => format!("⚠ Stale — car report time unknown · checked DroneMobile {}", clock_label(f)),
+            None => "⚠ Stale — car report time unknown".to_string(),
         },
+    }
+}
+
+/// "As of 5:28 PM: " prefix for stale status facts (lock,
+/// engine, panels) so they never read as current fact.
+pub fn car_as_of_prefix(updated_at_ms: Option<i64>, now_ms: i64) -> String {
+    if !car_data_stale(updated_at_ms, now_ms) { return String::new(); }
+    match updated_at_ms {
+        Some(u) => format!("As of {}: ", clock_label(u)),
+        None => "Last known: ".to_string(),
     }
 }
 
@@ -2045,14 +2086,25 @@ mod tests {
     fn car_data_stale_uses_car_timestamp() {
         let now = 1_700_000_000_000i64;
         assert!(car_data_stale(None, now));
-        assert!(!car_data_stale(Some(now - 60 * 60_000), now));
-        assert!(car_data_stale(Some(now - 76 * 60_000), now));
+        assert!(!car_data_stale(Some(now - 29 * 60_000), now));
+        // The 2027-01-01 mismatch: 1 hr old is stale, not current.
+        assert!(car_data_stale(Some(now - 60 * 60_000), now));
         assert!(car_data_label(Some(now - 5 * 60_000), Some(now), now)
-            .starts_with("Car data 5 min ago"));
-        assert!(car_data_label(Some(now - 180 * 60_000), Some(now), now)
-            .contains("checked"));
+            .starts_with("Car reported 5 min ago"));
+        let stale = car_data_label(Some(now - 60 * 60_000), Some(now - 11 * 60_000), now);
+        assert!(stale.starts_with("⚠ Stale — car last reported"), "{stale}");
+        assert!(stale.contains("(1 hr ago)"), "{stale}");
+        assert!(stale.contains("checked DroneMobile"), "{stale}");
         assert!(car_data_label(None, Some(now), now)
-            .starts_with("Car data time unknown"));
+            .starts_with("⚠ Stale — car report time unknown"));
+        assert_eq!(car_as_of_prefix(Some(now - 5 * 60_000), now), "");
+        assert!(car_as_of_prefix(Some(now - 60 * 60_000), now).starts_with("As of "));
+        assert_eq!(car_as_of_prefix(None, now), "Last known: ");
+        // Open-wake: stale + 2 h since last wake attempt only.
+        assert!(should_open_wake(Some(now - 60 * 60_000), now, None));
+        assert!(!should_open_wake(Some(now - 60 * 60_000), now, Some(30 * 60_000)));
+        assert!(should_open_wake(Some(now - 60 * 60_000), now, Some(2 * 3600_000)));
+        assert!(!should_open_wake(Some(now - 5 * 60_000), now, None));
     }
 
     #[test]

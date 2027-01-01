@@ -9258,6 +9258,8 @@ struct App {
     /// wake also requires this to be at least 2 hours old, so a car
     /// that never reports back is not woken in a loop.
     car_last_wake_attempt: Option<Instant>,
+    /// Throttle for car render-age log line.
+    car_render_logged: Option<Instant>,
     settings_jump_car: bool,
     /// Settings search box text + one-shot scroll-to-first-match.
     settings_search: String,
@@ -9659,6 +9661,7 @@ impl App {
             car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
+            car_render_logged: None,
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,
@@ -12170,6 +12173,20 @@ impl App {
         // A real Show action: the v1.2.4 launch hold is over.
         self.launch_hidden_pending = false;
         self.kick_all_backoff();
+        // Refresh-on-open: stale car data (>30 min) wakes once,
+        // bounded to one wake attempt per 2 hours so reopening
+        // cannot burn DroneMobile's ~500/month allowance.
+        let updated = self.selected_car_vehicle().and_then(|v| v.updated_at_ms);
+        let last_wake_age = self.car_last_wake_attempt
+            .map(|t| t.elapsed().as_millis() as i64);
+        if self.cfg.car.is_some()
+            && crate::drone::should_open_wake(updated, now_ms(), last_wake_age) {
+            crate::hap::tstat_log(&format!(
+                "car reopen refresh: data_age_min={} stale=true, waking",
+                crate::drone::car_data_age_min(updated, now_ms())
+                    .map(|m| m.to_string()).unwrap_or_else(|| "unknown".into())));
+            self.spawn_car_forced_refresh("reopen");
+        }
     }
 
     /// Launch hold (v1.2.4): while a Minimized launch hasn't been
@@ -13631,16 +13648,37 @@ impl App {
                 .updated_at_ms
                 .map(|u| ((now - u) / 60_000).max(0).to_string())
                 .unwrap_or_else(|| "unknown".to_string());
+            // Discrepancy instrumentation (2027-01-01): a fetch
+            // that returns stale data is a WARN, not a quiet ok —
+            // checked-vs-data gap is exactly what hid the
+            // 14.4V-unlocked hour-old reading.
+            let stale = crate::drone::car_data_stale(v.updated_at_ms, now);
             crate::hap::tstat_log(&format!(
-                "drone: refresh ok voltage={:?} locked={:?} engine={:?} cabinF={:?} data_age_min={} updated_ms={:?} fetched_ms={}",
+                "drone: refresh {} voltage={:?} locked={:?} engine={:?} cabinF={:?} data_age_min={} checked_gap_min={} stale={} updated_ms={:?} fetched_ms={}",
+                if stale { "WARN stale-data" } else { "ok" },
                 v.battery_voltage,
                 v.armed,
                 v.engine_on,
                 v.cabin_temp_c.map(|c| crate::drone::cabin_temp_f(c).round() as i64),
                 age_min,
+                v.updated_at_ms
+                    .map(|u| ((self.car_last_fetch_wall_ms - u) / 60_000).max(0).to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                stale,
                 v.updated_at_ms,
                 self.car_last_fetch_wall_ms,
             ));
+            // Cross-surface discrepancy check: Companion compares
+            // this summary against its own car state on stats
+            // polls and logs any mismatch (sanitized: no VIN,
+            // no location).
+            crate::power::publish_car_summary(serde_json::json!({
+                "voltage": v.battery_voltage,
+                "locked": v.armed,
+                "engine_on": v.engine_on,
+                "updated_ms": v.updated_at_ms,
+                "fetched_ms": self.car_last_fetch_wall_ms,
+            }));
         }
     }
 
@@ -14296,11 +14334,14 @@ impl App {
         {
             return;
         }
-        // Automatic wake (v2.0.10): every 2 hours while running, but
-        // ONLY when the cached reading is already older than 2 hours
-        // (stale check = dedupe across Windows/Mac/official app) and
-        // no wake was attempted in the last 2 hours (a car that
-        // never reports back is not woken in a loop).
+        // Automatic wake: when the reading is stale (>30 min,
+        // patched 2027-01-01 — the old 2 h data-age trigger left
+        // hour-old driving data on screen as if current; the
+        // hourly cached poll only re-read DroneMobile's cache)
+        // and no wake was attempted inside the configured spacing
+        // (default 2 h, so <=12 wakes/day, well inside the
+        // ~500/month budget; a car that never reports back is
+        // not woken in a loop).
         if self.car_launch_refresh_done && !self.car_vehicles.is_empty() {
             let updated = self
                 .selected_car_vehicle()
@@ -14310,8 +14351,14 @@ impl App {
                 .car_last_wake_attempt
                 .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
                 .unwrap_or(true);
-            let stale = updated.map(|u| now_ms() - u >= (wake_hours * 3600 * 1000) as i64).unwrap_or(true);
+            let stale = crate::drone::car_data_stale(updated, now_ms());
             if wake_attempt_old && stale {
+                crate::hap::tstat_log(&format!(
+                    "car WARN stale-auto-wake: data_age_min={} wake_spacing_h={} — cached poll cannot freshen this, waking",
+                    crate::drone::car_data_age_min(updated, now_ms())
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
+                    wake_hours));
                 self.spawn_car_forced_refresh("auto");
                 return;
             }
@@ -14661,6 +14708,8 @@ impl App {
             "hood_open": v.hood_open,
             "cabin_temp_f": v.cabin_temp_c.map(|c| c * 9.0 / 5.0 + 32.0),
             "updated_at_ms": v.updated_at_ms,
+            "fetched_at_ms": if self.car_last_fetch_wall_ms > 0 {
+                Some(self.car_last_fetch_wall_ms) } else { None },
         }));
         let thermostat = self.resideo_state.as_ref().map(|t| json!({
             "name": t.name, "online": t.online, "mode": t.mode,
@@ -17073,7 +17122,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Indoor").size(14.0).color(pal.dim));
-                        Self::temp_gauge(ui, &pal, lit, &markers, (block_widths[0] - 118.0).clamp(90.0, 260.0));
+                        Self::temp_gauge(ui, &pal, lit, &markers, (block_widths[0] - 118.0).clamp(90.0, 260.0), false);
                         ui.label(
                             RichText::new("| setpoint").size(14.0).color(pal.dim),
                         );
@@ -17583,7 +17632,7 @@ impl App {
     /// Temperature gauge with the shared blue-to-red
     /// gradient: each lit segment takes the gradient colour
     /// at its position on the scale.
-    fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32], width: f32) {
+    fn temp_gauge(ui: &mut Ui, pal: &Palette, lit: usize, markers: &[f32], width: f32, stale: bool) {
         let gap = 3.0;
         let n = crate::drone::VOLTAGE_GAUGE_SEGMENTS;
         let width = width.max(60.0);
@@ -17599,7 +17648,8 @@ impl App {
             let fill = if i < lit {
                 let (r, g, b) =
                     crate::drone::temp_gradient_rgb((i as f64 + 0.5) / n as f64);
-                Color32::from_rgb(r, g, b)
+                let c = Color32::from_rgb(r, g, b);
+                if stale { Self::stale_color(c) } else { c }
             } else {
                 pal.track
             };
@@ -17614,15 +17664,27 @@ impl App {
         }
     }
 
+    /// Desaturate/dim a colour for stale car data: hour-old
+    /// driving voltage must not glow full green as if current.
+    fn stale_color(c: Color32) -> Color32 {
+        let grey = ((c.r() as u16 + c.g() as u16 + c.b() as u16) / 3) as u8;
+        Color32::from_rgb(
+            ((c.r() as u16 + grey as u16 * 2) / 3) as u8 / 2 + 32,
+            ((c.g() as u16 + grey as u16 * 2) / 3) as u8 / 2 + 32,
+            ((c.b() as u16 + grey as u16 * 2) / 3) as u8 / 2 + 32,
+        )
+    }
+
     /// Segmented battery gauge beside the voltage number, in the
     /// spirit of the DroneMobile app's readout.
-    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64, width: f32) {
+    fn voltage_gauge(ui: &mut Ui, pal: &Palette, voltage: f64, width: f32, stale: bool) {
         let (lit, zone) = crate::drone::voltage_gauge(voltage);
         let lit_color = match zone {
             crate::drone::VoltageGaugeZone::Red => DANGER,
             crate::drone::VoltageGaugeZone::Orange => GAUGE_ORANGE,
             crate::drone::VoltageGaugeZone::Green => OK_GREEN,
         };
+        let lit_color = if stale { Self::stale_color(lit_color) } else { lit_color };
         Self::segmented_gauge(ui, pal, lit, lit_color, &[], width);
     }
 
@@ -17795,8 +17857,9 @@ impl App {
         }
     }
 
-    fn lock_icon(ui: &mut Ui, pal: &Palette, locked: bool) {
+    fn lock_icon(ui: &mut Ui, pal: &Palette, locked: bool, stale: bool) {
         let color = if locked { OK_GREEN } else { GAUGE_ORANGE };
+        let color = if stale { Self::stale_color(color) } else { color };
         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         let painter = ui.painter();
         let cx = rect.center().x;
@@ -17846,6 +17909,7 @@ impl App {
         trunk_open: Option<bool>,
         hood_open: Option<bool>,
         width: f32,
+        stale: bool,
     ) {
         let k = (width / 118.0).clamp(0.55, 1.0);
         let (rect, _) = ui.allocate_exact_size(vec2(118.0 * k, 64.0 * k), Sense::hover());
@@ -17859,7 +17923,7 @@ impl App {
         };
         let panel = |open: Option<bool>| {
             if open == Some(true) {
-                GAUGE_ORANGE
+                if stale { Self::stale_color(GAUGE_ORANGE) } else { GAUGE_ORANGE }
             } else {
                 pal.border
             }
@@ -17914,11 +17978,11 @@ impl App {
             // Angled swing lines off the front hinges.
             painter.line_segment(
                 [egui::pos2(o.x + 74.0 * k, o.y + 11.0 * k), egui::pos2(o.x + 85.0 * k, o.y + 2.0 * k)],
-                Stroke::new(2.5, GAUGE_ORANGE),
+                Stroke::new(2.5, if stale { Self::stale_color(GAUGE_ORANGE) } else { GAUGE_ORANGE }),
             );
             painter.line_segment(
                 [egui::pos2(o.x + 74.0 * k, o.y + 53.0 * k), egui::pos2(o.x + 85.0 * k, o.y + 62.0 * k)],
-                Stroke::new(2.5, GAUGE_ORANGE),
+                Stroke::new(2.5, if stale { Self::stale_color(GAUGE_ORANGE) } else { GAUGE_ORANGE }),
             );
         }
     }
@@ -17952,6 +18016,27 @@ impl App {
         let pal = self.pal();
         let htier = self.wide_card_target.0;
         let vehicle = self.selected_car_vehicle().cloned();
+        // Render-age instrumentation (throttled 5 min): proves
+        // what age was on screen, stale or not.
+        if let Some(v) = &vehicle {
+            let due = self.car_render_logged
+                .map(|t| t.elapsed() >= Duration::from_secs(300)).unwrap_or(true);
+            if due {
+                self.car_render_logged = Some(Instant::now());
+                crate::hap::tstat_log(&format!(
+                    "car render{}: data_age_min={} stale={} voltage={:?} locked={:?} fetched_age_min={}",
+                    if crate::drone::car_data_stale(v.updated_at_ms, now_ms()) {
+                        " WARN stale-render" } else { "" },
+                    crate::drone::car_data_age_min(v.updated_at_ms, now_ms())
+                        .map(|m| m.to_string()).unwrap_or_else(|| "unknown".into()),
+                    crate::drone::car_data_stale(v.updated_at_ms, now_ms()),
+                    v.battery_voltage, v.armed,
+                    if self.car_last_fetch_wall_ms > 0 {
+                        ((now_ms() - self.car_last_fetch_wall_ms) / 60_000).max(0).to_string()
+                    } else { "unknown".into() },
+                ));
+            }
+        }
         let error = self.car_error.clone();
         let needs_sign_in = self.car_needs_sign_in;
         let waking = self.car_waking;
@@ -18003,6 +18088,8 @@ impl App {
                 // header, voltage, cabin, diagram/status fill
                 // the row and wrap when narrow. Controls stay
                 // below, clearly separated.
+                let stale = crate::drone::car_data_stale(v.updated_at_ms, now_ms());
+                let as_of = crate::drone::car_as_of_prefix(v.updated_at_ms, now_ms());
                 let widths = fluid_block_widths(&[350.0, 300.0, 330.0], inner_w, 32.0);
                 for (row_idx, row) in
                     pack_block_rows(&widths, inner_w, 32.0).into_iter().enumerate()
@@ -18021,57 +18108,29 @@ impl App {
                 ui.set_max_width(widths[0]);
                         ui.set_width(widths[0]);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2((widths[0] - 198.0).max(60.0), 20.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(egui::Label::new(RichText::new(v.display_name()).size(15.0).strong()).truncate());
-                        },
-                    );
-                    {
-                        // Label from the car's data timestamp, not
-                        // fetch time: fresh fetch of stale cache
-                        // must not read as fresh.
-                        let fetched = if self.car_last_fetch_wall_ms > 0 {
-                            Some(self.car_last_fetch_wall_ms)
-                        } else {
-                            None
-                        };
-                        let stale =
-                            crate::drone::car_data_stale(v.updated_at_ms, now_ms());
-                        let clock = v
-                            .updated_at_ms
-                            .and_then(chrono::DateTime::from_timestamp_millis)
-                            .map(|t| {
-                                t.with_timezone(&chrono::Local)
-                                    .format(" · %-I:%M %p")
-                                    .to_string()
-                            })
-                            .unwrap_or_default();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{}{}",
-                                    crate::drone::car_data_label(
-                                        v.updated_at_ms,
-                                        fetched,
-                                        now_ms()
-                                    ),
-                                    clock
-                                ))
-                                .size(12.5)
-                                .color(if stale { GAUGE_ORANGE } else { pal.dim }),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
+                ui.label(RichText::new(v.display_name()).size(15.0).strong()
+                    .color(if stale { pal.dim } else { pal.text }));
+                {
+                    let fetched = if self.car_last_fetch_wall_ms > 0 {
+                        Some(self.car_last_fetch_wall_ms)
+                    } else { None };
+                    // Prominent, own line: stale age must not hide
+                    // in small dim text beside the name.
+                    ui.add(egui::Label::new(
+                        RichText::new(crate::drone::car_data_label(
+                            v.updated_at_ms, fetched, now_ms()))
+                        .size(if stale { 13.5 } else { 12.5 })
+                        .strong()
+                        .color(if stale { GAUGE_ORANGE } else { pal.dim }),
+                    ).wrap());
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     match v.battery_voltage {
                         Some(voltage) => {
-                            let color = if v.low_battery() == Some(true) {
+                            let color = if stale {
+                                pal.dim
+                            } else if v.low_battery() == Some(true) {
                                 DANGER
                             } else {
                                 pal.text
@@ -18083,10 +18142,10 @@ impl App {
                                     .color(color),
                             );
                             let low_inline = v.low_battery() == Some(true) && widths[0] >= 380.0;
-                            Self::voltage_gauge(ui, &pal, voltage, (widths[0] - 118.0 - if low_inline { 124.0 } else { 0.0 }).clamp(50.0, 260.0));
+                            Self::voltage_gauge(ui, &pal, voltage, (widths[0] - 118.0 - if low_inline { 124.0 } else { 0.0 }).clamp(50.0, 260.0), stale);
                             if low_inline {
                                 ui.label(
-                                    RichText::new("⚠ Low battery")
+                                    RichText::new(if stale { format!("{as_of}⚠ Low battery") } else { "⚠ Low battery".to_string() })
                                         .size(14.0)
                                         .strong()
                                         .color(DANGER),
@@ -18104,7 +18163,7 @@ impl App {
                 });
                 if v.low_battery() == Some(true) && widths[0] < 380.0 {
                     ui.label(
-                        RichText::new("⚠ Low battery")
+                        RichText::new(if stale { format!("{as_of}⚠ Low battery") } else { "⚠ Low battery".to_string() })
                             .size(14.0)
                             .strong()
                             .color(DANGER),
@@ -18147,11 +18206,12 @@ impl App {
                     ui.label(
                         RichText::new(format!("Cabin {temp_f:.0}°F"))
                             .size(24.0)
-                            .strong(),
+                            .strong()
+                            .color(if stale { pal.dim } else { pal.text }),
                     );
                     ui.add_space(6.0);
                     let (lit, _zone) = crate::drone::cabin_temp_gauge(temp_f);
-                    Self::temp_gauge(ui, &pal, lit, &[], widths[1]);
+                    Self::temp_gauge(ui, &pal, lit, &[], widths[1], stale);
                 }
                 });
                                 }
@@ -18161,7 +18221,7 @@ impl App {
                 ui.set_max_width(widths[2]);
                         ui.set_width(widths[2]);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new("Status").size(12.5).color(pal.dim));
+                ui.label(RichText::new(if stale { format!("Status — {as_of}").trim_end().to_string() } else { "Status".to_string() }).size(12.5).color(if stale { GAUGE_ORANGE } else { pal.dim }));
                 ui.add_space(4.0);
                 // Status block: car diagram beside the lock line
                 // and the remaining status facts.
@@ -18193,7 +18253,7 @@ impl App {
                         - if show_diagram { 14.0 } else { 0.0 }).max(90.0);
                     ui.horizontal_top(|ui| {
                         if show_diagram {
-                            Self::car_diagram(ui, &pal, v.door_open, v.trunk_open, v.hood_open, diagram_w);
+                            Self::car_diagram(ui, &pal, v.door_open, v.trunk_open, v.hood_open, diagram_w, stale);
                             ui.add_space(6.0);
                         }
                         ui.vertical(|ui| {
@@ -18201,15 +18261,16 @@ impl App {
                             ui.set_max_width(text_w);
                             if let Some(armed) = v.armed {
                                 ui.horizontal(|ui| {
-                                    Self::lock_icon(ui, &pal, armed);
+                                    Self::lock_icon(ui, &pal, armed, stale);
                                     ui.add(egui::Label::new(
-                                        RichText::new(if armed {
+                                        RichText::new(format!("{as_of}{}", if armed {
                                             "Locked · alarm armed"
                                         } else {
                                             "Unlocked · alarm disarmed"
-                                        })
+                                        }))
                                         .size(13.5)
-                                        .strong(),
+                                        .strong()
+                                        .color(if stale { pal.dim } else { pal.text }),
                                     ).wrap());
                                 });
                             }
@@ -18218,7 +18279,8 @@ impl App {
                                     ui.add_space(4.0);
                                 }
                                 ui.add(egui::Label::new(
-                                    RichText::new(facts.join(" · ")).size(13.5),
+                                    RichText::new(format!("{as_of}{}", facts.join(" · "))).size(13.5)
+                                        .color(if stale { pal.dim } else { pal.text }),
                                 ).wrap());
                             }
                         });
@@ -28238,12 +28300,43 @@ mod tests {
             "Locked · alarm armed",
             "Doors closed",
             "Cabin 77°F",
-            "Car data 5 min ago",
+            "Car reported 5 min ago",
         ] {
             assert!(
                 texts.iter().any(|t| t.0.contains(expected)),
                 "missing {expected:?} in {texts:?}"
             );
+        }
+    }
+
+    #[test]
+    fn car_tile_stale_data_reads_stale_not_current() {
+        // 2027-01-01 mismatch: 1 hr-old driving data (14.4 V,
+        // unlocked) must not render as current after parking.
+        let mut app = test_app(vec![]);
+        app.cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            refresh_token: "token".into(),
+            vehicle_id: Some("42".into()),
+            ..Default::default()
+        });
+        app.car_last_attempt = Some(Instant::now());
+        app.car_last_fetch_wall_ms = now_ms() - 11 * 60 * 1000;
+        app.car_vehicles = vec![crate::drone::VehicleStatus {
+            id: "42".into(), name: "Daily".into(),
+            battery_voltage: Some(14.4), armed: Some(false),
+            engine_on: Some(false), door_open: Some(false),
+            trunk_open: Some(false), hood_open: Some(false),
+            cabin_temp_c: Some(27.0),
+            updated_at_ms: Some(now_ms() - 60 * 60 * 1000),
+            ..Default::default()
+        }];
+        let ctx = egui::Context::default();
+        let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1200.0), 3);
+        for expected in ["⚠ Stale — car last reported", "(1 hr ago)",
+                         "checked DroneMobile", "As of ", "Unlocked"] {
+            assert!(texts.iter().any(|t| t.0.contains(expected)),
+                "missing {expected:?} in {texts:?}");
         }
     }
 
@@ -30730,6 +30823,7 @@ mod tests {
             car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
+            car_render_logged: None,
             settings_jump_car: false,
             settings_search: String::new(),
             settings_search_scroll: false,

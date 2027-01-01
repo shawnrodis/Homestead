@@ -21,8 +21,11 @@ import java.util.concurrent.TimeUnit
  *  burn the ~500/month cellular wake budget. A fresh report
  *  resets the streak. */
 object CarStaleWake {
-    fun thresholdMs(intervalMin: Int): Long =
-        maxOf(120L, 2L * intervalMin.coerceAtLeast(1)) * 60_000L
+    /** Stale = older than 30 min (patched 2027-01-01; the old
+     *  max(2h, 2x interval) trigger left hour-old driving data
+     *  presented as current). Retry spacing below still bounds
+     *  wakes to at most one per 2h, inside the monthly budget. */
+    fun thresholdMs(intervalMin: Int): Long = 30L * 60_000L
     fun retryGapMs(failStreak: Int): Long =
         minOf(12L, 2L shl failStreak.coerceIn(0, 3)) * 3_600_000L
     fun shouldWake(nowMs: Long, updatedMs: Long?,
@@ -206,10 +209,15 @@ object Repo {
     private fun logCar(ctx: Context, what: String, car: CarState, advanced: Boolean?) {
         val now = System.currentTimeMillis()
         val ageMin = car.updatedMs?.let { ((now - it) / 60_000L).coerceAtLeast(0) }
-        DiagLog.log(ctx, "drone: $what ok advanced=$advanced " +
+        val stale = Gauges.carDataStale(car.updatedMs, now)
+        val gapMin = car.updatedMs?.let { ((now - it) / 60_000L).coerceAtLeast(0) }
+        DiagLog.log(ctx, "drone: $what " +
+            (if (stale) "WARN stale-data" else "ok") +
+            " advanced=$advanced " +
             "voltage=${car.voltage} locked=${car.armed} engine=${car.engineOn} " +
             "cabinF=${car.cabinTempF?.let { "%.0f".format(it) }} " +
-            "data_age_min=${ageMin ?: "unknown"} updated_ms=${car.updatedMs} fetched_ms=$now")
+            "data_age_min=${ageMin ?: "unknown"} checked_gap_min=${gapMin ?: "unknown"} " +
+            "stale=$stale updated_ms=${car.updatedMs} fetched_ms=$now")
     }
 
     private fun refreshCarLocked(ctx: Context, store: Store, wake: Boolean): CarState {
