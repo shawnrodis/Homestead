@@ -572,29 +572,76 @@ pub fn try_restart_service() -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn try_restart_service() -> bool { false }
 
-/// First-launch auto-install decision (pure, unit-tested):
-/// prompt once when the service is enabled, never offered, and
-/// not already running. Unknown state does not prompt — the
-/// Settings Install/repair button covers that.
-pub fn service_auto_install(enabled: bool, prompted: bool, state: ServiceState) -> bool {
-    enabled && !prompted
-        && matches!(state, ServiceState::NotInstalled | ServiceState::Stopped)
+/// Startup service-heal decision (pure, unit-tested).
+///
+/// Patched 2027-01-01. Before: the install offer fired
+/// once ever (desktops) or once per build (Server mode),
+/// and the caller marked `service_prompted` before even
+/// checking state — so after the 2026-12-31 update failure
+/// and manual reinstall left SERVER-SHAWNR with no service
+/// at all, nothing healed it and Companion was GUI-served
+/// with null CPU temp/watts (PawnIO needs the SYSTEM
+/// service). Now: when there is evidence the service was
+/// previously installed (recorded installed, service.json
+/// present, prompted before, Server mode, or an
+/// incomplete-update journal), a missing service is
+/// reinstalled once per launch (one UAC, bounded by the
+/// caller) and a stopped one is started without UAC
+/// first. Fresh installs keep the old rule: one offer,
+/// declining does not nag beyond it — but leaving the
+/// service toggle ON after declining a repair re-offers
+/// next launch; the toggle off is the opt-out and always
+/// wins. Unknown state never prompts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ServiceHeal {
+    None,
+    /// Installed but stopped: sc start (user DACL, no
+    /// UAC); caller falls back to Install if that fails.
+    StartStopped,
+    /// Missing: elevated --install-service, one UAC.
+    Install,
 }
 
-/// Whether this launch may offer the service install at all
-/// (pure). Normal installs: once ever, declining never nags.
-/// Server mode (patched 2026-12-30): a server whose service
-/// is missing/stopped serves Companion from the unelevated
-/// GUI with null CPU temp/watts, so each new build may offer
-/// once more — still bounded to one prompt per build, and
-/// the service toggle off always wins. State (missing vs
-/// running) is judged by service_auto_install in the thread.
-pub fn service_install_offer(
-    enabled: bool, prompted: bool, server_mode: bool,
-    prompted_build: &str, build: &str,
-) -> bool {
-    enabled && (!prompted
-        || (server_mode && prompted_build != build))
+pub fn service_heal_decision(
+    enabled: bool, prompted: bool, declined: bool,
+    server_mode: bool, previously_installed: bool,
+    state: ServiceState,
+) -> ServiceHeal {
+    if !enabled {
+        return ServiceHeal::None;
+    }
+    match state {
+        ServiceState::Running | ServiceState::Unknown =>
+            ServiceHeal::None,
+        // A stopped service exists, so it was installed:
+        // starting it needs no prompt and no UAC.
+        ServiceState::Stopped => ServiceHeal::StartStopped,
+        ServiceState::NotInstalled => {
+            if previously_installed || server_mode {
+                // Evidence it was here before and vanished
+                // (update failure, manual reinstall):
+                // heal once per launch, not once ever.
+                // A past decline does not override this:
+                // the service existed and is gone.
+                ServiceHeal::Install
+            } else if !prompted {
+                // Fresh install, never offered: the one
+                // first-launch offer.
+                ServiceHeal::Install
+            } else if declined {
+                // Fresh offer declined, no evidence it was
+                // ever installed: do not nag. (Legacy
+                // prompted-but-never-declined records —
+                // marked by old builds before checking
+                // state — fall through to Install once;
+                // that attempt records declined or
+                // installed, so it cannot loop.)
+                ServiceHeal::None
+            } else {
+                ServiceHeal::Install
+            }
+        }
+    }
 }
 
 /// Config handed to the elevated installer via a temp file in
@@ -775,23 +822,43 @@ mod tests {
         assert_eq!(parse_sc_state("garbage"), ServiceState::Unknown);
     }
     #[test]
-    fn auto_install_prompts_once_only_when_missing() {
-        assert!(service_auto_install(true, false, ServiceState::NotInstalled));
-        assert!(service_auto_install(true, false, ServiceState::Stopped));
-        assert!(!service_auto_install(true, false, ServiceState::Running));
-        assert!(!service_auto_install(true, false, ServiceState::Unknown));
-        assert!(!service_auto_install(true, true, ServiceState::NotInstalled),
-            "declined once = no nagging");
-        assert!(!service_auto_install(false, false, ServiceState::NotInstalled),
-            "explicit opt-out wins");
-        // Server mode re-offers once per build; a desktop
-        // that declined is never nagged again.
-        assert!(service_install_offer(true, false, false, "", "b1"));
-        assert!(!service_install_offer(true, true, false, "", "b1"));
-        assert!(service_install_offer(true, true, true, "b0", "b1"));
-        assert!(!service_install_offer(true, true, true, "b1", "b1"));
-        assert!(!service_install_offer(false, true, true, "b0", "b1"),
-            "service toggle off wins even in Server mode");
+    fn service_heal_decision_covers_vanished_service() {
+        use ServiceHeal as H;
+        use ServiceState as S;
+        // Fresh install: one first-launch offer.
+        assert_eq!(service_heal_decision(
+            true, false, false, false, false, S::NotInstalled), H::Install);
+        // Field 2027-01-01: service vanished after a failed
+        // update + manual reinstall on a server that had it
+        // (prompted/server-mode/recorded evidence): heal
+        // every launch, not once ever/per build.
+        assert_eq!(service_heal_decision(
+            true, true, false, true, true, S::NotInstalled), H::Install);
+        assert_eq!(service_heal_decision(
+            true, true, false, false, true, S::NotInstalled), H::Install);
+        assert_eq!(service_heal_decision(
+            true, false, false, true, false, S::NotInstalled), H::Install);
+        // Stopped: start it, no UAC needed first.
+        assert_eq!(service_heal_decision(
+            true, true, false, true, true, S::Stopped), H::StartStopped);
+        // Running/unknown: nothing to do, never prompt.
+        assert_eq!(service_heal_decision(
+            true, false, false, false, false, S::Running), H::None);
+        assert_eq!(service_heal_decision(
+            true, true, false, true, true, S::Unknown), H::None);
+        // Fresh offer declined, never installed: no nag.
+        assert_eq!(service_heal_decision(
+            true, true, true, false, false, S::NotInstalled),
+            H::None);
+        // ...but evidence it existed overrides a decline.
+        assert_eq!(service_heal_decision(
+            true, true, true, false, true, S::NotInstalled),
+            H::Install);
+        // Toggle off always wins, evidence or not.
+        assert_eq!(service_heal_decision(
+            false, true, false, true, true, S::NotInstalled), H::None);
+        assert_eq!(service_heal_decision(
+            false, false, false, false, false, S::Stopped), H::None);
     }
     #[test]
     fn queryex_pid_and_stop_accepted_during_start() {
@@ -885,6 +952,8 @@ pub fn main_mode(args: &[String]) -> Option<i32> {
         }),
         Some("--add-firewall-rules") =>
             Some(crate::pairing::add_firewall_rules_elevated()),
+        Some("--update-helper") =>
+            Some(crate::update_helper::run_helper(args)),
         _ => None,
     }
 }

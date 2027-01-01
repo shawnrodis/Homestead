@@ -47,6 +47,7 @@ mod hwinfo;
 mod brands;
 mod service;
 mod outside;
+mod update_helper;
 
 // ---------------------------------------------------------------------------
 // Design tokens (DESIGN.md — mirrored 1:1 with the web edition's CSS vars)
@@ -572,12 +573,24 @@ struct Config {
     /// The one-time service install prompt has been offered.
     #[serde(default)]
     service_prompted: bool,
-    /// Build stamp of the last service-install offer. Server
-    /// mode may re-offer once per build when the service is
-    /// missing (GUI-served stats have null CPU temp/watts);
-    /// desktops are never re-nagged. See service_install_offer.
+    /// Build stamp of the last service-install offer
+    /// (kept for diagnostics; the heal decision no longer
+    /// keys off it — patched 2027-01-01).
     #[serde(default)]
     service_prompted_build: String,
+    /// The service was observed installed/running (or an
+    /// install succeeded) on this machine. Evidence for
+    /// the startup heal: if it later vanishes (failed
+    /// update, manual reinstall), reinstall once per
+    /// launch instead of never offering again.
+    #[serde(default)]
+    service_was_installed: bool,
+    /// A fresh-install service offer was declined and the
+    /// service was never installed: do not nag. Evidence
+    /// it existed (service_was_installed / Server mode)
+    /// overrides this.
+    #[serde(default)]
+    service_install_declined: bool,
     /// Server mode (Windows): low-power tray behaviour only —
     /// at sign-in the GUI starts hidden in the tray, closing
     /// hides back to the tray, hidden background polling
@@ -7723,7 +7736,9 @@ struct WindowsUpdatePlan {
     installer: std::path::PathBuf,
     exe_path: std::path::PathBuf,
     install_dir: std::path::PathBuf,
-    helper_script: std::path::PathBuf,
+    /// Named copy of this exe run as --update-helper
+    /// (patched 2027-01-01; was a hidden PowerShell script).
+    helper_exe: std::path::PathBuf,
     log_file: std::path::PathBuf,
     ok_marker: std::path::PathBuf,
     rollback_marker: std::path::PathBuf,
@@ -7736,226 +7751,15 @@ enum UpdatePlan {
     Windows(WindowsUpdatePlan),
 }
 
-/// PowerShell helper: wait for pid, back up current exe, run
-/// NSIS silently, verify + relaunch; on failure restore the
-/// backup exe and relaunch it. Paths via argv.
-const WINDOWS_UPDATE_HELPER: &str = r#"
-param([int]$PidToWait,[string]$Installer,[string]$ExePath,[string]$InstallDir,[string]$LogFile,[string]$OkMarker,[string]$RollbackMarker,[string]$Fingerprint)
-$ErrorActionPreference = 'Continue'
-function Log($m){ Add-Content -Path $LogFile -Value "$(Get-Date -Format o) $m" }
-Log "helper: start pid=$PID parent_context=update-helper exe=powershell.exe installer=$(Split-Path $Installer -Leaf) target=$(Split-Path $ExePath -Leaf) flags=CREATE_NO_WINDOW+WindowStyleHidden"
-# Companion service: same exe is the SYSTEM service, so it locks the
-# file being replaced — stop it, install, start it again, one
-# update path. Since v2.6.0 the service grants signed-in users
-# start/stop (set below / at service install), so this helper
-# normally needs NO elevation and no UAC prompt, Server mode
-# included. Elevation is only the one-time fallback for a
-# service installed before that grant existed.
-$svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-function GrantServiceControl {
-  if (-not $isAdmin) { return }
-  # sc.exe is a console program and this helper runs with no
-  # console (CREATE_NO_WINDOW): calling it directly would give
-  # it a brand-new visible console window. Start-Process
-  # -WindowStyle Hidden keeps it invisible; output via file.
-  $sdFile = [IO.Path]::GetTempFileName()
-  try {
-    $scp = Start-Process sc.exe -ArgumentList 'sdshow','HomesteadService' -Wait -WindowStyle Hidden -PassThru -RedirectStandardOutput $sdFile -RedirectStandardError "$sdFile.err"; Log "helper: sc.exe sdshow pid=$($scp.Id) window=Hidden exit=$($scp.ExitCode)"
-    $sd = (Get-Content $sdFile | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
-    if ($sd -and $sd -notmatch '\(A;;[^)]*;;;AU\)') {
-      $ace = '(A;;CCLCSWRPWPLORC;;;AU)'
-      if ($sd -match 'S:') { $new = $sd -replace 'S:', "$ace`S:" } else { $new = "$sd$ace" }
-      $scp = Start-Process sc.exe -ArgumentList 'sdset','HomesteadService',$new -Wait -WindowStyle Hidden -PassThru; Log "helper: sc.exe sdset pid=$($scp.Id) window=Hidden exit=$($scp.ExitCode)"
-      Log 'helper: granted signed-in users service start/stop (future updates need no admin prompt)'
-    }
-  } finally { Remove-Item $sdFile,"$sdFile.err" -Force -ErrorAction SilentlyContinue }
-}
-if ($svc -and $svc.Status -ne 'Stopped') {
-  Log 'helper: stopping HomesteadService'
-  try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop }
-  catch {
-    if (-not $isAdmin) {
-      Log 'helper: cannot stop service unelevated (pre-v2.6.0 service), relaunching elevated once'
-      $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile,$OkMarker,$RollbackMarker,$Fingerprint)
-      try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList $a; Log "helper: elevated helper pid=$($ep.Id) window=Hidden exit=$($ep.ExitCode)" } catch { Log "helper: elevation declined $_" }
-      Log "helper: exit code=0"; exit 0
-    }
-    Log "helper: stop failed $_"
-  }
-  try { $svc.WaitForStatus('Stopped','00:00:30') } catch { Log 'helper: service did not stop in 30s' }
-}
-$script:failureDisabled = $false
-function ScHidden($scArgs) {
-  $p = Start-Process sc.exe -ArgumentList $scArgs -Wait -WindowStyle Hidden -PassThru
-  Log "helper: sc.exe $($scArgs -join ' ') pid=$($p.Id) window=Hidden exit=$($p.ExitCode)"
-  return $p.ExitCode
-}
-function StopServiceHard {
-  # NOT_STOPPABLE (1052) even elevated: terminate the
-  # service process tree, with restart-on-failure cleared
-  # first so SCM cannot respawn the old binary mid-install.
-  $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
-  if (-not $s -or $s.Status -eq 'Stopped') { return $true }
-  try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop } catch { Log "helper: Stop-Service failed $_" }
-  try { $s.WaitForStatus('Stopped','00:00:10') } catch {}
-  $s.Refresh()
-  if ($s.Status -eq 'Stopped') { return $true }
-  if (-not $isAdmin) {
-    Log 'helper: service NOT_STOPPABLE and helper unelevated - elevation required to terminate service pid'
-    return $false
-  }
-  $svcPid = (Get-CimInstance Win32_Service -Filter "Name='HomesteadService'").ProcessId
-  Log "helper: service still $($s.Status) after stop (1052 NOT_STOPPABLE) - terminating service process tree pid=$svcPid"
-  ScHidden @('failure','HomesteadService','reset=','86400','actions=','') | Out-Null
-  ScHidden @('failureflag','HomesteadService','0') | Out-Null
-  $script:failureDisabled = $true
-  if ($svcPid -and $svcPid -ne 0) {
-    $kp = Start-Process taskkill -ArgumentList '/F','/T','/PID',"$svcPid" -Wait -WindowStyle Hidden -PassThru
-    Log "helper: taskkill service pid=$svcPid window=Hidden exit=$($kp.ExitCode)"
-  }
-  try { $s.WaitForStatus('Stopped','00:00:15') } catch {}
-  $s.Refresh()
-  Log "helper: service status after hard stop: $($s.Status)"
-  return ($s.Status -eq 'Stopped')
-}
-function RestoreServiceFailure {
-  if (-not $script:failureDisabled) { return }
-  ScHidden @('failure','HomesteadService','reset=','86400','actions=','restart/5000/restart/5000/restart/30000') | Out-Null
-  ScHidden @('failureflag','HomesteadService','1') | Out-Null
-  $script:failureDisabled = $false
-  Log 'helper: restart-on-failure restored'
-}
-GrantServiceControl
-$svc = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne 'Stopped') {
-  Log "helper: service still $($svc.Status) before install - hard stop"
-  if (-not (StopServiceHard)) {
-    if (-not $isAdmin) {
-      Log 'helper: cannot hard-stop NOT_STOPPABLE service unelevated, relaunching elevated once'
-      $a = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$PidToWait,$Installer,$ExePath,$InstallDir,$LogFile,$OkMarker,$RollbackMarker,$Fingerprint)
-      try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList $a; Log "helper: elevated helper pid=$($ep.Id) window=Hidden exit=$($ep.ExitCode)" } catch { Log "helper: elevation declined $_" }
-      Log "helper: exit code=0"; exit 0
-    }
-    Log 'helper: WARNING service still running; installer may fail to replace exe, RestartService will hard-restart after'
-  }
-}
-Log "helper: waiting for pid $PidToWait"
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) { Log 'helper: app did not quit in 60s, aborting'; Log "helper: exit code=1"; exit 1 }
-$backup = "$ExePath.update-backup"
-$hadBackup = $false
-if (Test-Path $ExePath) { Copy-Item $ExePath $backup -Force; $hadBackup = Test-Path $backup }
-function RestartService($useExeHelper) {
-  $s = Get-Service -Name 'HomesteadService' -ErrorAction SilentlyContinue
-  if ($s -and $s.Status -eq 'Running') {
-    # Still running after the swap means the earlier stop
-    # failed and this is the OLD binary (no sensor port):
-    # restart it onto the new exe, never leave it stale.
-    Log 'helper: service still running after install (old binary) - restarting onto new exe'
-    if (-not (StopServiceHard)) {
-      if (-not $isAdmin) {
-        if ($useExeHelper) {
-          # New exe elevated: hard stop + token resync +
-          # start + sensor-build verification in one place.
-          Log 'helper: relaunching new exe elevated once (--hard-restart-service) to restart NOT_STOPPABLE service'
-          try { $ep = Start-Process $ExePath -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '--hard-restart-service'; Log "helper: elevated hard-restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
-        } else {
-          # Rollback: exe is the previous build, which may
-          # not know --hard-restart-service (it would launch
-          # the GUI elevated). Inline hard restart instead,
-          # with restart-on-failure cleared/restored and a
-          # real wait for Stopped before starting.
-          Log 'helper: relaunching elevated once to restart NOT_STOPPABLE service onto new exe'
-$cmd = 'sc.exe failure HomesteadService reset= 86400 actions= ""; sc.exe failureflag HomesteadService 0; try { Stop-Service HomesteadService -Force -ErrorAction Stop } catch {}; Start-Sleep 2; $p=(Get-CimInstance Win32_Service -Filter "Name=''HomesteadService''").ProcessId; if ($p) { taskkill /F /T /PID $p }; foreach ($i in 1..30) { if ((Get-Service HomesteadService).Status -eq ''Stopped'') { break }; Start-Sleep -Milliseconds 500 }; sc.exe failure HomesteadService reset= 86400 actions= restart/5000/restart/5000/restart/30000; sc.exe failureflag HomesteadService 1; Start-Service HomesteadService'
-          try { $ep = Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',$cmd; Log "helper: elevated service restart pid=$($ep.Id) exit=$($ep.ExitCode)" } catch { Log "helper: elevation for service restart declined $_" }
-        }
-      }
-    }
-    $s.Refresh()
-  }
-  if ($s -and $s.Status -ne 'Running') {
-    Log 'helper: starting HomesteadService'
-    RestoreServiceFailure
-    try { Start-Service -Name 'HomesteadService' -ErrorAction Stop; Log 'helper: service running' }
-    catch { Log "helper: service start failed $_" }
-  }
-  if ($s) {
-    # Prove the new service answers its sensor port.
-    $ok = $false
-    foreach ($i in 1..20) {
-      try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1',18786); $c.Close(); $ok = $true; break }
-      catch { Start-Sleep -Milliseconds 500 }
-    }
-    $svcPid = (Get-CimInstance Win32_Service -Filter "Name='HomesteadService'").ProcessId
-    Log "helper: service sensor port 18786 listening=$ok service_pid=$svcPid status=$($s.Status)"
-  }
-}
-function Rollback {
-  Log 'helper: rolling back to previous version'
-  if ($RollbackMarker) { Set-Content -Path $RollbackMarker -Value $Fingerprint }
-  if ($hadBackup) { Copy-Item $backup $ExePath -Force }
-  RestartService $false
-  if (Test-Path $ExePath) { $rp = Start-Process $ExePath -PassThru; Log "helper: rollback relaunched pid=$($rp.Id)" }
-}
-$args = @('/S')
-# NSIS /D must be last and unquoted; only pass it when the path
-# has no spaces, otherwise the installer default
-# (%LOCALAPPDATA%\Homestead) is used.
-if ($InstallDir -notmatch ' ') { $args += "/D=$InstallDir" }
-Log "helper: running installer silently args=$($args -join ' ')"
-try {
-  $proc = Start-Process $Installer -ArgumentList $args -Wait -PassThru -WindowStyle Hidden
-  Log "helper: installer spawned pid=$($proc.Id) window=Hidden"
-  Log "helper: installer exit $($proc.ExitCode)"
-  if ($proc.ExitCode -ne 0) { Rollback; Log "helper: exit code=1"; exit 1 }
-} catch { Log "helper: installer failed $_"; Rollback; Log "helper: exit code=1"; exit 1 }
-$target = $ExePath
-if (-not (Test-Path $target)) { $target = Join-Path $env:LOCALAPPDATA 'Homestead\Homestead.exe' }
-if (-not (Test-Path $target)) { Log 'helper: new exe missing'; Rollback; Log "helper: exit code=1"; exit 1 }
-RestartService $true
-# Crash-on-first-launch guard: the new build writes the
-# update-ok marker after ~20s of healthy UI. If it dies
-# before that (or never proves healthy in 180s), roll back
-# to the previous exe and quarantine this build.
-if ($OkMarker) { Remove-Item $OkMarker -Force -ErrorAction SilentlyContinue }
-$proc = Start-Process $target -PassThru
-Log "helper: relaunched pid=$($proc.Id), waiting for healthy-first-launch marker"
-$deadline = (Get-Date).AddSeconds(180)
-$healthy = $false
-while ((Get-Date) -lt $deadline) {
-  if ($OkMarker -and (Test-Path $OkMarker)) { $healthy = $true; break }
-  if ($proc.HasExited) {
-    # Single-instance: relaunched copy may exit because an
-    # instance is already running (or user restarted it).
-    # That is not a crash — give the running instance 60s
-    # to write the healthy marker before rolling back.
-    Log "helper: relaunched pid exited (code $($proc.ExitCode)); waiting 60s for healthy marker from running instance"
-    $grace = (Get-Date).AddSeconds(60)
-    while ((Get-Date) -lt $grace) {
-      if ($OkMarker -and (Test-Path $OkMarker)) { $healthy = $true; break }
-      Start-Sleep -Milliseconds 500
-    }
-    break
-  }
-  Start-Sleep -Milliseconds 500
-}
-if (-not $healthy) {
-  Log 'helper: new build not healthy - rolling back'
-  if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2 }
-  if ($svc) { try { Stop-Service -Name 'HomesteadService' -Force -ErrorAction Stop } catch { Log "helper: stop for rollback failed $_" } }
-  Rollback
-  Log "helper: exit code=1"; exit 1
-}
-Log 'helper: update installed, relaunched and healthy'
-if ($hadBackup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
-# Keep the verified installer cached: it is the next
-# delta update's base (patched 2026-12-31). The app
-# prunes the cache to the newest two.
-Log "helper: keeping installer cached as delta base"
-Log "helper: exit code=0"; exit 0
-"#;
+/// The Windows update helper is a named copy of this exe
+/// (HomesteadUpdateHelper.exe --update-helper <journal>),
+/// staged by prepare_windows_update and implemented in
+/// src/update_helper.rs. Patched 2027-01-01: the previous
+/// hidden PowerShell helper stopped the service and then
+/// never landed/relaunched on SERVER-SHAWNR (2026-12-31
+/// 22:27 EST, unreachable ~2h46m, service gone after the
+/// manual reinstall). No script interpreter, no
+/// execution-policy bypass, every stage journaled to disk.
 
 /// Verify a downloaded update asset against the release's
 /// size and SHA-256 digest — fail-closed: a release that
@@ -8160,7 +7964,8 @@ fn finalize_downloaded_asset(path: &std::path::Path,
     Ok(dest)
 }
 
-/// Verify a downloaded Windows installer and write the helper script.
+/// Verify a downloaded Windows installer and stage the
+/// native update helper (a hash-verified copy of this exe).
 fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Result<WindowsUpdatePlan, String> {
     let installer_owned = finalize_downloaded_asset(installer, info)?;
     // Verified installer is the next delta's base; keep the
@@ -8173,24 +7978,28 @@ fn prepare_windows_update(installer: &std::path::Path, info: &ReleaseInfo) -> Re
     let install_dir = exe_path.parent().map(|p| p.to_path_buf())
         .ok_or_else(|| "executable has no parent directory".to_string())?;
     // Helper + its log live beside the cached installer in
-    // LocalAppData\Homestead\updates under real names
-    // (patched 2026-12-28; was a Temp\\homestead-update-<pid>
-    // folder). The script itself is unchanged.
+    // LocalAppData\Homestead\updates under real names.
+    // The helper is a copy of this exe (patched
+    // 2027-01-01) so the installed exe is never locked by
+    // its own helper and no script interpreter runs hidden.
+    // The copy is stage-then-hash-verified; a copy that
+    // cannot be proven aborts staging, old build untouched.
     let staging = update_cache_dir();
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let helper_exe = staging.join("HomesteadUpdateHelper.exe");
+    let (helper_size, helper_hash) =
+        crate::update_helper::stage_copy_verify(&exe_path, &helper_exe)?;
     crate::hap::tstat_log(&format!(
         "update installer cache dir=LocalAppData\\Homestead\\updates \
-         file={} helper=HomesteadUpdateHelper.ps1",
+         file={} helper=HomesteadUpdateHelper.exe helper_size={helper_size} helper_sha256={helper_hash}",
         installer.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()));
-    let helper_script = staging.join("HomesteadUpdateHelper.ps1");
-    std::fs::write(&helper_script, WINDOWS_UPDATE_HELPER).map_err(|e| e.to_string())?;
     Ok(WindowsUpdatePlan {
         installer: installer.to_path_buf(),
         exe_path,
         install_dir,
-        helper_script,
+        helper_exe,
         log_file: staging.join("update.log"),
         ok_marker: update_marker_path("update-ok.txt"),
         rollback_marker: update_marker_path("update-rollback.txt"),
@@ -9965,6 +9774,15 @@ impl App {
         // 18781 (it starts at boot, before sign-in), desktop
         // yields — one endpoint, same token/machine id. Without
         // the service, desktop serves it as before.
+        // Incomplete-update journal (patched 2027-01-01):
+        // a helper killed mid-install leaves this behind;
+        // name it, bundle it, and let the service/firewall
+        // heals below finish the repair this launch.
+        #[cfg(target_os = "windows")]
+        let _incomplete_update_evidence =
+            crate::update_helper::heal_incomplete_update_at_startup();
+        #[cfg(not(target_os = "windows"))]
+        let _incomplete_update_evidence = false;
         crate::pairing::heal_firewall_at_startup();
         match crate::power::probe_service_ex(&app.cfg.companion_token) {
             crate::power::ProbeVerdict::TokenMismatch => {
@@ -10090,37 +9908,101 @@ impl App {
                 });
             }
         }
-        // Companion service (Windows, default on): if it is not
-        // installed yet and we have never offered, ask once via
-        // UAC on this launch — pre-login reboot/stats must not
-        // depend on Server mode. Declining sets service_prompted
-        // (saved before spawning) so it never nags; Settings ->
-        // Accounts keeps an Install/repair button. Server mode
-        // exception (2026-12-30): each new build may offer once
-        // more, because a missing service on a server leaves
-        // Companion GUI-served with null CPU temp/watts.
+        // Companion service heal (Windows, default on;
+        // patched 2027-01-01). Decision is logged every
+        // launch with its inputs. Missing + evidence it
+        // was installed before (recorded, service.json,
+        // Server mode, incomplete-update journal) =
+        // reinstall once this launch (one UAC). Stopped =
+        // sc start first, no UAC. Fresh = one offer;
+        // declining it with no evidence records declined
+        // and never nags. Toggle off always wins.
+        // service_prompted is marked only when actually
+        // prompting (old code marked it before checking
+        // state, which is how a vanished service stayed
+        // vanished).
         #[cfg(target_os = "windows")]
-        if crate::service::service_install_offer(
-            app.cfg.service_enabled, app.cfg.service_prompted,
-            app.cfg.server_mode, &app.cfg.service_prompted_build,
-            crate::crash::BUILD_STAMP) {
-            app.cfg.service_prompted = true;
-            app.cfg.service_prompted_build =
-                crate::crash::BUILD_STAMP.to_string();
-            save_config(&app.cfg);
-            let token = app.cfg.companion_token.clone();
-            let stats_on = app.cfg.pc_stats_enabled;
-            let outside_mode = app.outside_state.mode();
-            let outside_paired = app.outside_state.paired();
-            let slot = app.service_status.clone();
-            let result_slot = app.service_result.clone();
-            app.service_busy = true;
-            if let Ok(mut g) = slot.lock() {
-                *g = Some("Installing the Companion service — approve the admin prompt so reboot/stats work before sign-in…".to_string());
+        {
+            let state = crate::service::service_state();
+            if state == crate::service::ServiceState::Running
+                && !app.cfg.service_was_installed
+            {
+                app.cfg.service_was_installed = true;
+                app.cfg.service_install_declined = false;
+                save_config(&app.cfg);
+                crate::hap::tstat_log(
+                    "service: observed running — recorded as previously installed for future heals");
             }
-            std::thread::spawn(move || {
-                let state = crate::service::service_state();
-                if crate::service::service_auto_install(true, false, state) {
+            let previously_installed =
+                app.cfg.service_was_installed
+                || crate::service::service_config_path().exists()
+                || _incomplete_update_evidence;
+            let decision = crate::service::service_heal_decision(
+                app.cfg.service_enabled,
+                app.cfg.service_prompted,
+                app.cfg.service_install_declined,
+                app.cfg.server_mode,
+                previously_installed,
+                state);
+            crate::hap::tstat_log(&format!(
+                "service: startup heal decision={decision:?} state={state:?} enabled={} prompted={} declined={} server_mode={} previously_installed={previously_installed} incomplete_update={_incomplete_update_evidence}",
+                app.cfg.service_enabled,
+                app.cfg.service_prompted,
+                app.cfg.service_install_declined,
+                app.cfg.server_mode));
+            if decision != crate::service::ServiceHeal::None {
+                app.cfg.service_prompted = true;
+                app.cfg.service_prompted_build =
+                    crate::crash::BUILD_STAMP.to_string();
+                save_config(&app.cfg);
+                let token = app.cfg.companion_token.clone();
+                let stats_on = app.cfg.pc_stats_enabled;
+                let outside_mode = app.outside_state.mode();
+                let outside_paired = app.outside_state.paired();
+                let slot = app.service_status.clone();
+                let result_slot = app.service_result.clone();
+                app.service_busy = true;
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(match decision {
+                        crate::service::ServiceHeal::StartStopped =>
+                            "Starting the Companion service…".to_string(),
+                        _ => "Installing the Companion service — approve the admin prompt so reboot/stats work before sign-in…".to_string(),
+                    });
+                }
+                std::thread::spawn(move || {
+                    // Stopped first: sc start needs no UAC
+                    // (user DACL). Only a failed start
+                    // escalates to the one-UAC install.
+                    if decision
+                        == crate::service::ServiceHeal::StartStopped
+                    {
+                        let ok = crate::service::try_start_service();
+                        let mut running = false;
+                        for _ in 0..20 {
+                            if crate::service::service_state()
+                                == crate::service::ServiceState::Running
+                            {
+                                running = true;
+                                break;
+                            }
+                            std::thread::sleep(
+                                Duration::from_millis(500));
+                        }
+                        crate::hap::tstat_log(&format!(
+                            "service: startup heal sc start accepted={ok} running_verified={running}"));
+                        if running {
+                            let msg = "Companion service started — Companion works before sign-in.".to_string();
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(msg);
+                            }
+                            if let Ok(mut g) = result_slot.lock() {
+                                *g = Some((true, Ok(true)));
+                            }
+                            return;
+                        }
+                        crate::hap::tstat_log(
+                            "service: sc start did not verify — falling back to elevated install/repair (one UAC)");
+                    }
                     let (msg, result) = match crate::service::install_service_outside(
                         &token, &crate::power::machine_id(), stats_on,
                         outside_mode, outside_paired) {
@@ -10130,17 +10012,8 @@ impl App {
                     crate::hap::tstat_log(&format!("service: {msg}"));
                     if let Ok(mut g) = slot.lock() { *g = Some(msg); }
                     if let Ok(mut g) = result_slot.lock() { *g = Some((true, result)); }
-                } else {
-                    // Already running (or state unknown): nothing
-                    // to prompt for.
-                    if let Ok(mut g) = slot.lock() {
-                        *g = Some(format!("Service: {}.", state.label()));
-                    }
-                    if let Ok(mut g) = result_slot.lock() {
-                        *g = Some((true, Ok(state == crate::service::ServiceState::Running)));
-                    }
-                }
-            });
+                });
+            }
         }
         // Startup & tray (v1.2.1): record how we were launched, let
         // the autostart store correct the Start-with-Windows prefs, and
@@ -24275,7 +24148,66 @@ impl App {
     if !update_deferred {
     if let Some(plan) = self.update_launch_plan.take() {
         let pid = std::process::id().to_string();
-        let spawned = match &plan {
+        // Pending-update journal BEFORE quitting (patched
+        // 2027-01-01): if the helper is killed/blocked, the
+        // next launch reads this, names the incomplete
+        // update, bundles diagnostics, and heals the
+        // service/firewall. A journal that cannot be
+        // persisted aborts the install — quitting without
+        // a recovery record is how a server stays down.
+        #[cfg(target_os = "windows")]
+        let journal_ready = match &plan {
+            UpdatePlan::Windows(plan) => {
+                let state = crate::service::service_state();
+                let journal = crate::update_helper::Journal {
+                    fingerprint: plan.fingerprint.clone(),
+                    installer: plan.installer.display().to_string(),
+                    exe_path: plan.exe_path.display().to_string(),
+                    install_dir: plan.install_dir.display().to_string(),
+                    backup_path: format!(
+                        "{}.update-backup",
+                        plan.exe_path.display()),
+                    log_file: plan.log_file.display().to_string(),
+                    ok_marker: plan.ok_marker.display().to_string(),
+                    rollback_marker: plan.rollback_marker
+                        .display().to_string(),
+                    service_was_installed: !matches!(
+                        state,
+                        crate::service::ServiceState::NotInstalled),
+                    service_was_running: matches!(
+                        state,
+                        crate::service::ServiceState::Running),
+                    pid_to_wait: std::process::id(),
+                    helper_pid: 0,
+                    stage: "journal-written".to_string(),
+                    started_ms: now_ms(),
+                    updated_ms: now_ms(),
+                    elevated: false,
+                    manual: false,
+                };
+                match crate::update_helper::write_journal(&journal) {
+                    Ok(()) => {
+                        crate::hap::tstat_log(&format!(
+                            "update: pending-update journal written service_state={state:?} backup={}.update-backup",
+                            plan.exe_path.display()));
+                        true
+                    }
+                    Err(e) => {
+                        crate::hap::tstat_log(&format!(
+                            "update: journal write FAILED ({e}) — not quitting for an unrecorded install"));
+                        false
+                    }
+                }
+            }
+            UpdatePlan::Mac(_) => true,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let journal_ready = true;
+        let spawned = if !journal_ready {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "pending-update journal could not be written"))
+        } else { match &plan {
             UpdatePlan::Mac(plan) => Command::new("/bin/sh")
                 .arg(&plan.helper_script).arg(&pid)
                 .arg(&plan.target_app).arg(&plan.staged_app)
@@ -24285,14 +24217,12 @@ impl App {
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
                 .spawn(),
             UpdatePlan::Windows(plan) => {
-                let mut cmd = Command::new("powershell.exe");
-                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass",
-                          "-WindowStyle", "Hidden", "-File"])
-                    .arg(&plan.helper_script)
-                    .arg(&pid).arg(&plan.installer)
-                    .arg(&plan.exe_path).arg(&plan.install_dir)
-                    .arg(&plan.log_file).arg(&plan.ok_marker)
-                    .arg(&plan.rollback_marker).arg(&plan.fingerprint)
+                // Native named helper (patched 2027-01-01):
+                // a verified copy of this exe, no script
+                // interpreter, no execution-policy bypass.
+                let mut cmd = Command::new(&plan.helper_exe);
+                cmd.arg("--update-helper")
+                    .arg(crate::update_helper::journal_path())
                     .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 #[cfg(windows)]
                 {
@@ -24301,7 +24231,7 @@ impl App {
                 }
                 cmd.spawn()
             }
-        };
+        } };
         match spawned {
             Ok(child) => {
                 self.update_manual_install = false;
@@ -24309,16 +24239,16 @@ impl App {
                 log_spawn(
                     "update-helper",
                     if cfg!(target_os = "windows") {
-                        "powershell.exe"
+                        "HomesteadUpdateHelper.exe"
                     } else { "sh" },
-                    &["-WindowStyle".into(), "Hidden".into(),
-                      "homestead-update-helper".into()],
+                    &["--update-helper".into(),
+                      "pending-update.json".into()],
                     Some(child.id()));
                 crate::hap::tstat_log(&format!(
                     "self-update helper spawned pid={} flags={}; quitting to install",
                     child.id(),
                     if cfg!(target_os = "windows") {
-                        "CREATE_NO_WINDOW+WindowStyleHidden"
+                        "CREATE_NO_WINDOW"
                     } else { "none" }));
                 flush_pending_config_save(true);
                 self.quitting = true;
@@ -24344,6 +24274,53 @@ impl App {
                 // running. An installer exit is a real exit —
                 // close-to-tray must not turn it into a hide.
                 flush_pending_config_save(true);
+                // Journal the manual install too (patched
+                // 2027-01-01): no helper owns this path, so
+                // the next launch is the repair point if
+                // the installer leaves the service missing.
+                #[cfg(target_os = "windows")]
+                if let Ok(exe) = std::env::current_exe() {
+                    let state = crate::service::service_state();
+                    let journal = crate::update_helper::Journal {
+                        fingerprint: self.update_info.as_ref()
+                            .map(|i| i.fingerprint())
+                            .unwrap_or_default(),
+                        installer: path.display().to_string(),
+                        exe_path: exe.display().to_string(),
+                        install_dir: exe.parent()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default(),
+                        backup_path: format!(
+                            "{}.update-backup", exe.display()),
+                        log_file: update_cache_dir()
+                            .join("update.log")
+                            .display().to_string(),
+                        ok_marker: update_marker_path("update-ok.txt")
+                            .display().to_string(),
+                        rollback_marker: update_marker_path(
+                            "update-rollback.txt")
+                            .display().to_string(),
+                        service_was_installed: !matches!(
+                            state,
+                            crate::service::ServiceState::NotInstalled),
+                        service_was_running: matches!(
+                            state,
+                            crate::service::ServiceState::Running),
+                        pid_to_wait: std::process::id(),
+                        helper_pid: 0,
+                        stage: "manual-installer".to_string(),
+                        started_ms: now_ms(),
+                        updated_ms: now_ms(),
+                        elevated: false,
+                        manual: true,
+                    };
+                    match crate::update_helper::write_journal(&journal) {
+                        Ok(()) => crate::hap::tstat_log(&format!(
+                            "update: manual-install journal written service_state={state:?}")),
+                        Err(e) => crate::hap::tstat_log(&format!(
+                            "update: manual-install journal write FAILED ({e})")),
+                    }
+                }
                 self.quitting = true;
                 match { let mut c = Command::new(&path); hide_console(&mut c); c.spawn() } {
                     Ok(child) => {
@@ -24512,6 +24489,8 @@ impl eframe::App for App {
                 Ok(true) => {
                     self.cfg.service_enabled = true;
                     self.cfg.service_prompted = true;
+                    self.cfg.service_was_installed = true;
+                    self.cfg.service_install_declined = false;
                     save_config(&self.cfg);
                     self.toast("Companion service running — reboot, hibernate and Computer stats work before sign-in.", false);
                 }
@@ -24531,6 +24510,16 @@ impl eframe::App for App {
                     // toggle goes back on.
                     self.cfg.service_enabled = true;
                     self.cfg.service_prompted = true;
+                    // Declined/failed with no evidence it
+                    // was ever installed: record declined
+                    // so a fresh install is not nagged.
+                    // Evidence (was installed / Server
+                    // mode) keeps healing once per launch.
+                    if !self.cfg.service_was_installed
+                        && !self.cfg.server_mode
+                    {
+                        self.cfg.service_install_declined = true;
+                    }
                     save_config(&self.cfg);
                     self.toast(format!("Companion service: {e}"), true);
                 }
@@ -24875,6 +24864,7 @@ mod tests {
             include_str!("brands.rs"), include_str!("drone.rs"),
             include_str!("weather.rs"), include_str!("resideo.rs"),
             include_str!("pawnio.rs"),
+            include_str!("update_helper.rs"),
         ];
         let unix_only = [
             "\"open\"", "\"xdg-open\"", "\"sw_vers\"",
@@ -24909,22 +24899,25 @@ mod tests {
                     && !src.contains(".cmd\""),
                 "batch helper spawn crept in");
         }
-        // The update helper itself must never call a console
-        // program directly (it runs console-less, so the child
-        // would get a fresh visible console): every
-        // Start-Process of a console tool is -WindowStyle
-        // Hidden; only the GUI exe relaunches are exempt.
-        for line in WINDOWS_UPDATE_HELPER.lines() {
-            if line.contains("Start-Process")
-                && !line.trim_start().starts_with('#')
-                && !line.contains("Start-Process $ExePath")
-                && !line.contains("Start-Process $target") {
-                assert!(line.contains("-WindowStyle Hidden"),
-                    "unhidden helper spawn: {line}");
-            }
+        // The Windows update helper is native (patched
+        // 2027-01-01): no script interpreter, no
+        // execution-policy bypass anywhere in the update
+        // path. The old hidden PowerShell helper is the
+        // failure this guards against regressing to.
+        let main_src = include_str!("main.rs");
+        let helper_src = include_str!("update_helper.rs");
+        // Needles split so this test's own literals do not
+        // trip the scan of main.rs.
+        let bypass = ["Execution", "Policy"].concat();
+        let ps_helper = ["HomesteadUpdateHelper", ".ps1"].concat();
+        for src in [main_src, helper_src] {
+            assert!(!src.contains(&bypass),
+                "execution-policy bypass crept back into update path");
+            assert!(!src.contains(&ps_helper),
+                "PowerShell update helper crept back");
         }
-        assert!(!WINDOWS_UPDATE_HELPER.contains("\n  sc.exe")
-                && !WINDOWS_UPDATE_HELPER.contains("\n    sc.exe"));
+        assert!(helper_src.contains("--update-helper")
+            || main_src.contains("--update-helper"));
     }
 
     #[test]
@@ -26548,13 +26541,22 @@ mod tests {
             update_install_for("windows"),
             UpdateInstall::WindowsSelfUpdate
         );
-        // Windows helper: waits, backs up, silent NSIS, relaunch, rollback.
-        for needle in ["PidToWait", "'/S'", "/D=", "Rollback", "Start-Process $target", "update-backup",
-                       // No visible console from the helper: sc.exe and
-                       // the silent installer run WindowStyle Hidden.
-                       "Start-Process sc.exe", "-WindowStyle Hidden"] {
-            assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win helper missing {needle}");
+        // Windows helper (native, patched 2027-01-01):
+        // journal first, verified backup before the service
+        // stops, silent NSIS, service restore/reinstall,
+        // relaunch, healthy marker, rollback of exe+service.
+        let helper_src = include_str!("update_helper.rs");
+        for needle in ["pending-update.json", "stage_copy_verify",
+                       "backing-up-exe", "stopping-service",
+                       "running-installer", "service-restore",
+                       "--install-service", "waiting-healthy-marker",
+                       "rolling-back", "incomplete-update"] {
+            assert!(helper_src.contains(needle),
+                    "win helper missing {needle}");
         }
+        // Backup is staged before the service stop stage.
+        assert!(helper_src.find("backing-up-exe").unwrap()
+            < helper_src.find("stopping-service").unwrap());
     }
 
     #[test]
@@ -28326,13 +28328,16 @@ mod tests {
         assert!(!staged_is_this_build("fp", "fp", "stamp0", "stamp1"));
         assert!(!staged_is_this_build("fp", "other", "stamp1", "stamp1"));
         assert!(!staged_is_this_build("", "", "stamp1", "stamp1"));
-        for needle in ["StopServiceHard", "NOT_STOPPABLE",
-                       "terminating service process tree",
-                       "RestoreServiceFailure", "Win32_Service",
+        // Native helper hard-stops a NOT_STOPPABLE service
+        // and restores restart-on-failure (patched
+        // 2027-01-01; was PowerShell StopServiceHard).
+        let helper_src = include_str!("update_helper.rs");
+        for needle in ["hard stop: terminating service pid",
+                       "restart-on-failure restored",
                        "--hard-restart-service",
-                       "RestartService $true",
-                       "RestartService $false"] {
-            assert!(WINDOWS_UPDATE_HELPER.contains(needle),
+                       "service-reinstall",
+                       "rollback exe restored"] {
+            assert!(helper_src.contains(needle),
                     "win helper missing {needle}");
         }
         assert_eq!(changelog_snippet("## What's new\n\n- **Automatic updates** everywhere\n"),
@@ -28340,8 +28345,8 @@ mod tests {
         assert_eq!(changelog_snippet(""), "");
         // Rollback helpers wait for the healthy marker and
         // quarantine the bad build.
-        for needle in ["OkMarker", "RollbackMarker", "healthy", "quarantine"] {
-            assert!(WINDOWS_UPDATE_HELPER.contains(needle), "win {needle}");
+        for needle in ["ok_marker", "rollback_marker", "healthy"] {
+            assert!(helper_src.contains(needle), "win {needle}");
         }
         for needle in ["OKMARKER", "RBMARKER", "healthy", "quarantined"] {
             assert!(MAC_UPDATE_HELPER.contains(needle), "mac {needle}");

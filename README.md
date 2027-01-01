@@ -164,7 +164,24 @@ for 6 hours on the phone with one summary log line per
 computer instead of an error per tile. Homestead's own
 log_source/mtime/size are real values in the catalog and
 Copy all logs bundle, and loopback self-probes are
-labeled as such instead of an older Companion. Full notes: [desktop](https://github.com/shawnrodis/Homestead/releases/tag/v2.11.0) · [Companion](https://github.com/shawnrodis/Homestead/releases/tag/companion-v0.14.0). Older versions are on the [Releases page](https://github.com/shawnrodis/Homestead/releases).
+labeled as such instead of an older Companion. Patched
+2027-01-01: the Windows self-update helper is now a named
+copy of Homestead itself instead of a hidden PowerShell
+script. It journals every stage to disk before quitting,
+hash-verifies a backup of the current exe before stopping
+the service, verifies the installer exit, the new exe, and
+the service running again (reinstalling it if it vanished),
+and rolls back exe and service together on failure. If the
+helper is killed mid-update, the next launch detects the
+incomplete update from the journal, exports diagnostics to
+Downloads, and heals the service and firewall rules; a
+missing service that was installed before is reinstalled
+once per launch instead of never being offered again, and
+a firewall rule pointing at nothing no longer hides behind
+the 24-hour heal cooldown. The installer logs to
+installer.log, restarts a service it stopped on abort
+paths, and keeps the previous exe until the new one is
+verified in place. Full notes: [desktop](https://github.com/shawnrodis/Homestead/releases/tag/v2.11.0) · [Companion](https://github.com/shawnrodis/Homestead/releases/tag/companion-v0.14.0). Older versions are on the [Releases page](https://github.com/shawnrodis/Homestead/releases).
 
 ## Build from source
 

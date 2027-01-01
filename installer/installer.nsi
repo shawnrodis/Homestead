@@ -50,8 +50,86 @@ SetCompressorDictSize 64
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; Installer log + service bookkeeping (patched
+; 2027-01-01). Before: a silent install that aborted
+; (extraction blocked, swap failed) left the service
+; stopped and no record anywhere of what happened; the
+; .old backup was deleted right after the swap, before
+; the rest of the install proved itself. Now every stage
+; logs to $INSTDIR\installer.log, abort paths restart a
+; service this installer stopped, and .old survives
+; until the new exe is verified in place at the end.
+Var LogHandle
+Var SvcWasPresent
+Var SvcStoppedByUs
+
+Function LogLine
+  Exch $0
+  DetailPrint $0
+  StrCmp $LogHandle "" logline_done
+    FileWrite $LogHandle "$0$\r$\n"
+  logline_done:
+  Pop $0
+FunctionEnd
+
+; Start the service if this installer stopped it (or it
+; is simply not running), then verify RUNNING by polling.
+; A missing service is logged by name: the per-user
+; installer cannot create a SYSTEM service silently, so
+; the app's startup heal reinstalls it on next launch.
+Function RestartServiceIfNeeded
+  StrCmp $SvcWasPresent "1" 0 restart_svc_absent
+  nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "RUNNING"'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" restart_svc_running
+  Push "installer: starting HomesteadService"
+  Call LogLine
+  nsExec::ExecToStack 'sc.exe start HomesteadService'
+  Pop $0
+  Pop $1
+  StrCmp $0 "0" restart_svc_poll
+  StrCmp $0 "1056" restart_svc_poll
+  IfSilent restart_svc_poll
+  ExecShellWait "runas" "sc.exe" "start HomesteadService" SW_HIDE
+  restart_svc_poll:
+    StrCpy $2 0
+  restart_svc_poll_loop:
+    nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "RUNNING"'
+    Pop $0
+    Pop $1
+    StrCmp $0 "0" restart_svc_running
+    IntOp $2 $2 + 1
+    IntCmp $2 40 restart_svc_failed
+    Sleep 500
+    Goto restart_svc_poll_loop
+  restart_svc_running:
+    Push "installer: service RUNNING (verified)"
+    Call LogLine
+    Goto restart_svc_done
+  restart_svc_failed:
+    Push "installer: WARNING service did not reach RUNNING - app startup heal will repair on next launch"
+    Call LogLine
+    Goto restart_svc_done
+  restart_svc_absent:
+    Push "installer: service not installed (sc query failed) - app startup heal will reinstall on next launch if it was there before"
+    Call LogLine
+  restart_svc_done:
+FunctionEnd
+
 Section "Homestead" SecApp
   SectionIn RO  ; required — cannot be unchecked
+  SetOutPath "$INSTDIR"
+  StrCpy $LogHandle ""
+  StrCpy $SvcWasPresent "0"
+  StrCpy $SvcStoppedByUs "0"
+  ClearErrors
+  FileOpen $LogHandle "$INSTDIR\installer.log" a
+  IfErrors 0 log_opened
+    StrCpy $LogHandle ""
+  log_opened:
+  Push "installer: start version=${APP_VERSION} instdir=$INSTDIR silent-check follows"
+  Call LogLine
   ; Companion service: same exe is the SYSTEM service and locks the
   ; file. Stop it before replacing, restart after. Since v2.6.0
   ; signed-in users may start/stop it, so no admin prompt; a
@@ -61,14 +139,18 @@ Section "Homestead" SecApp
   Pop $0
   Pop $1
   StrCmp $0 "0" 0 svc_stop_done
+    StrCpy $SvcWasPresent "1"
+    Push "installer: service present - stopping it before the swap"
+    Call LogLine
     nsExec::ExecToStack 'sc.exe stop HomesteadService'
     Pop $0
     Pop $1
     StrCmp $0 "0" svc_stop_wait
     StrCmp $0 "1062" svc_stop_done
-    IfSilent svc_stop_done
+    IfSilent svc_stop_wait
     ExecShellWait "runas" "sc.exe" "stop HomesteadService" SW_HIDE
   svc_stop_wait:
+    StrCpy $SvcStoppedByUs "1"
     ; Wait for STOPPED (up to 30 s): starting while still
     ; stopping returns 1056, then the service finishes
     ; stopping and nothing starts it (2026-12-28).
@@ -77,11 +159,18 @@ Section "Homestead" SecApp
     nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "STOPPED"'
     Pop $0
     Pop $1
-    StrCmp $0 "0" svc_stop_done
+    StrCmp $0 "0" svc_stopped_ok
     IntOp $2 $2 + 1
-    IntCmp $2 60 svc_stop_done
+    IntCmp $2 60 svc_stop_timeout
     Sleep 500
     Goto svc_stop_poll
+  svc_stopped_ok:
+    Push "installer: service STOPPED (verified)"
+    Call LogLine
+    Goto svc_stop_done
+  svc_stop_timeout:
+    Push "installer: WARNING service did not stop in 30s - swap renames anyway, service restart verified at the end"
+    Call LogLine
   svc_stop_done:
   SetOutPath "$INSTDIR"
   ; Stage-then-swap, never delete the only copy: extract to
@@ -102,23 +191,90 @@ Section "Homestead" SecApp
   IfErrors exe_stage_failed
   IfFileExists "$INSTDIR\Homestead.exe.new" exe_staged exe_stage_failed
   exe_stage_failed:
-    DetailPrint "Could not extract the new Homestead.exe — keeping the installed copy."
+    Push "installer: ABORT new exe could not be extracted - installed copy untouched, restarting service"
+    Call LogLine
     Delete "$INSTDIR\Homestead.exe.new"
+    Call RestartServiceIfNeeded
+    StrCmp $LogHandle "" +2
+      FileClose $LogHandle
     Abort "Homestead update aborted: new exe could not be written. The installed copy was left untouched."
   exe_staged:
+  Push "installer: new exe staged as Homestead.exe.new (verified present)"
+  Call LogLine
+  ; A leftover .old that cannot be deleted is locked by a
+  ; still-running old image; renaming onto it would fail
+  ; mid-swap, so abort BEFORE touching the installed exe.
   Delete "$INSTDIR\Homestead.exe.old"
+  IfFileExists "$INSTDIR\Homestead.exe.old" 0 old_cleared
+    Push "installer: ABORT previous Homestead.exe.old is locked - installed copy untouched, restarting service"
+    Call LogLine
+    Delete "$INSTDIR\Homestead.exe.new"
+    Call RestartServiceIfNeeded
+    StrCmp $LogHandle "" +2
+      FileClose $LogHandle
+    Abort "Homestead update aborted: the previous backup exe is locked. The installed copy was left untouched."
+  old_cleared:
+  IfFileExists "$INSTDIR\Homestead.exe" 0 exe_fresh_install
+  ClearErrors
   Rename "$INSTDIR\Homestead.exe" "$INSTDIR\Homestead.exe.old"
+  IfErrors exe_rename_old_failed
+  IfFileExists "$INSTDIR\Homestead.exe.old" 0 exe_rename_old_failed
+  IfFileExists "$INSTDIR\Homestead.exe" exe_rename_old_failed
+  Push "installer: installed exe renamed to Homestead.exe.old (verified)"
+  Call LogLine
+  Goto exe_swap_in
+  exe_rename_old_failed:
+    Push "installer: ABORT could not rename installed exe aside - restoring if needed, restarting service"
+    Call LogLine
+    IfFileExists "$INSTDIR\Homestead.exe" exe_rename_old_abort
+    IfFileExists "$INSTDIR\Homestead.exe.old" 0 exe_rename_old_abort
+      ClearErrors
+      Rename "$INSTDIR\Homestead.exe.old" "$INSTDIR\Homestead.exe"
+      IfFileExists "$INSTDIR\Homestead.exe" 0 exe_restore_failed
+      Push "installer: previous exe restored after rename failure (verified)"
+      Call LogLine
+      Goto exe_rename_old_abort
+    exe_restore_failed:
+      Push "installer: ERROR previous exe could not be restored - Homestead.exe.old holds the previous build"
+      Call LogLine
+  exe_rename_old_abort:
+    Delete "$INSTDIR\Homestead.exe.new"
+    Call RestartServiceIfNeeded
+    StrCmp $LogHandle "" +2
+      FileClose $LogHandle
+    Abort "Homestead update aborted: could not move the installed exe aside. See installer.log in the install folder."
+  exe_fresh_install:
+  Push "installer: no installed exe (fresh install)"
+  Call LogLine
+  exe_swap_in:
   ClearErrors
   Rename "$INSTDIR\Homestead.exe.new" "$INSTDIR\Homestead.exe"
   IfErrors exe_swap_failed
   IfFileExists "$INSTDIR\Homestead.exe" exe_swapped exe_swap_failed
   exe_swap_failed:
-    DetailPrint "Swap failed — restoring the previous Homestead.exe."
+    Push "installer: swap failed - restoring previous Homestead.exe"
+    Call LogLine
     Delete "$INSTDIR\Homestead.exe.new"
-    Rename "$INSTDIR\Homestead.exe.old" "$INSTDIR\Homestead.exe"
-    Abort "Homestead update aborted during swap. The previous exe was restored."
+    IfFileExists "$INSTDIR\Homestead.exe" exe_swap_abort
+    IfFileExists "$INSTDIR\Homestead.exe.old" 0 exe_swap_abort
+      ClearErrors
+      Rename "$INSTDIR\Homestead.exe.old" "$INSTDIR\Homestead.exe"
+      IfErrors exe_swap_restore_failed
+      IfFileExists "$INSTDIR\Homestead.exe" 0 exe_swap_restore_failed
+      Push "installer: previous exe restored after swap failure (verified)"
+      Call LogLine
+      Goto exe_swap_abort
+    exe_swap_restore_failed:
+      Push "installer: ERROR previous exe restore failed - Homestead.exe.old holds the previous build"
+      Call LogLine
+  exe_swap_abort:
+    Call RestartServiceIfNeeded
+    StrCmp $LogHandle "" +2
+      FileClose $LogHandle
+    Abort "Homestead update aborted during swap. See installer.log in the install folder."
   exe_swapped:
-  Delete "$INSTDIR\Homestead.exe.old"
+  Push "installer: new Homestead.exe in place (verified); .old kept until install completes"
+  Call LogLine
   ; Icon file beside the exe: shortcuts and DisplayIcon point at
   ; this newly-named .ico instead of the exe, so Windows drops
   ; the shell-cached old icon instead of keeping it for the same
@@ -195,28 +351,60 @@ Section "Homestead" SecApp
   ; would just return 1056 and the OLD binary would keep
   ; serving forever. The freshly installed exe hard-restarts
   ; it elevated onto itself (one UAC ask, manual installs
-  ; only — silent auto-update's helper owns elevation).
+  ; only — silent auto-update's helper owns elevation and
+  ; verifies the sensor port itself).
   nsExec::ExecToStack 'cmd /c sc.exe query HomesteadService | find "RUNNING"'
   Pop $0
   Pop $1
   StrCmp $0 "0" 0 svc_start
-    IfSilent svc_start_done
-    DetailPrint "Companion service still running on the old build - restarting it onto the new build (admin prompt)..."
+    StrCmp $SvcStoppedByUs "1" svc_start
+    IfSilent svc_running_old_silent
+    Push "installer: service still running on old build - hard restart onto new build (admin prompt)"
+    Call LogLine
     ExecShellWait "runas" "$INSTDIR\Homestead.exe" "--hard-restart-service" SW_HIDE
-    Goto svc_start_done
+    Goto svc_verify
+  svc_running_old_silent:
+    Push "installer: service still running on old build (silent) - update helper owns the restart"
+    Call LogLine
+    Goto svc_verify
   svc_start:
+  ; Re-query presence: the service may have been deleted
+  ; since the stop check (field 2027-01-01: NotInstalled
+  ; after a manual reinstall, nothing logged it).
   nsExec::ExecToStack 'sc.exe query HomesteadService'
   Pop $0
   Pop $1
-  StrCmp $0 "0" 0 svc_start_done
-    nsExec::ExecToStack 'sc.exe start HomesteadService'
-    Pop $0
-    Pop $1
-    StrCmp $0 "0" svc_start_done
-    StrCmp $0 "1056" svc_start_done
-    IfSilent svc_start_done
-    ExecShellWait "runas" "sc.exe" "start HomesteadService" SW_HIDE
-  svc_start_done:
+  StrCmp $0 "0" 0 svc_absent
+    StrCpy $SvcWasPresent "1"
+    Call RestartServiceIfNeeded
+    Goto svc_verify
+  svc_absent:
+    StrCpy $SvcWasPresent "0"
+    Call RestartServiceIfNeeded
+  svc_verify:
+  ; Final proof before .old goes: new exe present. Only
+  ; then delete the backup; a locked .old is kept and
+  ; logged, never forced.
+  IfFileExists "$INSTDIR\Homestead.exe" 0 final_exe_missing
+    Push "installer: final check - Homestead.exe present"
+    Call LogLine
+    Delete "$INSTDIR\Homestead.exe.old"
+    IfFileExists "$INSTDIR\Homestead.exe.old" 0 old_deleted
+      Push "installer: Homestead.exe.old still locked - kept as backup"
+      Call LogLine
+      Goto install_done
+    old_deleted:
+      Push "installer: Homestead.exe.old removed after verified install"
+      Call LogLine
+      Goto install_done
+  final_exe_missing:
+    Push "installer: ERROR final check - Homestead.exe MISSING, .old kept for recovery"
+    Call LogLine
+  install_done:
+  Push "installer: complete"
+  Call LogLine
+  StrCmp $LogHandle "" +2
+    FileClose $LogHandle
 SectionEnd
 
 Section "Desktop Icon" SecDesktop

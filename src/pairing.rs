@@ -77,10 +77,22 @@ pub fn ensure_firewall_rule() -> String {
         crate::output_logged(
             "firewall-netsh", "netsh", &arg_strings, &mut cmd)
     };
-    // TCP (LAN HTTP + HS1) and UDP (HS1 punch/mapped) rules.
-    let show = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
-    let show_udp = run(&["advfirewall", "firewall", "show", "rule",
-        &format!("name={FIREWALL_RULE} UDP")]);
+    // TCP (LAN HTTP + HS1) and UDP (HS1 punch/mapped)
+    // rules, for the GUI and for the SYSTEM service
+    // (patched 2027-01-01: the startup status named a
+    // stale service rule but this heal only ever re-added
+    // the GUI rules, so it could never fix what it found).
+    let rule_names = [
+        FIREWALL_RULE.to_string(),
+        format!("{FIREWALL_RULE} UDP"),
+        crate::service::SERVICE_FIREWALL_RULE.to_string(),
+        format!("{} UDP", crate::service::SERVICE_FIREWALL_RULE),
+    ];
+    let shows: Vec<_> = rule_names.iter().map(|name| {
+        run(&["advfirewall", "firewall", "show", "rule",
+              &format!("name={name}")])
+    }).collect();
+    let show = &shows[0];
     let present = |out: &std::io::Result<std::process::Output>, name: &str| {
         out.as_ref().map(|o| o.status.success()
             && String::from_utf8_lossy(&o.stdout).contains(name)).unwrap_or(false)
@@ -98,12 +110,13 @@ pub fn ensure_firewall_rule() -> String {
                 .contains(&exe_now.to_lowercase())
         }).unwrap_or(false)
     };
-    if present(&show, FIREWALL_RULE) && present(&show_udp, &format!("{FIREWALL_RULE} UDP"))
-        && program_ok(&show) && program_ok(&show_udp) {
-        crate::hap::tstat_log("firewall: Homestead Companion rules present (TCP+UDP, program path current)");
+    if rule_names.iter().zip(&shows).all(|(name, out)| {
+        present(out, name) && program_ok(out)
+    }) {
+        crate::hap::tstat_log("firewall: Homestead Companion + service rules present (TCP+UDP, program path current)");
         return "Windows Firewall already allows Homestead.".to_string();
     }
-    if present(&show, FIREWALL_RULE) {
+    if present(show, FIREWALL_RULE) {
         crate::hap::tstat_log(
             "firewall: rule present but program path stale/mismatched — re-adding for current exe");
     }
@@ -122,12 +135,13 @@ pub fn ensure_firewall_rule() -> String {
     match result {
         Ok(0) => {
             // Verify rather than trust the elevation exit code.
-            let verify = run(&["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")]);
-            let verify_udp = run(&["advfirewall", "firewall", "show", "rule",
-                &format!("name={FIREWALL_RULE} UDP")]);
-            let ok = present(&verify, FIREWALL_RULE)
-                && present(&verify_udp, &format!("{FIREWALL_RULE} UDP"))
-                && program_ok(&verify) && program_ok(&verify_udp);
+            let verifies: Vec<_> = rule_names.iter().map(|name| {
+                run(&["advfirewall", "firewall", "show", "rule",
+                      &format!("name={name}")])
+            }).collect();
+            let ok = rule_names.iter().zip(&verifies)
+                .all(|(name, out)| present(out, name)
+                    && program_ok(out));
             crate::hap::tstat_log(&format!("firewall: add rule verified={ok}"));
             if ok {
                 "Windows Firewall now allows Homestead — pairing should reach this computer.".to_string()
@@ -161,13 +175,18 @@ pub fn add_firewall_rules_elevated() -> i32 {
         cmd.output().map(|o| o.status.success()).unwrap_or(false)
     };
     let s = |v: &str| v.to_string();
-    for name in [FIREWALL_RULE, &format!("{FIREWALL_RULE} UDP")] {
+    let svc = crate::service::SERVICE_FIREWALL_RULE;
+    for name in [FIREWALL_RULE.to_string(),
+                 format!("{FIREWALL_RULE} UDP"),
+                 svc.to_string(), format!("{svc} UDP")] {
         let _ = run(&[s("advfirewall"), s("firewall"),
             s("delete"), s("rule"), format!("name={name}")]);
     }
     let mut ok = true;
     for (name, proto) in [(FIREWALL_RULE.to_string(), "TCP"),
-        (format!("{FIREWALL_RULE} UDP"), "UDP")] {
+        (format!("{FIREWALL_RULE} UDP"), "UDP"),
+        (svc.to_string(), "TCP"),
+        (format!("{svc} UDP"), "UDP")] {
         ok &= run(&[s("advfirewall"), s("firewall"), s("add"),
             s("rule"), format!("name={name}"), s("dir=in"),
             s("action=allow"), format!("program={exe}"),
@@ -219,11 +238,46 @@ pub fn firewall_rule_status() -> String {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".into()))
 }
+/// Startup firewall-heal decision (pure, unit-tested).
+///
+/// Patched 2027-01-01. Before: any stale/missing rule
+/// inside the 24 h attempt cooldown was suppressed —
+/// including `program=none` (rule present, pointing at
+/// nothing) after the 2026-12-31 update failure, so the
+/// server stayed LAN-unreachable with a healthy-looking
+/// desktop. Now missing rules and program=none bypass
+/// the cooldown (there is no working rule to fall back
+/// on); the cooldown only bounds re-prompting for a
+/// present-but-stale rule after a declined UAC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FirewallHeal {
+    None,
+    Heal,
+    Cooldown,
+}
+
+pub fn firewall_heal_decision(
+    status: &str, secs_since_attempt: u64,
+) -> FirewallHeal {
+    if status.contains("missing")
+        || status.contains("program=none")
+    {
+        return FirewallHeal::Heal;
+    }
+    if status.contains("stale") {
+        if secs_since_attempt < 86_400 {
+            return FirewallHeal::Cooldown;
+        }
+        return FirewallHeal::Heal;
+    }
+    FirewallHeal::None
+}
+
 /// Startup heal: a stale/missing rule silently drops LAN
 /// inbound (phone timeout, desktop healthy — field
 /// 2026-12-28 22:29 tcp=stale-program-path udp=missing).
-/// Detect at startup and re-add once; a persisted 24 h
-/// cooldown keeps a declined UAC from nagging every launch.
+/// Detect at startup and re-add; see firewall_heal_decision
+/// for when the 24 h declined-prompt cooldown applies.
 #[cfg(target_os = "windows")]
 pub fn heal_firewall_at_startup() {
     // Exe-missing/quarantine-suspected: Defender removing
@@ -248,25 +302,35 @@ pub fn heal_firewall_at_startup() {
     }
     let status = firewall_rule_status();
     crate::hap::tstat_log(&format!("firewall: startup status {status}"));
-    if !status.contains("stale") && !status.contains("missing") {
-        return;
-    }
     let marker = crate::config_dir().join("firewall-heal-attempt.txt");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0);
     let last: u64 = std::fs::read_to_string(&marker).ok()
         .and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-    if now.saturating_sub(last) < 86_400 {
-        crate::hap::tstat_log(
-            "firewall: stale/missing but heal attempted within 24h — not prompting again");
-        return;
+    let decision = firewall_heal_decision(
+        &status, now.saturating_sub(last));
+    crate::hap::tstat_log(&format!(
+        "firewall: startup heal decision={decision:?} secs_since_attempt={}",
+        now.saturating_sub(last)));
+    match decision {
+        FirewallHeal::None => return,
+        FirewallHeal::Cooldown => {
+            crate::hap::tstat_log(
+                "firewall: present-but-stale rule, heal attempted within 24h — not prompting again");
+            return;
+        }
+        FirewallHeal::Heal => {}
     }
     let _ = std::fs::create_dir_all(crate::config_dir());
     let _ = std::fs::write(&marker, now.to_string());
     std::thread::spawn(|| {
         let msg = ensure_firewall_rule();
-        crate::hap::tstat_log(&format!("firewall: startup heal: {msg}"));
+        // Verify after heal, by re-query, not by trusting
+        // the elevation result alone.
+        let after = firewall_rule_status();
+        crate::hap::tstat_log(&format!(
+            "firewall: startup heal: {msg} verified_status {after}"));
     });
 }
 #[cfg(not(target_os = "windows"))]
@@ -498,6 +562,30 @@ pub fn qr_matrix(text: &str) -> Option<Vec<Vec<bool>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_heal_bypasses_cooldown_when_no_working_rule() {
+        use super::{firewall_heal_decision, FirewallHeal as H};
+        // Field 2027-01-01: program=none inside the 24h
+        // cooldown was suppressed and the server stayed
+        // unreachable. Missing/program=none always heal.
+        assert_eq!(firewall_heal_decision(
+            "tcp=stale-program-path(program=none) udp=ok", 60),
+            H::Heal);
+        assert_eq!(firewall_heal_decision(
+            "tcp=missing udp=missing", 60), H::Heal);
+        // Present-but-stale: cooldown bounds re-prompting.
+        assert_eq!(firewall_heal_decision(
+            "tcp=stale-program-path(program=C:\\old\\Homestead.exe)",
+            60), H::Cooldown);
+        assert_eq!(firewall_heal_decision(
+            "tcp=stale-program-path(program=C:\\old\\Homestead.exe)",
+            86_400), H::Heal);
+        // All ok: nothing.
+        assert_eq!(firewall_heal_decision(
+            "tcp=ok(program=C:\\x\\Homestead.exe) udp=ok", 0),
+            H::None);
+    }
 
     #[test]
     fn mac_firewall_parse() {
