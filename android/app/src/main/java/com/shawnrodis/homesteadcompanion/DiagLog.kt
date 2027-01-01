@@ -91,7 +91,8 @@ object DiagLog {
                 .replace(Regex("errors?_recent=\\d+"), "")
                 .replace(Regex("\\b0 failures?\\b"), "")
                 .replace("no error", "")
-            "error" in low || "failed" in low || "crash" in low
+            "error" in low || "failed" in low || "crash" in low ||
+                Regex("failures?=[1-9]").containsMatchIn(low)
         }
 
     /** One-line health summary (pure): first line of every
