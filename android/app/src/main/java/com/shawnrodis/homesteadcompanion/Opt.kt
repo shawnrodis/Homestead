@@ -401,6 +401,123 @@ object HomeProof {
                 preferredLabel == "Punch")
 }
 
+/** Where the phone actually is, for ladder decisions
+ *  (2027-01-01: out-of-network connectivity was bad and
+ *  the log could not say why). Wi-Fi alone proves
+ *  nothing — a café AP and the home AP look identical
+ *  without an SSID (location permission, and it would
+ *  leak into logs). Fresh LAN proof from any paired
+ *  computer is what makes Wi-Fi "home"; Wi-Fi without
+ *  it is foreign until a LAN answer says otherwise.
+ *  Pure: caller supplies transports + proof stamp. */
+enum class NetworkClass(val label: String) {
+    HOME_WIFI("home-wifi"),
+    FOREIGN_WIFI("foreign-wifi"),
+    CELLULAR("cellular"),
+    ETHERNET("ethernet"),
+    NONE("none"),
+    UNKNOWN("unknown");
+
+    /** Away = the paired LAN addresses cannot answer
+     *  directly; LAN is a cheap probe, not a rung worth
+     *  seconds of ladder budget or a broadcast. */
+    val away: Boolean
+        get() = this == FOREIGN_WIFI || this == CELLULAR
+}
+
+fun classifyNetwork(wifi: Boolean, cellular: Boolean,
+                    ethernet: Boolean,
+                    lastLanSuccessMs: Long,
+                    nowMs: Long): NetworkClass = when {
+    wifi && lastLanSuccessMs > 0 &&
+        nowMs - lastLanSuccessMs < HomeProof.WINDOW_MS ->
+        NetworkClass.HOME_WIFI
+    wifi -> NetworkClass.FOREIGN_WIFI
+    ethernet -> NetworkClass.ETHERNET
+    cellular -> NetworkClass.CELLULAR
+    else -> NetworkClass.NONE
+}
+
+/** LAN rung cap by network class (pure). Away, the
+ *  known-address connect can only fail (or hit a
+ *  stranger's device at the same private address —
+ *  token auth rejects it, but slowly): cap it short
+ *  and give the seconds to VPN/IPv6/Mapped. At home
+ *  or unclassified, keep the historical caps. */
+fun lanCapMs(networkClass: NetworkClass,
+             urgency: RouteUrgency,
+             timeoutMs: Int): Int = when {
+    networkClass.away && urgency == RouteUrgency.MANUAL ->
+        minOf(timeoutMs, 1_500)
+    networkClass.away -> minOf(timeoutMs, 900)
+    urgency == RouteUrgency.MANUAL ->
+        minOf(timeoutMs, 6_000)
+    else -> minOf(timeoutMs, 2_500)
+}
+
+/** Broadcast-discovery decision (pure), with the
+ *  reason named for the log. Discovery only helps
+ *  when the desktop may have moved (DHCP) on a
+ *  network it could be on. Away, the broadcast goes
+ *  to a foreign subnet and can never answer — pure
+ *  budget burn (field 2027-01-01: ~1 s of a 9 s
+ *  ladder). At home with fresh presence advertising
+ *  the same address that just failed, the machine
+ *  is dead/asleep, not moved; discovery cannot fix
+ *  that either. Everywhere else, keep knocking. */
+fun lanDiscoveryDecision(
+    networkClass: NetworkClass,
+    pairedHost: String, advertisedHost: String,
+    presenceAgeSecs: Long?,
+): Pair<Boolean, String> = when {
+    networkClass.away -> false to "away-network"
+    networkClass != NetworkClass.HOME_WIFI ->
+        true to "unclassified-network"
+    advertisedHost.isEmpty() -> true to "no-advertised-address"
+    advertisedHost != pairedHost ->
+        true to "advertised-differs"
+    presenceAgeSecs == null || presenceAgeSecs > 3_600 ->
+        true to "presence-stale"
+    else -> false to "fresh-presence-same-address"
+}
+
+/** Manual mailbox-gate fairness (pure): a manual
+ *  Punch/Relay call whose 429 gate lifts soon waits
+ *  it out inside the ladder budget instead of
+ *  skipping the rung outright (field 2027-01-01:
+ *  punch skipped with 414 s left on a manual fleet
+ *  fetch — that one is too long to wait, but a
+ *  20 s gate should not cost the whole rung).
+ *  Polling never waits; the gate exists to stop
+ *  quota burn. Returns ms to sleep, 0 = skip. */
+fun mailboxGateWaitMs(urgency: RouteUrgency,
+                      gateWaitMs: Long,
+                      ladderRemainingMs: Long): Long =
+    if (urgency == RouteUrgency.MANUAL &&
+        gateWaitMs in 1..20_000 &&
+        ladderRemainingMs > gateWaitMs + 2_000)
+        gateWaitMs else 0L
+
+/** Failure taxonomy for the final ladder message
+ *  (pure): one named class so Copy-all says what
+ *  kind of unreachable this was, not just that it
+ *  was. Inputs are the per-rung outcome strings. */
+fun routeFailureClass(outcomes: Map<String, String>,
+                      networkClass: NetworkClass): String {
+    val all = outcomes.values.joinToString(" ")
+    return when {
+        "429" in all || "rate-limited" in all ->
+            "mailbox-rate-limited"
+        "stale-presence" in all -> "stale-presence"
+        networkClass.away -> "away-no-route"
+        "LAN unreachable" in all &&
+            ("nothing answered" in all ||
+                "no presence" in all) ->
+            "asleep-or-off-likely"
+        else -> "no-route"
+    }
+}
+
 /** Align periodic background work to a shared epoch grid so
  *  car/thermostat/widget wakeups land in the same window
  *  instead of scattering across the hour. Returns the initial

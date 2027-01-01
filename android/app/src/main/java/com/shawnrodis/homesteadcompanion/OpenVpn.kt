@@ -259,6 +259,25 @@ object OpenVpn {
         }
     } catch (e: Exception) { false }
 
+    /** Transports present, for route-ladder network
+     *  classification. No SSID: that needs location
+     *  permission and would leak into logs. */
+    fun networkKinds(ctx: Context): Set<String> = try {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as ConnectivityManager
+        cm.allNetworks.mapNotNull { net ->
+            val caps = cm.getNetworkCapabilities(net)
+                ?: return@mapNotNull null
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
+        }.toSet()
+    } catch (e: Exception) { emptySet() }
+
     /** Underlying network kind for decision logs. No SSID:
      *  that needs location permission and would leak into logs. */
     private fun networkType(ctx: Context): String = try {
@@ -828,7 +847,16 @@ object OpenVpn {
                         "rung held by home proof source=$source " +
                         "(${proofInputs(ctx)}); tunnel stays off")
                 }
-                return "home network reachable — tunnel not needed"
+                // Name the proof: "home reachable" while
+                // out read as a bug in the 2027-01-01
+                // bundle; the age/source shows it was a
+                // fresh LAN answer from another computer.
+                val proofAgeS = HomeProof.ageSecs(
+                    Routes.lastLanSuccessMs(),
+                    System.currentTimeMillis())
+                return "home network reachable — tunnel " +
+                    "not needed (proof=$source " +
+                    "lan_proof_age_s=$proofAgeS)"
             }
         }
         if (snap.state == VpnState.AUTH_FAILED && !explicitTest)

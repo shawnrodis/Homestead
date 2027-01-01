@@ -560,3 +560,118 @@ class BroadcastDiscoveryTest {
             broadcastTargets("not-an-ip"))
     }
 }
+
+class NetworkClassTest {
+    private val now = 10_000_000L
+
+    @Test fun wifiNeedsFreshLanProofToBeHome() {
+        assertEquals(NetworkClass.HOME_WIFI,
+            classifyNetwork(true, false, false,
+                now - 60_000, now))
+        // Foreign Wi-Fi: associated, no LAN proof.
+        assertEquals(NetworkClass.FOREIGN_WIFI,
+            classifyNetwork(true, false, false, 0, now))
+        assertEquals(NetworkClass.FOREIGN_WIFI,
+            classifyNetwork(true, false, false,
+                now - HomeProof.WINDOW_MS, now))
+        assertEquals(NetworkClass.CELLULAR,
+            classifyNetwork(false, true, false,
+                now - 60_000, now))
+        assertEquals(NetworkClass.ETHERNET,
+            classifyNetwork(false, false, true, 0, now))
+        assertEquals(NetworkClass.NONE,
+            classifyNetwork(false, false, false, 0, now))
+        assertTrue(NetworkClass.FOREIGN_WIFI.away)
+        assertTrue(NetworkClass.CELLULAR.away)
+        assertFalse(NetworkClass.HOME_WIFI.away)
+    }
+
+    @Test fun awayLanCapIsCheap() {
+        assertEquals(1_500, lanCapMs(
+            NetworkClass.FOREIGN_WIFI,
+            RouteUrgency.MANUAL, 6_000))
+        assertEquals(900, lanCapMs(
+            NetworkClass.CELLULAR,
+            RouteUrgency.POLL_FOREGROUND, 4_000))
+        assertEquals(6_000, lanCapMs(
+            NetworkClass.HOME_WIFI,
+            RouteUrgency.MANUAL, 9_000))
+        assertEquals(2_500, lanCapMs(
+            NetworkClass.UNKNOWN,
+            RouteUrgency.POLL_FOREGROUND, 4_000))
+    }
+
+    @Test fun discoveryOnlyWhenItCanHelp() {
+        // Away: broadcast to a foreign subnet.
+        assertEquals(false to "away-network",
+            lanDiscoveryDecision(
+                NetworkClass.FOREIGN_WIFI,
+                "192.168.1.20", "192.168.1.20", 10))
+        assertEquals(false to "away-network",
+            lanDiscoveryDecision(
+                NetworkClass.CELLULAR,
+                "192.168.1.20", "", null))
+        // Home, fresh presence, same address failed:
+        // dead, not moved.
+        assertEquals(
+            false to "fresh-presence-same-address",
+            lanDiscoveryDecision(
+                NetworkClass.HOME_WIFI,
+                "192.168.1.20", "192.168.1.20", 60))
+        // Home, moved or stale: knock.
+        assertEquals(true to "advertised-differs",
+            lanDiscoveryDecision(
+                NetworkClass.HOME_WIFI,
+                "192.168.1.20", "192.168.1.44", 60))
+        assertEquals(true to "presence-stale",
+            lanDiscoveryDecision(
+                NetworkClass.HOME_WIFI,
+                "192.168.1.20", "192.168.1.20", 9_965))
+        assertEquals(true to "no-advertised-address",
+            lanDiscoveryDecision(
+                NetworkClass.HOME_WIFI,
+                "192.168.1.20", "", null))
+        // Unclassified keeps historical behavior.
+        assertEquals(true to "unclassified-network",
+            lanDiscoveryDecision(
+                NetworkClass.ETHERNET,
+                "192.168.1.20", "192.168.1.20", 60))
+    }
+
+    @Test fun manualWaitsOutShortMailboxGate() {
+        assertEquals(15_000L, mailboxGateWaitMs(
+            RouteUrgency.MANUAL, 15_000, 30_000))
+        // 414 s gate (field 2027-01-01): too long.
+        assertEquals(0L, mailboxGateWaitMs(
+            RouteUrgency.MANUAL, 414_000, 60_000))
+        // Polling never waits.
+        assertEquals(0L, mailboxGateWaitMs(
+            RouteUrgency.POLL_FOREGROUND, 5_000, 30_000))
+        // Not enough ladder left after the wait.
+        assertEquals(0L, mailboxGateWaitMs(
+            RouteUrgency.MANUAL, 15_000, 16_000))
+    }
+
+    @Test fun failureClassNamesTheKind() {
+        assertEquals("mailbox-rate-limited",
+            routeFailureClass(mapOf(
+                "Punch" to "skipped (mailbox " +
+                    "rate-limited, backoff 414s left)"),
+                NetworkClass.HOME_WIFI))
+        assertEquals("stale-presence",
+            routeFailureClass(mapOf(
+                "Mapped" to "nothing answered " +
+                    "(stale-presence age=9965s)"),
+                NetworkClass.HOME_WIFI))
+        assertEquals("away-no-route",
+            routeFailureClass(mapOf(
+                "LAN" to "LAN unreachable"),
+                NetworkClass.CELLULAR))
+        assertEquals("asleep-or-off-likely",
+            routeFailureClass(mapOf(
+                "LAN" to "LAN unreachable (SocketException)",
+                "Mapped" to "mapping exists but " +
+                    "nothing answered"),
+                NetworkClass.HOME_WIFI))
+    }
+}

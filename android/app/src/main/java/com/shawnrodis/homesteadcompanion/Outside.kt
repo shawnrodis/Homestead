@@ -1456,6 +1456,19 @@ object Routes {
 
     fun lastLanSuccessMs(): Long = lastLanSuccessMs
     fun lastMappedSuccessMs(): Long = lastMappedSuccessMs
+
+    /** Where the phone is, for ladder decisions/logs:
+     *  home Wi-Fi needs fresh LAN proof, not just an
+     *  association (foreign Wi-Fi looks identical). */
+    fun networkClass(ctx: Context): NetworkClass {
+        val kinds = OpenVpn.networkKinds(ctx)
+        return classifyNetwork(
+            wifi = "wifi" in kinds,
+            cellular = "cellular" in kinds,
+            ethernet = "ethernet" in kinds,
+            lastLanSuccessMs = lastLanSuccessMs,
+            nowMs = System.currentTimeMillis())
+    }
     fun peerSupportsRelayZ(pcId: String): Boolean =
         relayZPeers[pcId] == true
 
@@ -1734,6 +1747,7 @@ object Routes {
         method: String, path: String, body: JSONObject?,
         requestId: String, timeoutMs: Int, explicitTest: Boolean = false,
         urgency: RouteUrgency = RouteUrgency.MANUAL,
+        networkClass: NetworkClass = NetworkClass.UNKNOWN,
     ): JSONObject {
         // One deadline for the whole rung: sub-steps
         // (targets, discovery, presence, publish, TCP,
@@ -1782,9 +1796,21 @@ object Routes {
                 // budget 9000 exhausted, Apps 23 s).
                 val manualOrTest = explicitTest ||
                     urgency == RouteUrgency.MANUAL
+                // Discovery decision first: no reserve
+                // is held for a broadcast that will not
+                // run (away / dead-not-moved).
+                val presenceAgeSecs = persistedPresence(ctx, pc)
+                    ?.let { nowSecs() - it.second }
+                val (discoveryWanted, discoveryReason) =
+                    if (explicitTest)
+                        true to "explicit-test"
+                    else lanDiscoveryDecision(
+                        networkClass, pc.host, advertised,
+                        presenceAgeSecs)
                 val discoveryReserve =
                     lanDiscoveryReserveMs(
-                        timeoutMs.toLong(), manualOrTest)
+                        timeoutMs.toLong(),
+                        manualOrTest && discoveryWanted)
                 // Known connects cap at the rung timeout
                 // even on explicit Test routes (whose
                 // attempt window is longer for
@@ -1851,7 +1877,16 @@ object Routes {
                 // past the rung deadline.
                 val phoneLan = FindPhone.lanIp()
                 val discoveryLeft = remainingMs()
-                if (discoveryLeft >= 700) {
+                if (!discoveryWanted)
+                    logThrottled(ctx,
+                        "lan-discovery-skip-${pc.id}",
+                        "routes: ${pc.name} LAN discovery " +
+                            "skipped reason=$discoveryReason " +
+                            "network_class=" +
+                            "${networkClass.label} " +
+                            "presence_age_s=" +
+                            "${presenceAgeSecs ?: "none"}")
+                if (discoveryWanted && discoveryLeft >= 700) {
                     val bTargets = broadcastTargets(phoneLan ?: "")
                         .map { InetSocketAddress(
                             InetAddress.getByName(it), pc.port) }
@@ -1911,8 +1946,12 @@ object Routes {
                         "targets=${targets.size}")
                 throw RouteFailure(rung,
                     "LAN unreachable (${lastErr?.javaClass?.simpleName}" +
-                        if (targets.size > 1)
-                            ", paired+advertised tried)" else ")")
+                        (if (targets.size > 1)
+                            ", paired+advertised tried" else "") +
+                        (if (!discoveryWanted)
+                            "; discovery skipped " +
+                                "($discoveryReason)" else "") +
+                        ")")
             }
             Rung.VPN -> {
                 // The tunnel makes the paired LAN address routable
@@ -2072,10 +2111,35 @@ object Routes {
                         listOf(target),
                         subBudgetMs(remainingMs(), 600,
                             8_000).coerceAtLeast(400))
-                        ?: throw RouteFailure(rung,
+                    if (session == null) {
+                        // Stale presence + dead mapped
+                        // endpoint: the endpoint may have
+                        // moved (lease renewal, router
+                        // reboot). Drop the fetch throttle
+                        // so the next ladder refreshes
+                        // presence from the mailbox
+                        // instead of re-dialing a corpse
+                        // for 10 min (2027-01-01: 2.8 h
+                        // old presence, mapped silent).
+                        val ageSecs = nowSecs() - presence.second
+                        val stale = ageSecs > 3_600
+                        if (stale) {
+                            presenceFetchedAt.remove(pc.id)
+                            DiagLog.log(ctx,
+                                "routes: ${pc.name} mapped " +
+                                    "failed on stale-presence " +
+                                    "age=${ageSecs}s; presence " +
+                                    "refresh unthrottled for " +
+                                    "next ladder")
+                        }
+                        throw RouteFailure(rung,
                             "mapped port ${plainReason(e)} — the router " +
                                 "mapping exists but nothing answered; check " +
-                                "outside access on the desktop")
+                                "outside access on the desktop" +
+                                if (stale)
+                                    " (stale-presence age=${ageSecs}s)"
+                                else "")
+                    }
                     return hs1Request(pc, session, method, path, body, requestId,
                         remainingMs().toInt().coerceAtLeast(400))
                 }
@@ -2531,6 +2595,7 @@ object Routes {
                     "relay-never-leads"
                 else -> "proven-${lastRoute[pc.id]?.label}-stale"
             }
+            val networkClass = networkClass(ctx)
             logThrottled(ctx, "route-decision-${pc.id}",
                 "routes: decision ${pc.name} lead=" +
                     "${rungs.firstOrNull()?.label} reason=" +
@@ -2538,6 +2603,9 @@ object Routes {
                     "${proofAgeS?.let { "${it}s" } ?: "none"} " +
                     "order=" + rungs.joinToString(">") { it.label } +
                     " urgency=" + urgency.name.lowercase() +
+                    " network_class=${networkClass.label}" +
+                    " lan_proof_age_s=" +
+                    "${HomeProof.ageSecs(lastLanSuccessMs, System.currentTimeMillis())}" +
                     " budget=" +
                     "${ladderBudgetMs(timeoutMs, urgency, ladderCapMs) / 1000}s" +
                     (ladderCapMs?.let {
@@ -2608,12 +2676,34 @@ object Routes {
                 // fetches — so attempts stop burning the
                 // quota that direct rungs don't need.
                 if (rung == Rung.PUNCH || rung == Rung.RELAY) {
-                    val waitMs = MailboxBackoff
+                    var waitMs = MailboxBackoff
                         .remainingMs(System.currentTimeMillis())
+                    // Manual fairness: a gate lifting
+                    // within 20 s is waited out inside
+                    // the ladder budget instead of
+                    // costing the whole rung; polling
+                    // never waits (quota protection).
+                    val gateSleepMs = mailboxGateWaitMs(
+                        urgency, waitMs,
+                        ladderDeadlineMs -
+                            System.currentTimeMillis())
+                    if (gateSleepMs > 0) {
+                        DiagLog.log(ctx,
+                            "routes: decision ${pc.name} " +
+                                "${rung.label} waiting out " +
+                                "mailbox gate ${gateSleepMs}ms " +
+                                "(manual, strikes=" +
+                                "${MailboxBackoff.strikes})")
+                        Thread.sleep(gateSleepMs + 50)
+                        waitMs = MailboxBackoff
+                            .remainingMs(
+                                System.currentTimeMillis())
+                    }
                     if (waitMs > 0) {
                         outcomes[rung] = "skipped (mailbox " +
                             "rate-limited, backoff " +
-                            "${waitMs / 1000}s left)"
+                            "${waitMs / 1000}s left, " +
+                            "strikes=${MailboxBackoff.strikes})"
                         logThrottled(ctx,
                             "mailbox-gate-${pc.id}-${rung.label}",
                             "routes: decision ${pc.name} skip " +
@@ -2626,9 +2716,10 @@ object Routes {
                 val cap = when (rung) {
                     // Room for known addresses + broadcast
                     // discovery on manual calls.
-                    Rung.LAN -> if (urgency == RouteUrgency.MANUAL)
-                        minOf(timeoutMs, 6000)
-                    else minOf(timeoutMs, 2500)
+                    // Away, LAN is a cheap probe only;
+                    // seconds go to the outside rungs.
+                    Rung.LAN -> lanCapMs(networkClass,
+                        urgency, timeoutMs)
                     // Room for a tunnel that is already connecting
                     // (auto-connect on open) to finish.
                     Rung.VPN -> maxOf(timeoutMs, 10_000)
@@ -2661,7 +2752,8 @@ object Routes {
                 try {
                     val result = attempt(ctx, pc, token, rung, method, path,
                         body, requestId, budget,
-                        urgency = urgency)
+                        urgency = urgency,
+                        networkClass = networkClass)
                     // Proven contact invalidates every
                     // rung's earlier failure for this PC.
                     rungFailedAt.keys
@@ -2679,6 +2771,23 @@ object Routes {
                     cacheCandidates(ctx, pc, result)
                     val ladderMs = System.currentTimeMillis() -
                         ladderStartMs
+                    // Chosen-route line (throttled by
+                    // pc+rung+class, second-bucketed):
+                    // Copy-all must name which route
+                    // carried each computer and where
+                    // the ladder seconds went, not only
+                    // on >10 s climbs.
+                    logThrottled(ctx,
+                        "route-ok-${pc.id}-${rung.label}-" +
+                            networkClass.label,
+                        "routes: ${pc.name} via " +
+                            "${rung.label} network_class=" +
+                            "${networkClass.label} " +
+                            "ladder_s=${ladderMs / 1000} " +
+                            "rungs=" + rungTimings.entries
+                                .joinToString(",") {
+                                    "${it.key.label}:" +
+                                        "${it.value}ms" })
                     if (ladderMs > 10_000)
                         DiagLog.log(ctx, "routes: ${pc.name} $path " +
                             "via ${rung.label} after ${ladderMs}ms " +
@@ -2763,8 +2872,13 @@ object Routes {
                     "${it.key.label}:${it.value}ms" +
                         "(cap ${rungCaps[it.key] ?: -1}ms)" } + "]"
             val proofAge = proofAgeSecs(ctx, pc.id)
+            val failureClass = routeFailureClass(
+                outcomes.mapKeys { it.key.label },
+                networkClass)
             val message = "${pc.name} unreachable — " +
                 "asleep, off, or no direct route; " +
+                "failure_class=$failureClass " +
+                "network_class=${networkClass.label}; " +
                 "last proof " +
                 (proofAge?.let { "${it}s ago" }
                     ?: "none yet") +
