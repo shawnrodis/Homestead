@@ -772,6 +772,27 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         "done in ${System.currentTimeMillis() - t0}ms")
                 }
             }
+            fun refreshPc(pc: PairedPc) {
+                try {
+                    val st = Power.stats(ctx, pc,
+                        urgency = RouteUrgency.MANUAL)
+                    Power.cacheStats(ctx, st, pc)
+                    Pcs.noteHostname(ctx, pc.id, st.hostname)
+                    st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                    }.forEach { Power.recordAwake(ctx, it.id, true) }
+                } catch (e: Exception) {
+                    val unreachable = Power.isUnreachable(e.message)
+                    Power.recordReachable(ctx, pc, !unreachable)
+                    if (!unreachable) Power.clearCachedStats(ctx, pc)
+                    Wol.targets(ctx).filter {
+                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
+                    }.forEach { Power.recordAwake(ctx, it.id, !unreachable) }
+                    if (!unreachable)
+                        errors += e.message ?: "${pc.name} refresh failed."
+                }
+            }
             fun refreshPcsParallel() {
                 val pcs = Pcs.list(ctx)
                 if (pcs.isEmpty()) return
@@ -795,27 +816,6 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         }
                     }
                 } finally { pool.shutdownNow() }
-            }
-            fun refreshPc(pc: PairedPc) {
-                try {
-                    val st = Power.stats(ctx, pc,
-                        urgency = RouteUrgency.MANUAL)
-                    Power.cacheStats(ctx, st, pc)
-                    Pcs.noteHostname(ctx, pc.id, st.hostname)
-                    st.enabled?.let { Pcs.setStatsEnabled(ctx, pc.id, it) }
-                    Wol.targets(ctx).filter {
-                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
-                    }.forEach { Power.recordAwake(ctx, it.id, true) }
-                } catch (e: Exception) {
-                    val unreachable = Power.isUnreachable(e.message)
-                    Power.recordReachable(ctx, pc, !unreachable)
-                    if (!unreachable) Power.clearCachedStats(ctx, pc)
-                    Wol.targets(ctx).filter {
-                        it.power && Pcs.forTarget(ctx, it)?.id == pc.id
-                    }.forEach { Power.recordAwake(ctx, it.id, !unreachable) }
-                    if (!unreachable)
-                        errors += e.message ?: "${pc.name} refresh failed."
-                }
             }
             fun refreshUnpairedWol() {
                 val pcs = Pcs.list(ctx)
