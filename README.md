@@ -142,6 +142,9 @@ fingerprint when LAN answers, so being home no longer
 reads as foreign Wi-Fi (tunnel stuck connecting, LAN
 demoted) after proof expiry or an app restart; the
 tunnel never pre-warms on Wi-Fi, the LAN probe decides.
+VPN is now always the last ladder rung
+(LAN/Mapped/IPv6/Punch/Relay, then VPN) and only
+starts when the ladder reaches it.
 Pull-to-refresh runs computers in parallel with a bound
 and per-section timing logs, routine "Refreshing…" is no
 longer alarm-red, and Settings pull-down shows the

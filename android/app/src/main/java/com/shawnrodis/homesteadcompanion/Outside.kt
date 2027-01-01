@@ -2585,8 +2585,8 @@ object Routes {
             clearVpnCooldownsIfTunnelUp(ctx)
             // Outside-network access is always on once paired;
             // there is no per-computer refusal (2026-12-30).
-            val ladder = listOf(Rung.LAN, Rung.VPN, Rung.IPV6,
-                Rung.MAPPED, Rung.PUNCH, Rung.RELAY)
+            val ladder = listOf(Rung.LAN, Rung.MAPPED,
+                Rung.IPV6, Rung.PUNCH, Rung.RELAY, Rung.VPN)
             // Logs/LR never ride relay: drop the rung and
             // say so in the failure, instead of a relay 404
             // that reads like an old desktop.
@@ -2638,9 +2638,9 @@ object Routes {
                 preferred?.label, lastLanSuccessMs,
                 System.currentTimeMillis(),
                 OpenVpn.onWifi(ctx))
-            // VPN-centered order (2027-01-01): away
-            // from home LAN the tunnel leads, LAN is
-            // a last cheap probe; at home LAN leads.
+            // VPN-last order (2027-01-01): direct routes
+            // first, relay, then VPN as final fallback;
+            // at home LAN leads and tunnel stays off.
             val networkClass = networkClass(ctx)
             val tunnelConnected =
                 OpenVpn.snapshot(ctx).connected
@@ -2659,10 +2659,9 @@ object Routes {
             val proofAgeS = lastRouteAt[pc.id]?.let {
                 (System.currentTimeMillis() - it) / 1000 }
             val decisionReason = when {
-                networkClass.away -> "away-vpn-leads"
-                tunnelConnected &&
-                    networkClass != NetworkClass.HOME_WIFI ->
-                    "tunnel-up-vpn-leads"
+                networkClass.away -> "away-direct-first-vpn-last"
+                networkClass == NetworkClass.HOME_WIFI ->
+                    "home-lan-leads-vpn-last"
                 homeLanLead -> "home-lan-proof-lan-leads"
                 preferred != null ->
                     "proven-${preferred.label}-fresh"

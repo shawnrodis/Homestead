@@ -523,18 +523,17 @@ fun routeFailureClass(outcomes: Map<String, String>,
     }
 }
 
-/** Ladder order (pure), VPN-centered (Shawn
- *  2027-01-01: "There should be no excuse, it's on
- *  VPN"). Off the home LAN the tunnel leads —
- *  immediately, ahead of IPv6/Mapped/Punch/Relay,
- *  with LAN demoted to a last cheap probe that only
- *  detects coming home. A proven Mapped route no
- *  longer outranks the tunnel away. At home (fresh
- *  LAN proof on Wi-Fi, tunnel down) LAN leads and
- *  the tunnel stays off. Tunnel already up and not
- *  proven home: VPN leads, it is already paid for.
- *  Relay never leads. Labels in, labels out so the
- *  decision is unit-testable without Android. */
+/** Ladder order (pure). VPN is always the last
+ *  fallback (Shawn 2027-01-01, superseding the earlier
+ *  VPN-leads rule): Mapped/IPv6/Punch/Relay are faster
+ *  and the tunnel stuck connecting must never tax a
+ *  request that a direct route would answer in
+ *  milliseconds. At home LAN leads; away, LAN is a
+ *  cheap probe just before VPN (detects coming home).
+ *  Relay sits before VPN because it needs no tunnel
+ *  establishment; VPN last because it is the only rung
+ *  that starts a system tunnel. A fresh proven route
+ *  may lead except VPN/Relay. Labels in, labels out. */
 fun ladderOrderLabels(
     networkClass: NetworkClass,
     tunnelConnected: Boolean,
@@ -542,25 +541,28 @@ fun ladderOrderLabels(
     homeLanLead: Boolean,
     relayExcluded: Boolean,
 ): List<String> {
-    val all = listOf("LAN", "VPN", "IPv6", "Mapped",
-        "Punch", "Relay")
+    val all = listOf("LAN", "Mapped", "IPv6", "Punch",
+        "Relay", "VPN")
     val base = if (relayExcluded)
         all.filter { it != "Relay" } else all
-    val vpnFirst = networkClass.away ||
-        (tunnelConnected &&
-            networkClass != NetworkClass.HOME_WIFI)
-    if (vpnFirst) {
-        val rest = base.filter { it != "VPN" && it != "LAN" }
-        return listOf("VPN") + rest +
-            if ("LAN" in base) listOf("LAN") else emptyList()
-    }
-    if (!homeLanLead && preferredLabel != null &&
+    val ordered = if (networkClass.away) {
+        // Away: direct routes first, LAN probe, VPN last.
+        base.filter { it != "LAN" && it != "VPN" } +
+            listOf("LAN", "VPN").filter { it in base }
+    } else base
+    if (!homeLanLead && !networkClass.away &&
+        preferredLabel != null &&
         preferredLabel != "LAN" &&
         preferredLabel != "Relay" &&
-        preferredLabel in base)
+        preferredLabel != "VPN" &&
+        preferredLabel in ordered)
         return listOf(preferredLabel) +
-            base.filter { it != preferredLabel }
-    return base
+            ordered.filter { it != preferredLabel }
+    if (networkClass.away && preferredLabel != null &&
+        preferredLabel in listOf("Mapped", "IPv6", "Punch"))
+        return listOf(preferredLabel) +
+            ordered.filter { it != preferredLabel }
+    return ordered
 }
 
 /** Tunnel pre-warm decision on foreground (pure):
@@ -574,12 +576,11 @@ fun ladderOrderLabels(
 fun tunnelPrewarmOnForeground(
     onWifi: Boolean, lastLanSuccessMs: Long,
     nowMs: Long,
-): Boolean = !onWifi
-// On Wi-Fi never pre-warm: unproven Wi-Fi may be home
-// (proof expired / app restarted), and starting the
-// tunnel there is the 2027-01-01 stuck-connecting-at-home
-// defect. The LAN probe verdict starts it on foreign
-// Wi-Fi once every paired computer fails LAN.
+): Boolean = false
+// VPN is the last fallback: never pre-warmed or
+// started on foreground; the ladder starts it only
+// when every earlier rung has failed, or the user
+// explicitly asks (Test routes / Accounts).
 
 /** Tunnel-down verdict (pure, 2027-01-01 field: away,
  *  tunnel stuck CONNECTING, EVERY request serially

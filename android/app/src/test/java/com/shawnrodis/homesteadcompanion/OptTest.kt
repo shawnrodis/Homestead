@@ -681,36 +681,37 @@ class NetworkClassTest {
     }
 }
 
-class VpnFirstOrderTest {
-    @Test fun awayVpnLeadsLanLast() {
+class VpnLastOrderTest {
+    @Test fun awayDirectFirstVpnLast() {
         assertEquals(
-            listOf("VPN", "IPv6", "Mapped", "Punch",
-                "Relay", "LAN"),
+            listOf("Mapped", "IPv6", "Punch", "Relay",
+                "LAN", "VPN"),
             ladderOrderLabels(
                 NetworkClass.FOREIGN_WIFI, false,
                 "Mapped", false, false))
         assertEquals(
-            listOf("VPN", "IPv6", "Mapped", "Punch",
-                "LAN"),
+            listOf("Mapped", "IPv6", "Punch", "LAN", "VPN"),
             ladderOrderLabels(
                 NetworkClass.CELLULAR, false,
                 null, false, true))
     }
 
-    @Test fun tunnelUpNotHomeVpnLeads() {
+    @Test fun vpnNeverLeadsEvenTunnelUp() {
         assertEquals("VPN", ladderOrderLabels(
             NetworkClass.ETHERNET, true,
-            "Mapped", false, false).first())
-        // Home with tunnel up: LAN still leads.
+            "Mapped", false, false).last())
         assertEquals("LAN", ladderOrderLabels(
             NetworkClass.HOME_WIFI, true,
             null, false, false).first())
+        assertEquals("VPN", ladderOrderLabels(
+            NetworkClass.HOME_WIFI, true,
+            "VPN", false, false).last())
     }
 
     @Test fun homeLanLeadsPreferredOtherwise() {
         assertEquals(
-            listOf("LAN", "VPN", "IPv6", "Mapped",
-                "Punch", "Relay"),
+            listOf("LAN", "Mapped", "IPv6", "Punch",
+                "Relay", "VPN"),
             ladderOrderLabels(
                 NetworkClass.HOME_WIFI, false,
                 "Mapped", true, false))
@@ -722,19 +723,18 @@ class VpnFirstOrderTest {
             "Relay", false, false).first())
     }
 
-    @Test fun prewarmNeverOnWifi() {
+    @Test fun prewarmNever() {
         val now = 10_000_000L
-        // Wi-Fi never pre-warms: unproven Wi-Fi may be
-        // home; LAN probe verdict decides.
+        // VPN is last fallback: never pre-warmed, on
+        // Wi-Fi or cellular; ladder reaches it last.
         assertFalse(tunnelPrewarmOnForeground(
             true, now - 60_000, now))
         assertFalse(tunnelPrewarmOnForeground(
             true, 0, now))
         assertFalse(tunnelPrewarmOnForeground(
-            true, now - HomeProof.WINDOW_MS, now))
-        // Cellular always warms.
-        assertTrue(tunnelPrewarmOnForeground(
             false, now - 60_000, now))
+        assertFalse(tunnelPrewarmOnForeground(
+            false, 0, now))
     }
 }
 
