@@ -959,9 +959,14 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                 Text(it, color = Orange, fontSize = 11.sp) }
             app.note?.takeIf { it.isNotEmpty() }?.let {
                 Text(it, color = Dim, fontSize = 11.sp) }
-            app.lastDelta?.takeIf { it.isNotEmpty() }?.let {
-                Text("Last update: $it", color = Dim,
-                    fontSize = 11.sp) }
+            // LR download_path verdict (computer apps
+            // only — a phone tile's last update is the
+            // phone's own, not LR's desktop acquire).
+            if (!phoneOnly)
+                Fleet.downloadPathLabel(app.downloadPath)
+                    ?.let {
+                        Text("Last update: $it",
+                            color = Dim, fontSize = 11.sp) }
             if (app.crashSuspected) {
                 Text("Crash suspected in log tail" +
                     (app.crashHint?.let { ": $it" } ?: ""),
@@ -1531,7 +1536,7 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
     // weighted spacer pins the primary action to the
     // same baseline, so rows never come out uneven.
     Column(modifier
-        .height(196.dp)
+        .height(214.dp)
         .clip(RoundedCornerShape(14.dp))
         .background(Card)
         .border(if (expanded) 1.5.dp else 1.dp,
@@ -1572,6 +1577,18 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
             else app.lastUpdatedAt),
             color = Dim, fontSize = 10.sp, maxLines = 1,
             softWrap = false, overflow = TextOverflow.Ellipsis)
+        // Last acquire path from LR download_path:
+        // delta / full (fallback reason when present) /
+        // cache. Computer apps only; absent on old
+        // LR/broker, the slot stays empty and the
+        // spacer absorbs it (fixed tile height).
+        if (!phoneOnly)
+            Fleet.downloadPathLabel(app.downloadPath)
+                ?.let {
+                    Text("Last update: $it", color = Dim,
+                        fontSize = 10.sp, maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis) }
         Spacer(Modifier.weight(1f))
         // One primary action on the tile; everything else
         // expands inline under the row (tap tile / ···).

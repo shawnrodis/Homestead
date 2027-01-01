@@ -2491,6 +2491,35 @@ class DiscrepancyNoiseAndProbeTest {
             .contains("section_concurrency_per_pc=3"))
     }
 
+    @Test fun downloadPathParsesAndLabels() {
+        // LR state.json download_path, via the broker
+        // catalog: raw value kept, tile label derived.
+        val o = org.json.JSONObject(
+            """{"computer":"DESKTOP","apps":[
+              {"id":"picket","label":"Picket",
+               "log_state":"available",
+               "download_path":"fallback no-cached-base; full 123 bytes"},
+              {"id":"homestead","label":"Homestead",
+               "log_state":"available"}]}""")
+        val apps = Fleet.parseCatalog(o, "x").apps
+        assertEquals(
+            "fallback no-cached-base; full 123 bytes",
+            apps[0].downloadPath)
+        assertEquals(null, apps[1].downloadPath)
+        assertEquals("delta", Fleet.downloadPathLabel(
+            "delta-applied 900000 of 33000000 bytes"))
+        assertEquals("full", Fleet.downloadPathLabel(
+            "full no-delta-manifest; 33000000 bytes"))
+        assertEquals(
+            "full (fallback: no-cached-base)",
+            Fleet.downloadPathLabel(
+                "fallback no-cached-base; full 123 bytes"))
+        assertEquals("cache", Fleet.downloadPathLabel(
+            "cache 33000000 bytes, no download"))
+        assertEquals(null, Fleet.downloadPathLabel(null))
+        assertEquals(null, Fleet.downloadPathLabel("  "))
+    }
+
     @Test fun logProvenanceParsesFromCatalog() {
         val o = org.json.JSONObject(
             """{"computer":"BOSS MAC","apps":[

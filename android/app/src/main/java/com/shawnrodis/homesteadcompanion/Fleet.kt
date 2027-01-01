@@ -100,12 +100,14 @@ object Fleet {
         val logMtime: Long? = null,
         val logAgeSecs: Long? = null,
         val logStale: Boolean? = null,
-        // Delta-vs-full verdict of the last update LR
-        // performed for this app (last_delta / delta_result;
-        // null on old LR/broker, tile then shows nothing
-        // rather than inventing a verdict). Patched
-        // 2026-12-31.
-        val lastDelta: String? = null,
+        // How LR acquired the last installer for this app,
+        // raw from LR state.json download_path
+        // ("delta-applied …" / "full …" /
+        // "fallback <reason>; full …" / "cache …"; null
+        // on old LR/broker or nothing acquired this
+        // session — tile then shows nothing rather than
+        // inventing a verdict). Patched 2026-12-31.
+        val downloadPath: String? = null,
     )
 
     data class Catalog(
@@ -150,12 +152,14 @@ object Fleet {
         val logMtime: Long? = null,
         val logAgeSecs: Long? = null,
         val logStale: Boolean? = null,
-        // Delta-vs-full verdict of the last update LR
-        // performed for this app (last_delta / delta_result;
-        // null on old LR/broker, tile then shows nothing
-        // rather than inventing a verdict). Patched
-        // 2026-12-31.
-        val lastDelta: String? = null,
+        // How LR acquired the last installer for this app,
+        // raw from LR state.json download_path
+        // ("delta-applied …" / "full …" /
+        // "fallback <reason>; full …" / "cache …"; null
+        // on old LR/broker or nothing acquired this
+        // session — tile then shows nothing rather than
+        // inventing a verdict). Patched 2026-12-31.
+        val downloadPath: String? = null,
     )
 
     data class LrStatus(
@@ -249,6 +253,33 @@ object Fleet {
             s < 86_400 -> "${s / 3600} hr ago"
             s < 172_800 -> "1 day ago"
             else -> "${s / 86_400} days ago"
+        }
+    }
+
+    /** Tile wording for LR download_path (pure):
+     *  "delta-applied …" -> delta, "full …" -> full,
+     *  "fallback <reason>; full …" -> full with the
+     *  fallback reason, "cache …" -> cache (no download
+     *  happened — never dressed up as delta or full).
+     *  Unknown values pass through capped so a future LR
+     *  wording stays visible; null/blank stays null. The
+     *  raw value rides diagnostics/Copy-all untouched. */
+    fun downloadPathLabel(raw: String?): String? {
+        val v = raw?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val low = v.lowercase()
+        return when {
+            low.startsWith("delta") -> "delta"
+            low.startsWith("fallback") -> {
+                val reason = v.substringAfter("fallback", "")
+                    .trim().trimStart(':', '-', ' ')
+                    .substringBefore(';').trim()
+                if (reason.isEmpty()) "full (fallback)"
+                else "full (fallback: $reason)"
+            }
+            low.startsWith("full") -> "full"
+            low.startsWith("cache") -> "cache"
+            else -> v.take(120)
         }
     }
 
@@ -476,8 +507,7 @@ object Fleet {
                 logMtime = epochOrNull(a, "log_mtime"),
                 logAgeSecs = longOrNull(a, "log_age_secs"),
                 logStale = boolOrNull(a, "log_stale"),
-                lastDelta = str(a, "last_delta")
-                    ?: str(a, "delta_result"),
+                downloadPath = str(a, "download_path"),
             )
         }
         return Catalog(
@@ -3207,12 +3237,19 @@ object Fleet {
                 ladderCapMs = fleetLadderCapMs(timeout))
             saveCatalogCache(ctx, pc, o)
             val result = parseCatalog(o, pc.name)
+            val downloadPaths = result.apps
+                .mapNotNull { a -> a.downloadPath
+                    ?.let { "${a.id}=$it" } }
             DiagLog.log(ctx, "fleet catalog ${pc.name}: " +
                 "apps=${result.apps.size} " +
                 "lr_installed=${result.lrInstalled} " +
                 "lr_version=${result.lrVersion ?: "unknown"} " +
                 "stale=${result.lrStale} " +
-                "catalog_stale=${result.catalogStale}; " +
+                "catalog_stale=${result.catalogStale}" +
+                (if (downloadPaths.isEmpty()) ""
+                 else " download_path[" +
+                     downloadPaths.joinToString("; ") +
+                     "]") + "; " +
                 Power.ownLabel())
             return result
         } catch (e: Exception) {
@@ -3287,6 +3324,7 @@ object Fleet {
                 logMtime = epochOrNull(o, "log_mtime"),
                 logAgeSecs = longOrNull(o, "log_age_secs"),
                 logStale = boolOrNull(o, "log_stale"),
+                downloadPath = str(o, "download_path"),
             )
             DiagLog.log(ctx, "fleet logs ${pc.name}/${app.id}: " +
                 "fetched ${result.linesReturned}/" +
@@ -3296,7 +3334,9 @@ object Fleet {
                 "log_source=${result.logSource ?: "unknown"} " +
                 "log_mtime_epoch=${result.logMtime ?: "unknown"} " +
                 "log_age_s=${result.logAgeSecs ?: "unknown"} " +
-                "log_stale=${result.logStale ?: "unknown"}; " +
+                "log_stale=${result.logStale ?: "unknown"} " +
+                "download_path=" +
+                "${result.downloadPath ?: "unknown"}; " +
                 Power.ownLabel())
             return result
         } catch (e: Exception) {
@@ -3685,7 +3725,9 @@ object Fleet {
                     "log_age_s=" +
                     "${app.logAgeSecs ?: "unknown"} " +
                     "log_stale=" +
-                    "${app.logStale ?: "unknown"}" +
+                    "${app.logStale ?: "unknown"} " +
+                    "download_path=" +
+                    "${app.downloadPath ?: "unknown"}" +
                     if (app.crashSuspected)
                         " CRASH-SUSPECTED" else "")
             }

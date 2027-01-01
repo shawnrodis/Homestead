@@ -1002,6 +1002,12 @@ pub fn normalize_lr_app(v: &Value) -> Value {
             .as_bool(),
         "platform_reason":
             clean_str_n(&v["platform_reason"], 120),
+        // How LR acquired the last installer for this app
+        // ("delta-applied …" / "full …" / "fallback …" /
+        // "cache …"; null when none this session).
+        // Companion's Apps tile reads delta-vs-full here.
+        "download_path":
+            clean_str_n(&v["download_path"], 300),
     })
 }
 
@@ -1483,6 +1489,11 @@ pub fn catalog_json_with_base(
             o.insert("log_source".into(), json!(log_source));
             o.insert("log_age_secs".into(), json!(log_age));
             o.insert("log_stale".into(), json!(log_stale));
+            // LR download_path rides the catalog tile
+            // payload (map insert: json! recursion limit).
+            o.insert("download_path".into(), json!(entry
+                .and_then(|e| clean_str_n(
+                    &e["download_path"], 300))));
         }
         out
     }).collect()
@@ -2451,6 +2462,8 @@ mod tests {
             "android_patch_at": 998_000,
             "catalog_verified_at": 999_000,
             "catalog_feed_at": 998_500,
+            "download_path":
+                "fallback no-cached-base; full 123 bytes",
         });
         std::fs::write(base.join("state.json"), json!({
             "schema": 1, "schema_version": 1,
@@ -2499,6 +2512,11 @@ mod tests {
             assert_eq!(a["catalog_verified_at"], 999_000,
                        "{slug}");
             assert_eq!(a["catalog_feed_at"], 998_500, "{slug}");
+            // LR download_path passes through normalize +
+            // catalog so Companion can show delta/full.
+            assert_eq!(a["download_path"],
+                "fallback no-cached-base; full 123 bytes",
+                "{slug}");
         }
         // LR self tile from its own state.
         let lr_tile = by_id("launching-reality");

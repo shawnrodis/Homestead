@@ -1626,6 +1626,12 @@ fn fleet_dispatch(
     let lines = logs_line_bound(path);
     let (installed, installed_version, latest) =
         app_versions(slug, &lr);
+    // LR's last-acquire verdict for this app
+    // (delta-applied/full/fallback/cache), for
+    // Companion diagnostics + Copy-all bundle.
+    let download_path = lr_entry(app, &lr)
+        .map(|e| e["download_path"].clone())
+        .unwrap_or(Value::Null);
 
     if slug == "homestead" {
         // Existing GUI+service sections, unchanged.
@@ -1673,6 +1679,7 @@ fn fleet_dispatch(
             "installed": installed,
             "installed_version": installed_version,
             "latest_version": latest,
+            "download_path": download_path,
             "catalog_age_secs": lr["catalog"]["age_secs"],
             "catalog_stale": lr["stale"],
             "lines_requested": lines,
@@ -1721,6 +1728,7 @@ fn fleet_dispatch(
                     "app": slug, "label": app.label,
                     "installed_version": installed_version,
                     "latest_version": latest,
+                    "download_path": download_path,
                     "log_source": log_source_label(&path),
                     "log_mtime": dmtime,
                     "log_age_secs":
@@ -1765,9 +1773,10 @@ fn fleet_dispatch(
     let log_stale = fetched.mtime_epoch
         .map(|_| log_is_stale(fetched.mtime_epoch, now));
     crate::hap::tstat_log(&format!(
-        "power: fleet logs fetched app={slug} lines={kept}/{total} installed_version={} latest_version={} log_source={} log_mtime_epoch={} log_age_s={} log_stale={} crash_suspected={} served_by={served_by} peer={}",
+        "power: fleet logs fetched app={slug} lines={kept}/{total} installed_version={} latest_version={} download_path={} log_source={} log_mtime_epoch={} log_age_s={} log_stale={} crash_suspected={} served_by={served_by} peer={}",
         installed_version.as_deref().unwrap_or("unknown"),
         latest.as_deref().unwrap_or("unknown"),
+        download_path.as_str().unwrap_or("unknown"),
         fetched.source,
         fetched.mtime_epoch.map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".into()),
@@ -1791,6 +1800,7 @@ fn fleet_dispatch(
         "installed": installed,
         "installed_version": installed_version,
         "latest_version": latest,
+        "download_path": download_path,
         "catalog_age_secs": lr["catalog"]["age_secs"],
         "catalog_stale": lr["stale"],
         "log_source": fetched.source,
