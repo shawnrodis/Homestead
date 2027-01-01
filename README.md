@@ -136,6 +136,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: home Wi-Fi detection, refresh, and
+honest labels. Companion records the home Wi-Fi gateway
+fingerprint when LAN answers, so being home no longer
+reads as foreign Wi-Fi (tunnel stuck connecting, LAN
+demoted) after proof expiry or an app restart; the
+tunnel never pre-warms on Wi-Fi, the LAN probe decides.
+Pull-to-refresh runs computers in parallel with a bound
+and per-section timing logs, routine "Refreshing…" is no
+longer alarm-red, and Settings pull-down shows the
+update-check result. Fleet health names patch drift vs
+version drift, cached-copy age grammar fixed, and a
+past-due catalog check reads "due now".
+
 Patched 2027-01-01: Wake-on-LAN relay. Waking a computer
 from Companion no longer depends on the phone being on
 the home network (or the VPN): Companion asks any awake

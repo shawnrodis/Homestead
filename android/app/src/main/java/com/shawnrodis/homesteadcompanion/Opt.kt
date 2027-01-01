@@ -428,9 +428,14 @@ enum class NetworkClass(val label: String) {
 fun classifyNetwork(wifi: Boolean, cellular: Boolean,
                     ethernet: Boolean,
                     lastLanSuccessMs: Long,
-                    nowMs: Long): NetworkClass = when {
-    wifi && lastLanSuccessMs > 0 &&
-        nowMs - lastLanSuccessMs < HomeProof.WINDOW_MS ->
+                    nowMs: Long,
+                    gatewayMatch: Boolean = false): NetworkClass = when {
+    // Home proof: fresh LAN answer, or the Wi-Fi gateway
+    // matches the gateway recorded when LAN last answered
+    // (2027-01-01: at home, proof expired/app restarted ->
+    // "foreign-wifi", VPN led, LAN never got to prove home).
+    wifi && (gatewayMatch || (lastLanSuccessMs > 0 &&
+        nowMs - lastLanSuccessMs < HomeProof.WINDOW_MS)) ->
         NetworkClass.HOME_WIFI
     wifi -> NetworkClass.FOREIGN_WIFI
     ethernet -> NetworkClass.ETHERNET
@@ -569,9 +574,12 @@ fun ladderOrderLabels(
 fun tunnelPrewarmOnForeground(
     onWifi: Boolean, lastLanSuccessMs: Long,
     nowMs: Long,
-): Boolean = !onWifi ||
-    lastLanSuccessMs <= 0 ||
-    nowMs - lastLanSuccessMs >= HomeProof.WINDOW_MS
+): Boolean = !onWifi
+// On Wi-Fi never pre-warm: unproven Wi-Fi may be home
+// (proof expired / app restarted), and starting the
+// tunnel there is the 2027-01-01 stuck-connecting-at-home
+// defect. The LAN probe verdict starts it on foreign
+// Wi-Fi once every paired computer fails LAN.
 
 /** Tunnel-down verdict (pure, 2027-01-01 field: away,
  *  tunnel stuck CONNECTING, EVERY request serially

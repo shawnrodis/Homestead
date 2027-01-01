@@ -427,6 +427,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
     // tab-open fetch), not for tab-open refresh itself.
     var appsPullActive by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
     // Tabs the status/error banner belongs on (see
     // CompanionTabs). A DroneMobile error has no business
     // sitting over the Computers tab.
@@ -673,12 +674,16 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
 
     fun run(label: String, tabs: Set<Int>? = null, block: () -> Unit) {
         val origin = tab
-        busy = true; status = label
+        busy = true; status = label; statusIsError = false
         statusTabs = tabs ?: statusScope(label, origin)
         async({ block(); null }) { err ->
             busy = false
             if (err != null) DiagLog.log(ctx, "$label failed: $err")
-            status = err
+            // Do not wipe a result posted during the run
+            // (e.g. Settings update-check verdict).
+            if (err != null || status == label) {
+                status = err; statusIsError = err != null
+            }
             // Classify on label + error together: a bare network
             // error from "Signing in to DroneMobile…" still belongs
             // on Home/Accounts, not wherever the user wandered.
@@ -731,6 +736,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
             else -> setOf(CompanionTabs.HOME, CompanionTabs.ACCOUNTS)
         }
         run("Refreshing…", tabs = scopeTabs) {
+            val refreshT0 = System.currentTimeMillis()
+            DiagLog.log(ctx, "refresh: start tab=$origin")
             val errors = mutableListOf<String>()
             fun attempt(block: () -> Unit) {
                 try { block() } catch (e: Exception) {
@@ -752,6 +759,42 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                             HomeRefresh.PULL_DOWN),
                         force = true,
                         trigger = HomeRefresh.PULL_DOWN) }
+            }
+            // Per-section timing + bounded parallel PC
+            // refresh (2027-01-01: serial unreachable-Mac
+            // rungs made Refreshing run long/infinite and
+            // blocked every other section).
+            fun section(name: String, block: () -> Unit) {
+                val t0 = System.currentTimeMillis()
+                DiagLog.log(ctx, "refresh: section $name start")
+                try { block() } finally {
+                    DiagLog.log(ctx, "refresh: section $name " +
+                        "done in ${System.currentTimeMillis() - t0}ms")
+                }
+            }
+            fun refreshPcsParallel() {
+                val pcs = Pcs.list(ctx)
+                if (pcs.isEmpty()) return
+                val pool = java.util.concurrent.Executors
+                    .newFixedThreadPool(minOf(pcs.size, 4))
+                try {
+                    val futures = pcs.map { pc ->
+                        pool.submit { refreshPc(pc) } }
+                    val deadline = System.currentTimeMillis() + 25_000
+                    futures.forEachIndexed { i, f ->
+                        val left = deadline -
+                            System.currentTimeMillis()
+                        try {
+                            f.get(maxOf(left, 0),
+                                java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (e: Exception) {
+                            DiagLog.log(ctx, "refresh: " +
+                                "${pcs[i].name} did not finish " +
+                                "within refresh budget — " +
+                                "spinner clears, poll continues")
+                        }
+                    }
+                } finally { pool.shutdownNow() }
             }
             fun refreshPc(pc: PairedPc) {
                 try {
@@ -806,13 +849,13 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         thermoInterval, carInterval))
                     refreshAccounts(homePull = true)
                     attempt { CarWeather.refresh(ctx, force = true) }
-                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    section("pcs") { refreshPcsParallel() }
                 }
                 // PCs: every paired computer's stats/awake state, plus
                 // online checks for unpaired WoL machines.
                 1 -> {
                     Power.reconcilePcs(ctx, force = true)
-                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    section("pcs") { refreshPcsParallel() }
                     refreshUnpairedWol()
                 }
                 // Apps never reaches here: pullRefresh()
@@ -823,7 +866,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 CompanionTabs.ACCOUNTS -> {
                     refreshAccounts()
                     Power.reconcilePcs(ctx, force = true)
-                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    section("pcs") { refreshPcsParallel() }
                     refreshFindPhone()
                 }
                 // Settings (the widget list lives here now): the
@@ -832,7 +875,7 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 // plus the update check.
                 else -> {
                     refreshAccounts()
-                    Pcs.list(ctx).forEach { refreshPc(it) }
+                    section("pcs") { refreshPcsParallel() }
                     refreshUnpairedWol()
                     updateBannerSnoozed = null; updatePopupSnoozed = null
                     attempt {
@@ -840,6 +883,16 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                         if (found != null) Updater.autoInstall(ctx, found)
                         android.os.Handler(android.os.Looper.getMainLooper()).post {
                             update = found
+                            status = when {
+                                found == null ->
+                                    "Update check: up to date (v${Updater.VERSION})."
+                                found.patched ->
+                                    "Update check: patched build v${found.version} — installing."
+                                else ->
+                                    "Update check: v${found.version} — installing."
+                            }
+                            statusIsError = false
+                            statusTabs = setOf(CompanionTabs.SETTINGS)
                             updateMsg = when {
                                 found == null ->
                                     "You're up to date (v${Updater.VERSION})."
@@ -853,7 +906,8 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 }
             }
             Widgets.updateAll(ctx)
-            DiagLog.log(ctx, "pull-refresh: tab=$origin errors=${errors.size}")
+            DiagLog.log(ctx, "pull-refresh: tab=$origin errors=${errors.size} " +
+                "duration_ms=${System.currentTimeMillis() - refreshT0}")
             if (errors.isNotEmpty())
                 throw Exception(errors.distinct().joinToString("\n"))
         }
@@ -1075,7 +1129,11 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 }
                 if (busy && !capturing) CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
             }
-            if (!capturing && tab in statusTabs) status?.let { Text(it, color = Danger, fontSize = 13.sp) }
+            if (!capturing && tab in statusTabs) status?.let {
+                // Routine progress ("Refreshing…") is not an
+                // alarm; only failures render red.
+                Text(it, color = if (statusIsError) Danger else Dim,
+                    fontSize = 13.sp) }
             if (capturing) captureProgress?.let {
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {

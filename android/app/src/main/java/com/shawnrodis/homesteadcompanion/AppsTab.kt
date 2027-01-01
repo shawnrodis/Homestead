@@ -654,7 +654,7 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     color = Dim, fontSize = 11.sp)
             }
             health.drift.forEach {
-                Text("Version drift: $it", color = Orange,
+                Text("Drift: $it", color = Orange,
                     fontSize = 12.sp)
             }
             health.staleWarnings.forEach {
@@ -772,8 +772,15 @@ fun AppsTab(run: (String, () -> Unit) -> Unit,
                     Fleet.timeLabel(it),
                     color = Orange, fontSize = 11.sp) }
             catalog.nextCheckAt?.let {
-                Text("Next scheduled catalog check: " +
-                    Fleet.timeLabel(it),
+                val atMs = it.toLongOrNull()?.let { n ->
+                    if (n > 1_000_000_000_000L) n else n * 1000 }
+                Text(if (atMs != null &&
+                        atMs < System.currentTimeMillis())
+                        "Catalog check due now (was scheduled " +
+                        Fleet.timeLabel(it) +
+                        ") — re-check pending"
+                    else "Next scheduled catalog check: " +
+                        Fleet.timeLabel(it),
                     color = Dim, fontSize = 11.sp) }
         }
         CollapsibleLine(

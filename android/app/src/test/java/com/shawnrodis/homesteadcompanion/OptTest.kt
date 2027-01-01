@@ -574,6 +574,11 @@ class NetworkClassTest {
         assertEquals(NetworkClass.FOREIGN_WIFI,
             classifyNetwork(true, false, false,
                 now - HomeProof.WINDOW_MS, now))
+        // Gateway fingerprint match proves home even with
+        // expired/absent LAN proof (app restart at home).
+        assertEquals(NetworkClass.HOME_WIFI,
+            classifyNetwork(true, false, false, 0, now,
+                gatewayMatch = true))
         assertEquals(NetworkClass.CELLULAR,
             classifyNetwork(false, true, false,
                 now - 60_000, now))
@@ -717,15 +722,15 @@ class VpnFirstOrderTest {
             "Relay", false, false).first())
     }
 
-    @Test fun prewarmForeignWifiOnly() {
+    @Test fun prewarmNeverOnWifi() {
         val now = 10_000_000L
-        // Home Wi-Fi, fresh LAN proof: defer.
+        // Wi-Fi never pre-warms: unproven Wi-Fi may be
+        // home; LAN probe verdict decides.
         assertFalse(tunnelPrewarmOnForeground(
             true, now - 60_000, now))
-        // Foreign Wi-Fi: no/stale LAN proof, warm now.
-        assertTrue(tunnelPrewarmOnForeground(
+        assertFalse(tunnelPrewarmOnForeground(
             true, 0, now))
-        assertTrue(tunnelPrewarmOnForeground(
+        assertFalse(tunnelPrewarmOnForeground(
             true, now - HomeProof.WINDOW_MS, now))
         // Cellular always warms.
         assertTrue(tunnelPrewarmOnForeground(

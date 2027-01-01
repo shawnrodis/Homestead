@@ -1470,14 +1470,42 @@ object Routes {
     /** Where the phone is, for ladder decisions/logs:
      *  home Wi-Fi needs fresh LAN proof, not just an
      *  association (foreign Wi-Fi looks identical). */
+    /** Hashed Wi-Fi gateway fingerprint (never the raw
+     *  address in logs/store): recorded on LAN success,
+     *  matched later to prove "this Wi-Fi is home" even
+     *  after proof expiry or app restart. */
+    fun gatewayHash(ctx: Context): String? = try {
+        val wifi = ctx.applicationContext.getSystemService(
+            android.content.Context.WIFI_SERVICE)
+            as android.net.wifi.WifiManager
+        @Suppress("DEPRECATION")
+        val gw = wifi.dhcpInfo?.gateway ?: 0
+        if (gw == 0) null else java.security.MessageDigest
+            .getInstance("SHA-256")
+            .digest("gw:$gw".toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(12)
+    } catch (e: Exception) { null }
+
     fun networkClass(ctx: Context): NetworkClass {
         val kinds = OpenVpn.networkKinds(ctx)
-        return classifyNetwork(
+        val gw = gatewayHash(ctx)
+        val stored = Store(ctx).get("home_gateway_hash")
+        val match = gw != null && stored != null && gw == stored
+        val cls = classifyNetwork(
             wifi = "wifi" in kinds,
             cellular = "cellular" in kinds,
             ethernet = "ethernet" in kinds,
             lastLanSuccessMs = lastLanSuccessMs,
-            nowMs = System.currentTimeMillis())
+            nowMs = System.currentTimeMillis(),
+            gatewayMatch = match)
+        logThrottled(ctx, "netclass",
+            "routes: network_class=${cls.label} evidence=" +
+            "kinds=${kinds.joinToString("+")} " +
+            "gateway_match=$match " +
+            "gateway_known=${stored != null} " +
+            "lan_proof_age_s=" +
+            "${HomeProof.ageSecs(lastLanSuccessMs, System.currentTimeMillis())}")
+        return cls
     }
     fun peerSupportsRelayZ(pcId: String): Boolean =
         relayZPeers[pcId] == true
@@ -1563,6 +1591,11 @@ object Routes {
         if (rung == Rung.LAN) {
             lastLanSuccessMs = System.currentTimeMillis()
             lastLanPcName = pc.name
+            // Record this Wi-Fi's gateway as "home" so a
+            // later proof expiry/restart still classifies
+            // home-wifi instead of foreign.
+            gatewayHash(ctx)?.let {
+                Store(ctx).put("home_gateway_hash", it) }
             OpenVpn.homeProofSucceeded(ctx, pc.name, "lan")
         }
         if (rung == Rung.MAPPED) {

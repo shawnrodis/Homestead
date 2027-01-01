@@ -1065,9 +1065,20 @@ object Fleet {
                 }
             if (versions.size > 1 || patchDrift) {
                 val label = entries.first().third.label
-                drift += "$label differs: " + entries.joinToString(
-                    ", ") { (pc, _, app) ->
-                    "$pc v${app.installedVersion}" }
+                // Name what actually differs: identical
+                // versions with different same-OS patch
+                // stamps is patch drift, not version drift
+                // (field 2027-01-01: "differs" listing
+                // v2.11.0 three times).
+                drift += if (versions.size > 1)
+                    "$label version differs: " +
+                        entries.joinToString(", ") { (pc, _, app) ->
+                            "$pc v${app.installedVersion}" }
+                else
+                    "$label patch differs (same version): " +
+                        entries.joinToString(", ") { (pc, _, app) ->
+                            "$pc v${app.installedVersion} patch " +
+                            timeLabel(app.installedPatchAt) }
             }
         }
         return Health(reachable, pcs.size, owed, stale, drift,
@@ -3146,13 +3157,13 @@ object Fleet {
     fun fleetLadderCapMs(timeoutMs: Int): Long =
         minOf(timeoutMs.toLong() + 3_000L, 15_000L)
 
-    /** "cached copy from 5m old" wording (pure): cached
+    /** "cached copy, 5m old" wording (pure): cached
      *  data is always labeled with its age. */
     fun cachedLabel(fetchedAtMs: Long?, nowMs: Long): String =
         if (fetchedAtMs == null) "cached copy, age unknown"
-        else "cached copy from " +
+        else "cached copy, " +
             ageLabel(((nowMs - fetchedAtMs) / 1000)
-                .coerceAtLeast(0)) + " ago"
+                .coerceAtLeast(0))
 
     /** Merge one computer's refresh result over what is
      *  on screen (pure). A failed refresh never blanks a
