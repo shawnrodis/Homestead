@@ -377,6 +377,24 @@ pub fn stage_copy_verify(src: &Path, dst: &Path)
         return Ok((copied, copy_hash));
     }
     let _ = std::fs::remove_file(&tmp);
+    // Quarantine-suspected: the source existed when we
+    // started and is gone/unreadable now. Field
+    // 2027-01-01 01:52-01:53 EST (server): Defender
+    // quarantined the running Homestead.exe as
+    // Trojan:Win32/Bearfoos.B!ml (ML heuristic) during
+    // self-update prep — "unhashable" was Defender
+    // holding it. Name it, abort safely (nothing was
+    // touched: service/previous state intact), and let
+    // the caller back off per fingerprint instead of
+    // looping reinstalls into quarantine.
+    if !src.exists() {
+        crate::hap::tstat_log(&format!(
+            "update: QUARANTINE-SUSPECTED source {} vanished during staging ({last_err}) — check Windows Security > Protection history (field detection: Trojan:Win32/Bearfoos.B!ml); aborting safely, service/previous state untouched",
+            src.display()));
+        return Err(format!(
+            "quarantine-suspected: source {} vanished during staging ({last_err}) — check Windows Security Protection history, restore/allow Homestead.exe, then update again",
+            src.display()));
+    }
     Err(format!(
         "stage-copy {} -> {} failed after 5 attempts: {last_err}",
         src.display(), dst.display()))

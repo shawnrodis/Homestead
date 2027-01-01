@@ -15521,9 +15521,33 @@ impl App {
                             crate::hap::tstat_log(&format!(
                                 "self-update preparation failed after {took_ms}ms: {e}"
                             ));
-                            let _ = crate::crash::export_diagnostics(
-                                "update-failure", true);
-                            if e.starts_with("verification failed") {
+                            if e.starts_with("quarantine-suspected") {
+                                // Defender took the exe
+                                // mid-update (field
+                                // 2027-01-01: Trojan:Win32/
+                                // Bearfoos.B!ml). Abort
+                                // safely, bundle by name,
+                                // and back off this exact
+                                // fingerprint 24h — never
+                                // loop reinstalls into
+                                // quarantine. Manual
+                                // Check/Reinstall bypasses
+                                // after Shawn restores it.
+                                let _ = crate::crash::export_diagnostics(
+                                    "quarantine-suspected", false);
+                                if let Some(info) = &self.update_info {
+                                    self.cfg.update.quarantined_fingerprint =
+                                        info.fingerprint();
+                                    self.cfg.update.quarantined_at_ms =
+                                        now_ms();
+                                    self.save();
+                                }
+                                self.update_manual_dmg = None;
+                                self.update_error = Some(
+                                    "Windows Security appears to have quarantined Homestead.exe during the update. Open Windows Security > Protection history, restore/allow Homestead.exe (field detection: Trojan:Win32/Bearfoos.B!ml, a machine-learning false positive), then use Check for updates. Automatic retry is paused for this build for 24 hours so it does not loop into quarantine.".to_string());
+                            } else if e.starts_with("verification failed") {
+                                let _ = crate::crash::export_diagnostics(
+                                    "update-failure", true);
                                 // Never offer an unverified file
                                 // for manual install.
                                 self.update_manual_dmg = None;
@@ -15531,6 +15555,8 @@ impl App {
                                     "Automatic update failed ({e}). The downloaded file was not used — try again, or use the releases page."
                                 ));
                             } else {
+                                let _ = crate::crash::export_diagnostics(
+                                    "update-failure", true);
                                 // Verified downloads were renamed
                                 // off .download during prepare;
                                 // offer the real file if it is
@@ -15543,7 +15569,9 @@ impl App {
                                     "Automatic update failed ({e}). Retrying automatically; the manual install button below also works."
                                 ));
                             }
-                            self.schedule_update_retry(&format!("install preparation failed: {e}"));
+                            if !e.starts_with("quarantine-suspected") {
+                                self.schedule_update_retry(&format!("install preparation failed: {e}"));
+                            }
                         }
                     }
                 }

@@ -145,7 +145,13 @@ proven by the staged copy's hash + size; failures name
 the Win32 error. UAC elevations are serialized so the
 firewall heal and service install cannot race their
 netsh rule writes, and the firewall helper verifies
-every rule by re-query before reporting success.
+every rule by re-query before reporting success. If
+Defender quarantines the exe mid-update (field
+2027-01-01: Trojan:Win32/Bearfoos.B!ml), staging names
+it quarantine-suspected, aborts with service/previous
+state intact, drops a Downloads bundle, and pauses
+automatic retry for that build 24 hours instead of
+looping into quarantine.
 
 Patched 2027-01-01: out-of-network route ladder. Companion now
 classifies where the phone actually is (home Wi-Fi needs a fresh
