@@ -256,6 +256,15 @@ object Fleet {
         }
     }
 
+    /** Tile badge wording (pure): the full verdict
+     *  ("Windows only \u2014 no macOS build") truncates
+     *  beside the icon at two-column width; the badge
+     *  keeps the head, the expanded panel and logs keep
+     *  the full reason. */
+    fun tileBadge(verdict: String): String =
+        verdict.substringBefore(" \u2014 ").trim()
+            .ifEmpty { verdict }
+
     /** Tile wording for LR download_path (pure):
      *  "delta-applied …" -> delta, "full …" -> full,
      *  "fallback <reason>; full …" -> full with the

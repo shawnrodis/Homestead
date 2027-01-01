@@ -136,6 +136,12 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: Companion polish. Apps tile badges
+no longer truncate ("Windows only", not "Windows only
+\u2014 no\u2026"), tiles are tall enough that the action
+button renders as a button instead of a thin bar, and
+the Computers disk row names its units (MB/s).
+
 Patched 2027-01-01: a desktop whose paired address was
 not a LAN address (public/mapped) no longer strands
 Companion at home — the LAN rung now runs broadcast

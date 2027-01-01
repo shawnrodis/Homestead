@@ -753,6 +753,30 @@ class SendLogIssueUrlTest {
             app(true, "current", "phone_web_only")))
     }
 
+    @Test fun tileBadgeAndDiskUnitsAndTileHeight() {
+        // Field 2027-01-01 screenshots: badge truncated
+        // ("Windows only \u2014 no\u2026"), action chip squeezed
+        // into a thin bar by the 214dp tile, disk rates
+        // unitless. Badge keeps the head only.
+        assertEquals("Windows only", Fleet.tileBadge(
+            "Windows only \u2014 no macOS build"))
+        assertEquals("Phone/web only", Fleet.tileBadge(
+            "Phone/web only \u2014 no Windows build"))
+        assertEquals("Current", Fleet.tileBadge("Current"))
+        fun src(name: String) = listOf(
+            "src/main/java/com/shawnrodis/homesteadcompanion/$name",
+            "app/src/main/java/com/shawnrodis/homesteadcompanion/$name",
+        ).map { java.io.File(it) }.first { it.exists() }
+            .readText()
+        val apps = src("AppsTab.kt")
+        assertTrue("tile tall enough for its chip",
+            apps.contains(".height(242.dp)"))
+        assertTrue("badge uses shortened wording",
+            apps.contains("Fleet.tileBadge(verdict)"))
+        assertTrue("disk rates carry units",
+            src("MainActivity.kt").contains("MB/s"))
+    }
+
     @Test fun mailboxBackoffExponentialRetryAfter() {
         assertEquals(60_000L,
             MailboxBackoff.delayMs(1, null))

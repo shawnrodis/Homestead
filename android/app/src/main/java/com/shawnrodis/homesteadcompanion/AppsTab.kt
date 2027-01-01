@@ -1543,7 +1543,7 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
     // weighted spacer pins the primary action to the
     // same baseline, so rows never come out uneven.
     Column(modifier
-        .height(214.dp)
+        .height(242.dp)
         .clip(RoundedCornerShape(14.dp))
         .background(Card)
         .border(if (expanded) 1.5.dp else 1.dp,
@@ -1556,7 +1556,7 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         Row(verticalAlignment = Alignment.CenterVertically) {
             AppIcon(pc, app, 44.dp)
             Spacer(Modifier.weight(1f))
-            Text(if (busy) "Working…" else verdict,
+            Text(if (busy) "Working…" else Fleet.tileBadge(verdict),
                 fontSize = 10.sp, fontWeight = FontWeight.Bold,
                 color = verdictColor(verdict), maxLines = 1,
                 softWrap = false,
@@ -1602,7 +1602,8 @@ fun AppTile(pc: PairedPc, app: Fleet.FleetApp,
         // Progress and crash detail live there too, so
         // tiles stay even.
         Row(verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.heightIn(min = 32.dp)) {
             val primary = Fleet.primaryAction(app)
             if (phoneOnly) {
                 // Companion's own update runs from

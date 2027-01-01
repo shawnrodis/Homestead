@@ -2718,7 +2718,7 @@ fun PcStatsCard(
                         Spacer(Modifier.width(10.dp))
                         Text(
                             (active?.let { "%.0f%%".format(it) } ?: "--%") +
-                                " \u00b7 \u2193%.1f \u2191%.1f".format(read, write),
+                                " \u2193%.1f \u2191%.1f MB/s".format(read, write),
                             color = Txt, fontSize = if (detailed) 15.sp else 13.sp,
                             fontWeight = FontWeight.Bold,
                             textAlign = androidx.compose.ui.text.style.TextAlign.End,
