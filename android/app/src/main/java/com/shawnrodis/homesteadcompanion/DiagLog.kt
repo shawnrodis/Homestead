@@ -77,10 +77,19 @@ object DiagLog {
         return if (slug.isEmpty()) "unknown" else slug.take(60)
     }
 
-    /** Error-ish lines in a log tail (cheap scan). */
+    /** Error-ish lines in a log tail (cheap scan). Zero
+     *  counters (failures=0, crash_badges=0, failed_count=0,
+     *  errors_recent=65 itself) and "0 failure(s)" summaries
+     *  are health, not errors — they inflated the count to
+     *  65+ on a clean fleet (2026-12-31). Strip them first. */
     fun recentErrorCount(lines: List<String>): Int =
         lines.count {
             val low = it.lowercase()
+                .replace(Regex(
+                    "(errors?_recent|failures?|failed_count|" +
+                    "crash(_badges)?|update_failures)=0\\b"), "")
+                .replace(Regex("\\b0 failures?\\b"), "")
+                .replace("no error", "")
             "error" in low || "failed" in low || "crash" in low
         }
 

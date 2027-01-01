@@ -1248,6 +1248,13 @@ class DiagLogHealthTest {
         assertTrue(h.endsWith("errors_recent=3"))
         assertEquals(2, DiagLog.recentErrorCount(
             listOf("ok", "x failed", "ERROR y")))
+        // Zero counters are health, not errors.
+        assertEquals(0, DiagLog.recentErrorCount(listOf(
+            "owed=0 failures=0 crash=0 crash_badges=0",
+            "failed_count=0 errors_recent=65",
+            "recovered after 0 failures, no error")))
+        assertEquals(1, DiagLog.recentErrorCount(listOf(
+            "failures=2 crash=0")))
         // Icon negative cache: active until expiry, and
         // the summary line must not count as an error.
         assertTrue(Fleet.iconMissActive(2000L, 1000L))
