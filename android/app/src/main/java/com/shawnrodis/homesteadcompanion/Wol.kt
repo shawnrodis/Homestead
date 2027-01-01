@@ -1042,9 +1042,11 @@ object Power {
             return "${pc.name} is already awake ✓"
         }
         DiagLog.log(ctx, "wake: WoL to ${target.name}")
-        val err = Wol.wake(ctx, target)
-        Wol.recordResult(ctx, target.id, err)
-        if (err != null) throw ApiException("Wake ${target.name} failed: $err")
+        val send = wakePacket(ctx, target)
+        Wol.recordResult(ctx, target.id, send.error)
+        if (send.error != null)
+            throw ApiException("Wake ${target.name} failed: ${send.error}")
+        onStatus("Waking… (${send.note})")
         val hasPlug = pc != null && pc.plugId.isNotEmpty()
         onStatus(if (hasPlug) "Waking… (plug fallback in " +
             "${waitSecs / 60} min if it stays offline)" else "Waking…")
@@ -1062,7 +1064,7 @@ object Power {
             if (online) {
                 val took = (System.currentTimeMillis() - start) / 1000
                 DiagLog.log(ctx, "wake: ${target.name} online after " +
-                    "WoL (${took}s)")
+                    "WoL (${took}s, ${send.note}) — wake confirmed")
                 return "${target.name} is awake ✓"
             }
             val now = System.currentTimeMillis()
@@ -1080,7 +1082,13 @@ object Power {
         DiagLog.log(ctx, "wake: ${target.name} still offline after " +
             "${waitSecs}s WoL wait")
         if (pc == null || pc.plugId.isEmpty()) {
-            return "Wake packet sent — ${target.name} not answering yet" +
+            return "Wake packet sent (${send.note}) — ${target.name} " +
+                "not answering yet. Possible causes: the " +
+                "relaying computer is not on the same network " +
+                "as the target (moved away?), Wake-on-LAN is " +
+                "disabled in the target's BIOS/OS, its MAC " +
+                "address changed (new adapter/dock), or it is " +
+                "fully off with no standby power." +
                 if (pc != null) " (no smart plug associated for fallback)" else ""
         }
         // Final recheck right before the plug step.
@@ -1095,6 +1103,92 @@ object Power {
         // One cycle, then return — never loop until online.
         val msg = cyclePlug(ctx, pc, fromLadder = true)
         return "$msg ${pc.name} should boot now (BIOS power-on after AC loss)."
+    }
+
+
+    /** Relay candidates for a wake, best first (pure):
+     *  every paired computer except the target itself —
+     *  any awake Homestead can relay for any other, no
+     *  machine is assumed always-on or always home.
+     *  Ordered by reachability recency only: proven
+     *  reachable most recently first, never-proven last.
+     *  [reachableMs] maps pc id to when reachability was
+     *  last proven (null = never). */
+    fun relayCandidates(pcs: List<PairedPc>, targetPcId: String?,
+                        reachableMs: Map<String, Long?>): List<PairedPc> =
+        pcs.filter { it.id != targetPcId }
+            .sortedByDescending { reachableMs[it.id] ?: 0L }
+
+    /** Outcome of sending a wake packet: [note] names the
+     *  path that sent it; [error] non-null only when no
+     *  path could send at all. Packet sent != wake proven. */
+    data class WakeSend(val note: String, val error: String?)
+
+    /** Send a wake packet for [target]: relay through an
+     *  awake paired Homestead first (works from cellular —
+     *  the executor broadcasts on the home LAN), fall back
+     *  to the phone's own broadcast (home Wi-Fi / VPN path)
+     *  when no relay answers. Blocking; logs every attempt. */
+    fun wakePacket(ctx: Context, target: WolTarget): WakeSend {
+        val targetPc = Pcs.forTarget(ctx, target)
+        val pcs = Pcs.list(ctx)
+        val candidates = relayCandidates(pcs, targetPc?.id,
+            pcs.associate { it.id to lastReachableMs(ctx, it) })
+        DiagLog.log(ctx, "wake: relay candidates for " +
+            "${target.name}: " + if (candidates.isEmpty())
+                "none (no other paired computer)" else
+                candidates.joinToString(", ") { c ->
+                    val at = lastReachableMs(ctx, c)
+                    val age = if (at == null) "reachability never proven"
+                        else "reachable proven " +
+                            "${(System.currentTimeMillis() - at) / 1000}s ago"
+                    "${c.name} ($age)"
+                } + if (targetPc != null)
+                    "; ${targetPc.name} skipped (it is the target)"
+                    else "")
+        for (executor in candidates) {
+            try {
+                val body = org.json.JSONObject()
+                    .put("mac", target.mac)
+                    .put("host", target.host)
+                    .put("port", target.port)
+                    .put("target_name", target.name)
+                val r = call(ctx, "POST", "/power/wol",
+                    timeoutMs = 6000, pc = executor, body = body)
+                if (r.optBoolean("sent")) {
+                    val via = r.optString("executor")
+                        .takeIf { it.isNotEmpty() && it != "null" }
+                        ?: executor.name
+                    DiagLog.log(ctx, "wake: magic packet for " +
+                        "${target.name} relayed via $via to " +
+                        "${r.optInt("destinations")} destination(s) " +
+                        "on its LAN — packet sent, wake proven " +
+                        "only when the target answers")
+                    return WakeSend(
+                        "packet sent via $via (relay)", null)
+                }
+                DiagLog.log(ctx, "wake: relay via ${executor.name} " +
+                    "answered without sending — trying next")
+            } catch (e: Exception) {
+                DiagLog.log(ctx, "wake: relay via ${executor.name} " +
+                    "failed (${e.message ?: e.javaClass.simpleName})" +
+                    " — trying next")
+            }
+        }
+        // No relay reachable: phone broadcast (home/VPN only).
+        DiagLog.log(ctx, "wake: no relay computer reachable for " +
+            "${target.name} — falling back to phone broadcast " +
+            "(works on home Wi-Fi / VPN, not cellular)")
+        val err = Wol.wake(ctx, target)
+        return if (err == null) {
+            DiagLog.log(ctx, "wake: magic packet for ${target.name} " +
+                "sent by phone broadcast")
+            WakeSend("packet sent by phone broadcast " +
+                "(home Wi-Fi / VPN path)", null)
+        } else {
+            WakeSend("", "relay unreachable and phone " +
+                "broadcast failed: $err")
+        }
     }
 
     fun powerAction(ctx: Context, action: String, pc: PairedPc? = Pcs.selected(ctx)): String {

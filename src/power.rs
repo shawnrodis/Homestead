@@ -17,6 +17,9 @@
 //!   POST /power/hibernate -> hibernate this computer (primary)
 //!   POST /power/sleep     -> sleep this computer
 //!   POST /power/reboot    -> reboot this computer
+//!   POST /power/wol       -> send a Wake-on-LAN magic packet
+//!     on this computer's local network for Companion
+//!     (relay: phone on cellular cannot broadcast at home)
 //!
 //! Actions reply first, then act after a short delay so the phone
 //! sees the confirmation. macOS has no distinct hibernate, so
@@ -547,7 +550,7 @@ fn identity_json(ctx: &PowerContext) -> Value {
         "plug": plug_assoc_json(ctx),
         // Capability advertisement: relay frames may be
         // deflated inside the sealed envelope (v2.6.0).
-        "caps": ["relay_z"],
+        "caps": ["relay_z", "wol_relay"],
     })
 }
 
@@ -1892,6 +1895,76 @@ fn fleet_dispatch(
     })), None)
 }
 
+/// Parse a MAC address ("AA:BB:..", "-" / "." separators, or
+/// bare hex) for the WoL relay. Pure, unit-tested.
+fn parse_mac(raw: &str) -> Option<[u8; 6]> {
+    let hex: String = raw.trim().chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.')).collect();
+    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for i in 0..6 {
+        mac[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// Standard magic packet: 6x 0xFF, MAC repeated 16 times. Pure.
+fn magic_packet(mac: &[u8; 6]) -> [u8; 102] {
+    let mut packet = [0xFFu8; 102];
+    for i in 0..16 {
+        packet[6 + i * 6..6 + (i + 1) * 6].copy_from_slice(mac);
+    }
+    packet
+}
+
+/// Destinations for a relayed magic packet (pure): limited
+/// broadcast always; directed subnet broadcast + the host
+/// itself when the target host is a plain IPv4 address.
+/// Some routers/APs drop one form but pass another.
+fn wol_destinations(host: &str) -> Vec<String> {
+    let mut out = vec!["255.255.255.255".to_string()];
+    if let Ok(ip) = host.trim().parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        out.push(format!("{}.{}.{}.255", o[0], o[1], o[2]));
+        out.push(ip.to_string());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Send the magic packet on this computer's LAN, 3x per
+/// destination (UDP is fire-and-forget). Returns how many
+/// destinations accepted a send. Packet sent is not wake
+/// proven — Companion's awake check confirms.
+fn send_wol(mac: &[u8; 6], host: &str, port: u16) -> Result<usize, String> {
+    let packet = magic_packet(mac);
+    let socket = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("bind failed: {e}"))?;
+    socket.set_broadcast(true)
+        .map_err(|e| format!("broadcast enable failed: {e}"))?;
+    let mut sent = 0usize;
+    let mut last_err = String::new();
+    for dest in wol_destinations(host) {
+        let mut ok = false;
+        for _ in 0..3 {
+            match socket.send_to(&packet, (dest.as_str(), port)) {
+                Ok(_) => ok = true,
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        if ok { sent += 1; }
+    }
+    if sent == 0 {
+        Err(if last_err.is_empty() { "send failed".into() } else { last_err })
+    } else {
+        Ok(sent)
+    }
+}
+
+
 fn dispatch_inner(
     method: &str,
     path: &str,
@@ -1981,7 +2054,7 @@ fn dispatch_inner(
             "pre_login": ctx.service,
             "outside": outside_json(ctx),
             "plug": plug_assoc_json(ctx),
-            "caps": ["relay_z"],
+            "caps": ["relay_z", "wol_relay"],
             }), None)
         }
         ("GET", "/power/identity") => (200, identity_json(ctx), None),
@@ -2349,6 +2422,42 @@ fn dispatch_inner(
                 "plug: association for this computer set from Companion: {}",
                 if id.is_empty() { "none".to_string() } else { name.clone() }));
             (200, json!({"ok": true, "plug_id": id, "plug_name": name}), None)
+        }
+        ("POST", "/power/wol") => {
+            // WoL relay (2027-01-01): Companion on cellular
+            // cannot broadcast on the home LAN, so an awake
+            // paired Homestead sends the magic packet locally.
+            // Auth already gated this dispatch (LAN token /
+            // HS1). Only helps if this computer shares a LAN
+            // with the target; packet sent != wake proven.
+            let mac_raw = body["mac"].as_str().unwrap_or("");
+            let host = body["host"].as_str().unwrap_or("").trim().to_string();
+            let port = body["port"].as_u64()
+                .filter(|p| (1..=65535).contains(p)).unwrap_or(9) as u16;
+            let target: String = body["target_name"].as_str().unwrap_or("")
+                .chars().filter(|c| !c.is_control()).take(64).collect();
+            let Some(mac) = parse_mac(mac_raw) else {
+                return (400, json!({"error": "bad MAC address"}), None);
+            };
+            // Sanitized log: target name + MAC suffix only.
+            let suffix = format!("{:02X}:{:02X}", mac[4], mac[5]);
+            match send_wol(&mac, &host, port) {
+                Ok(dests) => {
+                    crate::hap::tstat_log(&format!(
+                        "wol relay: magic packet sent for {target} (mac ..{suffix}) to {dests} destination(s) on this LAN — wake not proven until it answers"));
+                    (200, json!({
+                        "ok": true, "sent": true,
+                        "executor": hostname(),
+                        "destinations": dests,
+                        "note": "magic packet sent on this computer's LAN; wake is proven only when the target answers",
+                    }), None)
+                }
+                Err(e) => {
+                    crate::hap::tstat_log(&format!(
+                        "wol relay: send failed for {target} (mac ..{suffix}): {e}"));
+                    (500, json!({"error": format!("magic packet send failed: {e}")}), None)
+                }
+            }
         }
         ("POST", "/power/plug-cycle") => {
             // Ask THIS (awake, executor) computer to cycle a plug:
@@ -3564,6 +3673,30 @@ mod tests {
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.contains("200") && resp.contains("\"awake\":true"), "{resp}");
     }
+    #[test]
+    fn wol_relay_packet_and_destinations() {
+        let mac = parse_mac("AA:BB:CC:DD:EE:FF").unwrap();
+        assert_eq!(mac, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        assert_eq!(parse_mac("aa-bb-cc-dd-ee-ff"), Some(mac));
+        assert_eq!(parse_mac("aabbccddeeff"), Some(mac));
+        assert_eq!(parse_mac("AA:BB:CC"), None);
+        assert_eq!(parse_mac("ZZ:BB:CC:DD:EE:FF"), None);
+        let packet = magic_packet(&mac);
+        assert_eq!(packet.len(), 102);
+        assert!(packet[..6].iter().all(|b| *b == 0xFF));
+        assert_eq!(&packet[6..12], &mac);
+        assert_eq!(&packet[96..102], &mac);
+        assert_eq!(wol_destinations(""),
+            vec!["255.255.255.255".to_string()]);
+        assert_eq!(wol_destinations("192.168.1.50"), vec![
+            "192.168.1.255".to_string(),
+            "192.168.1.50".to_string(),
+            "255.255.255.255".to_string(),
+        ]);
+        // Non-IPv4 host never becomes a destination.
+        assert_eq!(wol_destinations("evil.example"),
+            vec!["255.255.255.255".to_string()]);
+    }
 }
 
 fn registered(phone: &PhoneAddr) -> Option<(String, u16, Option<u64>)> {
@@ -3884,4 +4017,5 @@ pub fn outside_status_via_owner(token: &str) -> Option<String> {
     stream.read_to_string(&mut resp).ok()?;
     let body: Value = serde_json::from_str(resp.split("\r\n\r\n").nth(1)?).ok()?;
     body["outside"]["status"].as_str().map(|s| s.to_string())
+
 }

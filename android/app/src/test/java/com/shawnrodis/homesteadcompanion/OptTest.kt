@@ -776,4 +776,22 @@ class TunnelDownVerdictTest {
         assertEquals(300L, vpnWaitCapMs(30_000, 2_803))
         assertEquals(200L, vpnWaitCapMs(60_000, 200))
     }
+    @Test fun wolRelayCandidatesByRecencyNotRole() {
+        fun pc(id: String, name: String) =
+            PairedPc(id = id, name = name, host = "192.168.1.2")
+        val pcs = listOf(
+            pc("a", "SERVER-ONE"), pc("b", "LAPTOP"),
+            pc("c", "DESKTOP"), pc("d", "NEVER-SEEN"))
+        // Laptop proven reachable most recently beats the
+        // server-named machine: no always-on assumption.
+        val ordered = Power.relayCandidates(pcs, "c",
+            mapOf("a" to 1_000L, "b" to 9_000L,
+                  "c" to 99_000L, "d" to null))
+        assertEquals(listOf("b", "a", "d"),
+            ordered.map { it.id })
+        // Target excluded even when most recent; unpaired
+        // target (null) keeps everyone as a candidate.
+        assertEquals(4, Power.relayCandidates(pcs, null,
+            emptyMap()).size)
+    }
 }

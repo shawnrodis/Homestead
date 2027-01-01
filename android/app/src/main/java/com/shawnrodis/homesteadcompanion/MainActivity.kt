@@ -1925,7 +1925,6 @@ fun PcTab(run: (String, () -> Unit) -> Unit, goAccounts: () -> Unit,
             }
         }
     }
-    WolManager(run)
     removePuzzleFor?.let { pc ->
         RemovePcPuzzleDialog(
             pc = pc,
@@ -3573,97 +3572,6 @@ fun SettingsTab(
         }
     }
 }
-
-/** Wake-on-LAN target manager (Computers tab): machines that aren't
- *  paired computers (paired ones live on their computer card above — listing
- *  them again here was pure duplication). Add/edit/delete and
- *  send a test wake; placed 1x1 widgets pick from the full list. */
-@Composable
-fun WolManager(run: (String, () -> Unit) -> Unit) {
-    val ctx = LocalContext.current
-    var targets by remember { mutableStateOf(Wol.targets(ctx)) }
-    var editing by remember { mutableStateOf<WolTarget?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    var wakeMsg by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val paired = Pcs.list(ctx)
-    val shown = targets.filter { t ->
-        paired.none { it.id == t.pcId || (t.host.isNotEmpty() && it.host == t.host) }
-    }
-    Text("Wake-on-LAN", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Txt)
-    if (shown.isEmpty() && !adding) {
-        Text("Other machines (not paired computers) can be added here.",
-            color = Dim, fontSize = 12.sp)
-    }
-    shown.forEach { target ->
-        if (editing?.id == target.id) {
-            WolTargetForm(
-                initial = target,
-                onSave = { saved ->
-                    targets = Wol.upsert(ctx, saved); editing = null
-                    Widgets.updateAll(ctx)
-                },
-                onCancel = { editing = null },
-            )
-        } else {
-            CardBox {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(target.name, fontWeight = FontWeight.Bold, color = Txt)
-                        Wol.lastResult(ctx, target.id)?.let { (ok, msg) ->
-                            Text(msg, color = if (ok) Green else Danger, fontSize = 12.sp)
-                        }
-                    }
-                    ActionChip("Wake", filled = true) {
-                            run("Sending wake packet to ${target.name}…") {
-                                val error = Wol.wake(ctx, target)
-                                Wol.recordResult(ctx, target.id, error)
-                                var note: String? = null
-                                if (error == null && target.host.isNotBlank()) {
-                                    for (attempt in 0 until 6) {
-                                        if (Wol.isOnline(target) == true) { note = "Online ✓"; break }
-                                        Thread.sleep(2000)
-                                    }
-                                    if (note == null) note = "Sent — no reply yet (machine may still be booting)"
-                                }
-                                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                    wakeMsg = when {
-                                        error != null -> "Wake ${target.name} failed: $error" to true
-                                        note != null -> "Wake packet sent to ${target.name} — $note" to false
-                                        else -> "Wake packet sent to ${target.name}." to false
-                                    }
-                                    targets = Wol.targets(ctx)
-                                }
-                                Widgets.updateAll(ctx)
-                            }
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    ActionChip("Edit") { editing = target }
-                    Spacer(Modifier.width(6.dp))
-                    ActionChip("✕", color = Danger) {
-                        targets = Wol.remove(ctx, target.id)
-                        Widgets.updateAll(ctx)
-                    }
-                }
-            }
-        }
-    }
-    if (adding) {
-        WolTargetForm(
-            initial = null,
-            onSave = { saved ->
-                targets = Wol.upsert(ctx, saved); adding = false
-                Widgets.updateAll(ctx)
-            },
-            onCancel = { adding = false },
-        )
-    } else {
-        ActionChip("Add") { adding = true }
-    }
-    wakeMsg?.let { (msg, isError) ->
-        Text(msg, color = if (isError) Danger else Green, fontSize = 12.sp)
-    }
-}
-
 
 /** Embedded OpenVPN card (Accounts): import an .ovpn profile,
  *  auto-connect while Companion is in use, Companion-only tunnel. */

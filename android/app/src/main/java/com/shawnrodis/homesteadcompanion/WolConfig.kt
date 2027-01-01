@@ -24,8 +24,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** Shown when a Wake-on-LAN widget is placed (and on long-press
- *  reconfigure): pick which machine this 1x1 button wakes, or add
- *  a new one. Targets are shared with the Widgets tab manager. */
+ *  reconfigure): pick which paired computer this 1x1 button wakes. */
 class WolConfigActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,17 +67,20 @@ class WolConfigActivity : ComponentActivity() {
 @Composable
 fun WolConfigScreen(widgetId: Int, onPick: (WolTarget) -> Unit, onCancel: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    var targets by remember { mutableStateOf(Wol.targets(ctx)) }
-    var adding by remember { mutableStateOf(targets.isEmpty()) }
+    // Paired computers only (2027-01-01): the add-other-
+    // machine flow is gone; any stored non-paired target
+    // is ignored harmlessly.
+    val targets = Wol.targets(ctx).filter {
+        it.pcId.isNotEmpty() || it.power
+    }
     Column(
         Modifier.fillMaxSize().background(Bg).verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Wake-on-LAN widget", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Txt)
         Text(
-            "Pick the machine this button wakes. The target needs Wake-on-LAN " +
-                "enabled in its BIOS/UEFI and network adapter settings, and the " +
-                "phone must be on the same network.",
+            "Pick the paired computer this button wakes. It needs Wake-on-LAN " +
+                "enabled in its BIOS/UEFI and network adapter settings.",
             color = Dim, fontSize = 12.sp,
         )
         targets.forEach { target ->
@@ -98,82 +100,10 @@ fun WolConfigScreen(widgetId: Int, onPick: (WolTarget) -> Unit, onCancel: () -> 
                 }
             }
         }
-        if (adding) {
-            WolTargetForm(
-                initial = null,
-                onSave = { saved ->
-                    targets = Wol.upsert(ctx, saved)
-                    onPick(saved)
-                },
-                onCancel = { if (targets.isNotEmpty()) adding = false else onCancel() },
-            )
-        } else {
-            OutlinedButton(onClick = { adding = true }) { Text("Add a machine", color = Txt) }
-            TextButton(onClick = onCancel) { Text("Cancel", color = Dim) }
+        if (targets.isEmpty()) {
+            Text("No paired computers yet — pair one in the app first.",
+                color = Dim, fontSize = 12.sp)
         }
-    }
-}
-
-/** Add/edit form shared by the widget config screen and the
- *  Widgets-tab manager. */
-@Composable
-fun WolTargetForm(initial: WolTarget?, onSave: (WolTarget) -> Unit, onCancel: () -> Unit) {
-    var name by remember { mutableStateOf(initial?.name ?: "") }
-    var mac by remember { mutableStateOf(initial?.mac ?: "") }
-    var host by remember { mutableStateOf(initial?.host ?: "") }
-    var port by remember { mutableStateOf((initial?.port ?: 9).toString()) }
-    var power by remember { mutableStateOf(initial?.power ?: false) }
-    val paired = Power.endpoint(androidx.compose.ui.platform.LocalContext.current)
-    var error by remember { mutableStateOf<String?>(null) }
-    CardBox {
-        Text(
-            if (initial == null) "Add a machine" else "Edit ${initial.name}",
-            fontWeight = FontWeight.Bold, color = Txt,
-        )
-        OutlinedTextField(name, { name = it }, label = { Text("Name (e.g. Desktop)") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(mac, { mac = it }, label = { Text("MAC address") },
-            placeholder = { Text("AA:BB:CC:DD:EE:FF") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(host, { host = it }, label = { Text("IP / host (optional)") },
-            placeholder = { Text("192.168.1.50 — for directed broadcast + online check") },
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(port, { port = it.filter { c -> c.isDigit() } },
-            label = { Text("UDP port") }, singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth())
-        if (paired != null) {
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Checkbox(checked = power, onCheckedChange = { power = it })
-                Text(
-                    "This is the paired desktop (${paired.hostname}) — show awake/asleep " +
-                        "and allow sleep/hibernate from the widget",
-                    color = Txt, fontSize = 12.sp,
-                )
-            }
-        }
-        error?.let { Text(it, color = Danger, fontSize = 12.sp) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = {
-                    val normalized = Wol.normalizeMac(mac)
-                    val portNum = port.toIntOrNull()
-                    when {
-                        name.isBlank() -> error = "Give it a name."
-                        normalized == null -> error = "That MAC address doesn't parse — 12 hex digits, e.g. AA:BB:CC:DD:EE:FF."
-                        portNum == null || portNum !in 1..65535 -> error = "Port must be 1–65535 (9 is standard)."
-                        else -> onSave(
-                            WolTarget(
-                                id = initial?.id ?: "wol_${System.currentTimeMillis()}",
-                                name = name.trim(), mac = normalized,
-                                host = host.trim(), port = portNum, power = power && paired != null,
-                            )
-                        )
-                    }
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = Accent),
-            ) { Text("Save") }
-            OutlinedButton(onClick = onCancel) { Text("Cancel", color = Txt) }
-        }
+        TextButton(onClick = onCancel) { Text("Cancel", color = Dim) }
     }
 }

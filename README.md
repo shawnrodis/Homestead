@@ -136,6 +136,21 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: Wake-on-LAN relay. Waking a computer
+from Companion no longer depends on the phone being on
+the home network (or the VPN): Companion asks any awake
+paired Homestead to send the magic packet on its local
+network, choosing by reachability recency — no machine
+is assumed always-on or always home. If no relay answers
+it falls back to the phone's own broadcast (home Wi-Fi /
+VPN). The result names which computer relayed; a sent
+packet is never claimed as a proven wake until the
+target answers, and a relay-but-no-wake result lists the
+likely causes (different network, WoL disabled, stale
+MAC, no standby power). The Computers tab's
+add-other-machine Wake-on-LAN section is removed;
+paired-computer wake stays.
+
 Patched 2027-01-01: self-update staging no longer aborts
 when the running exe cannot be hashed in place (GUI +
 SYSTEM service images mapped, Defender scanning a fresh
