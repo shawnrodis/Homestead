@@ -134,15 +134,50 @@ pub fn ensure_firewall_rule() -> String {
         "runas", &exe, "--add-firewall-rules");
     match result {
         Ok(0) => {
-            // Verify rather than trust the elevation exit code.
-            let verifies: Vec<_> = rule_names.iter().map(|name| {
-                run(&["advfirewall", "firewall", "show", "rule",
-                      &format!("name={name}")])
-            }).collect();
-            let ok = rule_names.iter().zip(&verifies)
-                .all(|(name, out)| present(out, name)
-                    && program_ok(out));
-            crate::hap::tstat_log(&format!("firewall: add rule verified={ok}"));
+            // Verify rather than trust the elevation exit
+            // code, with retry: netsh writes from a
+            // concurrent service install (field 2027-01-01
+            // 01:52 EST) can make a just-added rule read
+            // missing/stale for a moment, and a single
+            // instant verify reported verified=false for
+            // rules that were still settling.
+            let mut ok = false;
+            let mut detail = String::new();
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    std::thread::sleep(
+                        std::time::Duration::from_secs(1));
+                }
+                let verifies: Vec<_> = rule_names.iter()
+                    .map(|name| {
+                        run(&["advfirewall", "firewall",
+                              "show", "rule",
+                              &format!("name={name}")])
+                    }).collect();
+                detail = rule_names.iter().zip(&verifies)
+                    .map(|(name, out)| {
+                        let program = out.as_ref().ok()
+                            .map(|o| String::from_utf8_lossy(
+                                &o.stdout).lines()
+                                .find_map(|l| l.split_once(':')
+                                    .filter(|(k, _)| k.trim()
+                                        .eq_ignore_ascii_case(
+                                            "Program"))
+                                    .map(|(_, v)| v.trim()
+                                        .to_string()))
+                                .unwrap_or_else(
+                                    || "none".into()))
+                            .unwrap_or_else(|| "unreadable".into());
+                        format!("{name}:present={} program={program}",
+                            present(out, name))
+                    }).collect::<Vec<_>>().join("; ");
+                ok = rule_names.iter().zip(&verifies)
+                    .all(|(name, out)| present(out, name)
+                        && program_ok(out));
+                if ok { break; }
+            }
+            crate::hap::tstat_log(&format!(
+                "firewall: add rule verified={ok} rules=[{detail}] exe={exe_now}"));
             if ok {
                 "Windows Firewall now allows Homestead — pairing should reach this computer.".to_string()
             } else {
@@ -168,32 +203,60 @@ pub fn add_firewall_rules_elevated() -> i32 {
         Ok(p) => p.display().to_string(),
         Err(_) => return 1,
     };
-    let run = |args: &[String]| -> bool {
+    let run = |args: &[String]| -> (bool, String) {
         let mut cmd = std::process::Command::new("netsh");
         cmd.args(args);
         crate::hide_console(&mut cmd);
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+        match cmd.output() {
+            Ok(o) => (o.status.success(), format!("{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr))),
+            Err(e) => (false, e.to_string()),
+        }
     };
     let s = |v: &str| v.to_string();
     let svc = crate::service::SERVICE_FIREWALL_RULE;
-    for name in [FIREWALL_RULE.to_string(),
-                 format!("{FIREWALL_RULE} UDP"),
-                 svc.to_string(), format!("{svc} UDP")] {
-        let _ = run(&[s("advfirewall"), s("firewall"),
-            s("delete"), s("rule"), format!("name={name}")]);
-    }
-    let mut ok = true;
-    for (name, proto) in [(FIREWALL_RULE.to_string(), "TCP"),
+    let rules = [(FIREWALL_RULE.to_string(), "TCP"),
         (format!("{FIREWALL_RULE} UDP"), "UDP"),
         (svc.to_string(), "TCP"),
-        (format!("{svc} UDP"), "UDP")] {
-        ok &= run(&[s("advfirewall"), s("firewall"), s("add"),
-            s("rule"), format!("name={name}"), s("dir=in"),
-            s("action=allow"), format!("program={exe}"),
-            s("profile=any"), format!("protocol={proto}"),
-            s("enable=yes")]);
+        (format!("{svc} UDP"), "UDP")];
+    // Two passes: delete+add, then verify each rule by
+    // re-query naming this exe; a rule that does not
+    // verify is re-added once. Exit 0 only when every
+    // rule verifies — field 2027-01-01 01:52 EST exited
+    // 0 with rules reading program=none.
+    for pass in 0..2 {
+        for (name, _) in &rules {
+            let _ = run(&[s("advfirewall"), s("firewall"),
+                s("delete"), s("rule"), format!("name={name}")]);
+        }
+        let mut adds_ok = true;
+        for (name, proto) in &rules {
+            let (ok, out) = run(&[s("advfirewall"),
+                s("firewall"), s("add"), s("rule"),
+                format!("name={name}"), s("dir=in"),
+                s("action=allow"), format!("program={exe}"),
+                s("profile=any"), format!("protocol={proto}"),
+                s("enable=yes")]);
+            crate::hap::tstat_log(&format!(
+                "firewall-elevated: add {name} {proto} pass={pass} ok={ok} {}",
+                out.trim().chars().take(160).collect::<String>()));
+            adds_ok &= ok;
+        }
+        let mut verified = adds_ok;
+        for (name, _) in &rules {
+            let (ok, out) = run(&[s("advfirewall"),
+                s("firewall"), s("show"), s("rule"),
+                format!("name={name}")]);
+            let program_ok = ok && out.to_lowercase()
+                .contains(&exe.to_lowercase());
+            crate::hap::tstat_log(&format!(
+                "firewall-elevated: verify {name} pass={pass} program_ok={program_ok}"));
+            verified &= program_ok;
+        }
+        if verified { return 0; }
     }
-    if ok { 0 } else { 1 }
+    1
 }
 
 #[cfg(not(target_os = "windows"))]

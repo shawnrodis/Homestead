@@ -2479,6 +2479,23 @@ pub(crate) fn hide_console(cmd: &mut Command) {
 pub(crate) fn shell_execute_wait(
     verb: &str, file: &str, params: &str,
 ) -> Result<i32, String> {
+    // Serialize UAC elevations process-wide. Field
+    // 2027-01-01 01:52 EST (server): the firewall heal
+    // and the service install raised runas prompts in
+    // the same second and both ran netsh delete/add on
+    // the overlapping service rules concurrently —
+    // firewall verified=false with rules left
+    // program=none. One elevation at a time.
+    static ELEVATION_LOCK: std::sync::Mutex<()> =
+        std::sync::Mutex::new(());
+    let _elevation_guard = if verb == "runas" {
+        crate::hap::tstat_log(&format!(
+            "elevation: queueing runas {params} (serialized)"));
+        Some(ELEVATION_LOCK.lock()
+            .unwrap_or_else(|p| p.into_inner()))
+    } else {
+        None
+    };
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, WaitForSingleObject,

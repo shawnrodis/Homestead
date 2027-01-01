@@ -176,9 +176,98 @@ pub fn heal_decision(
     HealDecision::HealService
 }
 
+/// Open for reading with full sharing on Windows
+/// (FILE_SHARE_READ|WRITE|DELETE). Field 2027-01-01
+/// 01:52 EST, SERVER-SHAWNR: staging the helper copy of
+/// the running exe failed "source Homestead.exe
+/// unhashable" — the GUI and the just-installed SYSTEM
+/// service both had the image mapped, and a plain
+/// fs::read could not open it. A running image must
+/// still be readable; share everything and stream.
+fn open_shared(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+fn io_error_named(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => format!("win32 error {code} ({e})"),
+        None => e.to_string(),
+    }
+}
+
+/// Streaming SHA-256 with the failure named (win32 error
+/// code included) instead of swallowed into None — the
+/// 01:52 field log could not say WHY the exe was
+/// unhashable, only that it was.
+pub fn file_sha256_detailed(path: &Path)
+    -> Result<String, String>
+{
+    use sha2::Digest;
+    let mut f = open_shared(path).map_err(|e| format!(
+        "open {} failed: {}", path.display(),
+        io_error_named(&e)))?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)
+            .map_err(|e| format!(
+                "read {} failed: {}", path.display(),
+                io_error_named(&e)))?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
 pub fn file_sha256(path: &Path) -> Option<String> {
-    std::fs::read(path).ok()
-        .map(|b| crate::delta::sha256_hex(&b))
+    file_sha256_detailed(path).ok()
+}
+
+/// Stream-copy src to dst hashing as we go, with the
+/// same full sharing. Returns (bytes, sha256 of the
+/// bytes actually copied) — proof of the staged copy
+/// even when hashing the source in place fails.
+fn copy_shared_hashing(src: &Path, dst: &Path)
+    -> Result<(u64, String), String>
+{
+    use sha2::Digest;
+    let mut input = open_shared(src).map_err(|e| format!(
+        "open {} failed: {}", src.display(),
+        io_error_named(&e)))?;
+    let mut output = std::fs::File::create(dst)
+        .map_err(|e| format!(
+            "create {} failed: {}", dst.display(),
+            io_error_named(&e)))?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = std::io::Read::read(&mut input, &mut buf)
+            .map_err(|e| format!(
+                "read {} failed: {}", src.display(),
+                io_error_named(&e)))?;
+        if n == 0 { break; }
+        output.write_all(&buf[..n]).map_err(|e| format!(
+            "write {} failed: {}", dst.display(),
+            io_error_named(&e)))?;
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+    output.sync_all().map_err(|e| format!(
+        "sync {} failed: {}", dst.display(),
+        io_error_named(&e)))?;
+    Ok((total, format!("{:x}", h.finalize())))
 }
 
 /// Stage-copy `src` to `dst` and prove it: copy to a tmp
@@ -191,46 +280,106 @@ pub fn file_sha256(path: &Path) -> Option<String> {
 pub fn stage_copy_verify(src: &Path, dst: &Path)
     -> Result<(u64, String), String>
 {
-    let src_meta = std::fs::metadata(src)
-        .map_err(|e| format!("source {} unreadable: {e}",
-                             src.display()))?;
-    if src_meta.len() == 0 {
-        return Err(format!("source {} is empty", src.display()));
-    }
-    let src_hash = file_sha256(src)
-        .ok_or_else(|| format!("source {} unhashable",
-                               src.display()))?;
     if let Some(dir) = dst.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = dst.with_extension(format!(
         "stage-tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::copy(src, &tmp)
-        .map_err(|e| format!("copy to {} failed: {e}",
-                             tmp.display()))?;
-    let tmp_meta = std::fs::metadata(&tmp)
-        .map_err(|e| e.to_string())?;
-    let tmp_hash = file_sha256(&tmp).unwrap_or_default();
-    if tmp_meta.len() != src_meta.len() || tmp_hash != src_hash {
+    // Retry with backoff: the source is often the running
+    // exe (GUI + SYSTEM service images mapped, Defender
+    // scanning a fresh install). A transient sharing
+    // violation must not abort the update (field
+    // 2027-01-01 01:52 EST: "source Homestead.exe
+    // unhashable" killed a verified delta update).
+    let mut last_err = String::new();
+    for attempt in 0..5u32 {
+        if attempt > 0 {
+            let backoff = 250u64 << (attempt - 1);
+            crate::hap::tstat_log(&format!(
+                "update: stage-copy {} attempt {} after {backoff}ms backoff (last: {last_err})",
+                src.display(), attempt + 1));
+            std::thread::sleep(Duration::from_millis(backoff));
+        }
+        let src_meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                last_err = format!(
+                    "source {} unreadable: {}",
+                    src.display(), io_error_named(&e));
+                continue;
+            }
+        };
+        if src_meta.len() == 0 {
+            return Err(format!(
+                "source {} is empty", src.display()));
+        }
+        // Hashing the source in place is preferred proof,
+        // but NOT required: if it fails (sharing violation
+        // on a running image) the streamed copy below
+        // hashes the bytes it actually moved, and size
+        // equality with the source metadata proves the
+        // staged copy. Never abort for unhashable source
+        // alone.
+        let (src_hash, src_hash_err) =
+            match file_sha256_detailed(src) {
+                Ok(h) => (Some(h), String::new()),
+                Err(e) => (None, e),
+            };
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "staged copy failed verification (size {} vs {}, hash match={})",
-            tmp_meta.len(), src_meta.len(), tmp_hash == src_hash));
+        let (copied, copy_hash) =
+            match copy_shared_hashing(src, &tmp) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = format!(
+                        "copy {} -> {} failed: {e} (source hash: {})",
+                        src.display(), tmp.display(),
+                        if src_hash.is_some() {
+                            "ok".to_string()
+                        } else { src_hash_err.clone() });
+                    continue;
+                }
+            };
+        if copied != src_meta.len() {
+            last_err = format!(
+                "staged copy size {copied} != source size {} (replaced mid-copy?)",
+                src_meta.len());
+            continue;
+        }
+        if let Some(h) = &src_hash {
+            if *h != copy_hash {
+                last_err =
+                    "staged copy hash != source hash".into();
+                continue;
+            }
+        } else {
+            crate::hap::tstat_log(&format!(
+                "update: source {} unhashable in place ({src_hash_err}); staged copy proven by streamed hash {copy_hash} size={copied} own_pid={} — proceeding, not aborting",
+                src.display(), std::process::id()));
+        }
+        // Land it and re-verify the landed file.
+        let _ = std::fs::remove_file(dst);
+        if let Err(e) = std::fs::rename(&tmp, dst) {
+            last_err = format!(
+                "rename into {} failed: {}",
+                dst.display(), io_error_named(&e));
+            continue;
+        }
+        let landed_ok = std::fs::metadata(dst)
+            .map(|m| m.len() == copied).unwrap_or(false)
+            && file_sha256(dst).as_deref()
+                == Some(copy_hash.as_str());
+        if !landed_ok {
+            last_err = format!(
+                "landed copy {} failed verification",
+                dst.display());
+            continue;
+        }
+        return Ok((copied, copy_hash));
     }
-    let _ = std::fs::remove_file(dst);
-    std::fs::rename(&tmp, dst)
-        .map_err(|e| format!("rename into {} failed: {e}",
-                             dst.display()))?;
-    let dst_meta = std::fs::metadata(dst)
-        .map_err(|e| e.to_string())?;
-    if dst_meta.len() != src_meta.len()
-        || file_sha256(dst).as_deref() != Some(src_hash.as_str())
-    {
-        return Err(format!(
-            "landed copy {} failed verification", dst.display()));
-    }
-    Ok((src_meta.len(), src_hash))
+    let _ = std::fs::remove_file(&tmp);
+    Err(format!(
+        "stage-copy {} -> {} failed after 5 attempts: {last_err}",
+        src.display(), dst.display()))
 }
 
 /// Restore `backup` over `exe` without ever leaving no
@@ -1136,6 +1285,18 @@ mod tests {
         assert!(stage_copy_verify(&empty, &backup).is_err());
         assert_eq!(std::fs::read(&backup).unwrap(),
                    b"old-build-bytes");
+        // Detailed hash names its failure instead of
+        // swallowing it (field 2027-01-01 unhashable).
+        let missing = dir.join("nope.exe");
+        let err = file_sha256_detailed(&missing).unwrap_err();
+        assert!(err.contains("open"), "{err}");
+        assert_eq!(file_sha256(&missing), None);
+        // Streamed copy hashes the bytes it moved.
+        let streamed = dir.join("streamed.exe");
+        let (n, h) = copy_shared_hashing(&exe, &streamed)
+            .unwrap();
+        assert_eq!(n, 15);
+        assert_eq!(h, file_sha256(&exe).unwrap());
         // Journal round-trips through disk.
         let jpath = dir.join("pending-update.json");
         write_journal_at(&jpath, &journal("running-installer"))

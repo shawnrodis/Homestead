@@ -136,6 +136,17 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: self-update staging no longer aborts
+when the running exe cannot be hashed in place (GUI +
+SYSTEM service images mapped, Defender scanning a fresh
+install). The helper copy is streamed with full file
+sharing, hashed as it copies, retried with backoff, and
+proven by the staged copy's hash + size; failures name
+the Win32 error. UAC elevations are serialized so the
+firewall heal and service install cannot race their
+netsh rule writes, and the firewall helper verifies
+every rule by re-query before reporting success.
+
 Patched 2027-01-01: out-of-network route ladder. Companion now
 classifies where the phone actually is (home Wi-Fi needs a fresh
 LAN answer, not just an association; foreign Wi-Fi and cellular
