@@ -39,13 +39,13 @@ Sign-in is optional. Homestead opens straight to the dashboard; add the Smart Li
 
 <table>
   <tr>
-    <td><img src="docs/companion/homestead-home-v7.jpg" alt="Companion Home tab" width="260"></td>
-    <td><img src="docs/companion/homestead-pcs-v7.jpg" alt="Companion Computers tab" width="260"></td>
-    <td><img src="docs/companion/homestead-apps-v7.jpg" alt="Companion Apps tab" width="260"></td>
+    <td><img src="docs/companion/homestead-home-v8.jpg" alt="Companion Home tab" width="260"></td>
+    <td><img src="docs/companion/homestead-pcs-v8.jpg" alt="Companion Computers tab" width="260"></td>
+    <td><img src="docs/companion/homestead-apps-v8.jpg" alt="Companion Apps tab" width="260"></td>
   </tr>
   <tr>
-    <td><img src="docs/companion/homestead-accounts-v7.jpg" alt="Companion Accounts tab" width="260"></td>
-    <td><img src="docs/companion/homestead-settings-v7.jpg" alt="Companion Settings tab" width="260"></td>
+    <td><img src="docs/companion/homestead-accounts-v8.jpg" alt="Companion Accounts tab" width="260"></td>
+    <td><img src="docs/companion/homestead-settings-v8.jpg" alt="Companion Settings tab" width="260"></td>
     <td></td>
   </tr>
 </table>
