@@ -86,8 +86,9 @@ object DiagLog {
         lines.count {
             val low = it.lowercase()
                 .replace(Regex(
-                    "(errors?_recent|failures?|failed_count|" +
+                    "(failures?|failed_count|" +
                     "crash(_badges)?|update_failures)=0\\b"), "")
+                .replace(Regex("errors?_recent=\\d+"), "")
                 .replace(Regex("\\b0 failures?\\b"), "")
                 .replace("no error", "")
             "error" in low || "failed" in low || "crash" in low
