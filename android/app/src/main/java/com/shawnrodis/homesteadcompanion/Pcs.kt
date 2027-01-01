@@ -193,6 +193,21 @@ object Pcs {
     fun adoptHost(ctx: Context, pc: PairedPc, host: String,
                   port: Int): Boolean {
         if (host.isEmpty() || host == pc.host) return false
+        // Never adopt a public/mapped address as the LAN
+        // paired host: that strands the LAN rung with
+        // "paired address is not a LAN address" while the
+        // desktop sits awake at home (2027-01-01).
+        val private = try {
+            val a = java.net.InetAddress.getByName(host)
+            a.isLoopbackAddress || a.isSiteLocalAddress ||
+                a.isLinkLocalAddress
+        } catch (e: Exception) { false }
+        if (!private) {
+            DiagLog.log(ctx, "pcs: ${pc.name} refusing to " +
+                "adopt non-LAN address ${maskHost(host)} " +
+                "as paired host")
+            return false
+        }
         val list = list(ctx)
         if (list.none { it.id == pc.id }) return false
         save(ctx, list.map {

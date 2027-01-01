@@ -636,6 +636,15 @@ class NetworkClassTest {
             lanDiscoveryDecision(
                 NetworkClass.HOME_WIFI,
                 "192.168.1.20", "", null))
+        // No known LAN address (paired public/mapped,
+        // advertised empty): discovery by identity is
+        // the only LAN path (field 2027-01-01).
+        assertEquals(true to "no-lan-address-known",
+            lanDiscoveryDecision(
+                NetworkClass.HOME_WIFI,
+                "73.171.1.2", "", 8_779,
+                pairedIsLan = false,
+                advertisedIsLan = false))
         // Unclassified keeps historical behavior.
         assertEquals(true to "unclassified-network",
             lanDiscoveryDecision(

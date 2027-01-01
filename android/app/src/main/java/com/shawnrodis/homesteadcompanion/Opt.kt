@@ -474,8 +474,17 @@ fun lanDiscoveryDecision(
     networkClass: NetworkClass,
     pairedHost: String, advertisedHost: String,
     presenceAgeSecs: Long?,
+    pairedIsLan: Boolean = true,
+    advertisedIsLan: Boolean = true,
 ): Pair<Boolean, String> = when {
     networkClass.away -> false to "away-network"
+    // No known LAN address at all (paired host is a
+    // public/mapped address or empty, advertised too):
+    // discovery by identity is the only LAN path left.
+    // Field 2027-01-01: desktop alive at home, paired
+    // address non-LAN, rung threw before discovery.
+    !pairedIsLan && !advertisedIsLan ->
+        true to "no-lan-address-known"
     networkClass != NetworkClass.HOME_WIFI ->
         true to "unclassified-network"
     advertisedHost.isEmpty() -> true to "no-advertised-address"

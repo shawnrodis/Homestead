@@ -136,6 +136,15 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: a desktop whose paired address was
+not a LAN address (public/mapped) no longer strands
+Companion at home — the LAN rung now runs broadcast
+discovery by identity instead of throwing, adopts the
+real LAN address, and never adopts a public address as
+the paired host. Desktop port-mapping retries back off
+(30 s to 5 min) when the gateway never answers, and an
+hourly log line names presence age and mapping state.
+
 Patched 2027-01-01: home Wi-Fi detection, refresh, and
 honest labels. Companion records the home Wi-Fi gateway
 fingerprint when LAN answers, so being home no longer

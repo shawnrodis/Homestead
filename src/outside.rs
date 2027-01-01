@@ -2211,6 +2211,8 @@ fn manager_loop(manager: Arc<Manager>) {
         log("outside: presence state restored from disk (no republish until change/heartbeat)");
     }
     let mut mapping_due = Instant::now();
+    let mut mapping_failures: u32 = 0;
+    let mut presence_state_log_due = Instant::now() + Duration::from_secs(3600);
     let mut stun_due = Instant::now();
     // Transition instrumentation (2026-12-30, awake Mac
     // unreachable on LAN+mapped): last advertised LAN and
@@ -2315,6 +2317,7 @@ fn manager_loop(manager: Arc<Manager>) {
                             mask_host(&m.external_host)
                         ));
                         mapping_since = Some(Instant::now());
+                        mapping_failures = 0;
                         cand.mapped = Some((m.external_host.clone(), m.tcp_port));
                         cand.mapped_udp_port = Some(m.udp_port);
                         *manager.mapping_error.lock().unwrap() = String::new();
@@ -2343,17 +2346,21 @@ fn manager_loop(manager: Arc<Manager>) {
                         }
                     }
                     Err(e) => {
+                        // Exponential retry 30s -> 5min cap:
+                        // a gateway that never answers must
+                        // not get SSDP/PCP hammered every
+                        // 30s forever (2027-01-01 desktop
+                        // mapped=none for hours).
+                        mapping_failures += 1;
+                        let retry = (30u64 << mapping_failures.min(4)).min(300);
                         log(&format!(
-                            "outside: port mapping failed ({e}) — IPv6/punch may still work (previous mapping age {}s, retry in 30s)",
+                            "outside: port mapping failed ({e}) — IPv6/punch may still work (previous mapping age {}s, failures={}, retry in {}s)",
                             mapping_since.map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0)));
+                                .unwrap_or(0), mapping_failures, retry));
                         *manager.mapping_error.lock().unwrap() = e;
                         cand.mapped = None;
                         cand.mapped_udp_port = None;
-                        // Prompt retry: toggling UPnP on the
-                        // router must take effect in seconds,
-                        // not after a 5-minute timer.
-                        mapping_due = Instant::now() + Duration::from_secs(30);
+                        mapping_due = Instant::now() + Duration::from_secs(retry);
                     }
                 },
                 None => {
@@ -2431,6 +2438,15 @@ fn manager_loop(manager: Arc<Manager>) {
         } else {
             format!("On — {}.", parts.join(" · "))
         });
+        if Instant::now() >= presence_state_log_due {
+            presence_state_log_due = Instant::now() + Duration::from_secs(3600);
+            log(&format!(
+                "outside: presence state last_publish_age={}s heartbeat={}s lan={} mapped={} mapping_error={:?} mapping_failures={}",
+                last_publish.map(|t| t.elapsed().as_secs()).unwrap_or(u64::MAX),
+                PRESENCE_HEARTBEAT.as_secs(),
+                mask_endpoint(&cand.lan), mask_endpoint(&cand.mapped),
+                cand.mapping_error, mapping_failures));
+        }
         // Presence: on change (debounced) + slow heartbeat.
         let presence = json!({
             "kind": "presence", "v": 1, "ts": now_secs(),

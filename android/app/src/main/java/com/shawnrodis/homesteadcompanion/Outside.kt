@@ -1819,8 +1819,20 @@ object Routes {
                     .filter { it.isNotEmpty() && isPrivateHost(it) }
                     .distinct()
                 if (targets.isEmpty()) {
-                    OpenVpn.lanProbeFailed(ctx, pc.id, pc.name)
-                    throw RouteFailure(rung, "paired address is not a LAN address")
+                    // No known LAN address: do NOT throw
+                    // here. Broadcast discovery below finds
+                    // the desktop by identity (machine-
+                    // pinned HS1 ack) and adopts its real
+                    // LAN address. Throwing stranded an
+                    // awake desktop at home (2027-01-01).
+                    logThrottled(ctx, "lan-noaddr-${pc.id}",
+                        "routes: ${pc.name} no known LAN " +
+                            "address (paired=" +
+                            "${maskHost(pc.host)} advertised=" +
+                            "${maskHost(advertised)} " +
+                            "fallback=" +
+                            "${maskHost(pc.fallbackHost)}); " +
+                            "discovery by identity")
                 }
                 if (advertised.isNotEmpty() && advertised != pc.host)
                     logThrottled(ctx, "lan-adv-${pc.id}",
@@ -1851,7 +1863,12 @@ object Routes {
                         true to "explicit-test"
                     else lanDiscoveryDecision(
                         networkClass, pc.host, advertised,
-                        presenceAgeSecs)
+                        presenceAgeSecs,
+                        pairedIsLan = isPrivateHost(pc.host) ||
+                            isPrivateHost(pc.fallbackHost),
+                        advertisedIsLan =
+                            advertised.isNotEmpty() &&
+                                isPrivateHost(advertised))
                 val discoveryReserve =
                     lanDiscoveryReserveMs(
                         timeoutMs.toLong(),
@@ -1990,7 +2007,7 @@ object Routes {
                         "discovery_ran=$discoveryRan " +
                         "targets=${targets.size}")
                 throw RouteFailure(rung,
-                    "LAN unreachable (${lastErr?.javaClass?.simpleName}" +
+                    "LAN unreachable (${lastErr?.javaClass?.simpleName ?: "no known LAN address, discovery unanswered"}" +
                         (if (targets.size > 1)
                             ", paired+advertised tried" else "") +
                         (if (!discoveryWanted)
