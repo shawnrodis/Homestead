@@ -518,6 +518,61 @@ fun routeFailureClass(outcomes: Map<String, String>,
     }
 }
 
+/** Ladder order (pure), VPN-centered (Shawn
+ *  2027-01-01: "There should be no excuse, it's on
+ *  VPN"). Off the home LAN the tunnel leads —
+ *  immediately, ahead of IPv6/Mapped/Punch/Relay,
+ *  with LAN demoted to a last cheap probe that only
+ *  detects coming home. A proven Mapped route no
+ *  longer outranks the tunnel away. At home (fresh
+ *  LAN proof on Wi-Fi, tunnel down) LAN leads and
+ *  the tunnel stays off. Tunnel already up and not
+ *  proven home: VPN leads, it is already paid for.
+ *  Relay never leads. Labels in, labels out so the
+ *  decision is unit-testable without Android. */
+fun ladderOrderLabels(
+    networkClass: NetworkClass,
+    tunnelConnected: Boolean,
+    preferredLabel: String?,
+    homeLanLead: Boolean,
+    relayExcluded: Boolean,
+): List<String> {
+    val all = listOf("LAN", "VPN", "IPv6", "Mapped",
+        "Punch", "Relay")
+    val base = if (relayExcluded)
+        all.filter { it != "Relay" } else all
+    val vpnFirst = networkClass.away ||
+        (tunnelConnected &&
+            networkClass != NetworkClass.HOME_WIFI)
+    if (vpnFirst) {
+        val rest = base.filter { it != "VPN" && it != "LAN" }
+        return listOf("VPN") + rest +
+            if ("LAN" in base) listOf("LAN") else emptyList()
+    }
+    if (!homeLanLead && preferredLabel != null &&
+        preferredLabel != "LAN" &&
+        preferredLabel != "Relay" &&
+        preferredLabel in base)
+        return listOf(preferredLabel) +
+            base.filter { it != preferredLabel }
+    return base
+}
+
+/** Tunnel pre-warm decision on foreground (pure):
+ *  Wi-Fi with fresh LAN proof defers (home); Wi-Fi
+ *  without it is foreign until proven otherwise, so
+ *  the tunnel starts now and a later LAN answer
+ *  cancels it. The old rule deferred on ANY Wi-Fi
+ *  until every PC failed LAN — foreign Wi-Fi paid
+ *  the full LAN/Mapped ladder with the tunnel held
+ *  off (field 2027-01-01). */
+fun tunnelPrewarmOnForeground(
+    onWifi: Boolean, lastLanSuccessMs: Long,
+    nowMs: Long,
+): Boolean = !onWifi ||
+    lastLanSuccessMs <= 0 ||
+    nowMs - lastLanSuccessMs >= HomeProof.WINDOW_MS
+
 /** Align periodic background work to a shared epoch grid so
  *  car/thermostat/widget wakeups land in the same window
  *  instead of scattering across the hour. Returns the initial

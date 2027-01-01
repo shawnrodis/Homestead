@@ -147,7 +147,12 @@ unthrottles the next presence refresh instead of re-dialing a
 moved endpoint. A manual punch/relay call waits out a short
 mailbox rate-limit gate instead of skipping the rung. Route logs
 name the network class, LAN proof age, chosen route per
-computer, and a failure class in Copy all logs.
+computer, and a failure class in Copy all logs. The ladder is
+VPN-centered: off the home LAN the tunnel leads immediately
+(foreign Wi-Fi pre-warms it on open; mapped answering is no
+longer mistaken for home proof), IPv6/mapped/punch/relay only
+follow if the tunnel is genuinely down, LAN is a last cheap
+probe, and the tunnel stays warm five minutes in background.
 
 
 Companion has an Apps tab: pick a computer and see every app on it — installed version, latest version, whether an update is owed — and update, reinstall, install, uninstall, open, or close apps from the phone, with per-app logs and a Copy all logs bundle. Unreachable computers now say what each route (LAN, VPN, IPv6, mapped, punch, relay) actually did. Patched 2026-12-30: CPU temp/throttling read correctly on machines without wattage sensors, faster recovery when an awake computer stops answering, and Companion refresh cleanup (pull-to-refresh instead of Refresh buttons). Patched 2026-12-30: Companion's own This-phone tile judges same-version patches by build stamp and asset digest, so a patched build shows as owed instead of a version-only Current. Patched 2026-12-30: quieter, gentler fleet logs — a matched Android variant or a latest version filled from another computer no longer counts as a discrepancy, phone verdicts log only on transitions, Copy all logs fetches app sections in parallel (bounded to 3 per computer), identity/IPv6 probes are throttled and cached with counters in the log, and PaperTrail/File Namer AI logs on a Mac come from their real Application Support folders (legacy copy second) with source/mtime/age and a stale warning in the header. Patched 2026-12-31: the health line's errors_recent no longer counts zero counters (failures=0, crash_badges=0) as errors, so a clean fleet stops reporting 65+ phantom errors. Patched 2026-12-31: delta updates. Releases can carry a

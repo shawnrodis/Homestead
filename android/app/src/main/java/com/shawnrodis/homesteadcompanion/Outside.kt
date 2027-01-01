@@ -2575,11 +2575,20 @@ object Routes {
                 preferred?.label, lastLanSuccessMs,
                 System.currentTimeMillis(),
                 OpenVpn.onWifi(ctx))
-            val rungs = if (!homeLanLead &&
-                preferred != null && preferred != Rung.LAN)
-                listOf(preferred) +
-                    effectiveLadder.filter { it != preferred }
-            else effectiveLadder
+            // VPN-centered order (2027-01-01): away
+            // from home LAN the tunnel leads, LAN is
+            // a last cheap probe; at home LAN leads.
+            val networkClass = networkClass(ctx)
+            val tunnelConnected =
+                OpenVpn.snapshot(ctx).connected
+            val rungs = ladderOrderLabels(
+                networkClass, tunnelConnected,
+                preferred?.label, homeLanLead,
+                relayExcluded(path))
+                .mapNotNull { label ->
+                    Rung.values()
+                        .firstOrNull { it.label == label } }
+                .filter { it in effectiveLadder }
             // Route decision proof marker (transition-only,
             // no spam): which rung leads, why, how old the
             // proof is, and the full order chosen. A changed
@@ -2587,6 +2596,10 @@ object Routes {
             val proofAgeS = lastRouteAt[pc.id]?.let {
                 (System.currentTimeMillis() - it) / 1000 }
             val decisionReason = when {
+                networkClass.away -> "away-vpn-leads"
+                tunnelConnected &&
+                    networkClass != NetworkClass.HOME_WIFI ->
+                    "tunnel-up-vpn-leads"
                 homeLanLead -> "home-lan-proof-lan-leads"
                 preferred != null ->
                     "proven-${preferred.label}-fresh"
@@ -2595,7 +2608,6 @@ object Routes {
                     "relay-never-leads"
                 else -> "proven-${lastRoute[pc.id]?.label}-stale"
             }
-            val networkClass = networkClass(ctx)
             logThrottled(ctx, "route-decision-${pc.id}",
                 "routes: decision ${pc.name} lead=" +
                     "${rungs.firstOrNull()?.label} reason=" +
@@ -2604,6 +2616,8 @@ object Routes {
                     "order=" + rungs.joinToString(">") { it.label } +
                     " urgency=" + urgency.name.lowercase() +
                     " network_class=${networkClass.label}" +
+                    " tunnel=" +
+                    "${OpenVpn.snapshot(ctx).state.name.lowercase()}" +
                     " lan_proof_age_s=" +
                     "${HomeProof.ageSecs(lastLanSuccessMs, System.currentTimeMillis())}" +
                     " budget=" +

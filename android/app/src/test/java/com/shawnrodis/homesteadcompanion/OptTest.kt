@@ -675,3 +675,60 @@ class NetworkClassTest {
                 NetworkClass.HOME_WIFI))
     }
 }
+
+class VpnFirstOrderTest {
+    @Test fun awayVpnLeadsLanLast() {
+        assertEquals(
+            listOf("VPN", "IPv6", "Mapped", "Punch",
+                "Relay", "LAN"),
+            ladderOrderLabels(
+                NetworkClass.FOREIGN_WIFI, false,
+                "Mapped", false, false))
+        assertEquals(
+            listOf("VPN", "IPv6", "Mapped", "Punch",
+                "LAN"),
+            ladderOrderLabels(
+                NetworkClass.CELLULAR, false,
+                null, false, true))
+    }
+
+    @Test fun tunnelUpNotHomeVpnLeads() {
+        assertEquals("VPN", ladderOrderLabels(
+            NetworkClass.ETHERNET, true,
+            "Mapped", false, false).first())
+        // Home with tunnel up: LAN still leads.
+        assertEquals("LAN", ladderOrderLabels(
+            NetworkClass.HOME_WIFI, true,
+            null, false, false).first())
+    }
+
+    @Test fun homeLanLeadsPreferredOtherwise() {
+        assertEquals(
+            listOf("LAN", "VPN", "IPv6", "Mapped",
+                "Punch", "Relay"),
+            ladderOrderLabels(
+                NetworkClass.HOME_WIFI, false,
+                "Mapped", true, false))
+        assertEquals("Mapped", ladderOrderLabels(
+            NetworkClass.ETHERNET, false,
+            "Mapped", false, false).first())
+        assertEquals("LAN", ladderOrderLabels(
+            NetworkClass.UNKNOWN, false,
+            "Relay", false, false).first())
+    }
+
+    @Test fun prewarmForeignWifiOnly() {
+        val now = 10_000_000L
+        // Home Wi-Fi, fresh LAN proof: defer.
+        assertFalse(tunnelPrewarmOnForeground(
+            true, now - 60_000, now))
+        // Foreign Wi-Fi: no/stale LAN proof, warm now.
+        assertTrue(tunnelPrewarmOnForeground(
+            true, 0, now))
+        assertTrue(tunnelPrewarmOnForeground(
+            true, now - HomeProof.WINDOW_MS, now))
+        // Cellular always warms.
+        assertTrue(tunnelPrewarmOnForeground(
+            false, now - 60_000, now))
+    }
+}

@@ -303,8 +303,11 @@ object OpenVpn {
         val wifi = onWifi(ctx)
         val lanMs = Routes.lastLanSuccessMs()
         val mappedMs = Routes.lastMappedSuccessMs()
-        val source = HomeProof.freshSource(
-            lanMs, if (wifi) mappedMs else 0L, now)
+        // Home proof is a LAN answer only (2027-01-01):
+        // mapped answering on foreign Wi-Fi is the away
+        // route, not evidence of home, and must not hold
+        // the tunnel off.
+        val source = HomeProof.freshSource(lanMs, 0L, now)
         return "network=${networkType(ctx)} wifi=$wifi " +
             "lan_proof_age_s=${HomeProof.ageSecs(lanMs, now)} " +
             "mapped_proof_age_s=${HomeProof.ageSecs(mappedMs, now)} " +
@@ -333,8 +336,7 @@ object OpenVpn {
         if (foreground && onWifi(ctx)) {
             val now = System.currentTimeMillis()
             val source = HomeProof.freshSource(
-                Routes.lastLanSuccessMs(),
-                Routes.lastMappedSuccessMs(), now)
+                Routes.lastLanSuccessMs(), 0L, now)
             if (source != null) {
                 if (now - lastProofSuppressLogMs > 60_000) {
                     lastProofSuppressLogMs = now
@@ -405,7 +407,10 @@ object OpenVpn {
      *  Called by the route ladder on every LAN/mapped
      *  success; source is "lan" or "mapped". */
     fun homeProofSucceeded(ctx: Context, pcName: String, source: String) {
-        if (source == "mapped" && !onWifi(ctx)) return
+        // Mapped is an away route, never home proof
+        // (2027-01-01): it neither cancels nor holds
+        // the tunnel, on any network.
+        if (source == "mapped") return
         val probe = lanProbe
         if (lanDeferralPending && probe != null) {
             val elapsed = System.currentTimeMillis() - probe.startedMs
@@ -685,13 +690,19 @@ object OpenVpn {
             // old auto-connect.
             val wifi = onWifi(ctx)
             val lastLan = Routes.lastLanSuccessMs()
+            // VPN-centered (2027-01-01): only Wi-Fi
+            // with fresh LAN proof defers. Foreign
+            // Wi-Fi pre-warms the tunnel now; a later
+            // LAN answer cancels the auto-start.
+            val prewarm = tunnelPrewarmOnForeground(
+                wifi, lastLan, System.currentTimeMillis())
             val decision = LanFirst.decide(
                 hasProfile = snap.hasProfile,
                 tunnelUpOrConnecting = false,
                 authFailed = snap.state == VpnState.AUTH_FAILED,
                 permissionNeeded =
                     snap.state == VpnState.PERMISSION_NEEDED,
-                onWifi = wifi,
+                onWifi = wifi && !prewarm,
                 lastLanSuccessMs = lastLan,
                 nowMs = System.currentTimeMillis(),
             )
@@ -784,8 +795,8 @@ object OpenVpn {
         disconnectLater = runnable
         // Grace period: the file picker, VPN consent sheet, and
         // brief app switches must not flap the tunnel.
-        handler.postDelayed(runnable, 30_000)
-        DiagLog.log(ctx, "openvpn: background disconnect scheduled (30s grace)")
+        handler.postDelayed(runnable, 300_000)
+        DiagLog.log(ctx, "openvpn: background disconnect scheduled (300s warm grace)")
     }
 
     private fun cancelDisconnectLater() {
@@ -836,8 +847,7 @@ object OpenVpn {
         // a reason to tunnel. Explicit Test routes may.
         if (!explicitTest && onWifi(ctx)) {
             val source = HomeProof.freshSource(
-                Routes.lastLanSuccessMs(),
-                Routes.lastMappedSuccessMs(),
+                Routes.lastLanSuccessMs(), 0L,
                 System.currentTimeMillis())
             if (source != null) {
                 val nowMs = System.currentTimeMillis()
