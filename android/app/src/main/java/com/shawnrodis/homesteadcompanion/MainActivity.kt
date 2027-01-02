@@ -1013,22 +1013,40 @@ fun App(pendingCommand: String?, pendingTab: String?, pendingPower: String?, pen
                 if (Repo.droneSignedIn(ctx)) try {
                     Repo.refreshCar(ctx,
                         trigger = HomeRefresh.TAB_OPEN)
-                    // Refresh-on-open: cached read still stale
-                    // (>30 min) wakes once, bounded to one open
-                    // wake per 2 h (~500/month allowance).
+                    // Presence wake (2027-01-02): cached read
+                    // still stale (>30 min) wakes on Home open
+                    // regardless of periodic spacing, bounded
+                    // only by 10 min anti-spam. The decision
+                    // (and spacing remaining when waiting) is
+                    // always logged for stale data.
                     val s2 = Store(ctx)
                     val lastOpenWake =
                         s2.get("drone_open_wake_ms")?.toLongOrNull() ?: 0L
-                    if (Gauges.shouldOpenWake(s2.car?.updatedMs,
-                            System.currentTimeMillis(), lastOpenWake)) {
-                        DiagLog.log(ctx, "car open refresh: " +
-                            "data_age_min=${s2.car?.updatedMs?.let {
-                                (System.currentTimeMillis() - it) / 60000 }
-                                ?: "unknown"} stale=true, waking")
-                        s2.put("drone_open_wake_ms",
-                            System.currentTimeMillis().toString())
-                        Repo.refreshCar(ctx, wake = true, force = true,
-                            trigger = "tab-open-wake")
+                    val nowMs = System.currentTimeMillis()
+                    if (Gauges.carDataStale(s2.car?.updatedMs, nowMs)) {
+                        val ageMin = s2.car?.updatedMs?.let {
+                            (nowMs - it) / 60000 }?.toString()
+                            ?: "unknown"
+                        if (Gauges.shouldOpenWake(s2.car?.updatedMs,
+                                nowMs, lastOpenWake)) {
+                            DiagLog.log(ctx, "car wake-decision " +
+                                "trigger=home-open action=wake " +
+                                "reason=presence-stale " +
+                                "data_age_min=$ageMin")
+                            s2.put("drone_open_wake_ms",
+                                nowMs.toString())
+                            Repo.refreshCar(ctx, wake = true,
+                                force = true,
+                                trigger = "tab-open-wake")
+                        } else {
+                            DiagLog.log(ctx, "car wake-decision " +
+                                "trigger=home-open action=wait " +
+                                "reason=presence-anti-spam " +
+                                "data_age_min=$ageMin " +
+                                "spacing_remaining_s=" +
+                                Gauges.presenceWakeInSecs(
+                                    nowMs, lastOpenWake))
+                        }
                     }
                 } catch (e: Exception) {
                     DiagLog.log(ctx, "home refresh: " +
@@ -1702,6 +1720,27 @@ fun HomeTab(
                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
                 modifier = Modifier.fillMaxWidth(),
             )
+            // Stale-wait line (2027-01-02): stale data says
+            // what happens next — waking now, or when the
+            // anti-spam gate lets the next open wake, with
+            // pull-down always available to wake immediately.
+            if (carStale) {
+                val lastWake = Store(ctx)
+                    .get("drone_open_wake_ms")?.toLongOrNull() ?: 0L
+                val waitSecs = Gauges.presenceWakeInSecs(
+                    System.currentTimeMillis(), lastWake)
+                Text(
+                    if (waitSecs <= 0L)
+                        "Waking car for a fresh reading…"
+                    else "Next wake on open in " +
+                        "${(waitSecs + 59) / 60} min — " +
+                        "pull down to wake now.",
+                    color = Orange, fontSize = 12.sp,
+                    textAlign =
+                        androidx.compose.ui.text.style.TextAlign.End,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     car.voltage?.let { "%.1f V".format(it) } ?: "Battery voltage unavailable",

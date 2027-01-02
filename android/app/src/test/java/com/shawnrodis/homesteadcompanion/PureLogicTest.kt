@@ -244,12 +244,19 @@ class GaugesTest {
         assertTrue(Gauges.carAsOfPrefix(now - 60 * 60_000L, now)
             .startsWith("As of "))
         assertEquals("", Gauges.carAsOfPrefix(now - 5 * 60_000L, now))
+        // Presence wake (2027-01-02): 10 min anti-spam only;
+        // the 46-min-stale field case wakes on open.
         assertTrue(Gauges.shouldOpenWake(now - 60 * 60_000L, now, 0L))
-        assertEquals(false, Gauges.shouldOpenWake(
-            now - 60 * 60_000L, now, now - 30 * 60_000L))
         assertTrue(Gauges.shouldOpenWake(
-            now - 60 * 60_000L, now, now - 2 * 3_600_000L))
+            now - 46 * 60_000L, now, now - 46 * 60_000L))
+        assertEquals(false, Gauges.shouldOpenWake(
+            now - 60 * 60_000L, now, now - 5 * 60_000L))
+        assertTrue(Gauges.shouldOpenWake(
+            now - 60 * 60_000L, now, now - 10 * 60_000L))
         assertEquals(false, Gauges.shouldOpenWake(now - 5 * 60_000L, now, 0L))
+        assertEquals(0L, Gauges.presenceWakeInSecs(now, 0L))
+        assertEquals(300L, Gauges.presenceWakeInSecs(
+            now, now - 5 * 60_000L))
     }
 
     @Test fun droneTimestampParsing() {

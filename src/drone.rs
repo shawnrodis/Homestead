@@ -1685,14 +1685,49 @@ pub fn car_data_age_min(updated_at_ms: Option<i64>, now_ms: i64) -> Option<i64> 
     updated_at_ms.map(|u| ((now_ms - u) / 60_000).max(0))
 }
 
-/// Refresh-on-open wake gate: stale data, and no wake attempt
-/// in the last 2 hours (bounds opens to <=12 wakes/day, well
-/// inside DroneMobile's ~500/month allowance even alongside
-/// launch/auto/manual wakes).
+/// Presence wake anti-spam (2027-01-02): a deliberate open
+/// (tray reopen / Companion Home) with stale data wakes the
+/// car regardless of the periodic spacing — the user is
+/// looking at stale data NOW. Only a 10 min anti-spam gate
+/// stops open/close flapping from burning DroneMobile's
+/// ~500/month allowance; a wake that produced a fresh report
+/// clears staleness anyway, so repeat opens only spend when
+/// the car still has not reported.
+pub const PRESENCE_WAKE_ANTI_SPAM_MS: i64 = 10 * 60 * 1000;
 pub fn should_open_wake(updated_at_ms: Option<i64>, now_ms: i64,
                         last_wake_age_ms: Option<i64>) -> bool {
     car_data_stale(updated_at_ms, now_ms)
-        && last_wake_age_ms.map(|a| a >= 2 * 3600 * 1000).unwrap_or(true)
+        && last_wake_age_ms
+            .map(|a| a >= PRESENCE_WAKE_ANTI_SPAM_MS).unwrap_or(true)
+}
+
+/// Periodic stale-wake spacing (2027-01-02): the configured
+/// spacing (default 2 h) applies while nobody is looking.
+/// While a viewer is present (window on screen or a widget
+/// host polling — Picket), spacing is capped at 1 h so stale
+/// data on a watched screen is acted on within the hour, not
+/// labelled for two. Budget: viewer-present worst case is
+/// 1 wake/hour of actual viewing; even 8 viewing-hours/day
+/// with a car that never reports is ~240/month, inside the
+/// ~500/month allowance alongside presence/manual wakes, and
+/// a reporting car clears staleness and spends nothing.
+/// Configured 0 (Off) stays off.
+pub fn effective_wake_spacing_secs(configured_hours: u64,
+                                   viewer_present: bool) -> Option<u64> {
+    if configured_hours == 0 { return None; }
+    let secs = configured_hours * 3600;
+    Some(if viewer_present { secs.min(3600) } else { secs })
+}
+
+/// Seconds until the next periodic stale wake is allowed;
+/// None when automatic wake is off, Some(0) when due now.
+pub fn next_wake_in_secs(configured_hours: u64, viewer_present: bool,
+                         last_wake_age_secs: Option<u64>) -> Option<u64> {
+    let spacing = effective_wake_spacing_secs(configured_hours, viewer_present)?;
+    Some(match last_wake_age_secs {
+        None => 0,
+        Some(age) => spacing.saturating_sub(age),
+    })
 }
 
 fn clock_label(ms: i64) -> String {
@@ -2111,11 +2146,26 @@ mod tests {
         assert_eq!(car_as_of_prefix(Some(now - 5 * 60_000), now), "");
         assert!(car_as_of_prefix(Some(now - 60 * 60_000), now).starts_with("As of "));
         assert_eq!(car_as_of_prefix(None, now), "Last known: ");
-        // Open-wake: stale + 2 h since last wake attempt only.
+        // Presence wake (2027-01-02): stale + 10 min anti-spam
+        // only — a deliberate open 46 min after the last report
+        // (Shawn's field case) wakes instead of sitting stale
+        // behind the 2 h periodic spacing.
         assert!(should_open_wake(Some(now - 60 * 60_000), now, None));
-        assert!(!should_open_wake(Some(now - 60 * 60_000), now, Some(30 * 60_000)));
-        assert!(should_open_wake(Some(now - 60 * 60_000), now, Some(2 * 3600_000)));
+        assert!(should_open_wake(Some(now - 46 * 60_000), now, Some(46 * 60_000)));
+        assert!(!should_open_wake(Some(now - 60 * 60_000), now, Some(5 * 60_000)));
+        assert!(should_open_wake(Some(now - 60 * 60_000), now, Some(10 * 60_000)));
         assert!(!should_open_wake(Some(now - 5 * 60_000), now, None));
+        // Periodic spacing: configured while unwatched, capped
+        // at 1 h while a viewer is present, Off stays off.
+        assert_eq!(effective_wake_spacing_secs(2, false), Some(7200));
+        assert_eq!(effective_wake_spacing_secs(2, true), Some(3600));
+        assert_eq!(effective_wake_spacing_secs(4, true), Some(3600));
+        assert_eq!(effective_wake_spacing_secs(1, false), Some(3600));
+        assert_eq!(effective_wake_spacing_secs(0, true), None);
+        assert_eq!(next_wake_in_secs(2, true, Some(46 * 60)), Some(14 * 60));
+        assert_eq!(next_wake_in_secs(2, false, Some(46 * 60)), Some(74 * 60));
+        assert_eq!(next_wake_in_secs(2, true, None), Some(0));
+        assert_eq!(next_wake_in_secs(0, true, None), None);
     }
 
     #[test]

@@ -257,12 +257,24 @@ object Gauges {
         else if (updatedMs == null) "Last known: "
         else "As of ${clock(updatedMs)}: "
 
-    /** Refresh-on-open wake gate: stale + no wake attempt in
-     *  2 h (<=12/day, inside ~500/month allowance). */
+    /** Presence wake gate (2027-01-02): opening Home with
+     *  stale data wakes regardless of periodic spacing —
+     *  the user is looking at stale data now. Only a 10 min
+     *  anti-spam gate stops tab flapping from burning the
+     *  ~500/month allowance; a fresh report clears staleness
+     *  so repeat opens only spend while the car is silent. */
+    const val PRESENCE_WAKE_ANTI_SPAM_MS = 10 * 60_000L
     fun shouldOpenWake(updatedMs: Long?, nowMs: Long,
                        lastWakeMs: Long): Boolean =
         carDataStale(updatedMs, nowMs) &&
-            (lastWakeMs <= 0L || nowMs - lastWakeMs >= 2 * 3_600_000L)
+            (lastWakeMs <= 0L ||
+                nowMs - lastWakeMs >= PRESENCE_WAKE_ANTI_SPAM_MS)
+
+    /** Seconds until a presence wake is allowed again;
+     *  0 = wake now. For the stale-wait countdown line. */
+    fun presenceWakeInSecs(nowMs: Long, lastWakeMs: Long): Long =
+        if (lastWakeMs <= 0L) 0L else maxOf(0L,
+            (PRESENCE_WAKE_ANTI_SPAM_MS - (nowMs - lastWakeMs) + 999) / 1000)
 
     fun clock(ms: Long): String =
         java.text.SimpleDateFormat("h:mm a", java.util.Locale.US)

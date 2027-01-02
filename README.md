@@ -136,6 +136,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-02: stale car data acts instead of just
+sitting labelled. Reopening Homestead from the tray (or
+opening Companion's Home) with stale car data now wakes the
+car right away, whatever the periodic spacing says — only a
+10-minute anti-spam gate applies. While someone is actually
+looking (window on screen or Picket polling), the periodic
+stale-wake spacing is capped at 1 hour instead of 2; the
+configured interval still applies while nobody is watching,
+and Off stays off. Whenever stale data is waiting, the tile,
+Companion, and Picket show when the next wake or retry
+fires, and the log records each wake decision with the
+spacing remaining.
+
 Patched 2027-01-02: stale car data retries instead of
 just saying stale. The stale auto-wake fired as the desktop
 woke from sleep, before the network was back, failed, and

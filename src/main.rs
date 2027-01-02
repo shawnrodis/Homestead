@@ -645,6 +645,16 @@ fn car_auto_wake_hours(v: u64) -> u64 { if CAR_AUTO_WAKE_HOURS.contains(&v) { v 
 fn car_retry_delay_secs(streak: u32) -> u64 {
     match streak { 0 | 1 => 30, 2 => 60, 3 => 120, 4 => 300, _ => 600 }
 }
+
+/// "14 min" / "1 hr 5 min" / "45s" for stale-wait countdowns.
+fn fmt_wait_secs(secs: u64) -> String {
+    if secs < 60 { format!("{secs}s") }
+    else if secs < 3600 { format!("{} min", secs.div_ceil(60)) }
+    else {
+        let (h, m) = (secs / 3600, (secs % 3600).div_ceil(60));
+        if m == 0 { format!("{h} hr") } else { format!("{h} hr {m} min") }
+    }
+}
 fn interval_label_min(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hour{}", if h==1 {""} else {"s"}) } else { format!("{v} minutes") } }
 fn interval_short_label(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hr{}", if h==1 {""} else {"s"}) } else { format!("{v} min") } }
 
@@ -9277,6 +9287,10 @@ struct App {
     /// data is still stale and no wake was spent.
     car_retry_at: Option<Instant>,
     car_retry_streak: u32,
+    /// Throttle for the stale-waiting wake-decision log line
+    /// (2027-01-02): stale + waiting on spacing names the
+    /// remaining wait at most every 10 min, not every pass.
+    car_stale_wait_logged: Option<Instant>,
     car_last_attempt_wall_ms: i64,
     /// Throttle for car render-age log line.
     car_render_logged: Option<Instant>,
@@ -9683,6 +9697,7 @@ impl App {
             car_last_wake_attempt: None,
             car_retry_at: None,
             car_retry_streak: 0,
+            car_stale_wait_logged: None,
             car_last_attempt_wall_ms: 0,
             car_render_logged: None,
             settings_jump_car: false,
@@ -12196,19 +12211,46 @@ impl App {
         // A real Show action: the v1.2.4 launch hold is over.
         self.launch_hidden_pending = false;
         self.kick_all_backoff();
-        // Refresh-on-open: stale car data (>30 min) wakes once,
-        // bounded to one wake attempt per 2 hours so reopening
-        // cannot burn DroneMobile's ~500/month allowance.
+        // Presence wake (2027-01-02): reopening with stale car
+        // data wakes regardless of the periodic spacing — the
+        // user is looking at stale data now. Only a 10 min
+        // anti-spam gate applies. Every stale reopen logs the
+        // decision and, when waiting, the spacing remaining,
+        // so "is it doing anything about the stale?" is always
+        // answerable from the log.
         let updated = self.selected_car_vehicle().and_then(|v| v.updated_at_ms);
-        let last_wake_age = self.car_last_wake_attempt
-            .map(|t| t.elapsed().as_millis() as i64);
         if self.cfg.car.is_some()
-            && crate::drone::should_open_wake(updated, now_ms(), last_wake_age) {
-            crate::hap::tstat_log(&format!(
-                "car reopen refresh: data_age_min={} stale=true, waking",
-                crate::drone::car_data_age_min(updated, now_ms())
-                    .map(|m| m.to_string()).unwrap_or_else(|| "unknown".into())));
-            self.spawn_car_forced_refresh("reopen");
+            && crate::drone::car_data_stale(updated, now_ms()) {
+            let last_wake_age = self.car_last_wake_attempt
+                .map(|t| t.elapsed().as_millis() as i64);
+            let age_min = crate::drone::car_data_age_min(updated, now_ms())
+                .map(|m| m.to_string()).unwrap_or_else(|| "unknown".into());
+            if self.car_busy {
+                crate::hap::tstat_log(&format!(
+                    "car wake-decision trigger=reopen action=skip \
+                     reason=busy data_age_min={age_min}"));
+            } else if self.car_needs_sign_in {
+                crate::hap::tstat_log(&format!(
+                    "car wake-decision trigger=reopen action=skip \
+                     reason=needs-sign-in data_age_min={age_min}"));
+            } else if crate::drone::should_open_wake(
+                updated, now_ms(), last_wake_age) {
+                crate::hap::tstat_log(&format!(
+                    "car wake-decision trigger=reopen action=wake \
+                     reason=presence-stale data_age_min={age_min} \
+                     last_wake_age_s={}",
+                    last_wake_age.map(|a| (a / 1000).to_string())
+                        .unwrap_or_else(|| "never".into())));
+                self.spawn_car_forced_refresh("reopen");
+            } else {
+                let remaining_s = last_wake_age.map(|a| {
+                    (crate::drone::PRESENCE_WAKE_ANTI_SPAM_MS - a)
+                        .max(0) / 1000 }).unwrap_or(0);
+                crate::hap::tstat_log(&format!(
+                    "car wake-decision trigger=reopen action=wait \
+                     reason=presence-anti-spam data_age_min={age_min} \
+                     spacing_remaining_s={remaining_s}"));
+            }
         }
     }
 
@@ -13503,6 +13545,56 @@ impl App {
         self.car_retry_streak = 0;
     }
 
+    /// A viewer is looking at car data: window on screen or a
+    /// widget host (Picket) polling. Viewer presence caps the
+    /// periodic stale-wake spacing at 1 h (2027-01-02).
+    fn car_viewer_present(&self, ctx: Option<&egui::Context>) -> bool {
+        ctx.map(|c| window_on_screen(c, self.window_hidden))
+            .unwrap_or(!self.window_hidden)
+            || bridge::widget_polled_recently(
+                &self.widget_shared, Duration::from_secs(15))
+    }
+
+    /// Seconds until the next automatic stale wake, for the
+    /// tile/Picket countdown. None = automatic wake off (or no
+    /// car); Some(0) = due now (wake fires this pass).
+    fn car_next_wake_in_secs(&self, viewer_present: bool) -> Option<u64> {
+        if self.cfg.car.is_none() { return None; }
+        crate::drone::next_wake_in_secs(
+            car_auto_wake_hours(self.cfg.car_auto_wake_hours),
+            viewer_present,
+            self.car_last_wake_attempt.map(|t| t.elapsed().as_secs()))
+    }
+
+    /// Visible stale-wait line (2027-01-02): stale data never
+    /// just sits labelled — it says when Homestead acts next,
+    /// or that automatic wake is off. Retry countdown wins
+    /// (it acts sooner); waking/sign-in have their own lines.
+    fn car_stale_wait_label(&self) -> Option<String> {
+        let updated = self.selected_car_vehicle()
+            .and_then(|v| v.updated_at_ms);
+        if !crate::drone::car_data_stale(updated, now_ms())
+            || self.car_waking || self.car_needs_sign_in {
+            return None;
+        }
+        if let Some(at) = self.car_retry_at {
+            return Some(format!(
+                "Retrying DroneMobile in {}s (attempt {})…",
+                at.saturating_duration_since(Instant::now())
+                    .as_secs().max(1),
+                self.car_retry_streak + 1));
+        }
+        match self.car_next_wake_in_secs(true) {
+            Some(0) => Some("Waking car for a fresh reading…".into()),
+            Some(secs) => Some(format!(
+                "Next automatic wake in {} — ↻ Refresh wakes now.",
+                fmt_wait_secs(secs))),
+            None => Some(
+                "Automatic wake is off — ↻ Refresh wakes the car now."
+                    .into()),
+        }
+    }
+
     fn spawn_car_fetch(&mut self) -> bool {
         if self.car_busy {
             return false;
@@ -13537,8 +13629,9 @@ impl App {
     /// DEVICE_STATUS command and wait for a fresh report. Triggers:
     /// "manual" (Refresh button, always wakes), "launch" (once per
     /// app opening, skipped if the reading is under 5 minutes old),
-    /// "auto" (every 2 hours while running, only when the cached
-    /// reading is already older than 2 hours). Each wake counts
+    /// "auto" (stale reading + spacing elapsed; spacing capped
+    /// at 1 hour while a viewer is present), "reopen" (presence
+    /// wake, 10 min anti-spam). Each wake counts
     /// against DroneMobile's monthly command allowance
     /// (community-reported ~500/month, account-wide).
     fn spawn_car_forced_refresh(&mut self, trigger: &'static str) -> bool {
@@ -13826,10 +13919,9 @@ impl App {
                     // wake that got no report is not re-spent).
                     let updated = self.selected_car_vehicle()
                         .and_then(|v| v.updated_at_ms);
-                    let wake_hours = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
-                    let wake_old = wake_hours > 0 && self.car_last_wake_attempt
-                        .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
-                        .unwrap_or(true);
+                    let viewer = self.car_viewer_present(None);
+                    let wake_old = self.car_next_wake_in_secs(viewer)
+                        == Some(0);
                     if self.car_launch_refresh_done && wake_old
                         && crate::drone::car_data_stale(updated, now_ms()) {
                         crate::hap::tstat_log(
@@ -14439,33 +14531,63 @@ impl App {
                     .min(Duration::from_secs(30)));
             return;
         }
-        // Automatic wake: when the reading is stale (>30 min,
-        // patched 2027-01-01 — the old 2 h data-age trigger left
-        // hour-old driving data on screen as if current; the
-        // hourly cached poll only re-read DroneMobile's cache)
-        // and no wake was attempted inside the configured spacing
-        // (default 2 h, so <=12 wakes/day, well inside the
-        // ~500/month budget; a car that never reports back is
-        // not woken in a loop).
+        // Automatic wake: stale reading (>30 min) + spacing
+        // elapsed. Spacing is the configured interval (default
+        // 2 h) while unwatched, capped at 1 h while a viewer
+        // is present (2027-01-02 — stale data on a watched
+        // screen must be acted on, not labelled for 2 h; see
+        // drone::effective_wake_spacing_secs for the budget).
+        // While waiting, the tile/Picket show the countdown
+        // and this logs the decision (throttled 10 min).
         if self.car_launch_refresh_done && !self.car_vehicles.is_empty() {
             let updated = self
                 .selected_car_vehicle()
                 .and_then(|v| v.updated_at_ms);
-            let wake_hours = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
-            let wake_attempt_old = wake_hours > 0 && self
-                .car_last_wake_attempt
-                .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
-                .unwrap_or(true);
             let stale = crate::drone::car_data_stale(updated, now_ms());
-            if wake_attempt_old && stale {
-                crate::hap::tstat_log(&format!(
-                    "car WARN stale-auto-wake: data_age_min={} wake_spacing_h={} — cached poll cannot freshen this, waking",
-                    crate::drone::car_data_age_min(updated, now_ms())
-                        .map(|m| m.to_string())
-                        .unwrap_or_else(|| "unknown".into()),
-                    wake_hours));
-                self.spawn_car_forced_refresh("auto");
-                return;
+            if stale {
+                let viewer = self.car_viewer_present(Some(ctx));
+                let age_min = crate::drone::car_data_age_min(
+                    updated, now_ms())
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                match self.car_next_wake_in_secs(viewer) {
+                    Some(0) => {
+                        crate::hap::tstat_log(&format!(
+                            "car WARN stale-auto-wake: data_age_min={age_min} \
+                             viewer_present={viewer} spacing_s={} — cached \
+                             poll cannot freshen this, waking",
+                            crate::drone::effective_wake_spacing_secs(
+                                car_auto_wake_hours(
+                                    self.cfg.car_auto_wake_hours), viewer)
+                                .unwrap_or(0)));
+                        self.car_stale_wait_logged = None;
+                        self.spawn_car_forced_refresh("auto");
+                        return;
+                    }
+                    next => {
+                        let due_log = self.car_stale_wait_logged
+                            .map(|t| t.elapsed()
+                                >= Duration::from_secs(600))
+                            .unwrap_or(true);
+                        if due_log {
+                            self.car_stale_wait_logged =
+                                Some(Instant::now());
+                            crate::hap::tstat_log(&format!(
+                                "car wake-decision trigger=periodic \
+                                 action=wait reason={} data_age_min={age_min} \
+                                 viewer_present={viewer} \
+                                 spacing_remaining_s={}",
+                                if next.is_none() { "auto-wake-off" }
+                                else { "spacing" },
+                                next.map(|s| s.to_string())
+                                    .unwrap_or_else(|| "off".into())));
+                        }
+                        if let Some(secs) = next {
+                            ctx.request_repaint_after(
+                                Duration::from_secs(secs.min(30).max(1)));
+                        }
+                    }
+                }
             }
         }
         let interval = Duration::from_secs(self.car_poll_interval_secs + 29); // staggered phase vs other pollers
@@ -14818,6 +14940,14 @@ impl App {
             "error": self.car_error,
             "retry_in_secs": self.car_retry_at.map(|at|
                 at.saturating_duration_since(Instant::now()).as_secs()),
+            // Stale-wait countdown (2027-01-02): Picket shows
+            // when the next automatic wake fires instead of a
+            // bare stale label. Viewer present by definition —
+            // Picket is polling this snapshot.
+            "next_wake_in_secs": self.car_next_wake_in_secs(true),
+            "auto_wake_off": car_auto_wake_hours(
+                self.cfg.car_auto_wake_hours) == 0,
+            "waking": self.car_waking,
             "last_attempt_at_ms": if self.car_last_attempt_wall_ms > 0 {
                 Some(self.car_last_attempt_wall_ms) } else { None },
         }));
@@ -18233,6 +18363,18 @@ impl App {
                         .strong()
                         .color(if stale { GAUGE_ORANGE } else { pal.dim }),
                     ).wrap());
+                }
+                // Stale-wait countdown (2027-01-02): stale data
+                // says what happens next and when, never just
+                // "stale". (Retry line below the error stays as
+                // the failure detail.)
+                if stale {
+                    if let Some(wait) = self.car_stale_wait_label() {
+                        ui.add(egui::Label::new(
+                            RichText::new(wait).size(12.5)
+                                .color(GAUGE_ORANGE),
+                        ).wrap());
+                    }
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -28476,6 +28618,11 @@ mod tests {
             ..Default::default()
         });
         app.car_last_attempt = Some(Instant::now());
+        // Last wake 46 min ago (2027-01-02 field case): viewer
+        // present caps spacing at 1 h, so the tile must show
+        // the 14 min countdown, not sit labelled stale.
+        app.car_last_wake_attempt =
+            Some(Instant::now() - Duration::from_secs(46 * 60));
         app.car_last_fetch_wall_ms = now_ms() - 11 * 60 * 1000;
         app.car_vehicles = vec![crate::drone::VehicleStatus {
             id: "42".into(), name: "Daily".into(),
@@ -28489,7 +28636,8 @@ mod tests {
         let ctx = egui::Context::default();
         let texts = render_dashboard(&mut app, &ctx, egui::vec2(1330.0, 1200.0), 3);
         for expected in ["⚠ Stale — car last reported", "(1 hr ago)",
-                         "checked DroneMobile", "As of ", "Unlocked"] {
+                         "checked DroneMobile", "As of ", "Unlocked",
+                         "Next automatic wake in 14 min"] {
             assert!(texts.iter().any(|t| t.0.contains(expected)),
                 "missing {expected:?} in {texts:?}");
         }
@@ -31034,6 +31182,7 @@ mod tests {
             car_last_wake_attempt: None,
             car_retry_at: None,
             car_retry_streak: 0,
+            car_stale_wait_logged: None,
             car_last_attempt_wall_ms: 0,
             car_render_logged: None,
             settings_jump_car: false,
