@@ -236,9 +236,27 @@ pub fn macos_documents_refused(path: &Path, purpose: &str)
         path, purpose, cfg!(target_os = "macos"))
 }
 
+/// Only the real TCC folder counts: ~/Documents (or
+/// /Users/<name>/Documents). A folder merely named
+/// Documents elsewhere (tests, another volume) is not
+/// TCC-protected and must keep working. Pure.
+pub fn is_home_documents_path(path: &Path) -> bool {
+    let parts: Vec<&std::ffi::OsStr> = path.components()
+        .map(|c| c.as_os_str()).collect();
+    if parts.windows(3).any(|w| w[0] == "Users"
+        && w[2] == "Documents") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let docs = PathBuf::from(home).join("Documents");
+        return path.starts_with(&docs);
+    }
+    false
+}
+
 fn macos_documents_refused_for(path: &Path, purpose: &str,
                                is_macos: bool) -> bool {
-    if is_macos && is_documents_path(path) {
+    if is_macos && is_home_documents_path(path) {
         log_legacy_documents_skipped(purpose);
         return true;
     }
@@ -2445,6 +2463,11 @@ mod tests {
         assert_eq!(path_class(support), "application-support");
         assert_eq!(path_class(Path::new("/Applications/Homestead.app")),
             "applications");
+        // A Documents folder that is not ~/Documents is
+        // not TCC-protected and is never refused.
+        assert!(!macos_documents_refused_for(
+            Path::new("/tmp/x/Documents/state.json"),
+            "test", true));
     }
 
     fn macos_never_constructs_documents_paths() {
