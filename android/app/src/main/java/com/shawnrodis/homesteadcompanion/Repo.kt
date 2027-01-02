@@ -241,6 +241,7 @@ object Repo {
                 val ageMin = out.car.updatedMs?.let {
                     (System.currentTimeMillis() - it) / 60_000L }
                 DiagLog.log(ctx, "drone: data stale age_min=$ageMin — auto-waking car")
+                val prevAutoWakeMs = store.get("drone_auto_wake_ms")
                 store.put("drone_auto_wake_ms",
                     System.currentTimeMillis().toString())
                 try {
@@ -259,13 +260,24 @@ object Repo {
                             "${CarStaleWake.retryGapMs(fails) / 3_600_000L}h)")
                     }
                 } catch (e: ApiException) {
-                    // Wake failure must not lose the cached read;
-                    // count it toward the bounded retry streak.
-                    val fails = (store.get("drone_auto_wake_fails")
-                        ?.toIntOrNull() ?: 0) + 1
-                    store.put("drone_auto_wake_fails", fails.toString())
-                    DiagLog.log(ctx, "drone: auto-wake failed " +
-                        "(streak $fails): ${e.message}")
+                    // Wake failure must not lose the cached read.
+                    // A transient failure (2027-01-02 network
+                    // race) never spent a wake: restore the
+                    // spacing stamp and do not count the streak,
+                    // so the next refresh retries instead of
+                    // stale data sitting for hours. Blocked /
+                    // sign-in failures keep the bounded streak.
+                    if (e.transient && !e.blocked && !e.needsSignIn) {
+                        store.put("drone_auto_wake_ms", prevAutoWakeMs)
+                        DiagLog.log(ctx, "drone: WARN auto-wake transient " +
+                            "failure, wake unspent, will retry next refresh: ${e.message}")
+                    } else {
+                        val fails = (store.get("drone_auto_wake_fails")
+                            ?.toIntOrNull() ?: 0) + 1
+                        store.put("drone_auto_wake_fails", fails.toString())
+                        DiagLog.log(ctx, "drone: auto-wake failed " +
+                            "(streak $fails): ${e.message}")
+                    }
                     if (e.blocked || e.needsSignIn) throw e
                 }
             } else if (wake && out.advanced == true) {

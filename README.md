@@ -136,6 +136,19 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-02: stale car data retries instead of
+just saying stale. The stale auto-wake fired as the desktop
+woke from sleep, before the network was back, failed, and
+that one failure burned the 2-hour wake spacing — nothing
+retried and the tile sat on 13-hour-old data. Now a failed
+car fetch or wake schedules a bounded retry (30 seconds,
+doubling to a 10-minute cap) with the next attempt shown on
+the tile and in Picket, a wake that never reached
+DroneMobile does not count against the wake spacing, and a
+recovered fetch with still-stale data wakes the car right
+away. Companion does the same for transient wake failures.
+Attempts and outcomes are logged.
+
 Patched 2027-01-01: macOS Documents prompt, again. I
 stopped touching Documents on Mac on Dec 30 (fleet and
 Launching Reality paths live in Application Support), but

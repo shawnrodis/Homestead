@@ -202,6 +202,12 @@ pub enum DroneErrorKind {
 pub struct DroneError {
     pub kind: DroneErrorKind,
     pub message: String,
+    /// A DEVICE_STATUS wake command was accepted before this
+    /// failure (2027-01-02): distinguishes a wake-from-sleep
+    /// network race that never reached DroneMobile (safe to
+    /// retry the wake soon) from a spent wake whose report
+    /// fetch then failed (spacing still applies).
+    pub wake_sent: bool,
 }
 
 impl DroneError {
@@ -209,18 +215,21 @@ impl DroneError {
         Self {
             kind: DroneErrorKind::Transient,
             message: message.into(),
+            wake_sent: false,
         }
     }
     fn rejected(message: impl Into<String>) -> Self {
         Self {
             kind: DroneErrorKind::Rejected,
             message: message.into(),
+            wake_sent: false,
         }
     }
     fn needs_sign_in(message: impl Into<String>) -> Self {
         Self {
             kind: DroneErrorKind::NeedsSignIn,
             message: message.into(),
+            wake_sent: false,
         }
     }
 }
@@ -1464,7 +1473,8 @@ pub fn forced_refresh(
         };
         wait_for_advance(pre_ms, FORCED_WAIT_CHECKS, &mut fetch_ts, || {
             std::thread::sleep(Duration::from_secs(FORCED_WAIT_POLL_SECS));
-        })?
+        })
+        .map_err(|mut e| { e.wake_sent = true; e })?
     };
     Ok(ForcedOutcome {
         fetch: latest,
@@ -1525,7 +1535,8 @@ pub fn send_car_command(
         };
         wait_for_advance(pre_ms, FORCED_WAIT_CHECKS, &mut fetch_ts, || {
             std::thread::sleep(Duration::from_secs(FORCED_WAIT_POLL_SECS));
-        })?
+        })
+        .map_err(|mut e| { e.wake_sent = true; e })?
     };
     Ok(ForcedOutcome {
         fetch: latest,

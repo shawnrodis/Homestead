@@ -635,6 +635,16 @@ const CAR_AUTO_WAKE_HOURS: [u64; 4] = [0, 1, 2, 4];
 fn weather_interval_min(v: u64) -> u64 { if WEATHER_INTERVALS_MIN.contains(&v) { v } else { 30 } }
 fn car_poll_interval_min(v: u64) -> u64 { if CAR_POLL_INTERVALS_MIN.contains(&v) { v } else { 60 } }
 fn car_auto_wake_hours(v: u64) -> u64 { if CAR_AUTO_WAKE_HOURS.contains(&v) { v } else { 2 } }
+
+/// Bounded stale-car retry backoff (2027-01-02): 30 s, 1 m,
+/// 2 m, 5 m, then 10 m cap — fast enough to catch network
+/// recovery seconds after wake-from-sleep, bounded enough
+/// that a dead DroneMobile/internet is not hammered. Cached
+/// fetches are free; wakes keep their own spacing unless the
+/// failed attempt never reached DroneMobile.
+fn car_retry_delay_secs(streak: u32) -> u64 {
+    match streak { 0 | 1 => 30, 2 => 60, 3 => 120, 4 => 300, _ => 600 }
+}
 fn interval_label_min(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hour{}", if h==1 {""} else {"s"}) } else { format!("{v} minutes") } }
 fn interval_short_label(v: u64) -> String { if v >= 60 && v % 60 == 0 { let h=v/60; format!("{h} hr{}", if h==1 {""} else {"s"}) } else { format!("{v} min") } }
 
@@ -7354,6 +7364,7 @@ enum CarResult {
         error: String,
         needs_sign_in: bool,
         trigger: &'static str,
+        wake_sent: bool,
     },
     CommandDone {
         config: crate::drone::CarConfig,
@@ -9258,6 +9269,15 @@ struct App {
     /// wake also requires this to be at least 2 hours old, so a car
     /// that never reports back is not woken in a loop.
     car_last_wake_attempt: Option<Instant>,
+    /// Stale-car active retry (2027-01-02): a failed fetch/wake
+    /// (classic wake-from-sleep network race) schedules a
+    /// bounded-backoff retry instead of silently giving up
+    /// until the hourly poll / 2 h wake spacing. Retry is a
+    /// cached fetch first; the wake re-fires after it only if
+    /// data is still stale and no wake was spent.
+    car_retry_at: Option<Instant>,
+    car_retry_streak: u32,
+    car_last_attempt_wall_ms: i64,
     /// Throttle for car render-age log line.
     car_render_logged: Option<Instant>,
     settings_jump_car: bool,
@@ -9661,6 +9681,9 @@ impl App {
             car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
+            car_retry_at: None,
+            car_retry_streak: 0,
+            car_last_attempt_wall_ms: 0,
             car_render_logged: None,
             settings_jump_car: false,
             settings_search: String::new(),
@@ -13456,6 +13479,30 @@ impl App {
         });
     }
 
+    /// Schedule the next stale-car retry after a transient
+    /// failure and log attempt/outcome/next-retry so a pasted
+    /// log proves Homestead kept trying (2027-01-02).
+    fn schedule_car_retry(&mut self, why: &str) {
+        self.car_retry_streak = self.car_retry_streak.saturating_add(1);
+        let delay = car_retry_delay_secs(self.car_retry_streak);
+        self.car_retry_at = Some(Instant::now() + Duration::from_secs(delay));
+        crate::hap::tstat_log(&format!(
+            "car WARN retry-scheduled: why={why} streak={} next_retry_in_s={delay} data_age_min={}",
+            self.car_retry_streak,
+            crate::drone::car_data_age_min(
+                self.selected_car_vehicle().and_then(|v| v.updated_at_ms), now_ms())
+                .map(|m| m.to_string()).unwrap_or_else(|| "unknown".into())));
+    }
+
+    fn clear_car_retry(&mut self, why: &str) {
+        if self.car_retry_streak > 0 || self.car_retry_at.is_some() {
+            crate::hap::tstat_log(&format!(
+                "car retry recovered: why={why} streak_was={}", self.car_retry_streak));
+        }
+        self.car_retry_at = None;
+        self.car_retry_streak = 0;
+    }
+
     fn spawn_car_fetch(&mut self) -> bool {
         if self.car_busy {
             return false;
@@ -13465,6 +13512,7 @@ impl App {
         };
         self.car_busy = true;
         self.car_last_attempt = Some(Instant::now());
+        self.car_last_attempt_wall_ms = now_ms();
         let session = self.car_session.clone();
         let tx = self.car_tx.clone();
         thread::spawn(move || {
@@ -13503,6 +13551,7 @@ impl App {
         self.car_busy = true;
         self.car_waking = true;
         self.car_last_attempt = Some(Instant::now());
+        self.car_last_attempt_wall_ms = now_ms();
         self.car_last_wake_attempt = Some(Instant::now());
         let session = self.car_session.clone();
         let vehicle_id = config.vehicle_id.clone();
@@ -13526,6 +13575,7 @@ impl App {
                     needs_sign_in: e.kind == crate::drone::DroneErrorKind::NeedsSignIn,
                     error: e.message,
                     trigger,
+                    wake_sent: e.wake_sent,
                 },
             };
             let _ = tx.send(msg);
@@ -13728,6 +13778,7 @@ impl App {
                     }
                     if let Some(error) = fetch_error {
                         crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
+                        self.schedule_car_retry("fetch-failed");
                     } else {
                         self.maybe_car_launch_refresh();
                     }
@@ -13767,7 +13818,24 @@ impl App {
                     self.car_poll_interval_secs = self.car_base_poll_secs();
                     self.save();
                     self.apply_car_vehicles(vehicles);
+                    self.clear_car_retry("fetch-ok");
                     self.maybe_car_launch_refresh();
+                    // Recovered fetch but data still stale: wake
+                    // now instead of waiting for the next poll
+                    // pass (spacing still honoured — a spent
+                    // wake that got no report is not re-spent).
+                    let updated = self.selected_car_vehicle()
+                        .and_then(|v| v.updated_at_ms);
+                    let wake_hours = car_auto_wake_hours(self.cfg.car_auto_wake_hours);
+                    let wake_old = wake_hours > 0 && self.car_last_wake_attempt
+                        .map(|t| t.elapsed() >= Duration::from_secs(wake_hours * 3600))
+                        .unwrap_or(true);
+                    if self.car_launch_refresh_done && wake_old
+                        && crate::drone::car_data_stale(updated, now_ms()) {
+                        crate::hap::tstat_log(
+                            "car WARN stale-after-retry-fetch: waking for fresh report");
+                        self.spawn_car_forced_refresh("auto");
+                    }
                 }
                 CarResult::ForcedRefreshed {
                     config,
@@ -13796,6 +13864,7 @@ impl App {
                     self.save();
                     self.apply_car_vehicles(vehicles);
                     if advanced {
+                        self.clear_car_retry("wake-advanced");
                         self.car_error = None;
                         crate::hap::tstat_log(&format!(
                             "car forced refresh ({trigger}): fresh reading"
@@ -13808,12 +13877,14 @@ impl App {
                         crate::hap::tstat_log(&format!(
                             "car forced refresh ({trigger}): timed out waiting for fresh reading"
                         ));
+                        self.schedule_car_retry("wake-no-report");
                     }
                 }
                 CarResult::ForcedRefreshFailed {
                     error,
                     needs_sign_in,
                     trigger,
+                    wake_sent,
                 } => {
                     self.car_busy = false;
                     self.car_waking = false;
@@ -13823,8 +13894,18 @@ impl App {
                     self.car_error = Some(error.clone());
                     self.car_needs_sign_in = needs_sign_in;
                     crate::hap::tstat_log(&format!(
-                        "car forced refresh ({trigger}) failed: {error}"
+                        "car forced refresh ({trigger}) failed: {error} wake_sent={wake_sent}"
                     ));
+                    if !needs_sign_in {
+                        if !wake_sent {
+                            // Never reached DroneMobile (network
+                            // race): no wake was spent, so the
+                            // 2 h spacing must not suppress the
+                            // retry wake after recovery.
+                            self.car_last_wake_attempt = None;
+                        }
+                        self.schedule_car_retry("forced-refresh-failed");
+                    }
                 }
                 CarResult::CommandDone {
                     config,
@@ -13902,6 +13983,9 @@ impl App {
                     self.car_poll_interval_secs =
                         (self.car_poll_interval_secs.saturating_mul(2)).clamp(base, base.saturating_mul(8).max(1800));
                     crate::hap::tstat_log(&format!("car status fetch failed: {error}"));
+                    if !needs_sign_in {
+                        self.schedule_car_retry("fetch-failed");
+                    }
                 }
             }
         }
@@ -13922,6 +14006,8 @@ impl App {
         self.car_waking = false;
         self.car_launch_refresh_done = false;
         self.car_last_wake_attempt = None;
+        self.car_retry_at = None;
+        self.car_retry_streak = 0;
         self.save();
         crate::hap::tstat_log("DroneMobile disconnected");
         self.toast("DroneMobile disconnected", false);
@@ -14334,6 +14420,25 @@ impl App {
         {
             return;
         }
+        // Active stale retry first (2027-01-02): a scheduled
+        // retry fires a cached fetch as soon as its backoff
+        // lapses, whatever the hourly poll/wake spacing say.
+        // On success with still-stale data the auto-wake below
+        // (or the Fetched handler) spends the wake.
+        if let Some(at) = self.car_retry_at {
+            if Instant::now() >= at {
+                self.car_retry_at = None;
+                crate::hap::tstat_log(&format!(
+                    "car retry attempt: streak={} fetching cached status",
+                    self.car_retry_streak));
+                self.spawn_car_fetch();
+                return;
+            }
+            ctx.request_repaint_after(
+                at.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(30)));
+            return;
+        }
         // Automatic wake: when the reading is stale (>30 min,
         // patched 2027-01-01 — the old 2 h data-age trigger left
         // hour-old driving data on screen as if current; the
@@ -14710,6 +14815,11 @@ impl App {
             "updated_at_ms": v.updated_at_ms,
             "fetched_at_ms": if self.car_last_fetch_wall_ms > 0 {
                 Some(self.car_last_fetch_wall_ms) } else { None },
+            "error": self.car_error,
+            "retry_in_secs": self.car_retry_at.map(|at|
+                at.saturating_duration_since(Instant::now()).as_secs()),
+            "last_attempt_at_ms": if self.car_last_attempt_wall_ms > 0 {
+                Some(self.car_last_attempt_wall_ms) } else { None },
         }));
         let thermostat = self.resideo_state.as_ref().map(|t| json!({
             "name": t.name, "online": t.online, "mode": t.mode,
@@ -18314,7 +18424,15 @@ impl App {
                     }
                 } else if let Some(e) = error {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(e).size(12.5).color(DANGER));
+                    let retry_note = match self.car_retry_at {
+                        Some(at) => format!(
+                            " Retrying in {}s (attempt {}).",
+                            at.saturating_duration_since(Instant::now()).as_secs().max(1),
+                            self.car_retry_streak + 1),
+                        None => String::new(),
+                    };
+                    ui.label(RichText::new(format!("{e}{retry_note}"))
+                        .size(12.5).color(DANGER));
                 }
                 // Controls (v2.0.11 patch): collapsed by
                 // default, deliberately hard to reach; every
@@ -23653,7 +23771,18 @@ impl App {
             self.car_last_attempt = None;
             self.car_last_wake_attempt = None;
             self.car_poll_interval_secs = self.car_base_poll_secs();
-            if self.spawn_car_fetch() {
+            if self.car_busy {
+                // A wake/fetch from the first resume pass is
+                // still in flight (network race): arm the
+                // bounded retry so its failure cannot strand
+                // stale data until the hourly poll.
+                if self.car_retry_at.is_none() {
+                    self.car_retry_at =
+                        Some(Instant::now() + Duration::from_secs(30));
+                    crate::hap::tstat_log(&format!(
+                        "{tag}: car busy — retry armed in 30s"));
+                }
+            } else if self.spawn_car_fetch() {
                 crate::hap::tstat_log(&format!("{tag}: refreshing car"));
             }
         }
@@ -28395,6 +28524,10 @@ mod tests {
         assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
         assert_eq!(app.car_poll_interval_secs, 600);
         assert!(!app.car_needs_sign_in);
+        // 2027-01-02: transient failure schedules an active
+        // bounded retry instead of silently giving up.
+        assert!(app.car_retry_at.is_some());
+        assert_eq!(app.car_retry_streak, 1);
 
         app.car_busy = true;
         app.car_tx
@@ -28405,8 +28538,58 @@ mod tests {
             .unwrap();
         app.poll_car();
         assert!(app.car_needs_sign_in);
+        assert_eq!(app.car_retry_streak, 1, "sign-in failure adds no retry");
         assert_eq!(app.car_poll_interval_secs, 1200);
         assert_eq!(app.car_vehicles[0].battery_voltage, Some(12.4));
+    }
+
+    #[test]
+    fn car_retry_backoff_is_bounded() {
+        assert_eq!(car_retry_delay_secs(1), 30);
+        assert_eq!(car_retry_delay_secs(2), 60);
+        assert_eq!(car_retry_delay_secs(3), 120);
+        assert_eq!(car_retry_delay_secs(4), 300);
+        assert_eq!(car_retry_delay_secs(5), 600);
+        assert_eq!(car_retry_delay_secs(99), 600);
+    }
+
+    #[test]
+    fn car_wake_network_race_retries_and_unspends_wake() {
+        // 2027-01-02 field failure: stale-auto-wake fired as
+        // the machine woke, network not yet up, failure burned
+        // the 2 h wake spacing and nothing retried.
+        let mut app = test_app(vec![]);
+        app.cfg.car = Some(crate::drone::CarConfig {
+            email: "driver@example.com".into(),
+            vehicle_id: Some("42".into()),
+            ..Default::default()
+        });
+        app.car_vehicles = vec![crate::drone::VehicleStatus {
+            id: "42".into(), battery_voltage: Some(11.7),
+            updated_at_ms: Some(now_ms() - 13 * 3_600_000),
+            ..Default::default()
+        }];
+        app.car_busy = true;
+        app.car_waking = true;
+        app.car_last_wake_attempt = Some(Instant::now());
+        app.car_tx.send(CarResult::ForcedRefreshFailed {
+            error: "Could not reach DroneMobile. Check the internet connection.".into(),
+            needs_sign_in: false, trigger: "auto", wake_sent: false,
+        }).unwrap();
+        app.poll_car();
+        assert!(app.car_retry_at.is_some(), "retry must be scheduled");
+        assert!(app.car_last_wake_attempt.is_none(),
+            "unspent wake must not suppress the retry wake");
+        // A spent wake keeps its spacing.
+        app.car_busy = true;
+        app.car_last_wake_attempt = Some(Instant::now());
+        app.car_tx.send(CarResult::ForcedRefreshFailed {
+            error: "Could not reach DroneMobile.".into(),
+            needs_sign_in: false, trigger: "auto", wake_sent: true,
+        }).unwrap();
+        app.poll_car();
+        assert!(app.car_last_wake_attempt.is_some());
+        assert_eq!(app.car_retry_streak, 2);
     }
 
     #[test]
@@ -30849,6 +31032,9 @@ mod tests {
             car_command_busy: false,
             car_launch_refresh_done: false,
             car_last_wake_attempt: None,
+            car_retry_at: None,
+            car_retry_streak: 0,
+            car_last_attempt_wall_ms: 0,
             car_render_logged: None,
             settings_jump_car: false,
             settings_search: String::new(),
