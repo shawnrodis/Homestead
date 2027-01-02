@@ -24860,6 +24860,32 @@ fn main() -> eframe::Result<()> {
     crate::hap::tstat_log(&format!(
         "session start: Homestead {APP_VERSION} build={} pid={} launch_arg={argv_mode:?}",
         crate::crash::BUILD_STAMP, std::process::id()));
+    // macOS TCC guard (2027-01-01): a launch whose working
+    // directory sits in Documents/Desktop/Downloads makes
+    // every relative-path fallback and child process a TCC
+    // touch attributed to Homestead, and ad-hoc signing
+    // resets the grant on every update, so it re-prompts.
+    // Move to the config dir and log path classes only
+    // (never absolute paths) so the next prompt, if any,
+    // names its source in the log.
+    #[cfg(target_os = "macos")]
+    {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let cwd_class = crate::fleet::path_class(&cwd);
+        let mut moved = false;
+        if matches!(cwd_class, "documents" | "desktop" | "downloads") {
+            moved = std::env::set_current_dir(config_dir()).is_ok();
+        }
+        let roots = crate::fleet::profile_roots(false);
+        let documents_candidates: usize =
+            roots.iter().map(|r| r.documents.len()).sum();
+        crate::hap::tstat_log(&format!(
+            "paths: config_class={} cwd_class={cwd_class} cwd_moved_to_config={moved} exe_class={} documents_candidates={documents_candidates} (macOS fleet/LR paths are Application Support only; Documents is never statted/read/written)",
+            crate::fleet::path_class(&config_dir()),
+            std::env::current_exe()
+                .map(|e| crate::fleet::path_class(&e))
+                .unwrap_or("unknown")));
+    }
     let mut startup_cfg = load_config();
     reconcile_autostart(&mut startup_cfg);
     let launch = resolve_launch_mode(

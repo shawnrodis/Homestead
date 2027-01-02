@@ -206,6 +206,45 @@ pub fn is_documents_path(path: &Path) -> bool {
 /// Log the legacy-Documents decision once per process,
 /// by name and purpose only. Pure string logic: the
 /// legacy path is never statted/read/written/scanned.
+/// Sanitized path class for diagnostics: never a username
+/// or absolute path, just which well-known folder a path
+/// sits in. Pure string logic.
+pub fn path_class(path: &Path) -> &'static str {
+    let has = |n: &str| path.components()
+        .any(|c| c.as_os_str() == n);
+    if has("Documents") { "documents" }
+    else if has("Application Support") { "application-support" }
+    else if has("Downloads") { "downloads" }
+    else if has("Desktop") { "desktop" }
+    else if has("Applications") { "applications" }
+    else if has("AppData") { "appdata" }
+    else { "other" }
+}
+
+/// Central macOS guard: a Documents path is refused by
+/// pure string logic before any stat/read, wherever it
+/// came from (candidate table, LR state, env override,
+/// stale shape). The Dec 30 2026 removal covered the
+/// candidate constructors; this closes every consumer,
+/// so no future path source can reintroduce the TCC
+/// prompt (field 2027-01-01: prompt returned after an
+/// update; ad-hoc signing resets TCC identity per build,
+/// so any stray touch re-prompts).
+pub fn macos_documents_refused(path: &Path, purpose: &str)
+    -> bool {
+    macos_documents_refused_for(
+        path, purpose, cfg!(target_os = "macos"))
+}
+
+fn macos_documents_refused_for(path: &Path, purpose: &str,
+                               is_macos: bool) -> bool {
+    if is_macos && is_documents_path(path) {
+        log_legacy_documents_skipped(purpose);
+        return true;
+    }
+    false
+}
+
 fn log_legacy_documents_skipped(purpose: &str) {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -463,6 +502,9 @@ fn scan_filename(slug: &str) -> Option<&'static str> {
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
+    if macos_documents_refused(path, "fleet log candidate stat") {
+        return None;
+    }
     std::fs::metadata(path).ok()
         .filter(|m| m.is_file())
         .and_then(|m| m.modified().ok())
@@ -601,6 +643,9 @@ fn find_app_log_for(app: &FleetApp, roots: &[ProfileRoot],
 /// the file, lossy UTF-8, partial first line dropped when
 /// the read started mid-file.
 pub fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    if macos_documents_refused(path, "fleet log read") {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(max_bytes);
@@ -1533,6 +1578,9 @@ fn icon_repo(app: &FleetApp) -> &'static str {
 
 pub fn find_app_icon(base: &Path, app: &FleetApp)
     -> Option<PathBuf> {
+    if macos_documents_refused(base, "LR icon cache") {
+        return None;
+    }
     let icons = base.join("cache").join("icons");
     let prefix = format!("{}-", icon_repo(app));
     let mut thumbs: Vec<(u64, PathBuf)> = Vec::new();
@@ -1959,6 +2007,9 @@ pub fn fetch_app_log(app: &FleetApp, roots: &[ProfileRoot],
 // an unchanged log is not re-read or re-sanitized.
 
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    if macos_documents_refused(path, "fleet state/log stamp") {
+        return None;
+    }
     let m = std::fs::metadata(path).ok()?;
     Some((m.modified().ok()?, m.len()))
 }
@@ -2378,6 +2429,24 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn macos_documents_guard_refuses_every_consumer() {
+        let docs = Path::new(
+            "/Users/x/Documents/Launching Reality/state.json");
+        assert!(macos_documents_refused_for(
+            docs, "test", true));
+        assert!(!macos_documents_refused_for(
+            docs, "test", false));
+        let support = Path::new(
+            "/Users/x/Library/Application Support/Launching Reality/state.json");
+        assert!(!macos_documents_refused_for(
+            support, "test", true));
+        assert_eq!(path_class(docs), "documents");
+        assert_eq!(path_class(support), "application-support");
+        assert_eq!(path_class(Path::new("/Applications/Homestead.app")),
+            "applications");
+    }
+
     fn macos_never_constructs_documents_paths() {
         // Guard (2026-12-30 TCC prompt): no macOS fleet
         // path decision may construct a Documents path,

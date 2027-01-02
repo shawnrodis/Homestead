@@ -136,6 +136,18 @@ Pick the region where your Smart Life account was registered (US, EU, or CN) and
 
 ## What's new in 2.11.0 / Companion 0.14.0
 
+Patched 2027-01-01: macOS Documents prompt, again. I
+stopped touching Documents on Mac on Dec 30 (fleet and
+Launching Reality paths live in Application Support), but
+the prompt came back after an update — the build is ad-hoc
+signed, so macOS resets the permission identity on every
+update and any stray touch re-prompts. Now every fleet
+stat/read refuses a Documents path by string check before
+touching the filesystem, a launch started from Documents,
+Desktop, or Downloads moves its working directory to the
+config folder, and the startup log names the path classes
+involved so a future prompt identifies its source.
+
 Patched 2027-01-01: stale car data reads stale. Car data
 older than 30 minutes (was 75) now leads with a prominent
 "Stale — car last reported …" label naming both the car's
